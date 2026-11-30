@@ -223,9 +223,39 @@ class TestRunInstall:
         assert ok
         cmd, kw = calls[0]
         assert cmd[0] == sys.executable
-        assert kw["user"] == me.pw_uid
         assert kw["env"]["HOME"] == me.pw_dir
         assert "SUDO_USER" not in kw["env"]
+        # subprocess's extra_groups raises past macOS's 16-group cap.
+        assert not {"user", "group", "extra_groups"} & kw.keys()
+
+        from ltvm_pkg import rootless
+
+        done: list[tuple[str, Any]] = []
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch.object(
+                rootless.os,
+                "initgroups",
+                lambda n, g: done.append(("initgroups", (n, g))),
+            ),
+            patch.object(
+                rootless.os,
+                "setgroups",
+                lambda gs: done.append(("setgroups", gs)),
+            ),
+            patch.object(
+                rootless.os, "setgid", lambda g: done.append(("setgid", g))
+            ),
+            patch.object(
+                rootless.os, "setuid", lambda u: done.append(("setuid", u))
+            ),
+        ):
+            kw["preexec_fn"]()
+        assert done == [
+            ("initgroups", (me.pw_name, me.pw_gid)),
+            ("setgid", me.pw_gid),
+            ("setuid", me.pw_uid),
+        ]
 
     def test_failure(self, tmp_path: Path) -> None:
         ok, _ = self._run(tmp_path, "Linux", 1000, rc=1)

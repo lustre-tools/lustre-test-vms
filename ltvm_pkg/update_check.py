@@ -408,7 +408,10 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
                     file=sys.stderr,
                 )
                 return False
+            import functools
             import pwd
+
+            from .rootless import become
 
             pw = pwd.getpwnam(who[0])
             env = dict(os.environ)
@@ -416,12 +419,9 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
             env["USER"] = env["LOGNAME"] = pw.pw_name
             for var in ("SUDO_UID", "SUDO_GID", "SUDO_USER", "SUDO_COMMAND"):
                 env.pop(var, None)
-            kwargs = {
-                "user": pw.pw_uid,
-                "group": pw.pw_gid,
-                "extra_groups": os.getgrouplist(pw.pw_name, pw.pw_gid),
-                "env": env,
-            }
+            # Not subprocess's extra_groups: it setgroups() the whole
+            # list, and macOS refuses more than 16.
+            kwargs = {"preexec_fn": functools.partial(become, pw), "env": env}
     elif os.geteuid() != 0:
         say = f"  Running {installer} install (will sudo)..."
         cmd = ["sudo", *cmd]

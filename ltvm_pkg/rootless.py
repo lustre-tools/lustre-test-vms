@@ -253,6 +253,13 @@ def _join_groups(user: pwd.struct_passwd) -> None:
         os.setgroups(os.getgrouplist(user.pw_name, user.pw_gid))
 
 
+def become(user: pwd.struct_passwd) -> None:
+    """Permanently take *user*'s groups and ids; also a ``preexec_fn``."""
+    _join_groups(user)
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+
+
 @contextmanager
 def _acting_as(user: pwd.struct_passwd) -> Iterator[None]:
     """Take *user*'s effective ids for access checks, then restore."""
@@ -299,9 +306,7 @@ def drop_to(user: pwd.struct_passwd) -> bool:
     with _acting_as(user):
         if not readiness().ok:
             return False
-    _join_groups(user)
-    os.setgid(user.pw_gid)
-    os.setuid(user.pw_uid)
+    become(user)
     os.environ.update(HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name)
     for var in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND"):
         os.environ.pop(var, None)
