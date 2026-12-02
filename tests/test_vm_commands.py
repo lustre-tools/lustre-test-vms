@@ -840,6 +840,58 @@ class TestCmdList:
         assert out["totals"]["vcpus_used"] == 4
         assert out["totals"]["mem_used_mb"] == 2048
 
+    def test_a_guest_qemu_paused_is_not_shown_running(
+        self,
+        tmp_vmdir: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A full disk under a VM pauses its guest (io-error) while the
+        QEMU process lives on: list showed it running and it just hung."""
+        VMInfo(name="full", ip="10.0.0.1", pid=100, vcpus=2, mem=1024).save()
+        VMInfo(name="fine", ip="10.0.0.2", pid=101, vcpus=2, mem=1024).save()
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch(
+                "ltvm_pkg.vm_commands.run_state",
+                side_effect=lambda vm: (
+                    "io-error" if vm.name == "full" else "running"
+                ),
+            ),
+        ):
+            vm_commands.cmd_list(argparse.Namespace(json=False))
+            text = capsys.readouterr()
+            vm_commands.cmd_list(argparse.Namespace(json=True))
+        rows = {
+            line.split()[0]: line.split()[2]
+            for line in text.out.splitlines()
+            if line[:4] in ("full", "fine")
+        }
+        assert rows == {"full": "io-error", "fine": "running"}
+        assert "full: QEMU paused it on a disk write error" in text.err
+        assert "stop --force full" in text.err
+        out = {v["name"]: v for v in json.loads(capsys.readouterr().out)["vms"]}
+        assert (
+            out["full"]["status"] == "running"
+            and out["full"]["paused"] == "io-error"
+        )
+        assert out["fine"]["paused"] is None
+
+    def test_run_state_needs_a_socket_it_may_use(self, tmp_vmdir: Path) -> None:
+        vm = VMInfo(name="other", ip="10.0.0.3", pid=100)
+        assert vm_commands.run_state(vm) is None  # no socket at all
+        vm.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        vm.socket_path.touch()
+        with patch(
+            "ltvm_pkg.vm_commands.qmp_execute",
+            return_value={"status": "io-error", "running": False},
+        ) as q:
+            assert vm_commands.run_state(vm) == "io-error"
+        assert q.call_args.kwargs["timeout"] == 2
+        with patch(
+            "ltvm_pkg.vm_commands.qmp_execute", side_effect=OSError("refused")
+        ):
+            assert vm_commands.run_state(vm) is None
+
     def test_json_lists_clusters_and_members(
         self,
         tmp_vmdir: Path,

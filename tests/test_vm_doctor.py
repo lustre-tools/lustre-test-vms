@@ -638,6 +638,59 @@ class TestDoctorDiskUsage:
         assert warnings and "low free disk" in warnings[0]
 
 
+class TestDoctorVmDisks:
+    """The filesystem under VM disks, when it is not the artifacts'."""
+
+    def test_small_vm_volume_and_a_paused_vm(
+        self, tmp_vmdir: Path, tmp_path: Path
+    ) -> None:
+        from collections import namedtuple
+
+        from ltvm_pkg.vm_state import VMInfo
+
+        Usage = namedtuple("Usage", "total used free")
+        VMInfo(name="tw1", ip="10.0.0.1", pid=100).save()
+
+        def st_dev(path: Path) -> int:
+            # the VM dir on one filesystem, artifacts on another
+            return 1 if str(path).startswith(str(tmp_vmdir)) else 2
+
+        with (
+            patch.object(vm_commands, "_st_dev", st_dev),
+            patch(
+                "shutil.disk_usage",
+                return_value=Usage(10 * 1024**3, 9.5 * 1024**3, 486 * 1024**2),
+            ),
+            patch.object(vm_commands, "is_running", return_value=True),
+            patch.object(vm_commands, "run_state", return_value="io-error"),
+        ):
+            warnings, info = vm_commands._check_vm_disk_usage()
+        assert any("the volume holding VM disks" in line for line in info)
+        assert any(
+            w.startswith("low free disk for VMs: 486.0 MB") for w in warnings
+        )
+        assert any(
+            "tw1: QEMU paused it on a disk write error" in w for w in warnings
+        )
+
+    def test_same_volume_as_artifacts_is_not_repeated(
+        self, tmp_vmdir: Path
+    ) -> None:
+        from collections import namedtuple
+
+        Usage = namedtuple("Usage", "total used free")
+        with (
+            patch.object(vm_commands, "OVERLAYS", tmp_vmdir),
+            patch("ltvm_pkg.target_config.ARTIFACTS_DIR", tmp_vmdir),
+            patch(
+                "shutil.disk_usage",
+                return_value=Usage(500 * 1024**3, 100 * 1024**3, 400 * 1024**3),
+            ),
+        ):
+            warnings, info = vm_commands._check_vm_disk_usage()
+        assert warnings == [] and info == []
+
+
 # ── hot and cold storage ──────────────────────────────────
 
 
