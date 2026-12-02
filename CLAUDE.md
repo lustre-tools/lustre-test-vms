@@ -1207,7 +1207,9 @@ current user.
 *Shared* (what `ltvm install` sets up now): `/opt/qemu-vms`, its
 `overlays/`, `sockets/` and `hosts.d/` are `root:ltvm` 3775, QEMU's
 bridge helper is setuid root (a `dpkg-statoverride` on apt hosts, so
-package upgrades keep it) and `/etc/qemu/bridge.conf` allows `fcbr0`.
+package upgrades keep it) and its ACL allows `fcbr0`: the path compiled into
+the helper (`rootless.bridge_acl`), `/etc/qemu/bridge.conf` for QEMU's own
+build and `/etc/qemu-kvm/bridge.conf` for AlmaLinux 9's qemu-kvm.
 Members of the `ltvm` group then run the whole VM lifecycle, clusters
 included, with no root: QEMU runs as the user with `-netdev bridge`,
 disks and state files are created directly, and VM names go to

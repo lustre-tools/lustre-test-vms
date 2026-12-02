@@ -3222,7 +3222,7 @@ def _setup_bridge_helper(host: HostInfo) -> None:
             helper.chmod(0o4755)
         log.info("Made %s setuid root", helper)
 
-    acl = rootless.BRIDGE_ACL
+    acl = rootless.bridge_acl(helper)
     if rootless.bridge_allowed(rootless.BRIDGE, acl):
         return
     if rootless.bridge_denied(rootless.BRIDGE, acl):

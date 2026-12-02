@@ -95,6 +95,37 @@ class TestBridgeAcl:
     def test_missing_file_allows_nothing(self, tmp_path: Path) -> None:
         assert not rootless.bridge_allowed("fcbr0", tmp_path / "absent")
 
+    def test_path_compiled_into_the_helper(self, tmp_path: Path) -> None:
+        """AlmaLinux 9's qemu-kvm helper reads /etc/qemu-kvm/bridge.conf."""
+        helper = tmp_path / "qemu-bridge-helper"
+        helper.write_bytes(b"\x7fELF..\0usage\0/etc/qemu-kvm/bridge.conf\0br\0")
+        assert rootless.bridge_acl(helper) == Path("/etc/qemu-kvm/bridge.conf")
+
+    def test_default_when_the_helper_names_none(self, tmp_path: Path) -> None:
+        helper = tmp_path / "qemu-bridge-helper"
+        helper.write_bytes(b"\x7fELF no path here\0")
+        assert rootless.bridge_acl(helper) == rootless.BRIDGE_ACL
+        assert rootless.bridge_acl(tmp_path / "absent") == rootless.BRIDGE_ACL
+
+    def test_install_allows_the_bridge_where_the_helper_looks(
+        self, tmp_path: Path
+    ) -> None:
+        acl = tmp_path / "qemu-kvm" / "bridge.conf"
+        acl.parent.mkdir()
+        acl.write_text("allow virbr0\n")
+        helper = tmp_path / "qemu-bridge-helper"
+        helper.write_bytes(b"\0" + str(acl).encode() + b"\0")
+        with (
+            patch.object(rootless, "installed_helper", return_value=helper),
+            patch.object(rootless, "is_setuid_root", return_value=True),
+            patch.object(
+                rootless, "BRIDGE_ACL", tmp_path / "qemu" / "bridge.conf"
+            ),
+        ):
+            host_setup._setup_bridge_helper(MagicMock(pkg_mgr="dnf"))
+        assert acl.read_text() == "allow virbr0\nallow fcbr0\n"
+        assert not (tmp_path / "qemu").exists()
+
 
 class TestHelperDiscovery:
     def _stat(self, mode: int, uid: int) -> os.stat_result:
