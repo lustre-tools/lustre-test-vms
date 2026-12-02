@@ -17,6 +17,8 @@ History:
   2: the performance cpufreq governor, now and at boot (PR #66).
   3: numactl for --host-node, and ltvm's own QEMU on macOS, which
      shmrdma and shmnet need (PR #60).
+  5: subordinate uid and gid ranges for the invoking user, which rootless
+     podman builds need (4 is the bridge ACL of PR #83).
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 3
+HOST_SETUP_VERSION = 5
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

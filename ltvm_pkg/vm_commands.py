@@ -4477,6 +4477,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     from ltvm_pkg import host_cpufreq
 
+    if sys.platform.startswith("linux") and os.getuid() != 0:
+        from . import host_subids
+
+        for line in host_subids.doctor_report(getpass.getuser(), os.getuid()):
+            print(line)
+            issues += 1
+
     cpu_issues, cpu_notes, cpu_failures = host_cpufreq.doctor_report(args.fix)
     for line in cpu_issues:
         print(line)
