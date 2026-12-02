@@ -2404,6 +2404,7 @@ def cmd_list(args: argparse.Namespace) -> None:
     running_count = 0
     stopped_count = 0
     entries: list[dict[str, Any]] = []
+    paused_vms: list[tuple[VMInfo, str]] = []
     claims = vm_claim.all_claims()
 
     for name in VMInfo.all_names():
@@ -2430,6 +2431,12 @@ def cmd_list(args: argparse.Namespace) -> None:
             )
             continue
         status = "running" if is_running(vm) else "stopped"
+        # QEMU keeps the process when it pauses a guest (a full disk
+        # under it), so ask QEMU itself.
+        state = run_state(vm) if status == "running" else None
+        paused = state if state and state != "running" else None
+        if paused:
+            paused_vms.append((vm, paused))
 
         rss = _rss_mb(vm.pid) if status == "running" else None
         if status == "running":
@@ -2449,6 +2456,9 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "name": vm.name,
                 "ip": vm.ip,
                 "status": status,
+                # QEMU's run state when it has paused the guest
+                # ("io-error", "paused", ...); None when running or unknown
+                "paused": paused,
                 "pid": vm.pid,
                 "vcpus": vm.vcpus,
                 "mem": vm.mem,
@@ -2535,8 +2545,9 @@ def cmd_list(args: argparse.Namespace) -> None:
                 else f"{e['mem']}M"
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
+            shown = e.get("paused") or e["status"]
             print(
-                f"{e['name']:<20} {e['ip']:<18} {e['status']:<8} "
+                f"{e['name']:<20} {e['ip']:<18} {shown:<8} "
                 f"{os_id:<8} {disks:<14} mem={mem:<12} "
                 f"boot={boot:<10} deploy={deploy:<10} by={creator} "
                 f"owner={owner_id}{_claim_field(e.get('claim'))}{cluster}"
@@ -2549,6 +2560,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             f"{f' ({total_rss}M resident)' if total_rss else ''}"
             f"{f' | budget: {budget.describe()}' if budget else ''}"
         )
+        for vm, state in paused_vms:
+            print(f"warning: {paused_hint(vm, state)}", file=sys.stderr)
 
 
 def cmd_console_log(args: argparse.Namespace) -> None:
@@ -2778,7 +2791,10 @@ def _qmp_nmi(qmp_path: Path) -> None:
 
 
 def qmp_execute(
-    qmp_path: Path, command: str, arguments: dict[str, Any] | None = None
+    qmp_path: Path,
+    command: str,
+    arguments: dict[str, Any] | None = None,
+    timeout: float = 5,
 ) -> Any:
     """Run one QMP command over the VM's Unix socket; return its result."""
     import socket as _socket
@@ -2804,7 +2820,7 @@ def qmp_execute(
         return json.loads(line)  # type: ignore[no-any-return]
 
     with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
-        s.settimeout(5)  # apply to connect() too, not just recv()
+        s.settimeout(timeout)  # apply to connect() too, not just recv()
         s.connect(str(qmp_path))
         # Drain the greeting (bounded to avoid unbounded growth from
         # a misbehaving QEMU that never sends "QMP").
@@ -2839,6 +2855,39 @@ def qmp_execute(
                 result["error"].get("desc", str(result["error"]))
             )
         return result["return"]
+
+
+def run_state(vm: VMInfo) -> str | None:
+    """QEMU's run state for a running VM ("running", "io-error", ...).
+
+    None when it cannot be asked: another user's QMP socket, or a QEMU
+    that does not answer in time.  A guest QEMU paused shows as running
+    to is_running(), which only looks at the process.
+    """
+    path = vm.socket_path
+    if not os.access(path, os.R_OK | os.W_OK):
+        return None
+    try:
+        status = qmp_execute(path, "query-status", timeout=2)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    state = status.get("status") if isinstance(status, dict) else None
+    return state if isinstance(state, str) else None
+
+
+def paused_hint(vm: VMInfo, state: str) -> str:
+    """What a VM QEMU has paused needs, by its run state."""
+    if state == "io-error":
+        dirs = sorted({str(vm.overlay_path.parent), str(vm.disk_dir_path)})
+        return (
+            f"{vm.name}: QEMU paused it on a disk write error (io-error), "
+            f"usually a full filesystem under {' or '.join(dirs)}: free "
+            f"space there, then `ltvm stop --force {vm.name}` and start it"
+        )
+    return (
+        f"{vm.name}: QEMU is not running the guest (state {state}); "
+        f"`ltvm stop --force {vm.name}` and start it"
+    )
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
@@ -3741,6 +3790,74 @@ def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
     return warnings, info
 
 
+def _st_dev(path: Path) -> int | None:
+    try:
+        return path.stat().st_dev
+    except OSError:
+        return None
+
+
+def _check_vm_disk_usage() -> tuple[list[str], list[str]]:
+    """Free space where VM disks live, and VMs QEMU has paused.
+
+    A VM's disks are sparse and grow as the guest writes, so the
+    filesystem under them filling up does not fail create or start: QEMU
+    pauses the guest on the write (io-error) and it simply stops
+    answering.  The artifacts check does not cover it when VM_DIR is on
+    another filesystem, such as a small root.  Returns (warnings, info).
+    """
+    import shutil as _sh
+
+    from .target_config import ARTIFACTS_DIR
+
+    dirs = [OVERLAYS]
+    vms: list[VMInfo] = []
+    for name in VMInfo.all_names():
+        try:
+            vm = VMInfo.load(name)
+        except (VMNotFound, ValueError):
+            continue
+        vms.append(vm)
+        dirs.append(vm.disk_dir_path)
+
+    artifacts_dev = _st_dev(
+        ARTIFACTS_DIR if ARTIFACTS_DIR.exists() else ARTIFACTS_DIR.parent
+    )
+    warnings: list[str] = []
+    info: list[str] = []
+    seen: set[int] = set()
+    LOW_FREE_BYTES = 5 * 1024**3
+    for d in dirs:
+        dev = _st_dev(d)
+        if dev is None or dev in seen:
+            continue
+        seen.add(dev)
+        try:
+            usage = _sh.disk_usage(d)
+        except OSError:
+            continue
+        free_pct = usage.free / max(usage.total, 1) * 100
+        if dev != artifacts_dev:
+            info.append(
+                f"disk: {_format_bytes(usage.free)} free of "
+                f"{_format_bytes(usage.total)} ({free_pct:.0f}% free) on "
+                f"the volume holding VM disks ({d})"
+            )
+        if usage.free < LOW_FREE_BYTES:
+            warnings.append(
+                f"low free disk for VMs: {_format_bytes(usage.free)} under "
+                f"{d} -- a guest whose disks there grow is paused when it "
+                "fills; move VM_DIR or --disk-dir to a bigger filesystem"
+            )
+    for vm in vms:
+        if not is_running(vm):
+            continue
+        state = run_state(vm)
+        if state and state != "running":
+            warnings.append(paused_hint(vm, state))
+    return warnings, info
+
+
 def _doctor_unlink(*paths: Path) -> tuple[bool, str]:
     """Remove orphan files, escalating to sudo when we don't own them.
 
@@ -4495,6 +4612,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         issues += 1
     if disk_info is not None:
         print(disk_info)
+    vm_disk_warnings, vm_disk_info = _check_vm_disk_usage()
+    for w in vm_disk_warnings:
+        print(w)
+        issues += 1
+    for line in vm_disk_info:
+        print(line)
 
     # macOS: what the build volumes inside the podman machine hold.
     from . import build_volumes
