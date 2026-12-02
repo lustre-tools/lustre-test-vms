@@ -1089,6 +1089,16 @@ def module_btf_possible(build_tree: Path) -> bool:
     )
 
 
+def _drop_vmlinux_link(build_tree: Path) -> None:
+    """Remove the build tree's link to /vmlinux, if it has one."""
+    link = build_tree / "vmlinux"
+    try:
+        if link.is_symlink() and os.readlink(link) == "/vmlinux":
+            link.unlink()
+    except OSError as e:
+        print(f"--- WARNING: could not remove {link}: {e}")
+
+
 def _vmlinux_for_btf(build_tree: Path) -> Path | None:
     """The kernel's vmlinux, for the modules' BTF, or None when they
     get none.
@@ -1097,6 +1107,12 @@ def _vmlinux_for_btf(build_tree: Path) -> Path | None:
     which the kernel artifacts leave out.  The build tree has a link
     to /vmlinux, where the build container mounts the real one; without
     the mount it dangles and Kbuild skips BTF as before.
+
+    A build that mounts no vmlinux removes that link.  Older kernels
+    (RHEL 8's 4.18) pass ``$(wildcard vmlinux)`` to modpost, which a
+    dangling link matches, and modpost then fails on the missing file.
+    The kernel builds add the link whether or not the kernel can give
+    modules BTF, so a locally built Rocky 8 kernel has one.
     """
     vmlinux = build_tree.parent / "vmlinux"
     # without a build ID a guest's kernel cannot be checked against it
@@ -1105,6 +1121,7 @@ def _vmlinux_for_btf(build_tree: Path) -> Path | None:
         or not _config_has(build_tree, "CONFIG_DEBUG_INFO_BTF_MODULES")
         or not elf_build_id(vmlinux)
     ):
+        _drop_vmlinux_link(build_tree)
         return None
     link = build_tree / "vmlinux"
     if not link.is_symlink() and not link.exists():
