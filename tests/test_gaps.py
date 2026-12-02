@@ -511,6 +511,31 @@ class TestVmlinuxForBtf:
         assert not ko.exists()
         assert staged.exists()
 
+    def test_no_btf_drops_dangling_link(self, tmp_path: Path) -> None:
+        # Rocky 8: no CONFIG_DEBUG_INFO_BTF_MODULES, so no /vmlinux mount;
+        # a link left by the kernel build would reach modpost dangling
+        from ltvm_pkg import lustre_build as lb
+
+        kdir = tmp_path / "kernel"
+        (kdir / "build-tree").mkdir(parents=True)
+        (kdir / "build-tree" / ".config").write_text("CONFIG_MODULES=y\n")
+        fake_vmlinux(kdir / "vmlinux", b"\x01" * 20)
+        link = kdir / "build-tree" / "vmlinux"
+        link.symlink_to("/vmlinux")
+        assert lb._vmlinux_for_btf(kdir / "build-tree") is None
+        assert not link.is_symlink()
+
+    def test_no_btf_keeps_other_vmlinux(self, tmp_path: Path) -> None:
+        from ltvm_pkg import lustre_build as lb
+
+        kdir = tmp_path / "kernel"
+        (kdir / "build-tree").mkdir(parents=True)
+        (kdir / "build-tree" / ".config").write_text("CONFIG_MODULES=y\n")
+        link = kdir / "build-tree" / "vmlinux"
+        link.symlink_to("../vmlinux")
+        assert lb._vmlinux_for_btf(kdir / "build-tree") is None
+        assert os.readlink(link) == "../vmlinux"
+
     def test_unwritable_build_tree_no_mount(self, tmp_path: Path) -> None:
         from ltvm_pkg import lustre_build as lb
 
