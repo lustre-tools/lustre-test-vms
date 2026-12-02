@@ -996,6 +996,31 @@ cgroup's `memory.max` when that is smaller (`qemu_run.memory_budget`).
 in `--json`), and `cluster create` checks all its nodes against it
 before it makes any (`_require_cluster_memory`).
 
+On macOS the budget also counts the invoking user's applehv podman
+machines at their configured `Resources.Memory`, running or not
+(`qemu_run.podman_machine_memory`, read from the machine's JSON file
+under `$XDG_CONFIG_HOME` or `~/.config`, not `podman machine inspect`,
+since `--wait` polls it and sudo would ask root's podman; inspect is
+the fallback when no file is found and ltvm is not root).  On 2026-12-01 a 48 GiB Mac admitted 24 GiB of guests,
+then a 16 GiB podman machine build and the desktop took the rest, and
+WindowServer stalled.  `list` shows it as `mem_podman_mb`.  When the
+count passes, `_live_shortfall` checks the host's live numbers
+(`live_memory`: MemAvailable, or `kern.memorystatus_level` and
+`kern.memorystatus_vm_pressure_level` on macOS): pressure must be
+below critical (warning lasts hours on a busy Mac), and available less
+what the running guests may still fault in (`-m` less resident,
+`resident_mb`: phys_footprint on macOS, which counts compressed pages
+that RSS leaves out; divided by `[memory] overcommit`; a guest whose
+size cannot be read counts whole)
+less 1 GiB must hold the new `-m` (`live_headroom`).  The reserve is not
+taken off again there: what is in use is already out of the available
+figure.  In a container the count uses the cgroup's `memory.max` but the
+live check the host's MemAvailable.  `cluster create` checks the sum of
+its nodes against the live room too, without `--wait`, and counts the
+podman machine with it.  Linux PSI is not read.  Nothing acts after
+a launch: a guest admitted with room can still be squeezed later.
+`tests/conftest.py` stubs both host readers.
+
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
 host, ahead of the per-user one minted into `config.json`, and is never

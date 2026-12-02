@@ -19,6 +19,10 @@ from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.qemu_run import KVM_TICK_ARGS, NMI_PANIC_ARGS
 from ltvm_pkg.vm_state import VMInfo
 
+# tests/conftest.py stubs both for every test; these are the real ones.
+_real_podman_machine_memory = qemu_run.podman_machine_memory
+_real_live_memory = qemu_run.live_memory
+
 
 @pytest.fixture(autouse=True)
 def _force_linux_host() -> Any:
@@ -1186,6 +1190,120 @@ class TestCgroupMemoryLimit:
         )
 
 
+class TestPodmanMachineMemory:
+    """podman_machine_memory reads the user's applehv machine files."""
+
+    def _home(self, tmp_path: Path) -> Path:
+        machines = tmp_path / ".config/containers/podman/machine"
+        (machines / "applehv").mkdir(parents=True)
+        (machines / "libkrun").mkdir()
+        return machines
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("SUDO_USER", raising=False)
+
+    def _read(
+        self,
+        tmp_path: Path,
+        macos: bool = True,
+        inspected: list[Any] | None = None,
+    ) -> list[Any]:
+        pw = MagicMock(pw_dir=str(tmp_path))
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=macos),
+            patch(
+                "ltvm_pkg.qemu_run.invoking_user", return_value=("u", "staff")
+            ),
+            patch("ltvm_pkg.qemu_run.pwd.getpwnam", return_value=pw),
+            patch(
+                "ltvm_pkg.qemu_run._inspect_podman_machines",
+                return_value=inspected or [],
+            ),
+        ):
+            return _real_podman_machine_memory()
+
+    def test_xdg_config_home_is_where_podman_keeps_them(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        xdg = tmp_path / "cfg"
+        (xdg / "containers/podman/machine/applehv").mkdir(parents=True)
+        (xdg / "containers/podman/machine/applehv/m.json").write_text(
+            '{"Resources": {"Memory": 8192}}'
+        )
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        assert self._read(tmp_path) == [("podman machine m", 8192)]
+        # Under sudo the variable is root's, not the user's.
+        monkeypatch.setenv("SUDO_USER", "u")
+        assert self._read(tmp_path) == []
+
+    def test_podman_is_asked_when_no_file_is_found(
+        self, tmp_path: Path
+    ) -> None:
+        self._home(tmp_path)
+        asked = [("podman machine elsewhere", 6144)]
+        with patch("ltvm_pkg.qemu_run.os.geteuid", return_value=501):
+            assert self._read(tmp_path, inspected=asked) == asked
+
+    def test_counts_each_applehv_machine_at_its_configured_size(
+        self, tmp_path: Path
+    ) -> None:
+        machines = self._home(tmp_path)
+        good = '{"Resources": {"CPUs": 8, "Memory": 16384}}'
+        (machines / "applehv/podman-machine-default.json").write_text(good)
+        # podman's backup, another provider's machine and a torn file
+        # are not machines ltvm starts.
+        (machines / "applehv/podman-machine-default.json.bak").write_text(good)
+        (machines / "libkrun/other.json").write_text(good)
+        (machines / "applehv/torn.json").write_text('{"Resources": ')
+        assert self._read(tmp_path) == [
+            ("podman machine podman-machine-default", 16384)
+        ]
+
+    def test_nothing_off_macos(self, tmp_path: Path) -> None:
+        machines = self._home(tmp_path)
+        (machines / "applehv/m.json").write_text('{"Resources": {"Memory": 1}}')
+        assert self._read(tmp_path, macos=False) == []
+
+
+class TestLiveMemory:
+    """live_memory reads what the host has available now."""
+
+    def test_macos_reads_the_kernel_level_and_pressure(self) -> None:
+        r = subprocess.CompletedProcess([], 0, stdout="82\n2\n", stderr="")
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=49152),
+            patch("ltvm_pkg.qemu_run.subprocess.run", return_value=r),
+        ):
+            live = _real_live_memory()
+        assert live == qemu_run.LiveMemory(49152 * 82 // 100, "warning")
+
+    def test_macos_normal_pressure_is_no_pressure(self) -> None:
+        r = subprocess.CompletedProcess([], 0, stdout="50\n1\n", stderr="")
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=1000),
+            patch("ltvm_pkg.qemu_run.subprocess.run", return_value=r),
+        ):
+            assert _real_live_memory() == qemu_run.LiveMemory(500, "")
+
+    def test_linux_reads_memavailable(self) -> None:
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=7000),
+        ):
+            assert _real_live_memory() == qemu_run.LiveMemory(7000)
+
+    def test_unreadable_is_none(self) -> None:
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=0),
+        ):
+            assert _real_live_memory() is None
+
+
 class TestMemoryBudgetCheck:
     """_memory_shortfall says when a launch would exceed the host."""
 
@@ -1510,6 +1628,142 @@ class TestMemoryBudgetCheck:
             assert qemu_run._read_meminfo_mb("MemTotal") == 16384
             assert qemu_run._read_meminfo_mb("MemAvailable") == 4096
             assert qemu_run._read_meminfo_mb("Bogus") == 0
+
+    def test_podman_machine_counts_against_the_budget(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """Regression (2026-12-01): 24 GiB of guests fit a 48 GiB Mac's
+        40 GiB budget, and a 16 GiB podman machine took the rest."""
+        _make_vm(tmp_vmdir, name="co1-run", mem=24576).save()
+        new_vm = _make_vm(tmp_vmdir, name="co1-new", mem=4096)
+        with (
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=49152),
+            patch(
+                "ltvm_pkg.qemu_run.is_running",
+                side_effect=lambda o: o.name == "co1-run",
+            ),
+            patch(
+                "ltvm_pkg.qemu_run.podman_machine_memory",
+                return_value=[("podman machine pm", 16384)],
+            ),
+        ):
+            shortfall = qemu_run._memory_shortfall(new_vm)
+        assert shortfall is not None
+        assert shortfall.fits_when_idle
+        assert "podman machine pm" in shortfall.message
+        assert "podman machine set --memory" in shortfall.message
+
+    def test_two_machines_and_no_vms_name_no_vm_to_stop(
+        self, tmp_vmdir: Path
+    ) -> None:
+        new_vm = _make_vm(tmp_vmdir, name="co1-new", mem=20480)
+        with (
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=49152),
+            patch.object(VMInfo, "all_names", return_value=[]),
+            patch(
+                "ltvm_pkg.qemu_run.podman_machine_memory",
+                return_value=[
+                    ("podman machine a", 16384),
+                    ("podman machine b", 8192),
+                ],
+            ),
+        ):
+            shortfall = qemu_run._memory_shortfall(new_vm)
+        assert shortfall is not None
+        msg = shortfall.message
+        assert "0 running VM(s) and 2 podman machine(s)" in msg
+        assert "ltvm stop" not in msg
+        assert "\ngive the podman machine less" in msg
+
+    def test_no_wait_when_only_the_podman_machine_is_in_the_way(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """Stopping VMs does not shrink the machine, so --wait would
+        wait for nothing."""
+        new_vm = _make_vm(tmp_vmdir, name="co1-new", mem=30720)
+        with (
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=49152),
+            patch.object(VMInfo, "all_names", return_value=[]),
+            patch(
+                "ltvm_pkg.qemu_run.podman_machine_memory",
+                return_value=[("podman machine pm", 16384)],
+            ),
+        ):
+            shortfall = qemu_run._memory_shortfall(new_vm)
+        assert shortfall is not None
+        assert not shortfall.fits_when_idle
+
+    def _live(
+        self, tmp_vmdir: Path, live: qemu_run.LiveMemory, resident: int | None
+    ) -> qemu_run._Shortfall | None:
+        """A 4 GiB VM beside one running 8 GiB VM on a 64 GiB host: the
+        committed count always has room."""
+        _make_vm(tmp_vmdir, name="co1-run", mem=8192).save()
+        new_vm = _make_vm(tmp_vmdir, name="co1-new", mem=4096)
+        with (
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
+            patch(
+                "ltvm_pkg.qemu_run.is_running",
+                side_effect=lambda o: o.name == "co1-run",
+            ),
+            patch("ltvm_pkg.qemu_run.live_memory", return_value=live),
+            patch("ltvm_pkg.qemu_run.resident_mb", return_value=resident),
+        ):
+            return qemu_run._memory_shortfall(new_vm)
+
+    def test_live_room_admits(self, tmp_vmdir: Path) -> None:
+        # 20000 available - (8192 - 2192) untouched - 1024 margin = 12976
+        assert self._live(tmp_vmdir, qemu_run.LiveMemory(20000), 2192) is None
+
+    def test_other_programs_holding_memory_refuse(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """Room in the count, none on the host: the running VM may yet
+        fault in 6000 MiB of the 10000 available."""
+        shortfall = self._live(tmp_vmdir, qemu_run.LiveMemory(10000), 2192)
+        assert shortfall is not None
+        # Other programs may let go, so --wait is worth it.
+        assert shortfall.fits_when_idle
+        assert "not enough free host memory" in shortfall.message
+        assert "room:         2976 MiB" in shortfall.message
+
+    def test_overcommit_scales_what_guests_may_yet_fault_in(
+        self,
+        tmp_vmdir: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Under overcommit (KSM) the admin says guests hold half their
+        -m, so 6000 MiB still to come counts as 3000, and a launch the
+        count admits is not refused by the live check."""
+        self._site(tmp_path_factory, monkeypatch, "[memory]\novercommit = 2\n")
+        # 10000 - 6000 / 2 - 1024 = 5976 >= 4096
+        assert self._live(tmp_vmdir, qemu_run.LiveMemory(10000), 2192) is None
+
+    def test_critical_pressure_refuses_whatever_is_available(
+        self, tmp_vmdir: Path
+    ) -> None:
+        shortfall = self._live(
+            tmp_vmdir, qemu_run.LiveMemory(60000, "critical"), 8192
+        )
+        assert shortfall is not None
+        assert "memory pressure: critical" in shortfall.message
+
+    def test_warning_pressure_leaves_it_to_the_room(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """A busy Mac sits at warning for hours, often from ltvm's own
+        guests; --wait would wait out its whole time for nothing."""
+        live = qemu_run.LiveMemory(60000, "warning")
+        assert self._live(tmp_vmdir, live, 8192) is None
+
+    def test_a_guest_of_unknown_size_counts_whole(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """A root QEMU under hidepid: its 8192 MiB may all be to come,
+        so 12000 - 8192 - 1024 leaves too little for 4096."""
+        shortfall = self._live(tmp_vmdir, qemu_run.LiveMemory(12000), None)
+        assert shortfall is not None
 
 
 class TestLaunchWaitsForMemory:
