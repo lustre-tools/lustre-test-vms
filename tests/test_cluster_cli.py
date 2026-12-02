@@ -2723,7 +2723,13 @@ class TestClusterMemoryPreflight:
     _BUDGET = None
 
     def _check(
-        self, mem: int | None, running: list, wait: int = 0, nodes: int = 5
+        self,
+        mem: int | None,
+        running: list,
+        wait: int = 0,
+        nodes: int = 5,
+        podman: list | None = None,
+        room: Any = None,
     ) -> None:
         from ltvm_pkg.qemu_run import MemoryBudget
 
@@ -2734,6 +2740,11 @@ class TestClusterMemoryPreflight:
         with (
             patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
             patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=running),
+            patch(
+                "ltvm_pkg.qemu_run.podman_machine_memory",
+                return_value=podman or [],
+            ),
+            patch("ltvm_pkg.qemu_run.live_headroom", return_value=room),
         ):
             vm_cluster._require_cluster_memory(
                 specs, mem, {s.name: None for s in specs}, "rocky10", wait
@@ -2756,6 +2767,33 @@ class TestClusterMemoryPreflight:
 
     def test_wait_counts_only_the_cluster(self) -> None:
         self._check(4096, [("co3-zil-test", 6144)], wait=600)
+
+    def test_wait_still_counts_the_podman_machine(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Stopping VMs does not shrink the machine, so a cluster that
+        fits only without it would wait for nothing."""
+        with pytest.raises(SystemExit):
+            self._check(
+                4096, [], wait=600, podman=[("podman machine pm", 8192)]
+            )
+        err = capsys.readouterr().err
+        assert "across 1 podman machine(s): podman machine pm 8192" in err
+        assert "running VM" not in err
+        assert "--wait" not in err
+        assert "podman machine set --memory" in err
+
+    def test_live_room_for_every_node_is_needed(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Each node's create checks live memory for itself, so without
+        this the first nodes start and the last roll them back."""
+        from ltvm_pkg.qemu_run import LiveMemory
+
+        with pytest.raises(SystemExit):
+            self._check(4096, [], room=(12000, LiveMemory(14000)))
+        assert "not enough free host memory" in capsys.readouterr().err
+        self._check(4096, [], room=(30000, LiveMemory(32000)))
 
     def test_too_big_even_idle(self) -> None:
         with pytest.raises(SystemExit):

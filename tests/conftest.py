@@ -551,6 +551,19 @@ def _neutralize_guest_memory_budget() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_live_host_memory() -> object:
+    """Keep the host's podman machine and live memory out of every
+    launch check.  TestPodmanMachineMemory and TestLiveShortfall patch
+    them back.
+    """
+    with (
+        patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
+        patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_ensure_pdsh() -> object:
     """Keep cluster deploy from installing pdsh over ssh on fake nodes.
 

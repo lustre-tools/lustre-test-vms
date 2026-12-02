@@ -2318,19 +2318,14 @@ def cmd_llmount(args: argparse.Namespace) -> None:
 def _rss_mb(pid: int) -> int | None:
     """Resident memory of a running QEMU, in MiB, or None if unknown.
 
-    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
-    holding a fraction of that.  The launch budget deliberately counts
-    the configured size (a VM that has not touched its pages yet still
-    will), but for reading a list of VMs the difference is the useful
-    part: which of these is actually using the host's memory.
+    The launch budget deliberately counts the configured size (a VM
+    that has not touched its pages yet still will), but for reading a
+    list of VMs the difference is the useful part: which of these is
+    actually using the host's memory.
     """
-    if pid <= 0:
-        return None
-    try:
-        fields = Path(f"/proc/{pid}/statm").read_text().split()
-        return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
-    except (OSError, IndexError, ValueError):
-        return None
+    from .qemu_run import resident_mb
+
+    return resident_mb(pid)
 
 
 def _host_total_mem_mb() -> int:
@@ -2394,9 +2389,11 @@ def _cluster_rows() -> list[dict[str, Any]]:
 def cmd_list(args: argparse.Namespace) -> None:
     # What create and start admit against, which in a container is its
     # cgroup's memory.max rather than the host's RAM.
-    from .qemu_run import charged_mb, guest_memory_budget
+    from .qemu_run import charged_mb, guest_memory_budget, podman_machine_memory
 
     budget = guest_memory_budget()
+    # Counted against the budget like a VM (qemu_run.running_vm_memory).
+    podman = podman_machine_memory()
     overcommit = budget.overcommit if budget else 1.0
     total_vcpus = 0
     total_mem = 0
@@ -2489,6 +2486,7 @@ def cmd_list(args: argparse.Namespace) -> None:
     host_cpus = os.cpu_count() or 1
     host_mem_mb = _host_total_mem_mb()
     mem_limit_mb = budget.limit_mb if budget else host_mem_mb
+    podman_mb = sum(mb for _, mb in podman) if budget else 0
 
     if args.json:
         print(
@@ -2506,7 +2504,10 @@ def cmd_list(args: argparse.Namespace) -> None:
                         # The running VMs may commit this much in all;
                         # mem_free_mb of it is left for new ones.
                         "mem_available_mb": mem_limit_mb,
-                        "mem_free_mb": max(0, mem_limit_mb - total_mem),
+                        "mem_free_mb": max(
+                            0, mem_limit_mb - total_mem - podman_mb
+                        ),
+                        "mem_podman_mb": podman_mb,
                         "mem_per_vm_max_mb": (
                             budget.budget_mb if budget else host_mem_mb
                         ),
@@ -2558,6 +2559,7 @@ def cmd_list(args: argparse.Namespace) -> None:
             f"vcpus: {total_vcpus}/{host_cpus} | "
             f"mem: {total_mem}M/{mem_limit_mb}M committed"
             f"{f' ({total_rss}M resident)' if total_rss else ''}"
+            f"{f' + {podman_mb}M podman machine' if podman_mb else ''}"
             f"{f' | budget: {budget.describe()}' if budget else ''}"
         )
         for vm, state in paused_vms:

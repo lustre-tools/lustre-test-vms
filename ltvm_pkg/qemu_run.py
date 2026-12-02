@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import fcntl
 import functools
+import json
 import math
 import os
 import platform
@@ -312,11 +313,130 @@ def charged_mb(mem: int, shared: bool, overcommit: float) -> int:
     return int(mem * overcommit) if shared else mem
 
 
-def running_vm_memory(
-    skip: str = "", overcommit: float = 1.0
-) -> list[tuple[str, int]]:
-    """(name, MiB) of every running VM but ``skip``, as charged."""
-    running: list[tuple[str, int]] = []
+def resident_mb(pid: int) -> int | None:
+    """Memory a running QEMU holds, in MiB, or None if unknown.
+
+    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
+    holding a fraction of that.  On Linux this is the resident set.  On
+    macOS it is phys_footprint, which counts the process's compressed
+    pages too: the RSS leaves them out, so a guest the compressor had
+    squeezed looked as if it had memory still to fault in, which the
+    host's available figure had already taken off (on 2026-12-02 each
+    4 GiB guest held about 700 MiB more than its RSS).
+    """
+    if pid <= 0:
+        return None
+    if is_macos():
+        return _macos_footprint_mb(pid)
+    try:
+        fields = Path(f"/proc/{pid}/statm").read_text().split()
+        return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+# struct rusage_info_v0 (<sys/resource.h>): a 16-byte uuid, then 10
+# uint64_t, of which ri_phys_footprint is the eighth.
+_RUSAGE_INFO_V0 = 0
+_RUSAGE_INFO_V0_SIZE = 16 + 10 * 8
+_RI_PHYS_FOOTPRINT = 16 + 7 * 8
+
+
+def _macos_footprint_mb(pid: int) -> int | None:
+    """proc_pid_rusage's ri_phys_footprint for *pid*, in MiB, or None
+    (another user's process, a pid that is gone)."""
+    import ctypes
+
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        return None
+    buf = ctypes.create_string_buffer(_RUSAGE_INFO_V0_SIZE)
+    if libproc.proc_pid_rusage(pid, _RUSAGE_INFO_V0, buf) != 0:
+        return None
+    end = _RI_PHYS_FOOTPRINT + 8
+    return int.from_bytes(buf.raw[_RI_PHYS_FOOTPRINT:end], "little") >> 20
+
+
+# How running_vm_memory names a podman machine.
+PODMAN_LABEL = "podman machine "
+
+
+def podman_machine_memory() -> list[tuple[str, int]]:
+    """(label, MiB) of each of the invoking user's podman machines on
+    macOS, at the size each is configured for, running or not.
+
+    ltvm's builds run in the podman machine, and a build starts it
+    after the guests were admitted.  Counted only while it was running,
+    the machine was left out of the budget when a launch came first: on
+    2026-12-01 a 16 GiB machine, 31 GiB of guests and the desktop took
+    48 GiB of a 48 GiB Mac, and WindowServer stopped.  The machine's
+    configuration file is read, not ``podman machine inspect``: the
+    check runs every few seconds under ``--wait``, and as root under
+    sudo, where podman would look at root's machines.  podman keeps
+    the file under $XDG_CONFIG_HOME when that is set; under sudo the
+    user's value is gone, so ``~/.config`` is all there is to read.
+    When no file is found and this is not root, podman is asked.
+    """
+    if not is_macos():
+        return []
+    from .host_setup import LTVM_PODMAN_PROVIDER
+
+    user = invoking_user()
+    if user is None:
+        return []
+    try:
+        home = Path(pwd.getpwnam(user[0]).pw_dir)
+    except KeyError:
+        return []
+    found: list[tuple[str, int]] = []
+    config = os.environ.get("XDG_CONFIG_HOME", "")
+    if os.environ.get("SUDO_USER") or not os.path.isabs(config):
+        config = str(home / ".config")
+    machine_dir = Path(config) / "containers/podman/machine"
+    for path in sorted((machine_dir / LTVM_PODMAN_PROVIDER).glob("*.json")):
+        try:
+            mem = int(json.loads(path.read_text())["Resources"]["Memory"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if mem > 0:
+            found.append((f"{PODMAN_LABEL}{path.stem}", mem))
+    if not found and os.geteuid() != 0:
+        found = _inspect_podman_machines()
+    return found
+
+
+def _inspect_podman_machines() -> list[tuple[str, int]]:
+    """(label, MiB) of the user's podman machines, as podman reports
+    them, or [] when there is no podman or no machine."""
+    try:
+        r = subprocess.run(
+            [
+                "podman",
+                "machine",
+                "inspect",
+                "--format",
+                "{{.Name}} {{.Resources.Memory}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    found = []
+    for line in r.stdout.splitlines():
+        name, _, mem = line.rpartition(" ")
+        if name and mem.isdigit() and int(mem) > 0:
+            found.append((f"{PODMAN_LABEL}{name}", int(mem)))
+    return found
+
+
+def _running_vms(skip: str = "") -> list[VMInfo]:
+    """Every running ltvm VM but ``skip``."""
+    running: list[VMInfo] = []
     for name in VMInfo.all_names():
         if name == skip:
             continue
@@ -341,13 +461,124 @@ def running_vm_memory(
             )
             continue
         if is_running(other):
-            running.append(
-                (
-                    other.name,
-                    charged_mb(other.mem, other.shared_ram, overcommit),
-                )
-            )
+            running.append(other)
     return running
+
+
+def running_vm_memory(
+    skip: str = "", overcommit: float = 1.0
+) -> list[tuple[str, int]]:
+    """(name, MiB) of every running VM but ``skip``, as charged, and of
+    the podman machine on macOS."""
+    return [
+        (vm.name, charged_mb(vm.mem, vm.shared_ram, overcommit))
+        for vm in _running_vms(skip)
+    ] + podman_machine_memory()
+
+
+# kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical.
+_MACOS_PRESSURE = {2: "warning", 4: "critical"}
+
+# The level that refuses a launch whatever the room.  Not warning: a
+# busy Mac sits there for hours, often from ltvm's own guests, and a
+# --wait then waited out its whole time for nothing.
+REFUSING_PRESSURE = "critical"
+
+
+@dataclass(frozen=True)
+class LiveMemory:
+    """What the host has now, beside what ltvm has committed."""
+
+    available_mb: int
+    # The kernel's own pressure level when it is not normal, else "".
+    pressure: str = ""
+
+
+def live_memory() -> LiveMemory | None:
+    """The host's available memory and pressure now, or None.
+
+    On Linux, MemAvailable.  On macOS, kern.memorystatus_level (the
+    percentage of RAM the kernel counts as available) and the pressure
+    level.  vm_stat's free pages are no use there: macOS keeps few pages
+    free, 88 MiB of 48 GiB with 82% available.
+    """
+    if not is_macos():
+        available = _read_meminfo_mb("MemAvailable")
+        return LiveMemory(available) if available > 0 else None
+    total = _read_meminfo_mb("MemTotal")
+    try:
+        r = subprocess.run(
+            [
+                "sysctl",
+                "-n",
+                "kern.memorystatus_level",
+                "kern.memorystatus_vm_pressure_level",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        percent, level = (int(v) for v in r.stdout.split())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return LiveMemory(total * percent // 100, _MACOS_PRESSURE.get(level, ""))
+
+
+def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
+    """MiB a new guest may take now by the host's live numbers, and
+    those numbers; None when the host cannot say.
+
+    The running guests have not all touched their ``-m`` yet, so what
+    they may still fault in (``-m`` less resident) is taken off what is
+    available, and 1 GiB more.  A guest whose size cannot be read
+    counts at its whole ``-m``.  Under ``[memory] overcommit`` the admin
+    says guests hold that much less than their ``-m`` (KSM), so the part
+    still to come counts at ``1 / overcommit``.
+    """
+    live = live_memory()
+    if live is None:
+        return None
+    untouched = 0
+    for other in _running_vms(skip=skip):
+        # Unknown (another user's root QEMU, hidepid): assume it may
+        # yet fault in all of its -m.
+        resident = resident_mb(other.pid) or 0
+        untouched += max(0, other.mem - resident)
+    untouched = int(untouched / _memory_overcommit())
+    return live.available_mb - untouched - _HOST_MEM_RESERVE_FLOOR_MB, live
+
+
+def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
+    """Why the host has no room for ``vm`` now, whatever ltvm counts.
+
+    The committed count sees only ltvm's guests and podman machine.  A
+    browser, another hypervisor's VMs or a second podman install use
+    the same memory, and only the host's live numbers show them.  The
+    reserve is not taken off again: what is already in use is out of
+    the available figure.
+    """
+    room = live_headroom(skip=vm.name)
+    if room is None:
+        return None
+    headroom, live = room
+    if live.pressure != REFUSING_PRESSURE and vm.mem <= headroom:
+        return None
+    lines = [f"not enough free host memory to start VM '{vm.name}' now"]
+    if live.pressure:
+        lines.append(f"  memory pressure: {live.pressure}")
+    lines += [
+        f"  requested:    {vm.mem} MiB",
+        f"  available:    {live.available_mb} MiB",
+        f"  room:         {max(0, headroom)} MiB, less what running VMs "
+        f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB",
+        "",
+        "running VMs and other programs hold this memory; close "
+        "programs, stop VMs, or --wait SECONDS",
+    ]
+    # Other programs may let go of it, so waiting can help.
+    return _Shortfall("\n".join(lines), True)
 
 
 def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
@@ -382,14 +613,19 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     committed_mb = sum(m for _, m in running)
     charged = charged_mb(needed_mb, vm.shared_ram, overcommit)
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
-        return None
+        return _live_shortfall(vm)
 
     shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
+    # Stopping VMs does not shrink the podman machine's count.
+    machines = [m for n, m in running if n.startswith(PODMAN_LABEL)]
+    podman_mb = sum(machines)
+    vm_count = len(running) - len(machines)
     lines = [
         f"not enough host memory to start VM '{vm.name}'",
         f"  requested:    {needed_mb} MiB",
-        f"  already used: {committed_mb} MiB across "
-        f"{len(running)} running VM(s)",
+        f"  already used: {committed_mb} MiB across {vm_count} running "
+        f"VM(s)"
+        + (f" and {len(machines)} podman machine(s)" if machines else ""),
         f"  host budget:  {budget_mb} MiB "
         f"({total_source} {host_total_mb} MiB - {reserve_mb} MiB reserve)",
     ]
@@ -403,19 +639,29 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     lines.append(f"  shortfall:    {shortfall_mb} MiB")
     if running:
         lines.append("")
-        lines.append("running VMs (largest first):")
+        lines.append("counted (largest first):")
         for name, mb in sorted(running, key=lambda x: (-x[1], x[0])):
             lines.append(f"  {name:<24} {mb} MiB")
         lines.append("")
-        lines.append("free memory by stopping one or more:")
-        lines.append("  ltvm stop <name> [<name>...]")
+        if vm_count:
+            lines.append("free memory by stopping one or more VMs:")
+            lines.append("  ltvm stop <name> [<name>...]")
+        if machines:
+            lines.append(
+                ("or give" if vm_count else "give")
+                + " the podman machine less: "
+                "podman machine set --memory MiB (stop it first)"
+            )
     else:
         lines.append("")
         lines.append(
             "no other VMs are running -- try a smaller --mem value, "
             "or free host memory."
         )
-    return _Shortfall("\n".join(lines), needed_mb <= budget_mb)
+    return _Shortfall(
+        "\n".join(lines),
+        needed_mb <= budget_mb and podman_mb + charged <= limit_mb,
+    )
 
 
 @contextmanager
@@ -1034,11 +1280,11 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
                 die(
                     f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s"
                 )
-            die(f"{shortfall.message}\nor wait for them: --wait SECONDS")
+            die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
         if not waited:
             print(
                 f"{shortfall.message.splitlines()[0]}; waiting up to "
-                f"{wait_seconds}s for running VMs to free it",
+                f"{wait_seconds}s for room",
                 file=sys.stderr,
             )
             waited = True

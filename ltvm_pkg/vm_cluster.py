@@ -955,7 +955,15 @@ def _require_cluster_memory(
     them all back.  With --wait the running VMs may yet stop, so only
     a cluster too big for an idle host is refused.
     """
-    from .qemu_run import charged_mb, guest_memory_budget, running_vm_memory
+    from .qemu_run import (
+        PODMAN_LABEL,
+        REFUSING_PRESSURE,
+        charged_mb,
+        guest_memory_budget,
+        live_headroom,
+        podman_machine_memory,
+        running_vm_memory,
+    )
     from .target_config import TargetConfig
 
     budget = guest_memory_budget()
@@ -974,13 +982,35 @@ def _require_cluster_memory(
     need = sum(
         charged_mb(m, shared_ram, budget.overcommit) for m in sizes.values()
     )
+    # Waiting can stop VMs, but not shrink the podman machine.
     running = (
-        [] if wait_seconds else running_vm_memory(overcommit=budget.overcommit)
+        podman_machine_memory()
+        if wait_seconds
+        else running_vm_memory(overcommit=budget.overcommit)
     )
     used = sum(m for _, m in running)
     biggest = max(sizes.values(), default=0)
     if biggest <= budget.budget_mb and used + need <= budget.limit_mb:
-        return
+        # Each node's create checks live memory for itself only, so
+        # without --wait the last nodes found no room and rolled the
+        # first back.
+        room = None if wait_seconds else live_headroom()
+        if room is None:
+            return
+        headroom, live = room
+        total = sum(sizes.values())
+        if live.pressure != REFUSING_PRESSURE and total <= headroom:
+            return
+        die(
+            f"not enough free host memory for the cluster's "
+            f"{len(node_specs)} nodes now\n"
+            f"  requested:    {total} MiB\n"
+            f"  room:         {max(0, headroom)} MiB of "
+            f"{live.available_mb} MiB available"
+            + (f"\n  memory pressure: {live.pressure}" if live.pressure else "")
+            + "\n  running VMs and other programs hold this memory; close "
+            "programs, stop VMs, or --wait SECONDS"
+        )
     lines = [
         f"not enough memory for the cluster's {len(node_specs)} nodes",
         f"  requested:    {need} MiB ({', '.join(f'{n} {m}' for n, m in sizes.items())})",
@@ -992,19 +1022,27 @@ def _require_cluster_memory(
         )
         + ")",
     ]
-    if running:
-        lines.append(
-            f"  already used: {used} MiB across {len(running)} running VM(s): "
-            + ", ".join(
-                f"{n} {m}" for n, m in sorted(running, key=lambda x: -x[1])
+    vms = [(n, m) for n, m in running if not n.startswith(PODMAN_LABEL)]
+    machines = [(n, m) for n, m in running if n.startswith(PODMAN_LABEL)]
+    for label, entries in (
+        ("running VM(s)", vms),
+        ("podman machine(s)", machines),
+    ):
+        if entries:
+            lines.append(
+                f"  already used: {sum(m for _, m in entries)} MiB across "
+                f"{len(entries)} {label}: "
+                + ", ".join(
+                    f"{n} {m}" for n, m in sorted(entries, key=lambda x: -x[1])
+                )
             )
-        )
-    lines.append(
-        "  stop VMs, pass a smaller --mem, or --wait SECONDS for running "
-        "VMs to stop"
-        if running
-        else "  pass a smaller --mem or create fewer nodes"
-    )
+    hints = ["pass a smaller --mem", "create fewer nodes"]
+    if vms:
+        hints.insert(0, "stop VMs")
+        hints.append("--wait SECONDS for running VMs to stop")
+    if machines:
+        hints.append("podman machine set --memory MiB (stop it first)")
+    lines.append("  " + ", ".join(hints[:-1]) + ", or " + hints[-1])
     die("\n".join(lines))
 
 

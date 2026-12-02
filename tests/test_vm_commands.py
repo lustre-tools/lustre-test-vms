@@ -2711,6 +2711,35 @@ class TestCmdListBudget:
         assert "mem: 6144M/24397M committed" in text
         assert "budget: cgroup memory.max 27107 MiB" in text
 
+    def test_podman_machine_takes_its_share(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """create and start count the podman machine against the budget,
+        so list leaves it out of what is free and names it."""
+        from ltvm_pkg.qemu_run import MemoryBudget
+
+        VMInfo(name="mem-d", ip="10.0.0.9", pid=42, vcpus=2, mem=6144).save()
+        budget = MemoryBudget(49152, "MemTotal", 8192, 1.0)
+        with (
+            patch(
+                "ltvm_pkg.vm_commands.is_running",
+                side_effect=lambda vm: vm.pid > 0,
+            ),
+            patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
+            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.qemu_run.podman_machine_memory",
+                return_value=[("podman machine pm", 16384)],
+            ),
+        ):
+            vm_commands.cmd_list(argparse.Namespace(json=True))
+            totals = json.loads(capsys.readouterr().out)["totals"]
+            vm_commands.cmd_list(argparse.Namespace(json=False))
+            text = capsys.readouterr().out
+        assert totals["mem_podman_mb"] == 16384
+        assert totals["mem_free_mb"] == 40960 - 6144 - 16384
+        assert "(900M resident) + 16384M podman machine" in text
+
     def test_shared_ram_vm_charged_as_admission_charges_it(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

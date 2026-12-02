@@ -512,9 +512,21 @@ one's `--mem`) plus the new one would exceed the host's RAM less a
 reserve of 25%, at least 1 GiB and at most 8 GiB. `--wait SECONDS`
 waits for room instead.
 
-The reserve is what the host keeps for itself: on a Mac the podman
-machine, a browser and the agents' apps run beside the VMs, and guests
-admitted into that memory send it into swap, where everything slows and
+On macOS the podman machine counts too, at its configured memory,
+whether it runs or not.  A build can start it after the guests are up.
+`ltvm list` shows its share.  A smaller machine leaves more for guests:
+`podman machine stop; podman machine set --memory 8192`.  ltvm does not
+make it smaller than 4096 MiB, which a kernel build needs.
+
+A VM must also fit what the host has free now, because other programs
+use memory that ltvm does not count.  Some guest memory is not in use
+yet.  That memory, plus the new VM, plus 1 GiB, must fit the host's
+available memory: MemAvailable on Linux, and
+`kern.memorystatus_level` on macOS.  On macOS the kernel's memory
+pressure must also be below critical.  `--wait` waits for these conditions too.
+
+The reserve is what the host keeps for itself: on a Mac a browser and
+the agents' apps run beside the VMs, and guests admitted into that memory send it into swap, where everything slows and
 a podman machine start can time out.  An admin can change it for every
 user on the host, in MiB, with an `M` or `G` suffix, or as a percentage
 of RAM:
