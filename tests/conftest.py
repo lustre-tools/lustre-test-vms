@@ -253,6 +253,24 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_subids(_scratch_base: Path) -> object:
+    """Keep doctor and install off the host's /etc/subuid and usermod.
+
+    On a host whose user has no range every doctor test would see an
+    issue, and an install test could run usermod.  tests/test_subids.py
+    exercises the real lookup against files of its own.
+    """
+    tmp = _scratch(_scratch_base, "subids")
+    with (
+        patch("ltvm_pkg.host_subids.SUBUID", tmp / "subuid"),
+        patch("ltvm_pkg.host_subids.SUBGID", tmp / "subgid"),
+        patch("ltvm_pkg.host_subids._getsubids", new=_returns(None)),
+        patch("ltvm_pkg.host_subids.missing", new=_returns([])),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cpufreq(_scratch_base: Path) -> object:
     """Keep doctor and install off the host's real cpufreq sysfs.
 

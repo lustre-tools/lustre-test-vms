@@ -3160,6 +3160,30 @@ def _setup_shared_vm_dirs() -> None:
         )
 
 
+def _setup_subids() -> None:
+    """Give the invoking user subordinate ids for rootless podman builds."""
+    import pwd
+
+    from ltvm_pkg import host_subids
+
+    name = os.environ.get("SUDO_USER")
+    if not name or name == "root":
+        return
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError:
+        return
+    try:
+        host_subids.ensure(name, user.pw_uid)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning(
+            "could not give %s subordinate ids (%s): rootless podman "
+            "builds will fail -- add a range to /etc/subuid and /etc/subgid",
+            name,
+            e,
+        )
+
+
 def _setup_bridge_helper(host: HostInfo) -> None:
     """Let an unprivileged QEMU attach to the VM bridge."""
     from ltvm_pkg import rootless
@@ -3220,6 +3244,7 @@ def install_scripts(host: HostInfo) -> None:
     log.info("Installing scripts and VM directories")
 
     _setup_shared_vm_dirs()
+    _setup_subids()
     _setup_bridge_helper(host)
     # After the group exists: it gets read-write /dev/vhost-net.
     _setup_vhost_net()
