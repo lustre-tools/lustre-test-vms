@@ -271,6 +271,27 @@ def _isolate_subids(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_bridge_acl(tmp_path_factory: pytest.TempPathFactory) -> object:
+    """Keep install, doctor and uninstall off the host's real bridge helper.
+
+    The ACL path comes from the installed qemu-bridge-helper's binary, so
+    on a host with QEMU every test that patches BRIDGE_ACL would read and
+    write /etc/qemu/bridge.conf instead.  Helpers a test writes itself
+    are still read.
+    """
+    from ltvm_pkg import rootless
+
+    base = tmp_path_factory.getbasetemp()
+    real = rootless._compiled_acl
+
+    def compiled_acl(helper: str) -> Path | None:
+        return real(helper) if Path(helper).is_relative_to(base) else None
+
+    with patch.object(rootless, "_compiled_acl", compiled_acl):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cpufreq(_scratch_base: Path) -> object:
     """Keep doctor and install off the host's real cpufreq sysfs.
 
