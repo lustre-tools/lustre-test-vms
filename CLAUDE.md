@@ -1092,6 +1092,18 @@ opts out of both.  intel_pstate
 and amd-pstate-epp (active mode) are not touched.  `tests/conftest.py`
 points the module at an empty sysfs.
 
+**Host KSM:** `ltvm doctor` reports KSM off on a Linux host and `--fix`
+turns it on, now and at boot, scanning 1000 pages a pass
+(`/etc/tmpfiles.d/ltvm-ksm.conf`;
+[ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)); `ltvm install` does too,
+and `[host] ksm = leave` opts out of both.  A host where ksmtuned is
+active is left to it, and both suggest installing ksmtuned where it is
+missing.  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
+free.  The memory check still counts each guest at its `-m`, so when
+`[memory] overcommit` is unset a refusal says whether KSM is on and
+suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
+at a directory with no KSM.
+
 **NMI:** an x86 guest boots with the NMI panic knobs set
 (`qemu_run.NMI_PANIC_ARGS`: `unknown_nmi_panic` and `sysctl.kernel.*`
 on the cmdline, which needs 5.8; create and start also write

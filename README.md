@@ -552,9 +552,23 @@ overcommit = 2
 
 It is 1.0 unless set. A single VM must still fit the budget, and the
 host wants swap behind it, because merged pages are copied apart again
-as soon as guests write different data to them. The kernel boots with
-KSM off; `w /sys/kernel/mm/ksm/run - - - - 1` in a file under
-`/etc/tmpfiles.d/` turns it on at every boot.
+as soon as guests write different data to them.  1.2 to 1.25 is a safe
+start: 30+ 3 GB rocky9 guests each used 2-2.5 GB, and KSM shared enough
+of that to leave Sookie about 40 GB free.
+
+The kernel boots with KSM off.  `ltvm install` and `ltvm doctor --fix`
+turn it on, now and at boot (`/etc/tmpfiles.d/ltvm-ksm.conf`), and
+`ltvm doctor` reports it off and shows how much memory it shares when
+on.  `[host] ksm = leave` in `/etc/ltvm.conf` keeps the host's own
+setting.  Installing ksmtuned as well is recommended: it runs the
+scanner only when memory is short, so it costs no CPU otherwise, and
+ltvm leaves a host where it is active to it.
+
+```bash
+sudo apt install ksmtuned     # or: sudo dnf install ksmtuned
+sudo systemctl enable --now ksmtuned
+```
+
 A VM with `--shmrdma` or a `shmnet` NIC keeps its RAM in shared memory
 that KSM cannot merge, so it counts at overcommit times its size.
 
