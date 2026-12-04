@@ -4149,6 +4149,21 @@ def run_setup(
         else:
             log.warning("cpufreq governor: %s", done)
 
+    from ltvm_pkg import host_ksm
+
+    if host_ksm.wanted():
+        ok, done = host_ksm.apply()
+        if ok:
+            log.info(
+                "KSM: %s ([host] ksm = leave in %s opts out)",
+                done,
+                site_config.path(),
+            )
+        else:
+            log.warning("KSM: %s", done)
+    if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
+        log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
+
     if all_steps:
         _record_host_setup()
         log.info("")

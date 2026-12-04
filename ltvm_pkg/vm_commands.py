@@ -4633,6 +4633,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(line)
     fix_failures += cpu_failures
 
+    from ltvm_pkg import host_ksm
+
+    ksm_issues, ksm_notes, ksm_failures = host_ksm.doctor_report(args.fix)
+    for line in ksm_issues:
+        print(line)
+        issues += 1
+    for line in ksm_notes:
+        print(line)
+    fix_failures += ksm_failures
+
     # Disk-usage probe.  Always prints the info line so the user has a
     # capacity reference; counts as an issue only when free space is
     # under the threshold.  No --fix here: cleanup is opinionated, the

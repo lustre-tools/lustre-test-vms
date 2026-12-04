@@ -670,6 +670,12 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
             "no other VMs are running -- try a smaller --mem value, "
             "or free host memory."
         )
+    from . import host_ksm
+
+    hint = host_ksm.shortfall_hint(overcommit)
+    if hint:
+        lines.append("")
+        lines.extend(hint)
     return _Shortfall(
         "\n".join(lines),
         needed_mb <= budget_mb and podman_mb + charged <= limit_mb,

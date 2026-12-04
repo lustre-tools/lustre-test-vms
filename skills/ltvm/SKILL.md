@@ -143,7 +143,9 @@ on its own, and a refusal prints the ratio in force. It is off by
 default and it is the user's setting for the whole host: do not raise
 it to get past a refusal -- wait. `[memory] reserve` there (MiB, `NG` or
 `N%`) sets how much RAM the budget leaves the host, 25% (1-8 GiB)
-unless set; the same goes for it.
+unless set; the same goes for it. When overcommit is unset, a refusal
+says whether KSM is on; `ltvm install` and `ltvm doctor --fix` turn it
+on. Pass the suggestion to the user rather than act on it.
 
 `--no-ksm` keeps one VM's memory out of the host's page merging (KSM).
 Use it for timing runs: on a host with KSM on, a guest that writes a
