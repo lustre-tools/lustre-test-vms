@@ -880,7 +880,7 @@ def _linux_files() -> str | None:
 
 
 def _linux_bridge_acl() -> str | None:
-    acl = rootless.BRIDGE_ACL
+    acl = rootless.bridge_acl()
     try:
         text = acl.read_text()
     except OSError:

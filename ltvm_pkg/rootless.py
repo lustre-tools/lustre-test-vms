@@ -24,9 +24,11 @@ cannot, callers keep elevating each host operation with sudo.
 
 from __future__ import annotations
 
+import functools
 import os
 import platform
 import pwd
+import re
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -90,6 +92,31 @@ def bridge_helper() -> Path | None:
         if is_setuid_root(path):
             return path
     return None
+
+
+# The ACL path a qemu-bridge-helper reads is compiled in: QEMU's own build
+# reads <sysconfdir>/qemu/bridge.conf, AlmaLinux 9's qemu-kvm reads
+# /etc/qemu-kvm/bridge.conf.
+_ACL_IN_BINARY = re.compile(rb"(/[A-Za-z0-9_./-]+/bridge\.conf)\0")
+
+
+@functools.lru_cache(maxsize=8)
+def _compiled_acl(helper: str) -> Path | None:
+    try:
+        data = Path(helper).read_bytes()
+    except OSError:
+        return None
+    m = _ACL_IN_BINARY.search(data)
+    return Path(m.group(1).decode()) if m else None
+
+
+def bridge_acl(helper: Path | None = None) -> Path:
+    """The ACL file *helper* (default: the installed one) reads.
+
+    BRIDGE_ACL when the helper cannot be read or names none.
+    """
+    helper = helper or installed_helper()
+    return (helper and _compiled_acl(str(helper))) or BRIDGE_ACL
 
 
 def _acl_rules(path: Path, depth: int = 0) -> list[tuple[str, str]]:
@@ -162,8 +189,8 @@ def readiness() -> Readiness:
             r.problems.append("no qemu-bridge-helper is installed")
         else:
             r.problems.append(f"{found} is not setuid root")
-    elif not bridge_allowed():
-        r.problems.append(f"{BRIDGE_ACL} does not allow {BRIDGE}")
+    elif not bridge_allowed(BRIDGE, acl := bridge_acl(r.helper)):
+        r.problems.append(f"{acl} does not allow {BRIDGE}")
     _check_shared_dirs(r)
     if KVM_DEVICE.exists() and not _accessible(KVM_DEVICE, os.R_OK | os.W_OK):
         r.problems.append(f"{KVM_DEVICE} is not accessible -- join 'kvm'")
