@@ -230,6 +230,7 @@ ltvm create     <name>          Create a VM (idempotent; --root-size sets
                                 --disk-dir/--disk-cache/--disk-prealloc
                                 where and how those are kept,
                                 --kernel-args adds boot parameters,
+                                --no-ksm keeps its memory unmerged,
                                 --wait SECONDS waits for host memory)
 ltvm start|stop|destroy <name>  VM power / removal (start takes --wait)
 ltvm list                       Show all VMs
@@ -472,7 +473,8 @@ ltvm vm nmi           <name>    Inject NMI (panic + kdump)
 ltvm vm snapshot      <name>    Snapshot overlay disk
 ltvm vm restore       <name>    Restore to a snapshot
 ltvm vm set           <name>    Change --vcpus/--mem/--numa-nodes/
-                                --numa-dist/--disk-cache of a stopped VM
+                                --numa-dist/--disk-cache/--ksm of a
+                                stopped VM
 ```
 
 `vm` also answers for the top-level VM commands -- `create`, `destroy`,
@@ -555,6 +557,23 @@ KSM off; `w /sys/kernel/mm/ksm/run - - - - 1` in a file under
 `/etc/tmpfiles.d/` turns it on at every boot.
 A VM with `--shmrdma` or a `shmnet` NIC keeps its RAM in shared memory
 that KSM cannot merge, so it counts at overcommit times its size.
+
+KSM makes timing noisy: a guest that writes a merged page waits for a
+host page fault while the host copies it apart, and a test that fills
+a lot of memory at once can take several times longer at random. For
+timing runs, create the VM with `--no-ksm` (`create` and `cluster
+create`, where it covers every node):
+
+```bash
+ltvm create co1-timing --no-ksm
+ltvm vm set co1-timing --ksm on      # or off; the VM must be stopped
+```
+
+Only that VM's memory is kept out of merging (QEMU's `mem-merge=off`),
+so nobody has to pause KSM on the host. It costs host memory: like a
+shared-memory VM it counts at overcommit times its size. `ltvm list`
+marks it `no-ksm` (`no_ksm` in `--json`). On macOS, which has no page
+merging, the flag is accepted and does nothing.
 
 ### Fast networking between VMs: shmrdma
 

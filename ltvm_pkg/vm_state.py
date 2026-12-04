@@ -669,6 +669,10 @@ class VMInfo:
     # writes it.  Empty is QEMU's default: 10 local, 20 remote.
     numa_dist: str = ""
 
+    # Guest RAM is kept out of the host's page merging (--no-ksm): QEMU
+    # gets mem-merge=off.  Older .info files load as False.
+    no_ksm: bool = False
+
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
     # then a shared memfd that the daemon maps, and the guest gets an
@@ -750,6 +754,11 @@ class VMInfo:
         """Guest RAM is a shared memfd: a shmrdma device or shmnet NIC."""
         return bool(self.shmrdma) or any(n.on_switch for n in self.nics)
 
+    @property
+    def unmerged_ram(self) -> bool:
+        """KSM cannot merge the guest's RAM, so overcommit does not cover it."""
+        return self.shared_ram or self.no_ksm
+
     def extra_nics(self) -> list[tuple[int, NicSpec, str, str]]:
         """Return ``(index, nic, tap_name, mac)`` tuples for extra NICs.
 
@@ -827,6 +836,7 @@ class VMInfo:
             f"KERNEL_ARGS={self.kernel_args}\n"
             f"NUMA_NODES={self.numa_nodes}\n"
             f"NUMA_DIST={self.numa_dist}\n"
+            f"NO_KSM={int(self.no_ksm)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
@@ -1024,6 +1034,7 @@ class VMInfo:
             kernel_args=vals.get("KERNEL_ARGS", ""),
             numa_nodes=int(vals.get("NUMA_NODES") or 0),
             numa_dist=vals.get("NUMA_DIST", ""),
+            no_ksm=vals.get("NO_KSM") == "1",
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
                 vals["SHMRDMA_KMOD"] == "1"

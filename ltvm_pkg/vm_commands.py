@@ -774,6 +774,7 @@ _RESOURCE_FLAGS = {
     "kernel_args": "--kernel-args",
     "disable_nesting": "--disable-nesting",
     "numa_nodes": "--numa-nodes",
+    "no_ksm": "--no-ksm",
     "numa_dist": "--numa-dist",
     "disk_dir": "--disk-dir",
     "disk_cache": "--disk-cache",
@@ -781,6 +782,11 @@ _RESOURCE_FLAGS = {
     "shmrdma": "--shmrdma",
     "host_node": "--host-node",
 }
+
+_NO_KSM_DESC = "off (memory not merged, counted in full)"
+_NO_KSM_MACOS = (
+    "note: --no-ksm does nothing on macOS, which has no page merging (KSM)"
+)
 
 # Flags whose typed spelling differs from the stored one only cosmetically.
 _FLAG_NORMALIZERS = {"disk_dir": os.path.normpath}
@@ -1035,6 +1041,7 @@ def _allocate_and_persist_vm(
             kernel_args=getattr(args, "kernel_args", ""),
             numa_nodes=getattr(args, "numa_nodes", 0) or 0,
             numa_dist=getattr(args, "numa_dist", "") or "",
+            no_ksm=bool(getattr(args, "no_ksm", False)),
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
             share_disks=bool(getattr(args, "share_disks", False)),
@@ -1143,6 +1150,7 @@ def _print_create_plan(
         "kernel_args": getattr(args, "kernel_args", ""),
         "numa_nodes": getattr(args, "numa_nodes", 0) or 0,
         "numa_dist": getattr(args, "numa_dist", "") or "",
+        "no_ksm": bool(getattr(args, "no_ksm", False)),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1172,6 +1180,8 @@ def _print_create_plan(
         print(f"  numa:    {args.numa_nodes} nodes")
     if getattr(args, "numa_dist", ""):
         print(f"  dist:    {args.numa_dist}")
+    if plan["no_ksm"]:
+        print(f"  ksm:     {_NO_KSM_DESC}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -1848,6 +1858,8 @@ def cmd_create(args: argparse.Namespace) -> None:
     except ValueError as e:
         die(str(e))
     args.kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
+    if getattr(args, "no_ksm", False) and is_macos():
+        print(_NO_KSM_MACOS, file=sys.stderr)
     if (getattr(args, "numa_nodes", 0) or 0) < 0:
         die(f"--numa-nodes must be >= 0 (got {args.numa_nodes})")
     # Before the existing-VM check, which compares the stored table with
@@ -2439,7 +2451,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         if status == "running":
             running_count += 1
             total_vcpus += vm.vcpus
-            total_mem += charged_mb(vm.mem, vm.shared_ram, overcommit)
+            total_mem += charged_mb(vm.mem, vm.unmerged_ram, overcommit)
             total_rss += rss or 0
         else:
             stopped_count += 1
@@ -2460,6 +2472,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "vcpus": vm.vcpus,
                 "mem": vm.mem,
                 "mem_rss_mb": rss,
+                "no_ksm": vm.no_ksm,
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
                 "disk": disk_mb,
@@ -2547,6 +2560,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
             shown = e.get("paused") or e["status"]
+            if e.get("no_ksm"):
+                cluster += " no-ksm"
             print(
                 f"{e['name']:<20} {e['ip']:<18} {shown:<8} "
                 f"{os_id:<8} {disks:<14} mem={mem:<12} "
@@ -3548,6 +3563,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     cache = getattr(args, "disk_cache", None)
     shm = getattr(args, "shmrdma", None)
     host_node = getattr(args, "host_node", None)
+    ksm = getattr(args, "ksm", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3565,12 +3581,13 @@ def cmd_set(args: argparse.Namespace) -> None:
         and cache is None
         and shm is None
         and host_node is None
+        and ksm is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--eth0-speed and/or --current-kernel"
+            "--ksm, --eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3617,6 +3634,11 @@ def cmd_set(args: argparse.Namespace) -> None:
     if host_node is not None and host_node != vm.host_node:
         changes.append(f"host node {vm.host_node} -> {host_node}")
         vm.host_node = host_node
+    if ksm is not None and (ksm == "off") != vm.no_ksm:
+        changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
+        vm.no_ksm = ksm == "off"
+        if vm.no_ksm and is_macos():
+            print(_NO_KSM_MACOS, file=sys.stderr)
     if dist_inline == "default":
         dist = ""
     else:

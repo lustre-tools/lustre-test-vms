@@ -304,13 +304,22 @@ def guest_memory_budget() -> MemoryBudget | None:
     return memory_budget(_guest_cgroup(VMInfo(name="ltvm-budget", ip="")))
 
 
-def charged_mb(mem: int, shared: bool, overcommit: float) -> int:
+def charged_mb(mem: int, unmerged: bool, overcommit: float) -> int:
     """What a VM of *mem* MiB counts against the overcommitted limit.
 
-    Guest RAM in a shared memfd (shmrdma, shmnet) is not merged by KSM,
-    so such a VM is charged at its full size: overcommit times its -m.
+    Guest RAM in a shared memfd (shmrdma, shmnet) or kept out of KSM
+    (--no-ksm) is not merged, so such a VM is charged at its full size:
+    overcommit times its -m.
     """
-    return int(mem * overcommit) if shared else mem
+    return int(mem * overcommit) if unmerged else mem
+
+
+def mem_merge_arg(no_ksm: bool) -> str:
+    """The -machine suffix that keeps a --no-ksm VM's RAM out of KSM.
+
+    Nothing on macOS, which has no page merging to opt out of.
+    """
+    return ",mem-merge=off" if no_ksm and not is_macos() else ""
 
 
 def resident_mb(pid: int) -> int | None:
@@ -471,7 +480,7 @@ def running_vm_memory(
     """(name, MiB) of every running VM but ``skip``, as charged, and of
     the podman machine on macOS."""
     return [
-        (vm.name, charged_mb(vm.mem, vm.shared_ram, overcommit))
+        (vm.name, charged_mb(vm.mem, vm.unmerged_ram, overcommit))
         for vm in _running_vms(skip)
     ] + podman_machine_memory()
 
@@ -535,19 +544,22 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     available, and 1 GiB more.  A guest whose size cannot be read
     counts at its whole ``-m``.  Under ``[memory] overcommit`` the admin
     says guests hold that much less than their ``-m`` (KSM), so the part
-    still to come counts at ``1 / overcommit``.
+    still to come counts at ``1 / overcommit``, except for a guest whose
+    RAM is not merged (shared memory, --no-ksm).
     """
     live = live_memory()
     if live is None:
         return None
-    untouched = 0
+    untouched = 0.0
+    overcommit = _memory_overcommit()
     for other in _running_vms(skip=skip):
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
-        untouched += max(0, other.mem - resident)
-    untouched = int(untouched / _memory_overcommit())
-    return live.available_mb - untouched - _HOST_MEM_RESERVE_FLOOR_MB, live
+        left = max(0, other.mem - resident)
+        untouched += left if other.unmerged_ram else left / overcommit
+    room = live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+    return room, live
 
 
 def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
@@ -611,7 +623,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
 
     running = running_vm_memory(skip=vm.name, overcommit=overcommit)
     committed_mb = sum(m for _, m in running)
-    charged = charged_mb(needed_mb, vm.shared_ram, overcommit)
+    charged = charged_mb(needed_mb, vm.unmerged_ram, overcommit)
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
         return _live_shortfall(vm)
 
@@ -634,7 +646,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
             f"  overcommit:   {overcommit:g} ({site_config.path()}), so "
             f"running VMs may commit {limit_mb} MiB, but no single VM "
             f"more than the budget; shared-memory (shmrdma, shmnet) "
-            f"VMs count {overcommit:g} times their size"
+            f"and --no-ksm VMs count {overcommit:g} times their size"
         )
     lines.append(f"  shortfall:    {shortfall_mb} MiB")
     if running:
@@ -1633,6 +1645,7 @@ def _start_qemu(vm: VMInfo) -> None:
     )
     if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
+    machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not macos and vhost_net_usable(as_user)
 

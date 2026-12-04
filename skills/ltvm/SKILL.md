@@ -145,6 +145,24 @@ it to get past a refusal -- wait. `[memory] reserve` there (MiB, `NG` or
 `N%`) sets how much RAM the budget leaves the host, 25% (1-8 GiB)
 unless set; the same goes for it.
 
+`--no-ksm` keeps one VM's memory out of the host's page merging (KSM).
+Use it for timing runs: on a host with KSM on, a guest that writes a
+merged page waits for a host page fault, and a test that fills a lot of
+fresh memory takes several times longer at random (a 0.3 s read became
+2.6 s). It is per VM, so nobody needs to pause KSM on the host, which
+other sessions and `[memory] overcommit` rely on. It costs host memory:
+the VM counts against the budget at overcommit times its size, as if
+overcommit were off for it, so use it only on the VMs being timed. It
+works on `create` and `cluster create` (every node), `ltvm list` marks
+the VM `no-ksm`, and `ltvm vm set <name> --ksm on|off` changes it on the
+stopped VM:
+
+```bash
+ltvm create co1-timing --no-ksm
+ltvm cluster create co1 mgs+mds:co1-mds:1 oss:co1-oss:2 client:co1-c --no-ksm
+ltvm stop co1-timing && ltvm vm set co1-timing --ksm on && ltvm start co1-timing
+```
+
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing
 Lustre CPTs (`cpu_npartitions`, `cpu_pattern`): the vCPUs, which N must
 divide, and the memory are split evenly, one socket per node. Unlike the

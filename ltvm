@@ -1757,6 +1757,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_numa_dist_args(_vm_create_args, "for --numa-nodes")
     _vm_create_args.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help=(
+            "Keep this VM's memory out of the host's page merging (KSM), "
+            "for timing runs: a merged page costs a host fault when the "
+            "guest writes it.  Costs host memory: the VM counts in full "
+            "against the memory budget, [memory] overcommit or not.  "
+            "`ltvm vm set --ksm on|off` changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--host-node",
         dest="host_node",
         type=int,
@@ -2109,6 +2121,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="New simulated NUMA node count (0 for none)",
     )
     _add_numa_dist_args(vsetp, "('default' for QEMU's)")
+    vsetp.add_argument(
+        "--ksm",
+        dest="ksm",
+        choices=["on", "off"],
+        default=None,
+        help="Whether the host may merge the VM's memory (KSM): 'off' "
+        "is `ltvm create --no-ksm`",
+    )
     vsetp.add_argument(
         "--disk-cache",
         dest="disk_cache",
@@ -2786,6 +2806,13 @@ def build_parser() -> argparse.ArgumentParser:
         "`ltvm create --numa-nodes`",
     )
     _add_numa_dist_args(ccp, "for every node")
+    ccp.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help="Keep every node's memory out of the host's page merging "
+        "(KSM), as `ltvm create --no-ksm`",
+    )
     ccp.add_argument(
         "--host-node",
         dest="host_node",

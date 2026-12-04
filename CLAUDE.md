@@ -1021,6 +1021,23 @@ podman machine with it.  Linux PSI is not read.  Nothing acts after
 a launch: a guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
+**No KSM for one VM:** `--no-ksm` (`create`, `cluster create`; `vm set
+--ksm on|off` on a stopped VM) is `NO_KSM` in the `.info` file, and
+`qemu_run.mem_merge_arg()` adds `mem-merge=off` to `-machine`, so QEMU
+never marks guest RAM MADV_MERGEABLE.  It is for timing runs: on a KSM
+host a guest write to a merged page is a host page fault, which turned
+a 0.29 s read into 2.6 s at random.  `VMInfo.unmerged_ram` (shared RAM
+or `no_ksm`) is what `charged_mb` takes, so such a VM counts at
+overcommit times its size, the rule shared-memory VMs already had,
+and `live_headroom` takes what it has yet to fault in whole, not
+divided by overcommit.
+Nothing is added on macOS, which has no KSM; create and `vm set` say so.
+`ltvm list` shows `no-ksm` (`no_ksm` in `--json`).  Checked on QEMU
+9.2.2 (q35) and the system aarch64 QEMU 8.2.2 (virt): both list `mem-merge`
+under `-machine <type>,help`.  Live, `/proc/<pid>/ksm_stat` of a
+`--no-ksm` guest says `ksm_mergeable: no` and its RAM mapping has no
+`mg` in VmFlags.
+
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
 host, ahead of the per-user one minted into `config.json`, and is never
