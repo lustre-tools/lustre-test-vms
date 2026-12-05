@@ -16,7 +16,7 @@ Multiple kernel versions per target are supported (e.g., Rocky 9.5 and 9.7).
 **Download pre-built artifacts (no building):**
 
 ```bash
-sudo ./ltvm install                              # one-time host setup
+sudo ./ltvm install                              # one-time host setup; macOS: no sudo
 ./ltvm target fetch rocky9                       # container + kernel + image + Lustre
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single                          # mount Lustre inside the VM
@@ -25,7 +25,7 @@ ltvm llmount co1-single                          # mount Lustre inside the VM
 **Build everything from scratch:**
 
 ```bash
-sudo ./ltvm install
+sudo ./ltvm install                              # macOS: no sudo
 ltvm build all rocky9 --lustre-tree ~/lustre-release
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single
