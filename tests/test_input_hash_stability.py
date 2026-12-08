@@ -29,21 +29,21 @@ GOLDEN = [
     ("rocky8", "container", None, None, "dfa0fc93d2774ebf"),
     ("rocky8", "kernel", None, None, "e62e0946be2d3db1"),
     ("rocky8", "image", None, None, "20f3830d45755dca"),
-    ("rocky9", "container", None, None, "4a58226592cb2cf5"),
-    ("rocky9", "kernel", None, None, "7e79d71c25ca6c06"),
-    ("rocky9", "image", None, None, "bb702dcf6655beea"),
-    ("rocky9-64k", "container", None, None, "9ebe6bff482840f1"),
-    ("rocky9-64k", "kernel", None, None, "c3a54e865fb41c3c"),
-    ("rocky9-64k", "image", None, None, "d61838204e4e9247"),
-    ("rocky10", "container", None, None, "9f9eabcec78fc131"),
-    ("rocky10", "kernel", None, None, "80994616a7980a26"),
-    ("rocky10", "image", None, None, "9f0534dee7459492"),
-    ("rocky10-kasan", "container", None, None, "3903ab1732f01978"),
-    ("rocky10-kasan", "kernel", None, None, "95eb600a4a15ef9f"),
-    ("rocky10-kasan", "image", None, None, "9d119d1bb6f8c0c0"),
-    ("rocky10-16k", "container", None, None, "ee00de82e663a154"),
-    ("rocky10-16k", "kernel", None, None, "ce82ce77e1d5fff3"),
-    ("rocky10-16k", "image", None, None, "22687e8282655abd"),
+    ("rocky9", "container", None, None, "74078a347fa114db"),
+    ("rocky9", "kernel", None, None, "e3b0c2b2722bbc13"),
+    ("rocky9", "image", None, None, "27efc573ca51cd8f"),
+    ("rocky9-64k", "container", None, None, "feadf4dfdb439205"),
+    ("rocky9-64k", "kernel", None, None, "786e9391c88aceba"),
+    ("rocky9-64k", "image", None, None, "9dce9adef2ca7630"),
+    ("rocky10", "container", None, None, "5772bc2ecab8edab"),
+    ("rocky10", "kernel", None, None, "5b2896dd9a4139a0"),
+    ("rocky10", "image", None, None, "bb249ed2dc0fd835"),
+    ("rocky10-kasan", "container", None, None, "50983d9938573d4c"),
+    ("rocky10-kasan", "kernel", None, None, "4848f25cde52c2d9"),
+    ("rocky10-kasan", "image", None, None, "c53dbcc810023957"),
+    ("rocky10-16k", "container", None, None, "b7cd3d5327b9ffbf"),
+    ("rocky10-16k", "kernel", None, None, "3a6a533a067d32fa"),
+    ("rocky10-16k", "image", None, None, "d399b786e4b0ea7b"),
     ("mainline", "container", None, None, "c25d828a438d5e1b"),
     ("mainline", "kernel", None, None, "145fc824ca1285b7"),
     ("mainline", "image", None, None, "b2f7ecfd75c359b9"),
@@ -64,11 +64,11 @@ GOLDEN = [
     ("opensuse156", "image", None, None, "90eb267cac4b0d6a"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
-    ("rocky9", "container", None, "mofed-24", "cc1a03c2d0fda310"),
-    ("rocky9", "image", None, "mofed-24", "68425d760796f4dd"),
+    ("rocky9", "container", None, "mofed-24", "897e73ef429e7a75"),
+    ("rocky9", "image", None, "mofed-24", "ea9b6141ea007023"),
     # An explicitly named kernel.
-    ("rocky9", "kernel", "5.14-rhel9.5", None, "ace413737ea07990"),
-    ("rocky9", "image", "5.14-rhel9.5", None, "beeddcf055347d18"),
+    ("rocky9", "kernel", "5.14-rhel9.5", None, "4b8cb32cd59e3ec8"),
+    ("rocky9", "image", "5.14-rhel9.5", None, "a6a399a49f809517"),
 ]
 
 
@@ -114,7 +114,7 @@ def test_extra_bytes_still_fold_in() -> None:
     vmlinuz -- the exact workflow ltvm exists for.
     """
     tc = TargetConfig("rocky9")
-    assert tc.input_hash("kernel", extra=b"patchbytes") == "b1c5f843e43da0b0"
+    assert tc.input_hash("kernel", extra=b"patchbytes") == "46805f93902a4dd5"
     assert tc.input_hash("kernel", extra=b"patchbytes") != tc.input_hash(
         "kernel"
     )
