@@ -65,24 +65,45 @@ class TestKernelRelease:
 
 
 class TestContainerExists:
-    def test_returns_true_when_podman_exits_zero(self) -> None:
-        with patch("ltvm_pkg.lustre_build.subprocess.run") as mock_run:
-            mock_run.return_value = _make_completed(0)
+    def test_true_and_remembers_the_id(self) -> None:
+        import ltvm_pkg.lustre_build as lb
+
+        lb._checked_image_ids.clear()
+        with patch(
+            "ltvm_pkg.podman_gc.image_id", return_value="sha256:abc"
+        ) as iid:
             assert _container_exists("ltvm-build-rocky9") is True
-        mock_run.assert_called_once_with(
-            ["podman", "image", "exists", "ltvm-build-rocky9"],
-            capture_output=True,
-        )
+        iid.assert_called_once_with("ltvm-build-rocky9")
+        assert lb._checked_image_ids == {"ltvm-build-rocky9": "sha256:abc"}
 
-    def test_returns_false_when_podman_exits_nonzero(self) -> None:
-        with patch("ltvm_pkg.lustre_build.subprocess.run") as mock_run:
-            mock_run.return_value = _make_completed(1)
+    def test_false_when_podman_finds_no_image(self) -> None:
+        import ltvm_pkg.lustre_build as lb
+
+        lb._checked_image_ids.clear()
+        with patch("ltvm_pkg.podman_gc.image_id", return_value=None):
             assert _container_exists("no-such-image") is False
+        assert lb._checked_image_ids == {}
 
-    def test_returns_false_on_exit_125(self) -> None:
-        with patch("ltvm_pkg.lustre_build.subprocess.run") as mock_run:
-            mock_run.return_value = _make_completed(125)
-            assert _container_exists("ltvm-build-rocky9") is False
+    def test_the_configure_key_takes_the_id_once(self, tmp_path: Path) -> None:
+        """The key reuses the id the check found, then asks podman again."""
+        import ltvm_pkg.lustre_build as lb
+
+        lb._checked_image_ids.clear()
+        kw = dict(
+            cfg_hash="c",
+            build_tree=tmp_path,
+            container_tag="ltvm-build-rocky9",
+            target="rocky9",
+            arch="x86_64",
+        )
+        with patch(
+            "ltvm_pkg.podman_gc.image_id", return_value="sha256:abc"
+        ) as iid:
+            assert _container_exists("ltvm-build-rocky9")
+            first = lb.configure_cache_key_base(**kw)
+            assert iid.call_count == 1
+            assert lb.configure_cache_key_base(**kw) == first
+            assert iid.call_count == 2
 
 
 # ---------------------------------------------------------------------------

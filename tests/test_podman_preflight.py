@@ -290,7 +290,6 @@ class TestPreflightContainerHelper:
                 MagicMock(returncode=1),
                 MagicMock(returncode=0, stdout="Loaded image: sha256:abc\n"),
                 MagicMock(returncode=0),
-                MagicMock(returncode=0),
                 MagicMock(returncode=0, stdout="x86_64\n"),
             ]
         )
@@ -345,7 +344,6 @@ class TestPreflightContainerHelper:
             "run",
             MagicMock(
                 side_effect=[
-                    MagicMock(returncode=0),
                     MagicMock(returncode=0, stdout="x86_64\n"),
                 ]
             ),
@@ -400,7 +398,6 @@ class TestPreflightContainerHelper:
             "run",
             MagicMock(
                 side_effect=[
-                    MagicMock(returncode=0),
                     MagicMock(returncode=0, stdout="amd64\n"),
                 ]
             ),
@@ -427,8 +424,7 @@ class TestPreflightContainerHelper:
             "run",
             MagicMock(
                 side_effect=[
-                    MagicMock(returncode=0),
-                    MagicMock(returncode=125, stdout=""),
+                    MagicMock(returncode=0, stdout="\n"),
                 ]
             ),
         )
@@ -501,7 +497,6 @@ class TestCliContainerPreflight:
             "run",
             MagicMock(
                 side_effect=[
-                    MagicMock(returncode=0),
                     MagicMock(returncode=0, stdout="amd64\n"),
                 ]
             ),

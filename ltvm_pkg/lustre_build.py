@@ -372,10 +372,19 @@ def _kernel_release(build_tree: str | Path) -> str:
     return "unknown"
 
 
+# Image ids _container_exists found, for the configure-cache key of the
+# same build to take instead of asking podman again.
+_checked_image_ids: dict[str, str] = {}
+
+
 def _container_exists(tag: str) -> bool:
     """Check if a podman image exists."""
-    r = subprocess.run(["podman", "image", "exists", tag], capture_output=True)
-    return r.returncode == 0
+    from .podman_gc import image_id
+
+    found = image_id(tag)
+    if found:
+        _checked_image_ids[tag] = found
+    return found is not None
 
 
 def configure_builds_modules(cfg: str) -> bool:
@@ -473,7 +482,9 @@ def configure_cache_key_base(
         return None
     from .podman_gc import image_id
 
-    image = image_id(container_tag)
+    image = _checked_image_ids.pop(container_tag, None) or image_id(
+        container_tag
+    )
     if not image:
         return None
     h = hashlib.sha256()

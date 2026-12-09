@@ -63,16 +63,18 @@ from ltvm_pkg.target_config import LustreMode, TargetConfig
 LOW_DISK_BYTES = 30 * 1024**3
 
 
-def _warn_low_disk() -> None:
+def _warn_low_disk(check_store: bool = True) -> None:
     """Warn when the artifacts or podman filesystem is nearly full.
 
     A build that runs out of space fails late, deep in make or
-    podman, with nothing pointing at the cause.
+    podman, with nothing pointing at the cause.  Finding podman's
+    store takes a second of `podman info`; *check_store* False skips
+    it for builds that write next to nothing there.
     """
     from ltvm_pkg.release_build import podman_store
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
-    store = podman_store()
+    store = podman_store() if check_store else None
     roots = [ARTIFACTS_DIR] + ([store] if store else [])
     seen: set[int] = set()
     for root in roots:
@@ -96,13 +98,17 @@ def _warn_low_disk() -> None:
             )
 
 
-def _preflight_podman(use_json: bool) -> int | None:
-    """Check podman is usable; return an error code if not, else None."""
+def _preflight_podman(use_json: bool, check_store: bool = True) -> int | None:
+    """Check podman is usable; return an error code if not, else None.
+
+    A Lustre build or a build shell writes into the tree, not into
+    podman's store, so those pass *check_store* False.
+    """
     try:
         check_podman_machine_macos()
     except PodmanMachineError as e:
         return _error(str(e), use_json)
-    _warn_low_disk()
+    _warn_low_disk(check_store)
     return None
 
 
@@ -138,29 +144,10 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
     from ltvm_pkg.cross_compile import normalize_arch
 
     tag = tc.container_tag
-    try:
-        r = subprocess.run(
-            ["podman", "image", "exists", tag], capture_output=True
-        )
-    except FileNotFoundError:
-        return _error(
-            "podman not found",
-            use_json,
-            hint="install podman or run `ltvm install` to set up the host",
-        )
-    if r.returncode != 0 and _load_saved_container(tc):
-        r = subprocess.run(
-            ["podman", "image", "exists", tag], capture_output=True
-        )
-    if r.returncode != 0:
-        return _error(
-            f"build container {tag} not found",
-            use_json,
-            hint=f"Run: ltvm build container {tc.name}",
-        )
 
-    try:
-        inspected = subprocess.run(
+    def inspect() -> subprocess.CompletedProcess[str]:
+        # Fails for a missing image, so it doubles as `image exists`.
+        return subprocess.run(
             [
                 "podman",
                 "image",
@@ -172,14 +159,26 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
             capture_output=True,
             text=True,
         )
+
+    try:
+        inspected = inspect()
+        if inspected.returncode != 0 and _load_saved_container(tc):
+            inspected = inspect()
     except FileNotFoundError:
         return _error(
             "podman not found",
             use_json,
             hint="install podman or run `ltvm install` to set up the host",
         )
+    if inspected.returncode != 0:
+        return _error(
+            f"build container {tag} not found",
+            use_json,
+            hint=f"Run: ltvm build container {tc.name}",
+        )
+
     actual_arch = inspected.stdout.strip()
-    if inspected.returncode != 0 or not actual_arch:
+    if not actual_arch:
         return _error(
             f"could not determine architecture for build container {tag}",
             use_json,
@@ -1201,7 +1200,7 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
         return err
     assert tc is not None
 
-    err = _preflight_podman(use_json)
+    err = _preflight_podman(use_json, check_store=False)
     if err is not None:
         return err
 
@@ -1324,7 +1323,7 @@ def cmd_build_shell(args: argparse.Namespace) -> int:
         return err
     assert tc is not None
 
-    err = _preflight_podman(use_json)
+    err = _preflight_podman(use_json, check_store=False)
     if err is not None:
         return err
 

@@ -117,7 +117,7 @@ def _build_lustre_locally(
             f"ltvm target fetch {image.target}",
         )
 
-    err = _preflight_podman(use_json)
+    err = _preflight_podman(use_json, check_store=False)
     if err is not None:
         return None, err
     err = _preflight_container(tc, use_json)
