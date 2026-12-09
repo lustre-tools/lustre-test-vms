@@ -1199,6 +1199,37 @@ def _vmlinux_for_btf(build_tree: Path) -> Path | None:
     return vmlinux
 
 
+def genksyms_cache_mounts(
+    build_tree: Path | str, kernel_src: str, host_tools_dir: Path | None
+) -> list[str]:
+    """``-v`` options that put targets/common/genksyms-cache.sh in front
+    of the kernel's genksyms, so a fresh tree reuses the symbol versions
+    an earlier build worked out.
+
+    Only for a native build against the build-tree itself: a cross
+    build rebuilds the kernel's host tools in an overlay, and a podman
+    volume (macOS) is not a host path to mount the real binary from.
+    LTVM_GENKSYMS_CACHE=0 turns it off.
+    """
+    real = Path(build_tree) / "scripts" / "genksyms" / "genksyms"
+    if (
+        os.environ.get("LTVM_GENKSYMS_CACHE", "1") == "0"
+        or host_tools_dir is not None
+        or kernel_src != str(build_tree)
+        or not real.is_file()
+    ):
+        return []
+    from .target_config import TARGETS_DIR
+
+    wrapper = TARGETS_DIR / "common" / "genksyms-cache.sh"
+    return [
+        "-v",
+        f"{real}:/ltvm-genksyms.real:ro",
+        "-v",
+        f"{wrapper}:/kernel/scripts/genksyms/genksyms:ro",
+    ]
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -1845,6 +1876,7 @@ fi""")
         cmd[-3:-3] = ["-v", f"{zfs_src}:/zfs:ro"]
     if vmlinux is not None:
         cmd[-3:-3] = ["-v", f"{vmlinux}:/vmlinux:ro"]
+    cmd[-3:-3] = genksyms_cache_mounts(build_tree, kernel_src, host_tools_dir)
     if "kfi" in lnd_dirs:
         cmd[-3:-3] = ["-v", f"{lnd_dirs['kfi']}:{lnd_deps.KFI_MOUNT}:ro"]
     if "efa" in lnd_dirs:
