@@ -17,23 +17,42 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 	esac
 done
 in=$(mktemp) || exec "$real" "$@"
-trap 'rm -f "$in" "$in.out" "$in.err"' EXIT
+trap 'rm -f "$in" "$in.in" "$in.out" "$in.err"' EXIT
 cat > "$in"
+# genksyms-cpp.sh may have put a key, or a cached result, on line one.
+IFS= read -r first < "$in"
+depkey=
+case $first in
+"#ltvm-genksyms-hit "*)
+	tail -n +2 "$in"
+	f=$dir/${first:23:2}/${first#\#ltvm-genksyms-hit }
+	cat "$f.err" >&2 2>/dev/null
+	exit 0
+	;;
+"#ltvm-genksyms-key "*)
+	depkey=${first#\#ltvm-genksyms-key }
+	tail -n +2 "$in" > "$in.in" && mv -f "$in.in" "$in"
+	;;
+esac
 key=$({ printf '%s\0' "$@"; sha256sum < "$real"; cat "$ref"; cat "$in"; } |
 	sha256sum)
 key=${key%% *}
-f=$dir/${key:0:2}/$key
-if [[ -f $f.out ]]; then
-	cat "$f.out"
-	cat "$f.err" >&2 2>/dev/null
-	exit 0
-fi
-"$real" "$@" < "$in" > "$in.out" 2> "$in.err"
-rc=$?
-cat "$in.out"
-cat "$in.err" >&2
-if ((rc == 0)) && mkdir -p "$dir/${key:0:2}" 2>/dev/null; then
+store() { # store KEY: keep this call's output under KEY
+	local f=$dir/${1: -64:2}/$1
+	mkdir -p "${f%/*}" 2>/dev/null || return
 	cp "$in.err" "$f.err.$$" && mv -f "$f.err.$$" "$f.err"
 	cp "$in.out" "$f.out.$$" && mv -f "$f.out.$$" "$f.out"
+}
+f=$dir/${key:0:2}/$key
+if [[ -f $f.out ]]; then
+	cp "$f.out" "$in.out" && cp "$f.err" "$in.err" 2>/dev/null
+	rc=0
+else
+	"$real" "$@" < "$in" > "$in.out" 2> "$in.err"
+	rc=$?
+	((rc == 0)) && store "$key"
 fi
+cat "$in.out"
+cat "$in.err" >&2 2>/dev/null
+((rc == 0)) && [[ -n $depkey ]] && store "$depkey"
 exit $rc

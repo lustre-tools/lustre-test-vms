@@ -126,3 +126,140 @@ class TestWrapper:
         assert self._run(env, "fail\n").returncode == 1
         assert self._run(env, "fail\n").returncode == 1
         assert self._calls(env) == 2
+
+
+CPP = TARGETS_DIR / "common" / "genksyms-cpp.sh"
+
+
+class TestPreprocessorSkip:
+    """genksyms-cpp.sh names a file's genksyms output by its dependencies."""
+
+    @pytest.fixture
+    def env(self, tmp_path: Path) -> dict[str, str]:
+        cc = tmp_path / "cc"
+        cc.write_text(
+            "#!/bin/bash\n"
+            f"echo x >> {tmp_path}/cc-calls\n"
+            'echo "preprocessed $*"\n'
+        )
+        cc.chmod(0o755)
+        real = tmp_path / "genksyms"
+        real.write_text(
+            "#!/bin/bash\n"
+            f"echo x >> {tmp_path}/gk-calls\n"
+            'echo "#SYMVER $(sha1sum | cut -c1-8)"\n'
+        )
+        real.chmod(0o755)
+        (tmp_path / "a.h").write_text("struct a { int x; };\n")
+        (tmp_path / "a.c").write_text('#include "a.h"\n')
+        (tmp_path / ".a.o.cmd").write_text(
+            f"cmd_a.o := gcc -c a.c\n\n"
+            f"source_a.o := {tmp_path}/a.c\n\n"
+            "deps_a.o := \\\n"
+            "    $(wildcard include/config/FOO) \\\n"
+            f"  {tmp_path}/a.h \\\n\n"
+            "a.o: $(deps_a.o)\n"
+        )
+        return {
+            **os.environ,
+            "LTVM_GENKSYMS_CC": str(cc),
+            "LTVM_GENKSYMS_REAL": str(real),
+            "LTVM_GENKSYMS_DIR": str(tmp_path / "cache"),
+        }
+
+    def _symvers(self, env: dict[str, str], tmp_path: Path) -> str:
+        """kbuild's `$(CPP) -D__GENKSYMS__ ... | genksyms -r /dev/null`."""
+        cpp = subprocess.run(
+            [
+                "bash",
+                str(CPP),
+                f"-Wp,-MMD,{tmp_path}/.a.o.d",
+                "-D__GENKSYMS__",
+                str(tmp_path / "a.c"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        return subprocess.run(
+            ["bash", str(WRAPPER), "-r", "/dev/null"],
+            input=cpp.stdout,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        ).stdout
+
+    def _calls(self, tmp_path: Path, name: str) -> int:
+        f = tmp_path / f"{name}-calls"
+        return len(f.read_text().splitlines()) if f.exists() else 0
+
+    def test_other_calls_pass_through(
+        self, env: dict[str, str], tmp_path: Path
+    ) -> None:
+        out = subprocess.run(
+            ["bash", str(CPP), "-P", "x.lds.S"],
+            capture_output=True,
+            text=True,
+            env=env,
+        ).stdout
+        assert out == "preprocessed -E -P x.lds.S\n"
+
+    def test_a_seen_file_is_not_preprocessed_again(
+        self, env: dict[str, str], tmp_path: Path
+    ) -> None:
+        first = self._symvers(env, tmp_path)
+        second = self._symvers(env, tmp_path)
+        assert first == second and first.startswith("#SYMVER ")
+        assert self._calls(tmp_path, "cc") == 1
+        assert self._calls(tmp_path, "gk") == 1
+
+    def test_a_changed_header_is_preprocessed(
+        self, env: dict[str, str], tmp_path: Path
+    ) -> None:
+        self._symvers(env, tmp_path)
+        (tmp_path / "a.h").write_text("struct a { int x, y; };\n")
+        self._symvers(env, tmp_path)
+        assert self._calls(tmp_path, "cc") == 2
+
+    def test_without_a_dependency_list_it_preprocesses(
+        self, env: dict[str, str], tmp_path: Path
+    ) -> None:
+        (tmp_path / ".a.o.cmd").unlink()
+        self._symvers(env, tmp_path)
+        self._symvers(env, tmp_path)
+        assert self._calls(tmp_path, "cc") == 2
+        # The genksyms output itself is still reused.
+        assert self._calls(tmp_path, "gk") == 1
+
+
+def test_the_build_script_routes_cpp_through_the_cache() -> None:
+    src = (
+        Path(__file__).parent.parent / "ltvm_pkg" / "lustre_build.py"
+    ).read_text()
+    assert "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh" in src
+    assert "[ -f /ltvm-genksyms.real ]" in src
+
+
+def test_an_unreadable_dependency_means_preprocessing(tmp_path: Path) -> None:
+    cc = tmp_path / "cc"
+    cc.write_text('#!/bin/bash\necho "preprocessed"\n')
+    cc.chmod(0o755)
+    (tmp_path / ".a.o.cmd").write_text(
+        f"source_a.o := {tmp_path}/a.c\n\ndeps_a.o := \\\n  {tmp_path}/gone.h \\\n\n"
+    )
+    (tmp_path / "a.c").write_text("")
+    out = subprocess.run(
+        [
+            "bash",
+            str(CPP),
+            f"-Wp,-MMD,{tmp_path}/.a.o.d",
+            "-D__GENKSYMS__",
+            "a.c",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LTVM_GENKSYMS_CC": str(cc)},
+    ).stdout
+    assert out == "preprocessed\n"

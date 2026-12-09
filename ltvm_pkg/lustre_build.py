@@ -1736,8 +1736,15 @@ fi""")
     noise_filter = (
         " 2> >(awk '!/libtool: warning: .* has not been installed/' >&2)"
     )
+    # With the genksyms cache mounted (genksyms_cache_mounts), kbuild's
+    # CPP goes through genksyms-cpp.sh, which skips the -D__GENKSYMS__
+    # preprocessing of a file whose dependencies it has seen.
     script_parts.append(
-        f"make{make_cross} -j{jobs}{libtool_silent}{noise_filter}"
+        "GKCPP=; [ -f /ltvm-genksyms.real ] && "
+        "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
+    )
+    script_parts.append(
+        f"make{make_cross} -j{jobs} $GKCPP{libtool_silent}{noise_filter}"
     )
     # Install into /staging (bind-mounted from
     # <lustre_tree>/.ltvm-staging/<target>[/<arch>]/) so build artifacts
