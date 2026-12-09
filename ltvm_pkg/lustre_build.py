@@ -512,6 +512,11 @@ ltvm_lv_fix() {{
   f=$(echo "$1" | sed -re 's/([0-9]+)\\.([0-9]+)\\.([0-9]+)([-\\._][a-z]*([0-9]+))?.*/\\5/')
   echo "${{f:-0}}"
 }}
+# A tree that keeps the version out of config.h (LU-21490) derives FIX
+# with git describe's _N_gHASH and _dirty dropped first.
+ltvm_lv_fix2() {{
+  ltvm_lv_fix "$(echo "$1" | sed -re 's/(_[0-9]+_g[0-9a-f]+)?(_dirty)?$//')"
+}}
 ltvm_d() {{
   sed -n "s/^D\\[\\"LUSTRE_$2\\"\\]=\\" \\(.*\\)\\"$/\\1/p" "$1"
 }}
@@ -522,9 +527,11 @@ ltvm_replay() {{
   [ -n "$old" ] || return 1
   # The cached numbers must be what this derivation gives for its own
   # version, or the derivation is not Lustre's any more.
-  [ "$(ltvm_d "$src" MAJOR) $(ltvm_d "$src" MINOR) $(ltvm_d "$src" PATCH) $(ltvm_d "$src" FIX)" = \\
-    "$(ltvm_lv "$old") $(ltvm_lv_fix "$old")" ] || return 1
-  set -- $(ltvm_lv "$VER") $(ltvm_lv_fix "$VER")
+  cached="$(ltvm_d "$src" MAJOR) $(ltvm_d "$src" MINOR) $(ltvm_d "$src" PATCH) $(ltvm_d "$src" FIX)"
+  fixfn=ltvm_lv_fix
+  grep -qF lustre_build_version.h configure && fixfn=ltvm_lv_fix2
+  [ "$cached" = "$(ltvm_lv "$old") $($fixfn "$old")" ] || return 1
+  set -- $(ltvm_lv "$VER") $($fixfn "$VER")
   ore=$(printf '%s' "$old" | sed 's/[][\\.*^$/]/\\\\&/g')
   nrep=$(printf '%s' "$VER" | sed 's/[\\/&]/\\\\&/g')
   sed -e "s/$ore/$nrep/g" \\
@@ -533,12 +540,17 @@ ltvm_replay() {{
     -e "s/^D\\[\\"LUSTRE_PATCH\\"\\]=.*/D[\\"LUSTRE_PATCH\\"]=\\" $3\\"/" \\
     -e "s/^D\\[\\"LUSTRE_FIX\\"\\]=.*/D[\\"LUSTRE_FIX\\"]=\\" $4\\"/" \\
     "$src" > config.status.ltvm || return 1
-  if [ "$old" != "$VER" ] && grep -qF "$old" config.status.ltvm; then
+  # Any copy of the old version left over is one the sed missed.  Drop
+  # the new one first: a tag's version is a prefix of its commits'.
+  if [ "$old" != "$VER" ] &&
+    sed "s/$VRE//g" config.status.ltvm | grep -qF "$old"; then
     return 1
   fi
   mv -f config.status.ltvm config.status && chmod +x config.status &&
     ./config.status >/dev/null &&
-    grep -qxF "#define VERSION \\"$VER\\"" config.h
+    {{ grep -qxF "#define VERSION \\"$VER\\"" config.h ||
+      grep -qxF "#define PACKAGE_VERSION \\"$VER\\"" \\
+        include/lustre_build_version.h 2>/dev/null; }}
 }}
 if [ -n "$KEY" ] && ltvm_replay; then
   echo "  configure: replayed cached results ($KEY)"
