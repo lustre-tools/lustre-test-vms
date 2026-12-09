@@ -66,6 +66,29 @@ def test_nic_option_aliases(option: str, command: list[str]) -> None:
     assert args.nic == specs
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["build", "--arch", "aarch64", "--json", "-v", "lustre", "rocky9"],
+        ["build", "lustre", "--arch", "aarch64", "--json", "-v", "rocky9"],
+        ["target", "--arch", "aarch64", "--json", "-v", "list"],
+        ["target", "list", "--arch", "aarch64", "--json", "-v"],
+    ],
+)
+def test_common_flags_survive_on_either_side_of_the_action(
+    argv: list[str],
+) -> None:
+    """A group's flag is not reset by its action's default: `build
+    --arch aarch64 lustre` once built x86_64 without a word."""
+    args = ltvm.build_parser().parse_args(argv)
+    assert (args.arch, args.json, args.verbose) == ("aarch64", True, True)
+
+
+def test_common_flags_default_when_not_given() -> None:
+    args = ltvm.build_parser().parse_args(["build", "lustre", "rocky9"])
+    assert (args.arch, args.json, args.verbose) == (None, False, False)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

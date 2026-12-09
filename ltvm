@@ -613,22 +613,51 @@ def _add_numa_dist_args(p: argparse.ArgumentParser, where: str) -> None:
     )
 
 
+_COMMON_DEFAULTS: dict[str, Any] = {
+    "json": False,
+    "verbose": False,
+    "arch": None,
+}
+
+
+class _LtvmParser(argparse.ArgumentParser):
+    """The top-level parser: gives the common flags their defaults once
+    every subparser has run (see build_parser)."""
+
+    def parse_known_args(  # type: ignore[override]
+        self, args: Any = None, namespace: Any = None
+    ) -> tuple[argparse.Namespace, list[str]]:
+        ns, extras = super().parse_known_args(args, namespace)
+        for name, value in _COMMON_DEFAULTS.items():
+            if not hasattr(ns, name):
+                setattr(ns, name, value)
+        return ns, extras
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Common flags accepted by all subcommands
     common = argparse.ArgumentParser(add_help=False)
+    # These are accepted by a command group and by its actions alike,
+    # so they default to SUPPRESS: a subparser's default would overwrite
+    # the group's value (`build --arch aarch64 lustre` built x86_64).
+    # _LtvmParser fills the real defaults in afterwards.
     common.add_argument(
         "--json",
         action="store_true",
-        default=False,
+        default=argparse.SUPPRESS,
         help="Machine-readable JSON output",
     )
     common.add_argument(
-        "-v", "--verbose", action="store_true", help="Enable verbose logging"
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable verbose logging",
     )
     common.add_argument(*_NO_UPDATE_ARGS, **_NO_UPDATE_KWARGS)
     common.add_argument(
         "--arch",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Target CPU architecture override (e.g. aarch64). "
         "Defaults to the target's configured arch (usually x86_64).",
     )
@@ -716,7 +745,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    p = argparse.ArgumentParser(
+    p = _LtvmParser(
         prog="ltvm",
         description="Lustre test VM infrastructure CLI",
         formatter_class=_HideSuppressedSubcommands,
@@ -728,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(*_NO_UPDATE_ARGS, **_NO_UPDATE_KWARGS)
 
-    sub = p.add_subparsers(dest="command")
+    sub = p.add_subparsers(dest="command", parser_class=argparse.ArgumentParser)
 
     # -- install (host setup) --
     sp = sub.add_parser(
