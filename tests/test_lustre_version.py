@@ -215,6 +215,19 @@ class TestCheckConfigured:
         out = check_configured(tmp_path, pin)[0]
         assert "HEAD is 2.17.58_3_gabc1234" in out and "--force" in out
 
+    def test_version_split_out_of_config_h(self, tmp_path: Path) -> None:
+        """LU-21490 trees carry it in include/lustre_build_version.h."""
+        (tmp_path / "config.h").write_text("#define LUSTRE_MAJOR 2\n")
+        (tmp_path / "include").mkdir()
+        (tmp_path / "include" / "lustre_build_version.h").write_text(
+            '#define LUSTRE_VERSION_STRING "2.17.58_1_g1111111"\n'
+            '#define PACKAGE_VERSION "2.17.58_1_g1111111"\n'
+        )
+        pin = LustreVersion("2.17.58_3_gabc1234", "git", "2.17.58")
+        out = check_configured(tmp_path, pin)[0]
+        assert "Lustre version: 2.17.58_1_g1111111" in out
+        assert "HEAD is 2.17.58_3_gabc1234" in out
+
 
 def _build(wt: Path, tmp_path: Path, *, force: bool = False) -> list[str]:
     """Run build_lustre up to the container; return LVF text and script."""

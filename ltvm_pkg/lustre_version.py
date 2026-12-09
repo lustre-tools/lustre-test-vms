@@ -115,13 +115,23 @@ def configure_is_stale(tree: Path, pin: LustreVersion) -> bool:
 
 
 def configured_version(tree: Path) -> str | None:
-    """The version configure baked into <tree>/config.h, if any."""
-    try:
-        text = (tree / "config.h").read_text()
-    except OSError:
-        return None
-    m = re.search(r'^#define VERSION "([^"]*)"', text, re.MULTILINE)
-    return m.group(1) if m else None
+    """The version configure baked into the tree, if any.
+
+    Trees with LU-21490 keep it out of config.h, in
+    include/lustre_build_version.h.
+    """
+    for name, macro in (
+        ("config.h", "VERSION"),
+        ("include/lustre_build_version.h", "PACKAGE_VERSION"),
+    ):
+        try:
+            text = (tree / name).read_text()
+        except OSError:
+            continue
+        m = re.search(rf'^#define {macro} "([^"]*)"', text, re.MULTILINE)
+        if m:
+            return m.group(1)
+    return None
 
 
 def undetermined_warning(pin: LustreVersion) -> str:
