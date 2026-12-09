@@ -142,13 +142,10 @@ def pytest_collection_modifyitems(
     """
     if not items:
         return
-    # Only apply to items under this directory.
-    here = Path(__file__).parent.resolve()
-    scoped = [
-        it
-        for it in items
-        if here in Path(it.fspath).parents or Path(it.fspath).parent == here
-    ]
+    # pytest calls this with every item in the suite, not only these:
+    # keep the per-item test cheap.
+    here = str(Path(__file__).parent.resolve()) + os.sep
+    scoped = [it for it in items if str(it.path).startswith(here)]
     if not scoped:
         return
 

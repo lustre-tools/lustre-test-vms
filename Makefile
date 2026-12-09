@@ -21,7 +21,7 @@ typecheck:
 # Tests run in parallel (pytest-xdist): one worker per core, at most
 # eight, past which this suite gets no faster.  A plain `uv run pytest`
 # stays serial, which suits running one file.
-PYTEST_PARALLEL = -n auto --maxprocesses=8
+PYTEST_PARALLEL = -n auto --maxprocesses=16
 
 # Run tests (with coverage summary in terminal)
 test:

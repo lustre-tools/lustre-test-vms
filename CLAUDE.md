@@ -1740,8 +1740,10 @@ before to pick a number, and five calls per test made setup quadratic:
 most of the suite's time.
 
 `make test` and `make test-fast` run the suite in parallel
-(pytest-xdist, up to eight workers: about 20 s, against a minute
-serially), and so does CI.  A plain `uv run pytest` stays serial.  Tests
+(pytest-xdist, up to sixteen workers: about 20 s, against a minute
+serially), and so does CI.  Each worker collects the whole suite
+itself, so a collection hook runs once per worker on every item, the
+e2e skip hook included: keep such hooks cheap.  A plain `uv run pytest` stays serial.  Tests
 running side by side share the checkout, so a test must not write into
 it, not even to restore it afterwards: one that briefly edited a real
 file under `targets/` made other tests see another input hash.  Copy
