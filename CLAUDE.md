@@ -1769,6 +1769,30 @@ Builds inside the target's build container against the
 target's kernel build tree.  Output goes to the Lustre
 tree's `.ltvm-staging/<target>/<arch>/<kernel>[/<variant>]/`.
 
+A cross build (`--arch aarch64` on x86_64, or the reverse) keeps two
+things between runs, both under `~/.cache/ltvm/`:
+
+- `cross-sysroot/<container tag>-<image id>-<host arch>/`, mounted at
+  `/sysroot-<arch>`: the target arch's -devel packages and the
+  WhamCloud e2fsprogs.  It is filled once, under a flock, and marked
+  `.ltvm-ready`; a rebuilt container gets a new one and the old one is
+  removed.  Filling it took most of a cross build's setup; it used to
+  happen on every build, inside a container that was then discarded.
+- `cross-host-tools/<target>-<arch>-<kernel>-<input hash>-<host arch>/`:
+  host programs for a kernel tree built on the other arch.  A release
+  kernel published from an arm64 host carries arm64 fixdep, modpost,
+  genksyms, sign-file and resolve_btfids, which an x86_64 container
+  cannot run, so the first Lustre probe failed.  For a cross build the
+  tree is mounted as a throwaway overlay (`:O`), and
+  `targets/common/cross-host-tools.sh` rebuilds those programs in it
+  (`modules_prepare`, then resolve_btfids), puts the tree's own
+  include/config and include/generated back (syncconfig rewrites them
+  for the cross compiler), and caches what it built.  The artifact
+  itself is never written.
+
+On macOS the kernel tree is a podman volume, not a bind mount, so
+neither applies there.
+
 configure gets `--with-o2ib=yes` (the in-kernel ko2iblnd, for
 SoftRoCE), which fails outright on a kernel without InfiniBand.  Every
 kernel gets IB from the shared overlay (above), so one without it is

@@ -218,6 +218,10 @@ class TestCrossBuildScript:
         loop = dnf.index("for l in /sysroot-aarch64/usr/lib64/lib*.so")
         assert loop < dnf.index("Cross-building e2fsprogs")
         assert 'ln -sf "/sysroot-aarch64$t" "$l"' in dnf
+        # Not again on a kept sysroot, whose links already point there.
+        assert dnf.index("/sysroot-aarch64/*) ;;") < dnf.index(
+            'ln -sf "/sysroot'
+        )
 
     def test_rhel_sysroot_has_kerberos(self, tmp_path) -> None:
         """rocky10 configures --enable-gss=yes, which needs the target
@@ -269,3 +273,113 @@ class TestCrossBuildScript:
         script = self._script(tmp_path)
         assert "--disable-mpitests" in script
         assert "--enable-mpitests" not in script
+
+
+class TestCrossHostTools:
+    """A kernel tree built on another arch has host programs (fixdep,
+    modpost...) that cannot run here: a cross build rebuilds them in an
+    overlay of the tree, cached per kernel and host."""
+
+    def test_cross_build_overlays_the_kernel_and_rebuilds_first(
+        self, tmp_path
+    ) -> None:
+        from tests.test_zfs_wiring import _capture_container_build
+
+        with patch("platform.machine", return_value="x86_64"):
+            cmd = _capture_container_build(tmp_path, arch="aarch64")
+        mounts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"]
+        assert any(m.endswith(":/kernel:O") for m in mounts)
+        assert any(m.endswith("/cross-host-tools:/hosttools") for m in mounts)
+        script = cmd[-1]
+        step = script.index("bash /ltvm-common/cross-host-tools.sh /kernel")
+        assert step < script.index("./configure")
+        assert "arm64 aarch64-linux-gnu-" in script[step : step + 300]
+        # The sysroot is kept too, and filled once under a lock.
+        assert any(
+            m.endswith(":/sysroot-aarch64") and "/cross-sysroot/" in m
+            for m in mounts
+        )
+        assert "flock 9" in script
+        assert "/sysroot-aarch64/.ltvm-ready" in script
+
+    def test_native_build_keeps_the_kernel_read_only(self, tmp_path) -> None:
+        from tests.test_zfs_wiring import _capture_container_build
+
+        with patch("platform.machine", return_value="x86_64"):
+            cmd = _capture_container_build(tmp_path, arch="x86_64")
+        mounts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"]
+        assert any(m.endswith(":/kernel:ro") for m in mounts)
+        assert not any("/hosttools" in m for m in mounts)
+        assert not any(":/sysroot-" in m for m in mounts)
+        assert "cross-host-tools.sh" not in cmd[-1]
+
+    def test_the_cache_is_keyed_by_the_kernels_hash_and_host(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from ltvm_pkg.lustre_build import cross_host_tools_dir
+
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        kdir = tmp_path / "5.14-rhel9.7-x"
+        (kdir / "build-tree").mkdir(parents=True)
+        (kdir / "meta.json").write_text('{"input_hash": "abc123"}')
+        d = cross_host_tools_dir(
+            kdir / "build-tree", "rocky9", "aarch64", "x86_64"
+        )
+        assert d.name == "rocky9-aarch64-5.14-rhel9.7-x-abc123-x86_64"
+        assert d.parent.is_dir()
+
+
+def _elf(path, machine: int) -> None:
+    import struct
+
+    path.write_bytes(b"\x7fELF" + bytes(14) + struct.pack("<H", machine))
+
+
+def test_foreign_elf_finds_and_strips_only_the_other_arch(tmp_path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from ltvm_pkg.target_config import TARGETS_DIR
+
+    host, other = {"x86_64": (62, 183), "aarch64": (183, 62)}[
+        os.uname().machine
+    ]
+    tool = TARGETS_DIR / "common" / "foreign-elf.py"
+    (tmp_path / "scripts").mkdir()
+    _elf(tmp_path / "scripts" / "fixdep", other)
+    _elf(tmp_path / "scripts" / "mine", host)
+    (tmp_path / "scripts" / "text.c").write_text("int x;")
+
+    def run(*args: str) -> int:
+        return subprocess.run(
+            [sys.executable, str(tool), *args], capture_output=True
+        ).returncode
+
+    assert run("check", str(tmp_path / "scripts" / "fixdep")) == 0
+    assert run("check", str(tmp_path / "scripts" / "mine")) == 3
+    assert run("check", str(tmp_path / "scripts" / "text.c")) == 3
+    assert run("strip", str(tmp_path / "scripts")) == 0
+    assert sorted(p.name for p in (tmp_path / "scripts").iterdir()) == [
+        "mine",
+        "text.c",
+    ]
+
+
+def test_a_rebuilt_container_gets_a_new_sysroot(tmp_path, monkeypatch) -> None:
+    from ltvm_pkg import lustre_build as lb
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "a" * 64,
+    ):
+        first = lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
+    (first / "kept").write_text("x")
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "b" * 64,
+    ):
+        second = lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
+    assert first.name == "ltvm-build-rocky9-aarch64-aaaaaaaaaaaa-x86_64"
+    assert second.is_dir() and not first.exists()

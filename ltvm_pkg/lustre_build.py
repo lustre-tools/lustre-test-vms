@@ -655,6 +655,48 @@ def _needs_reconfigure(
     return False
 
 
+# Written into a kept cross sysroot once its packages and e2fsprogs are in.
+SYSROOT_READY = ".ltvm-ready"
+
+
+def cross_sysroot_dir(container_tag: str, host_machine: str) -> Path:
+    """The kept cross sysroot for builds in *container_tag*: one per
+    build of the container, by its image id, so a rebuilt container
+    starts a new one and the old one is removed."""
+    from .host_uninstall import cache_dir
+    from .podman_run import rmtree
+    from .release_package import container_image_id
+
+    image_id = (container_image_id(container_tag) or "").removeprefix("sha256:")
+    root = cache_dir() / "cross-sysroot"
+    path = root / f"{container_tag}-{image_id[:12] or 'unknown'}-{host_machine}"
+    if root.is_dir():
+        for old in root.glob(f"{container_tag}-*-{host_machine}"):
+            if old != path and old.is_dir():
+                rmtree(old)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cross_host_tools_dir(
+    build_tree: Path, target: str, arch: str, host_machine: str
+) -> Path:
+    """Where the host programs rebuilt for *build_tree* are cached:
+    one directory per kernel (by its input hash) and host arch."""
+    from .host_uninstall import cache_dir
+
+    try:
+        meta = json.loads((build_tree.parent / "meta.json").read_text())
+        ident = str(meta.get("input_hash") or "unhashed")
+    except (OSError, ValueError):
+        ident = "unhashed"
+    root = cache_dir() / "cross-host-tools"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / (
+        f"{target}-{arch}-{build_tree.parent.name}-{ident}-{host_machine}"
+    )
+
+
 def build_lustre(
     lustre_tree: str | Path,
     build_tree: str | Path,
@@ -1272,8 +1314,10 @@ def _build_in_container(
             # An absolute lib*.so link (EL10's libkeyutils.so) resolves
             # to the container's own host-arch library, which the cross
             # linker skips as incompatible.
+            # A kept sysroot has had its links re-pointed already.
             f"for l in {sysroot}/usr/lib64/lib*.so; do "
             f't=$(readlink "$l") || continue; case "$t" in '
+            f"{sysroot}/*) ;; "
             f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
             f"done && "
             # CC flags:
@@ -1315,11 +1359,22 @@ def _build_in_container(
             f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
             f"2>&1 | tail -5; "
             f"fi; "
+            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
+            f"touch {sysroot}/{SYSROOT_READY}; "
+            f"exec 9>&-; "
+        )
+        # The sysroot is a kept directory (cross_sysroot_dir), shared by
+        # every cross build in this container: one fills it at a time.
+        sysroot_lock = (
+            f"mkdir -p {sysroot} && exec 9>{sysroot}/.ltvm-lock && flock 9 && "
         )
         script_parts.append(
             f"if command -v dnf &>/dev/null; then "
+            f"{{ command -v {xinfo.triple}-gcc >/dev/null || "
             f"dnf -y install gcc-{xinfo.triple} binutils-{xinfo.triple} "
-            f"2>&1 | tail -3 && "
+            f"2>&1 | tail -3; }} && "
+            + sysroot_lock
+            + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"RELEASE=$(rpm --eval %rhel) && "
             f"dnf --forcearch={xinfo.target_arch} --releasever=$RELEASE "
             f"--installroot={sysroot} -y "
@@ -1329,7 +1384,7 @@ def _build_in_container(
             f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
             f"json-c-devel keyutils-libs-devel libuuid-devel krb5-devel "
             f"openssl-devel "
-            f"2>&1 | tail -5 && "
+            f"2>&1 | tail -5; fi && "
             + rpm_sysroot_tail
             + f"elif command -v zypper &>/dev/null; then "
             f"zypper -n install --no-recommends cross-{xinfo.target_arch}-gcc7 "
@@ -1341,6 +1396,8 @@ def _build_in_container(
             f"> /tmp/zypp-{xinfo.target_arch}.conf && "
             f'VER=$(. /etc/os-release && echo "$VERSION_ID") && '
             f'Z="zypper --root {sysroot} -n --gpg-auto-import-keys" && '
+            + sysroot_lock
+            + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"export ZYPP_CONF=/tmp/zypp-{xinfo.target_arch}.conf && "
             f"$Z addrepo -f http://download.opensuse.org/"
             + (
@@ -1356,7 +1413,7 @@ def _build_in_container(
             f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
             f"libjson-c-devel keyutils-devel libuuid-devel krb5-devel "
             f"libopenssl-devel gcc7 2>&1 | tail -3 && "
-            f"unset ZYPP_CONF && "
+            f"unset ZYPP_CONF; fi && "
             # Leap's cross gcc carries no libgcc or crt files for its
             # target; take them from the sysroot's own gcc7.
             f"G=/usr/lib64/gcc/{xinfo.target_arch}-suse-linux/7 && "
@@ -1411,6 +1468,26 @@ def _build_in_container(
             f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
             f'CROSS_PKG_CONFIG_SYSROOT_DIR="" CROSS_CONFIGURE=""; '
             f"fi"
+        )
+
+    # A kernel built on another architecture carries host programs
+    # (fixdep, modpost...) that cannot run here: rebuild them in an
+    # overlay of the tree, once per kernel and host (cross-host-tools.sh).
+    # Not on macOS, where the tree is a podman volume, not a bind mount.
+    # The cross sysroot is kept between builds the same way.
+    host_tools_dir: Path | None = None
+    sysroot_dir: Path | None = None
+    if cross_compiling and build_volumes.kernel_tree_mount(
+        Path(build_tree), container_tag
+    ) == str(build_tree):
+        host_tools_dir = cross_host_tools_dir(
+            Path(build_tree), target, arch, host_machine
+        )
+        sysroot_dir = cross_sysroot_dir(container_tag, host_machine)
+        script_parts.append(
+            "bash /ltvm-common/cross-host-tools.sh /kernel "
+            f"/hosttools/{host_tools_dir.name} {xinfo.kbuild_arch} "
+            f"{xinfo.triple}-"
         )
 
     # Build the configure command line before the cleanup block below:
@@ -1721,7 +1798,17 @@ fi""")
         "-v",
         f"{lustre_tree}:/lustre",
         "-v",
-        f"{kernel_src}:/kernel:ro",
+        f"{kernel_src}:/kernel:{'O' if host_tools_dir else 'ro'}",
+        *(
+            ["-v", f"{host_tools_dir.parent}:/hosttools"]
+            if host_tools_dir
+            else []
+        ),
+        *(
+            ["-v", f"{sysroot_dir}:/sysroot-{xinfo.target_arch}"]
+            if sysroot_dir
+            else []
+        ),
         "-v",
         f"{host_staging}:/staging",
         "-v",

@@ -522,9 +522,18 @@ def _restore_group(root: Path, saved: dict[str, tuple[int, int, bool]]) -> None:
 
 
 def rmtree(path: Path) -> None:
-    """shutil.rmtree, reclaiming subuid-owned entries when refused."""
+    """shutil.rmtree, reclaiming subuid-owned entries when refused.
+
+    Directories the user owns but cannot write (a dnf --installroot
+    makes its / 0555) are given u+rwx first.
+    """
     try:
         shutil.rmtree(path)
     except PermissionError:
         reclaim_ownership(path)
+        for d, _, _ in os.walk(path):
+            with contextlib.suppress(OSError):
+                mode = stat.S_IMODE(os.lstat(d).st_mode)
+                if mode & 0o700 != 0o700:
+                    os.chmod(d, mode | 0o700)
         shutil.rmtree(path)

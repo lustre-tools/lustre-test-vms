@@ -53,6 +53,10 @@ def _capture_container_build(tmp_path: Path, **kwargs):
     with (
         patch.object(lb, "run_podman_with_cleanup", side_effect=_fake_podman),
         patch.object(lb, "_show_configure_log"),
+        patch(
+            "ltvm_pkg.release_package.container_image_id",
+            return_value="sha256:" + "c" * 64,
+        ),
     ):
         with pytest.raises(RuntimeError):
             lb._build_in_container(

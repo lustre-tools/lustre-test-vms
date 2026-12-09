@@ -439,6 +439,18 @@ class TestRmtree:
         assert len(calls) == 2
         assert not target.exists()
 
+    def test_a_read_only_tree_is_removed(self, tmp_path: Path) -> None:
+        """A dnf --installroot leaves its / at 0555."""
+        target = tmp_path / "sysroot"
+        (target / "media").mkdir(parents=True)
+        (target / "usr").mkdir()
+        (target / "usr" / "f").write_text("x")
+        (target / "usr").chmod(0o555)
+        target.chmod(0o555)
+        with patch.object(podman_run, "reclaim_ownership"):
+            podman_run.rmtree(target)
+        assert not target.exists()
+
     def test_no_reclaim_when_rmtree_succeeds(self, tmp_path: Path) -> None:
         target = tmp_path / "t"
         target.mkdir()
