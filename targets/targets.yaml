@@ -279,6 +279,11 @@ targets:
       - '6.18'
       config:
         CONFIG_XEN_PVH: y
+        # PCI P2PDMA, for --p2pmem
+        CONFIG_MEMORY_HOTPLUG: y
+        CONFIG_MEMORY_HOTREMOVE: y
+        CONFIG_ZONE_DEVICE: y
+        CONFIG_PCI_P2PDMA: y
       # `stable` rather than `latest`: the default build should be a
       # finished release.  Ask for `latest` explicitly to chase -rcs.
       default: stable
@@ -334,6 +339,11 @@ targets:
       - 6.8-ubuntu2404
       config:
         CONFIG_PVH: y
+        # PCI P2PDMA, for --p2pmem, as Ubuntu's own kernel has it
+        CONFIG_MEMORY_HOTPLUG: y
+        CONFIG_MEMORY_HOTREMOVE: y
+        CONFIG_ZONE_DEVICE: y
+        CONFIG_PCI_P2PDMA: y
         # Nested KVM, bridges, tun/tap
         CONFIG_VIRTUALIZATION: y
         CONFIG_KVM: m
@@ -440,6 +450,11 @@ targets:
       - 7.0-ubuntu2604
       config: &ubuntu2604_config
         CONFIG_PVH: y
+        # PCI P2PDMA, for --p2pmem, as Ubuntu's own kernel has it
+        CONFIG_MEMORY_HOTPLUG: y
+        CONFIG_MEMORY_HOTREMOVE: y
+        CONFIG_ZONE_DEVICE: y
+        CONFIG_PCI_P2PDMA: y
         # Nested KVM, bridges, tun/tap
         CONFIG_VIRTUALIZATION: y
         CONFIG_KVM: m
