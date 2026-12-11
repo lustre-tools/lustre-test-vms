@@ -115,6 +115,38 @@ def test_layout_errors_before_allocation(
     assert not (address_state.parent / ".ip-alloc.lock").exists()
 
 
+@pytest.mark.parametrize(
+    "raws",
+    [
+        ["shmrdma:net=o2ib0", "softroce:net=o2ib0"],
+        ["tcp:net=tcp1", "shmnet:net=tcp1"],
+    ],
+)
+def test_one_net_on_two_wires_is_rejected(raws: list[str]) -> None:
+    nics = [NicSpec.parse(raw) for raw in raws]
+    problem = network_problem(
+        nics, "198.51.100.0/24", "192.0.2.0/24", "2001:db8:10:1::/64"
+    )
+    assert problem is not None and "cannot reach each other" in problem
+
+
+def test_one_net_on_one_wire_is_valid() -> None:
+    nics = [
+        NicSpec.parse(raw)
+        for raw in (
+            "shmrdma:net=o2ib0",
+            "shmrdma:net=o2ib0",
+            "softroce:net=o2ib1",
+        )
+    ]
+    assert (
+        network_problem(
+            nics, "198.51.100.0/24", "192.0.2.0/24", "2001:db8:10:1::/64"
+        )
+        is None
+    )
+
+
 def test_default_layout_has_no_new_nic_count_limit() -> None:
     """The explicit-layout bound preserves legacy NIC list support."""
     assert (

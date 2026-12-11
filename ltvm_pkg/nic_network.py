@@ -46,6 +46,19 @@ def network_problem(
     explicit = any(n.net or n.subnet or n.subnet6 for n in nics)
     if explicit and len(nics) > 8:
         return "explicit NIC layouts support at most 8 extra NICs"
+    # An LNet net assumes every NI reaches every peer NI on it, and
+    # shmrdmad's switch and the host bridge are separate wires.
+    on_switch: dict[str, bool] = {}
+    for nic in nics:
+        if (
+            nic.net
+            and on_switch.setdefault(nic.net, nic.on_switch) != nic.on_switch
+        ):
+            return (
+                f"net={nic.net} joins NICs on shmrdmad's switch (shmrdma, "
+                f"shmnet) and on the host bridge (tcp, softroce), which "
+                f"cannot reach each other: give each its own net"
+            )
     nets4, nets6 = data_networks(nics, default4, default6)
     mgmt = ipaddress.ip_network(management)
     for network in nets4:

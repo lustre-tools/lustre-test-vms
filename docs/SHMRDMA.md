@@ -171,7 +171,10 @@ the daemon's switch and RDMA through the device, so both share the
 link's faults below.  The guest puts each on o2ib; name one net for
 all of a node's NICs (`net=o2ib0`) to make them rails of one LNet
 network, as `--nic softroce` NICs are.  They can be mixed with
-`--shmrdma`, which keeps eth0's device.
+`--shmrdma`, which keeps eth0's device.  The switch and the host bridge
+(`tcp` and `softroce` NICs) are separate wires, though all extra NICs
+share one subnet, so create and cluster create refuse a net that joins
+NICs from both: LNet would pair NIs that cannot reach each other.
 
 ### `ltvm vm link`
 
