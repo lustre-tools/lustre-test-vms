@@ -70,7 +70,14 @@ _DAEMON_FILES = (
     "daemon/fault.c",
     "include/shmrdma_abi.h",
 )
-KMOD_FILES = ("kmod/shmrdma.c", "kmod/Makefile", "include/shmrdma_abi.h")
+KMOD_FILES = (
+    "kmod/shmrdma.c",
+    "kmod/ltvm_p2pmem.c",
+    "kmod/Makefile",
+    "include/shmrdma_abi.h",
+)
+# --p2pmem's driver, built with shmrdma.ko where the kernel has P2PDMA
+P2PMEM_KO = "ltvm_p2pmem.ko"
 # Baked into the image next to the module, into /usr/local/sbin.
 GUEST_FILES = ("guest/shmrdma-boot.sh", "tools/smc_ueid.py")
 # The libibverbs provider, built in the image against its rdma-core
@@ -275,6 +282,11 @@ def _build_kmod_into(
             )
             return None
         _publish(ko, built.read_bytes())
+        p2p = src / "kmod" / P2PMEM_KO
+        if p2p.is_file():
+            _publish(out / P2PMEM_KO, p2p.read_bytes())
+        else:
+            (out / P2PMEM_KO).unlink(missing_ok=True)
     _publish(
         out / "meta.json",
         (
@@ -318,6 +330,21 @@ def image_has_nic_tags(image: str | Path) -> bool | None:
         return None
     meta = load_meta_safe(path.parent / "meta.json") or {}
     return bool(meta.get("shmrdma_nic_tags"))
+
+
+def image_has_p2pmem(image: str | Path) -> bool | None:
+    """Whether the image at *image* has the --p2pmem driver; None when
+    its directory's meta.json describes a newer image."""
+    from .image_store import CURRENT, current_image
+
+    path = Path(image)
+    cur = current_image(path.parent)
+    if path.name == CURRENT:
+        path = cur or path
+    if cur is None or cur.name != path.name:
+        return None
+    meta = load_meta_safe(path.parent / "meta.json") or {}
+    return bool(meta.get("p2pmem_kmod"))
 
 
 def vm_has_kmod(vm: VMInfo) -> bool:

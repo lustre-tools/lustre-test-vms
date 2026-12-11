@@ -603,6 +603,20 @@ ltvm cluster create co2 mgs+mds+oss:co2-srv:3 client:co2-c1 --shmrdma
 ltvm cluster deploy co2 --build <tree> --mount
 ```
 
+### PCI P2PDMA memory: --p2pmem
+
+`--p2pmem SIZE` gives a VM PCI peer-to-peer DMA memory, the kind a GPU
+or an NVMe CMB provides, for testing Lustre's P2PDMA direct I/O without
+the hardware.  A process maps it from
+`/sys/bus/pci/devices/<bdf>/p2pmem/allocate`, and a shmrdma device can
+DMA to and from it, so an o2ib transfer from that memory really moves
+the data.  On a cluster it goes on the client nodes.  See
+[docs/SHMRDMA.md](docs/SHMRDMA.md#p2pdma-memory---p2pmem).
+
+```bash
+ltvm cluster create co3 mgs+mds+oss:co3-srv:2 client:co3-c1 --shmrdma --p2pmem 64M
+```
+
 ### vhost-net
 
 On Linux, ltvm's virtio-net NICs use the kernel's vhost-net datapath

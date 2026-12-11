@@ -214,6 +214,49 @@ Rate limits are token buckets refilled continuously, so a big message
 may overdraw one and the next waits; at rates near the copy speed the
 limit is loose.  Delay is per message, not per byte.
 
+## PCI P2PDMA memory: `--p2pmem`
+
+`--p2pmem SIZE[:near=NIC]` (create, cluster create for the clients,
+`vm set`) gives the VM PCI peer-to-peer DMA memory: the memory a GPU or
+an NVMe controller memory buffer offers, which a DMA-capable HCA reads
+and writes directly.  It is for testing users of the kernel's P2PDMA
+such as Lustre's direct I/O path (LU-20438) without that hardware.
+
+```bash
+ltvm create co1-c --shmrdma --p2pmem 64M          # under one switch with eth0's device
+ltvm create co1-d --shmrdma --p2pmem 64M:near=none # on the root bus
+ltvm vm set co1-c --p2pmem none                   # drop it (stopped VM)
+```
+
+**How.** QEMU's `ivshmem-plain` device maps a shared memfd into its BAR
+2, and the guest's `ltvm_p2pmem.ko` (built and baked with `shmrdma.ko`,
+from `kmod/ltvm_p2pmem.c`, on kernels with `CONFIG_PCI_P2PDMA`: not
+EL8) registers that BAR with the P2PDMA core and publishes it.  A
+process then mmaps it from `/sys/bus/pci/devices/<bdf>/p2pmem/allocate`,
+as from an NVMe CMB.  The BAR is fd-backed RAM, so QEMU sends it to
+shmrdmad in `SET_MEM_TABLE` along with guest RAM (its log shows it as
+one more region, at the BAR's address), and an RDMA transfer from or
+into that memory is a real copy.  An emulated BAR such as QEMU's NVMe
+CMB is not in that table, which is why ltvm does not use it.
+
+**Topology.** The kernel lets two devices do P2P when they share a
+PCIe switch, or through a host bridge it trusts: AMD Zen and later
+(which a guest with `-cpu host` on an AMD host is), and a few Intel
+Xeons.  q35's host bridge is not one of them, so on an Intel host the
+memory and the RDMA device must share a switch.  `near=NIC` (default
+`auto`: eth0's `--shmrdma` device, else the first `--nic shmrdma`) puts
+both under an emulated x3130 switch, where the kernel maps the pages by
+bus address.  `near=none` leaves the memory on the root bus: through
+the host bridge on an AMD host, refused on an Intel one.  Both are
+useful: they are the two mappings real machines take, and the refused
+case is the misconfigured node.
+
+**Images.** An image built before `--p2pmem` has no driver
+(`p2pmem_kmod` in its meta.json); create and `vm set` refuse it, and a
+start warns when the guest has no published P2P memory.
+`p2pdma_io` (lustre/tests, on the p2pdma-tests branch for now) does
+O_DIRECT I/O through it and checks the data.
+
 ## Requirements
 
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these

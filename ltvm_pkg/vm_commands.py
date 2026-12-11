@@ -20,6 +20,7 @@ from typing import Any
 from . import (
     kernel_store,
     numa_dist,
+    p2pmem,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -169,6 +170,7 @@ def _with_vm_stopped(
                 _seed_kdump_boot(vm)
                 _check_nic_numa(vm)
                 _check_shmrdma_nics(vm)
+                _check_p2pmem(vm)
                 print(f"started {vm.name}")
             except SystemExit as e:
                 if get_error is not None:
@@ -338,6 +340,32 @@ def _check_shmrdma_nics(vm: VMInfo) -> None:
             f"warning: {vm.name}: no RDMA device on {', '.join(missing)}.  "
             f"An image built before --nic shmrdma has a driver that does "
             f"not bind to these NICs; rebuild it with `ltvm build image`.",
+            file=sys.stderr,
+        )
+
+
+def _check_p2pmem(vm: VMInfo) -> None:
+    """Warn when a --p2pmem VM booted with no published P2P memory.
+
+    An image that predates --p2pmem has no driver for the device.  Best
+    effort, like _check_shmrdma_nics.
+    """
+    if not vm.p2pmem:
+        return
+    try:
+        r = run_ssh(vm.ip, p2pmem.GUEST_CHECK, timeout=KDUMP_PROBE_TIMEOUT + 15)
+    except Exception as e:  # noqa: BLE001 - best-effort check
+        print(
+            f"warning: could not check P2P memory on '{vm.name}': {e}",
+            file=sys.stderr,
+        )
+        return
+    if not any(ln.split()[1:2] == ["1"] for ln in r.stdout.splitlines()):
+        print(
+            f"warning: {vm.name}: no published P2P memory "
+            f"(--p2pmem {vm.p2pmem}).  Its image may predate --p2pmem; "
+            f"rebuild it with `ltvm build image`, and see dmesg for "
+            f"ltvm_p2pmem.",
             file=sys.stderr,
         )
 
@@ -781,6 +809,7 @@ _RESOURCE_FLAGS = {
     "disk_prealloc": "--disk-prealloc",
     "shmrdma": "--shmrdma",
     "host_node": "--host-node",
+    "p2pmem": "--p2pmem",
 }
 
 _NO_KSM_DESC = "off (memory not merged, counted in full)"
@@ -918,6 +947,7 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     _seed_kdump_boot(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
+    _check_p2pmem(vm)
     if args.json:
         print(
             json.dumps(
@@ -1044,6 +1074,9 @@ def _allocate_and_persist_vm(
             no_ksm=bool(getattr(args, "no_ksm", False)),
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
+            p2pmem=str(p2pmem.parse(args.p2pmem))
+            if getattr(args, "p2pmem", "")
+            else "",
             share_disks=bool(getattr(args, "share_disks", False)),
             disks_from=getattr(args, "disks_from", None) or "",
             disk_dir=getattr(args, "disk_dir", "") or "",
@@ -1314,8 +1347,17 @@ def _resolve_os_and_kernel(
         why = shmrdma_req.refusal(feats, target)
         if why:
             die(why)
+    if getattr(args, "p2pmem", "") and shmrdma.image_has_p2pmem(image) is False:
+        die(_P2PMEM_NO_KMOD.format(image=image))
 
     return os_arts, image, kernel, kver, os_target, variant
+
+
+_P2PMEM_NO_KMOD = (
+    "--p2pmem: the image {image} has no ltvm_p2pmem.ko (built before "
+    "--p2pmem, or for a kernel without P2PDMA, such as EL8's); rebuild "
+    "it with `ltvm build image`"
+)
 
 
 def shmrdma_socket_message(value: str, problem: str) -> str:
@@ -1398,6 +1440,12 @@ def _validate_create_bounds(
     )
     if problem:
         die(problem)
+    if getattr(args, "p2pmem", ""):
+        problem = p2pmem.problem(
+            args.p2pmem, getattr(args, "shmrdma", "") or "", extra_nic_types
+        )
+        if problem:
+            die(problem)
 
     # Passthrough NICs: pre-flight checks (no side effects) so a bad
     # spec or a missing IOMMU fails before we touch VM state on disk.
@@ -1779,6 +1827,7 @@ def _launch_and_wait(
     _seed_kdump_boot(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
+    _check_p2pmem(vm)
 
 
 def _rollback_launch_failure(vm: VMInfo) -> None:
@@ -2059,6 +2108,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         _seed_kdump_boot(vm)
         _check_nic_numa(vm)
         _check_shmrdma_nics(vm)
+        _check_p2pmem(vm)
         print(f"started {name}")
 
 
@@ -3563,6 +3613,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     cache = getattr(args, "disk_cache", None)
     shm = getattr(args, "shmrdma", None)
     host_node = getattr(args, "host_node", None)
+    p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
@@ -3581,13 +3632,14 @@ def cmd_set(args: argparse.Namespace) -> None:
         and cache is None
         and shm is None
         and host_node is None
+        and p2p is None
         and ksm is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--ksm, --eth0-speed and/or --current-kernel"
+            "--p2pmem, --ksm, --eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3634,6 +3686,18 @@ def cmd_set(args: argparse.Namespace) -> None:
     if host_node is not None and host_node != vm.host_node:
         changes.append(f"host node {vm.host_node} -> {host_node}")
         vm.host_node = host_node
+    if p2p is not None:
+        p2p = "" if p2p == "none" else p2p
+        if p2p:
+            why = p2pmem.problem(p2p, vm.shmrdma, vm.nics)
+            if why:
+                die(why)
+            if shmrdma.image_has_p2pmem(vm.image) is False:
+                die(_P2PMEM_NO_KMOD.format(image=vm.image))
+            p2p = str(p2pmem.parse(p2p))
+        if p2p != vm.p2pmem:
+            changes.append(f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}")
+            vm.p2pmem = p2p
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"

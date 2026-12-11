@@ -451,6 +451,11 @@ files have it, and a fetch carries the old entries over; a VM records
 its own file's answer as `SHMRDMA_KMOD` in its `.info` at create, which
 start and `vm set --shmrdma` check (an older VM adopts a yes from the
 meta).  docs/SHMRDMA.md covers the daemon and the device.
+`ltvm_p2pmem.ko`, the driver for `--p2pmem`'s ivshmem device, is built
+in the same run where the kernel has `CONFIG_PCI_P2PDMA` (the Makefile
+reads autoconf.h, since kbuild leaves CONFIG_* unset for M= builds on
+EL10 and 6.13+) and baked beside it; meta.json's `p2pmem_kmod` says
+whether the image has it.
 
 ### Image files are never replaced
 

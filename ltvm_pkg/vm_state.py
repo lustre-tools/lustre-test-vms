@@ -688,6 +688,11 @@ class VMInfo:
     # none.
     host_node: int = -1
 
+    # P2PDMA memory (--p2pmem SIZE[:near=NIC]): an ivshmem device whose
+    # BAR the guest's ltvm_p2pmem.ko publishes as P2P memory.  Empty is
+    # none.  See p2pmem.py.
+    p2pmem: str = ""
+
     # The shmrdmad sockets the VM's QEMU was last started against,
     # resolved: which daemon it is attached to, whoever asks.
     shm_sockets: list[str] = field(default_factory=list)
@@ -840,6 +845,7 @@ class VMInfo:
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
+            f"P2PMEM={self.p2pmem}\n"
             f"SHM_SOCKETS={'|'.join(self.shm_sockets)}\n"
             f"SHM_DAEMON={self.shm_daemon}\n"
             f"SHARE_DISKS={int(self.share_disks)}\n"
@@ -1042,6 +1048,7 @@ class VMInfo:
                 else None
             ),
             host_node=int(vals.get("HOST_NODE") or -1),
+            p2pmem=vals.get("P2PMEM", ""),
             shm_sockets=[
                 s for s in vals.get("SHM_SOCKETS", "").split("|") if s
             ],

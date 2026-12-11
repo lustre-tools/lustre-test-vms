@@ -1827,6 +1827,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--p2pmem",
+        dest="p2pmem",
+        default="",
+        metavar="SIZE[:near=NIC]",
+        help=(
+            "Give the VM SIZE (a power of two, e.g. 64M or 1G) of PCI "
+            "P2PDMA memory, published at /sys/bus/pci/devices/<bdf>/"
+            "p2pmem/allocate, for testing P2PDMA users such as Lustre "
+            "direct I/O.  shmrdma devices can DMA to it.  near=NIC "
+            "(default auto: eth0's --shmrdma device, else the first "
+            "--nic shmrdma) puts it and that NIC's RDMA device under one "
+            "PCIe switch, which an Intel host needs for P2P; near=none "
+            "leaves it on the root bus."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--kernel-args",
         dest="kernel_args",
         default=None,
@@ -2180,6 +2196,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="auto|SOCKET|none",
         help="Add a shmrdma device ('auto' for ltvm's daemon), or "
+        "'none' to drop it",
+    )
+    vsetp.add_argument(
+        "--p2pmem",
+        dest="p2pmem",
+        default=None,
+        metavar="SIZE[:near=NIC]|none",
+        help="Add or change P2PDMA memory, as `ltvm create --p2pmem`, or "
         "'none' to drop it",
     )
     vsetp.add_argument(
@@ -2860,6 +2884,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SOCKET",
         help="A shmrdma device on every node, with LNet on o2ib over it, "
         "as `ltvm create --shmrdma`",
+    )
+    ccp.add_argument(
+        "--p2pmem",
+        dest="p2pmem",
+        default="",
+        metavar="SIZE[:near=NIC]",
+        help="P2PDMA memory on every client node, as `ltvm create --p2pmem`",
     )
     ccp.add_argument(
         "--kernel-args",

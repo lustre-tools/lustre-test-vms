@@ -1726,6 +1726,19 @@ def _start_qemu(vm: VMInfo) -> None:
         # commit cost on the common case.
         qemu_args += ["-mem-prealloc"]
 
+    # --p2pmem: its switch must exist before an RDMA device placed on it
+    from . import p2pmem as _p2pmem
+    from .shmrdma import SHARED_RAM_BACKEND
+
+    _p2p = _p2pmem.qemu_plan(vm, SHARED_RAM_BACKEND)
+    if _p2p is not None:
+        qemu_args += _p2p.args
+
+    def _rdma_bus(nic: str) -> str:
+        if _p2p is None or _p2p.near != nic:
+            return ""
+        return f",bus={_p2p.rdma_bus}"
+
     # vm_sockets() order: eth0's device, then each NIC's in NIC order
     _shm_rdma0 = shm_socks.pop(0) if vm.shmrdma else ""
     for _idx, _nic, _tap, _mac in extra_nics:
@@ -1780,7 +1793,8 @@ def _start_qemu(vm: VMInfo) -> None:
                     "-device",
                     f"vhost-user-fs-pci,chardev=shmrdma{_idx},"
                     f"tag=shmrdma@eth{_idx},"
-                    "num-request-queues=2,queue-size=256",
+                    "num-request-queues=2,queue-size=256"
+                    + _rdma_bus(f"eth{_idx}"),
                 ]
         elif _base_type == "passthrough":
             _bdf = _nic.bdf
@@ -1808,7 +1822,7 @@ def _start_qemu(vm: VMInfo) -> None:
             # the command line, so shmrdma rides on vhost-user-fs: three
             # vqs, and the guest driver claims the "shmrdma" tag.
             "vhost-user-fs-pci,chardev=shmrdma0,tag=shmrdma,"
-            "num-request-queues=2,queue-size=256",
+            "num-request-queues=2,queue-size=256" + _rdma_bus("eth0"),
         ]
 
     qemu_args += data_disk_args(vm, blk_driver)

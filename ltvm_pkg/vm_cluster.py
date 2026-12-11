@@ -599,6 +599,7 @@ def _create_one_node(
     numa_dist: str = "",
     shmrdma: str = "",
     host_node: int = -1,
+    p2pmem: str = "",
     kernel: str | None = None,
     variant: str = "base",
     share_disks: bool = False,
@@ -693,6 +694,8 @@ def _create_one_node(
         cmd += [f"--shmrdma={shmrdma}"]
     if host_node >= 0:
         cmd += ["--host-node", str(host_node)]
+    if p2pmem and node.is_client:
+        cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
         cmd += ["--eth0-speed", str(eth0_speed)]
     if wait_seconds:
@@ -1303,6 +1306,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     numa_dist=dist,
                     shmrdma=shmrdma_flag,
                     host_node=host_node,
+                    p2pmem=getattr(args, "p2pmem", "") or "",
                     kernel=node_kernels[node.name]
                     or (None if node_targets[node.name] else kernel),
                     variant="base" if node_targets[node.name] else variant,

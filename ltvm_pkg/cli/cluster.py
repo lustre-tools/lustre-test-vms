@@ -100,6 +100,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
                 shmrdma_socket_message(args.shmrdma, problem), use_json
             )
 
+    if args.p2pmem:
+        from ltvm_pkg.p2pmem import P2PMemError, parse
+
+        try:
+            parse(args.p2pmem)
+        except P2PMemError as e:
+            return _error(str(e), use_json)
+
     # A dry run only reads, so it must not demand root: prompting for a
     # password nothing will spend is the surest way to stop people using
     # it.
@@ -227,6 +235,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             numa_dist_file=args.numa_dist_file,
             shmrdma=args.shmrdma,
             host_node=args.host_node,
+            p2pmem=args.p2pmem,
             owner_id=args.owner_id,
             dry_run=args.dry_run,
             wait=args.wait,

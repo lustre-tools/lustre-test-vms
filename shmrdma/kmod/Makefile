@@ -1,4 +1,9 @@
 obj-m := shmrdma.o
+# the --p2pmem driver, where the kernel has P2PDMA (not EL8).  Read from
+# autoconf.h: kbuild runs in M since 6.13 (and EL10), so CONFIG_* are unset.
+ifneq ($(shell grep -s "define CONFIG_PCI_P2PDMA 1" $(srctree)/include/generated/autoconf.h),)
+obj-m += ltvm_p2pmem.o
+endif
 ccflags-y := -I$(src)/../include
 # reg_user_mr gained a struct ib_dmah argument (6.17, backported to EL10.2)
 ifneq ($(shell grep -s "struct ib_dmah \*dmah" $(srctree)/include/rdma/ib_verbs.h),)

@@ -1030,6 +1030,7 @@ def build_image(
     tag = _build_base_layers(target_config, out_dir, superseded)
 
     shmrdma_kmod = False
+    p2pmem_kmod = False
 
     # ── Step 1b: Add kernel modules + Lustre via a second Dockerfile stage ──
     # resolve_kernel never raises -- it returns the short name if no
@@ -1198,6 +1199,9 @@ def build_image(
                 )
                 lines.extend(shm_lines)
                 shmrdma_kmod = bool(shm_lines)
+                from .shmrdma import P2PMEM_KO
+
+                p2pmem_kmod = any(P2PMEM_KO in ln for ln in shm_lines)
                 lines.append(f"RUN ldconfig && depmod -a {kver}")
             else:
                 # No kernel.release file available; fall back to whatever
@@ -1308,6 +1312,8 @@ def build_image(
         shmrdma_kmod=shmrdma_kmod,
         # its driver binds a device tagged shmrdma@IFNAME (--nic shmrdma)
         shmrdma_nic_tags=shmrdma_kmod,
+        # ltvm_p2pmem.ko, for --p2pmem
+        p2pmem_kmod=p2pmem_kmod,
         shmrdma_kmod_images=_kmod_images(
             prev_meta, prev_image, image_path, shmrdma_kmod
         ),
@@ -1358,6 +1364,7 @@ def _shmrdma_lines(
     from .shmrdma import (
         GUEST_FILES,
         MODPROBE_CONF,
+        P2PMEM_KO,
         PROVIDER_DIR,
         PROVIDER_FILES,
         SRC_DIR,
@@ -1375,6 +1382,10 @@ def _shmrdma_lines(
         f"COPY shmrdma/shmrdma.ko /lib/modules/{kver}/extra/",
         "COPY shmrdma/shmrdma.conf /etc/modprobe.d/shmrdma.conf",
     ]
+    p2p_ko = shm_ko.parent / P2PMEM_KO
+    if p2p_ko.is_file():
+        shutil.copy2(p2p_ko, shm_dest / P2PMEM_KO)
+        lines.append(f"COPY shmrdma/{P2PMEM_KO} /lib/modules/{kver}/extra/")
     # rc.local runs the boot hook for fc_shmrdma=1.
     names = []
     for rel in GUEST_FILES:
