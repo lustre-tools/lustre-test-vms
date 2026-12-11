@@ -1724,6 +1724,8 @@ class TestInstallQemuOnArm64:
             "qemu-kvm": ("aarch64", "/usr/libexec/qemu-kvm"),
             "qemu-system-x86": ("x86_64", "/usr/bin/qemu-system-x86_64"),
             "qemu-system-x86_64": ("x86_64", "/usr/bin/qemu-system-x86_64"),
+            "qemu-utils": ("img", "/usr/bin/qemu-img"),
+            "qemu-img": ("img", "/usr/bin/qemu-img"),
         }
 
         def pkg_install(host: Any, *pkgs: str, **kw: Any) -> None:
@@ -1754,7 +1756,11 @@ class TestInstallQemuOnArm64:
         )
         monkeypatch.setattr(hs, "_install_qemu_path_profile", lambda: None)
         monkeypatch.setattr(hs, "_fetch_prebuilt_qemu", lambda host: False)
-        monkeypatch.setattr(hs.shutil, "which", lambda name: None)
+        monkeypatch.setattr(
+            hs.shutil,
+            "which",
+            lambda name: have.get("img") if name == "qemu-img" else None,
+        )
         hs.install_qemu(MagicMock(pkg_mgr=pkg_mgr))
         return installed, prefix / "bin"
 
@@ -1762,7 +1768,8 @@ class TestInstallQemuOnArm64:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         installed, bin_dir = self._install(tmp_path, monkeypatch)
-        assert installed == ["qemu-system-arm", "qemu-system-x86"]
+        assert installed == ["qemu-system-arm", "qemu-system-x86", "qemu-utils"]
+        assert (bin_dir / "qemu-img").readlink() == Path("/usr/bin/qemu-img")
         assert (bin_dir / "qemu-system-aarch64").readlink() == Path(
             "/usr/bin/qemu-system-aarch64"
         )
@@ -1774,7 +1781,7 @@ class TestInstallQemuOnArm64:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         installed, bin_dir = self._install(tmp_path, monkeypatch, "dnf")
-        assert installed == ["qemu-kvm", "qemu-system-x86_64"]
+        assert installed == ["qemu-kvm", "qemu-system-x86_64", "qemu-img"]
         assert (bin_dir / "qemu-system-aarch64").readlink() == Path(
             "/usr/libexec/qemu-kvm"
         )
@@ -1783,8 +1790,39 @@ class TestInstallQemuOnArm64:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         installed, bin_dir = self._install(tmp_path, monkeypatch, "dnf", 1)
-        assert installed == ["qemu-kvm"]
+        assert installed == ["qemu-kvm", "qemu-img"]
         assert not (bin_dir / "qemu-system-x86_64").exists()
+
+    def test_installed_qemu_still_gets_qemu_img(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A host whose QEMU came without qemu-img: a rerun installs it."""
+        import ltvm_pkg.host_setup as hs
+
+        prefix = tmp_path / "qemu"
+        (prefix / "bin").mkdir(parents=True)
+        installed: list[str] = []
+        have: dict[str, str] = {}
+
+        def pkg_install(host: Any, *pkgs: str, **kw: Any) -> None:
+            installed.extend(pkgs)
+            have["img"] = "/usr/bin/qemu-img"
+
+        monkeypatch.setattr(hs, "QEMU_PREFIX", prefix)
+        monkeypatch.setattr(
+            hs, "_qemu_installed_version", lambda arch="x86_64": "10.2.1"
+        )
+        monkeypatch.setattr(hs, "_pkg_install", pkg_install)
+        monkeypatch.setattr(
+            hs.shutil,
+            "which",
+            lambda name: have.get("img") if name == "qemu-img" else None,
+        )
+        hs.install_qemu(MagicMock(pkg_mgr="apt"))
+        assert installed == ["qemu-utils"]
+        assert (prefix / "bin" / "qemu-img").readlink() == Path(
+            "/usr/bin/qemu-img"
+        )
 
     def test_verify_needs_only_the_aarch64_qemu(
         self,

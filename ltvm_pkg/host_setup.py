@@ -2334,6 +2334,32 @@ def install_image_tools_macos(force: bool = False) -> None:
         log.info("%s symlinked at %s -> %s", tool, link, src)
 
 
+def _ensure_qemu_img(host: HostInfo) -> None:
+    """Link the system qemu-img into QEMU_PREFIX, installing it if needed.
+
+    Ubuntu's qemu-system-x86 does not pull in qemu-utils.  A prefix with
+    its own qemu-img (a prebuilt or source build) is left alone.
+    """
+    link = QEMU_PREFIX / "bin" / "qemu-img"
+    if link.exists() and not link.is_symlink():
+        return
+    sys_img = shutil.which("qemu-img")
+    if not sys_img:
+        log.info("Installing qemu-img...")
+        _pkg_install(
+            host, "qemu-img" if host.pkg_mgr == "dnf" else "qemu-utils"
+        )
+        sys_img = shutil.which("qemu-img")
+    if not sys_img:
+        log.warning("qemu-img not found after install: VM creation will fail")
+        return
+    if link.is_symlink() and link.resolve() == Path(sys_img).resolve():
+        return
+    (QEMU_PREFIX / "bin").mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(sys_img)
+
+
 def install_qemu(host: HostInfo, force: bool = False) -> None:
     """Install QEMU for the host's own arch, and the other for cross-arch.
 
@@ -2346,6 +2372,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
     existing = _qemu_installed_version(native)
     if existing and not force:
         log.info("QEMU %s already installed", existing)
+        _ensure_qemu_img(host)
         return
 
     # Step 1: check if a system QEMU for the host's arch is there
@@ -2377,13 +2404,13 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
         tools = {
             f"qemu-system-{native}": sys_qemu,
             f"qemu-system-{cross}": sys_cross,
-            "qemu-img": shutil.which("qemu-img"),
         }
         for tool, sys_tool in tools.items():
             if sys_tool:
                 link = QEMU_PREFIX / "bin" / tool
                 link.unlink(missing_ok=True)
                 link.symlink_to(sys_tool)
+        _ensure_qemu_img(host)
         ver_r = _run_quiet([sys_qemu, "--version"], check=False)
         ver_m = re.search(r"version (\d+\.\d+\.\d+)", ver_r.stdout)
         ver = ver_m.group(1) if ver_m else "unknown"
