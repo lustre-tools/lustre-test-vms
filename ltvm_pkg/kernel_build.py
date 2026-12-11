@@ -985,8 +985,8 @@ def _build_config_fragment(target_config: TargetConfig) -> str:
     lines: list[str] = []
     whiteouts = target_config.kernel_config_whiteouts
 
-    # Common fragment -- targets_dir is target_dir's parent (targets/)
-    targets_dir = target_config.target_dir.parent
+    # The shared fragments, from the checkout also for a local target
+    targets_dir = target_config.targets_dir
     common = targets_dir / "common" / "kernel-config.fragment"
     # Arch-specific fragment (e.g. kernel-config-aarch64.fragment)
     arch_frag = (
@@ -1013,9 +1013,7 @@ def _build_config_overlay(target_config: TargetConfig) -> str:
     targets/common/kernel-config.overlay, less every symbol the forced
     fragment sets and every symbol the target whites out.
     """
-    overlay = (
-        target_config.target_dir.parent / "common" / "kernel-config.overlay"
-    )
+    overlay = target_config.targets_dir / "common" / "kernel-config.overlay"
     if not overlay.exists():
         return ""
     drop = set(target_config.kernel_config_whiteouts)
