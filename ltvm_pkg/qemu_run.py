@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import fcntl
 import functools
+import hashlib
 import json
 import math
 import os
@@ -912,6 +913,17 @@ def smp_args(
 SHARED_DISK_CACHE = "none"
 
 
+def _raw_disk_arg(drive_id: str, disk: Path, cache: str, prealloc: str) -> str:
+    # Discard and zero writes would punch holes in a preallocated disk.
+    zeroes = (
+        "discard=ignore,detect-zeroes=off"
+        if prealloc
+        else "discard=unmap,detect-zeroes=unmap"
+    )
+    drive = f"id={drive_id},file={disk},format=raw,if=none,{zeroes}"
+    return f"{drive},cache={cache}" if cache else drive
+
+
 def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     """The -device/-drive pairs for *vm*'s data disks (vdb, vdc, ...).
 
@@ -944,11 +956,6 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     else:
         source = vm
         shared = vm.share_disks
-    zeroes = (
-        "discard=ignore,detect-zeroes=off"
-        if source.disk_prealloc
-        else "discard=unmap,detect-zeroes=unmap"
-    )
     cache = SHARED_DISK_CACHE if shared else vm.disk_cache
     disks = source.disk_paths()
     if disks and source.disk_dir and not source.disk_dir_path.is_dir():
@@ -961,12 +968,34 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         if not disk.exists():
             die(f"disk{n} missing for '{vm.name}': {disk}")
         device = f"{blk_driver},drive=disk{n}"
-        drive = f"id=disk{n},file={disk},format=raw,if=none,{zeroes}"
         if shared:
             device += ",share-rw=on"
-        if cache:
-            drive += f",cache={cache}"
+        drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
         args += ["-device", device, "-drive", drive]
+    return args
+
+
+def nvme_disk_args(vm: VMInfo) -> list[str]:
+    """Attach each local NVMe disk to its own PCI controller."""
+    args: list[str] = []
+    for n, disk in enumerate(vm.nvme_paths()):
+        drive_id = f"nvme{n}"
+        if not disk.exists():
+            die(f"{drive_id} missing for '{vm.name}': {disk}")
+        serial = f"ltvm-{vm.name}-{drive_id}"
+        if len(serial) > 20:
+            # The NVMe Identify Controller serial field is 20 bytes.
+            serial = (
+                "ltvm"
+                + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
+            )
+        drive = _raw_disk_arg(drive_id, disk, vm.disk_cache, vm.disk_prealloc)
+        args += [
+            "-drive",
+            drive,
+            "-device",
+            f"nvme,drive={drive_id},serial={serial}",
+        ]
     return args
 
 
@@ -1826,6 +1855,7 @@ def _start_qemu(vm: VMInfo) -> None:
         ]
 
     qemu_args += data_disk_args(vm, blk_driver)
+    qemu_args += nvme_disk_args(vm)
 
     if vm.host_node >= 0:
         # QEMU's threads inherit the affinity across -daemonize.

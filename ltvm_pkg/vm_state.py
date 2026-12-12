@@ -701,9 +701,9 @@ class VMInfo:
 
     # Failover pairs (--share-disks / --disks-from).  A VM with
     # share_disks opens its data disks so that one other QEMU can open
-    # them too.  A VM with disks_from has no data disks of its own: it
-    # attaches the data disks of that VM, in the same order, so both
-    # guests see them as the same /dev/vd* names.  Older .info files
+    # them too. A VM with disks_from attaches its primary's MDT/OST
+    # disks in the same order, so both guests see the same /dev/vd*
+    # names. Older .info files
     # load as neither.
     share_disks: bool = False
     disks_from: str = ""
@@ -715,6 +715,7 @@ class VMInfo:
     disk_dir: str = ""
     disk_cache: str = ""
     disk_prealloc: str = ""
+    nvme_sizes: list[int] = field(default_factory=list)  # bytes, in drive order
 
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
@@ -752,6 +753,12 @@ class VMInfo:
         return [
             self.disk_path(n)
             for n in range(1, self.mdt_disks + self.ost_disks + 1)
+        ]
+
+    def nvme_paths(self) -> list[Path]:
+        return [
+            self.disk_dir_path / f"{self.name}-nvme{n}.img"
+            for n in range(len(self.nvme_sizes))
         ]
 
     @property
@@ -853,6 +860,7 @@ class VMInfo:
             f"DISK_DIR={self.disk_dir}\n"
             f"DISK_CACHE={self.disk_cache}\n"
             f"DISK_PREALLOC={self.disk_prealloc}\n"
+            f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
         )
         _atomic_write(self.info_path, text)
@@ -1058,6 +1066,11 @@ class VMInfo:
             disk_dir=vals.get("DISK_DIR", ""),
             disk_cache=vals.get("DISK_CACHE", ""),
             disk_prealloc=vals.get("DISK_PREALLOC", ""),
+            nvme_sizes=[
+                int(size)
+                for size in vals.get("NVME_SIZES", "").split(",")
+                if size
+            ],
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
         )
 

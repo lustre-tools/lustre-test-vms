@@ -823,7 +823,9 @@ class TestClusterJsonOutput:
             ("testc-oss1", ["oss"], 0, 2, "192.168.100.12"),
         )
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
-        monkeypatch.setattr(vm_cluster, "_node_state", lambda n: "up")
+        monkeypatch.setattr(
+            vm_cluster, "_node_status", lambda n: ("up", [8 << 30])
+        )
 
         vm_cluster.cmd_cluster_status(self._args())
         doc = json.loads(capsys.readouterr().out)
@@ -837,6 +839,7 @@ class TestClusterJsonOutput:
         assert mds["roles"] == ["mgs", "mds"]
         assert mds["state"] == "up"
         assert mds["ip"] == "192.168.100.11"
+        assert mds["nvme_sizes"] == [8 << 30]
         assert doc["nodes"][1]["ost_disks"] == 2
 
     def test_status_human_output_is_unchanged(
@@ -844,7 +847,9 @@ class TestClusterJsonOutput:
     ) -> None:
         c = _cluster(("testc-mds", ["mgs", "mds"], 1, 0, "192.168.100.11"))
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
-        monkeypatch.setattr(vm_cluster, "_node_state", lambda n: "down")
+        monkeypatch.setattr(
+            vm_cluster, "_node_status", lambda n: ("down", [8 << 30])
+        )
 
         vm_cluster.cmd_cluster_status(self._args(json=False))
         out = capsys.readouterr().out
@@ -854,6 +859,7 @@ class TestClusterJsonOutput:
         assert "stopped" in out
         assert "mgs+mds" in out
         assert "mdt=1" in out
+        assert "nvme=1x8G" in out
 
     def test_list_emits_a_document(
         self, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch

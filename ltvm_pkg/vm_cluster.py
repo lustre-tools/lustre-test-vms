@@ -142,10 +142,9 @@ def failover_partners(
 ) -> list[ClusterNode]:
     """The failover partner nodes `--failover PARTNER=PRIMARY` adds.
 
-    A partner is a server with no disks of its own: it attaches its
-    primary's disks and can mount each of the primary's targets.  The
-    primary must hold disks, and has at most one partner; a partner is
-    a new name, not one of the node specs.
+    A partner attaches its primary's MDT and OST disks and can mount
+    each of the primary's targets. The primary must hold disks and
+    has at most one partner. The partner's name is new to the cluster.
     """
     from .vm_commands import _validate_vm_name
 
@@ -609,6 +608,7 @@ def _create_one_node(
     eth0_speed: int | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
+    nvme_sizes: list[int] | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -667,12 +667,16 @@ def _create_one_node(
     cmd += ["--ost-disks", str(node.ost_disks)]
     for nic in nics or []:
         cmd += ["--nic", nic]
+    if nvme_sizes:
+        from .vm_commands import _size_label
+
+        for size in nvme_sizes:
+            cmd += ["--nvme", _size_label(size)]
     if share_disks:
         cmd += ["--share-disks"]
     if node.failover_for:
         cmd += ["--disks-from", node.failover_for]
-    else:
-        # A partner has no disks of its own, and shares its primary's.
+    if not node.failover_for or nvme_sizes:
         if disk_dir:
             cmd += ["--disk-dir", disk_dir]
         if disk_cache:
@@ -869,6 +873,26 @@ def _node_kernels(
     return result
 
 
+def _node_nvme_sizes(
+    nodes: list[ClusterNode], client_flags: list[str], node_flags: list[str]
+) -> dict[str, list[int]]:
+    from .vm_commands import parse_nvme_size
+
+    client_sizes = [parse_nvme_size(s, "--client-nvme") for s in client_flags]
+    sizes = {
+        node.name: client_sizes.copy() if node.is_client else []
+        for node in nodes
+    }
+    for item in node_flags:
+        name, sep, size = item.partition("=")
+        if not sep or not name or not size:
+            die(f"--node-nvme {item!r}: expected VM=SIZE")
+        if name not in sizes:
+            die(f"--node-nvme {item!r}: no node {name!r} in the cluster")
+        sizes[name].append(parse_nvme_size(size, f"--node-nvme {name}="))
+    return sizes
+
+
 def _print_cluster_plan(
     cluster_name: str,
     node_specs: list[ClusterNode],
@@ -878,6 +902,7 @@ def _print_cluster_plan(
     os_target: str | None,
     node_targets: dict[str, str | None],
     node_kernels: dict[str, str | None],
+    node_nvme: dict[str, list[int]],
     arch: str | None,
     kernel: str | None,
     variant: str,
@@ -897,6 +922,8 @@ def _print_cluster_plan(
     Per-node IPs are not shown: each node's `ltvm create` claims one
     under a lock, so there is no honest answer without claiming them.
     """
+    from .vm_commands import nvme_summary
+
     print(
         f"Would create cluster '{cluster_name}' with {len(node_specs)} nodes:"
     )
@@ -910,9 +937,11 @@ def _print_cluster_plan(
             disks.append(f"those of {node.failover_for}")
         own = node_targets.get(node.name)
         own_kernel = node_kernels.get(node.name)
+        nvme = nvme_summary(node_nvme[node.name])
         print(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
             f"disks={', '.join(disks) or 'none'}"
+            + (f"  nvme={nvme}" if nvme else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
         )
@@ -1142,6 +1171,11 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if not any(n.is_mds for n in node_specs):
         die("cluster needs at least one node with mds role")
 
+    node_nvme = _node_nvme_sizes(
+        node_specs,
+        getattr(args, "client_nvme", None) or [],
+        getattr(args, "node_nvme", None) or [],
+    )
     vcpus = args.vcpus
     mem = args.mem
     os_target = getattr(args, "os", None)
@@ -1247,6 +1281,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             os_target=os_target,
             node_targets=node_targets,
             node_kernels=node_kernels,
+            node_nvme=node_nvme,
             arch=arch,
             kernel=kernel,
             variant=variant,
@@ -1314,6 +1349,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     eth0_speed=getattr(args, "eth0_speed", None),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
+                    nvme_sizes=node_nvme[node.name],
                     **disk_opts,
                 ): node
                 for node in wave
@@ -2510,18 +2546,23 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
-def _node_state(name: str) -> str:
-    """ "up" / "down" / "missing" / "corrupt" for one cluster member.
+def _node_status(name: str) -> tuple[str, list[int]]:
+    """Power state and local NVMe sizes for one cluster member.
 
     ValueError is VMInfo.load's deliberate failure on a truncated or
     hand-edited .info; one casualty must not take out a whole listing.
     """
     try:
-        return "up" if is_running(VMInfo.load(name)) else "down"
+        vm = VMInfo.load(name)
     except VMNotFound:
-        return "missing"
+        return "missing", []
     except ValueError:
-        return "corrupt"
+        return "corrupt", []
+    return ("up" if is_running(vm) else "down"), vm.nvme_sizes
+
+
+def _node_state(name: str) -> str:
+    return _node_status(name)[0]
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:
@@ -2572,22 +2613,11 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
 
 
 def cmd_cluster_status(args: argparse.Namespace) -> None:
+    from .vm_commands import nvme_summary
+
     use_json = bool(getattr(args, "json", False))
     cluster = ClusterInfo.load(args.name)
     nodes = cluster.get_nodes()
-    rows = [
-        {
-            "name": node.name,
-            "ip": node.ip,
-            "state": _node_state(node.name),
-            "roles": list(node.roles),
-            "mdt_disks": node.mdt_disks,
-            "ost_disks": node.ost_disks,
-            "mgs_disk": bool(node.is_mgs and not node.is_mds),
-            "failover_for": node.failover_for or None,
-        }
-        for node in nodes
-    ]
     from .cluster_lustre_state import (
         lustre_state,
         print_lustre_state,
@@ -2600,6 +2630,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     else:
         lustre, recovered = wait_recovery(cluster, wait)
 
+    states = [_node_status(node.name) for node in nodes]
     if use_json:
         print(
             json.dumps(
@@ -2608,7 +2639,20 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                     "owner_id": cluster.owner_id,
                     "ip_family": cluster.ip_family or "ipv4",
                     "ost_count": cluster.ost_count or None,
-                    "nodes": rows,
+                    "nodes": [
+                        {
+                            "name": node.name,
+                            "ip": node.ip,
+                            "state": state,
+                            "roles": list(node.roles),
+                            "mdt_disks": node.mdt_disks,
+                            "ost_disks": node.ost_disks,
+                            "nvme_sizes": sizes,
+                            "mgs_disk": bool(node.is_mgs and not node.is_mds),
+                            "failover_for": node.failover_for or None,
+                        }
+                        for node, (state, sizes) in zip(nodes, states)
+                    ],
                     "lustre": lustre,
                     **({} if recovered is None else {"recovered": recovered}),
                 },
@@ -2627,16 +2671,15 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"nodes:   {len(nodes)}")
     print()
 
-    # The human path walks the nodes, not `rows`: a dict of mixed value
-    # types comes back out as `object`, and "+".join(object) is not a
-    # thing mypy will accept -- nor should it.
-    for node in nodes:
-        status = "running" if _node_state(node.name) == "up" else "stopped"
+    for node, (state, sizes) in zip(nodes, states):
+        status = "running" if state == "up" else "stopped"
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
         if node.ost_disks:
             disks += f" ost={node.ost_disks}"
+        if sizes:
+            disks += f" nvme={nvme_summary(sizes)}"
         if node.is_mgs and not node.is_mds:
             disks += " mgs=1"
         if node.failover_for:

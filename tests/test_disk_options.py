@@ -69,11 +69,17 @@ class TestVMInfoFields:
             disk_dir=str(disks),
             disk_cache="none",
             disk_prealloc="full",
+            nvme_sizes=[2 << 30, 512 << 20],
         )
         vm = VMInfo.load("d-a")
         assert vm.disk_dir == str(disks)
         assert vm.disk_cache == "none"
         assert vm.disk_prealloc == "full"
+        assert vm.nvme_sizes == [2 << 30, 512 << 20]
+        assert vm.nvme_paths() == [
+            disks / "d-a-nvme0.img",
+            disks / "d-a-nvme1.img",
+        ]
         text = vm.info_path.read_text()
         assert f"DISK_DIR={disks}\n" in text
         assert "DISK_CACHE=none\n" in text
@@ -86,6 +92,8 @@ class TestVMInfoFields:
         )
         vm = VMInfo.load("d-old")
         assert (vm.disk_dir, vm.disk_cache, vm.disk_prealloc) == ("", "", "")
+        assert vm.nvme_sizes == []
+        assert qemu_run.nvme_disk_args(vm) == []
         assert vm.disk_paths() == [
             overlays / "d-old-disk1.img",
             overlays / "d-old-disk2.img",
@@ -191,6 +199,53 @@ class TestDataDiskArgs:
             f"id=disk1,file={disks}/d-a-disk1.img,format=raw,if=none,"
             "discard=unmap,detect-zeroes=unmap,cache=none"
         ) in argv
+
+    def test_launch_nvme_after_virtio_disks(self, vm_dirs: Any) -> None:
+        _, overlays, disks = vm_dirs
+        kernel = overlays / "vmlinuz"
+        kernel.touch()
+        vm = _vm(
+            "d-a",
+            mdt=1,
+            ost=1,
+            kernel=str(kernel),
+            tap="tap-d-a",
+            mac="AA:FC:00:01:02:03",
+            disk_dir=str(disks),
+            disk_cache="none",
+            disk_prealloc="falloc",
+            nvme_sizes=[2 << 30, 1 << 30],
+        )
+        for path in [vm.overlay_path, *vm.nvme_paths()]:
+            path.touch()
+        h = _LaunchHarness()
+        _run_launch(VMInfo.load(vm.name), h)
+        argv = h.qemu_argv or []
+        devices = [
+            argv[i + 1] for i, arg in enumerate(argv) if arg == "-device"
+        ]
+        assert devices[-4:] == [
+            "virtio-blk-pci,drive=disk1",
+            "virtio-blk-pci,drive=disk2",
+            "nvme,drive=nvme0,serial=ltvm-d-a-nvme0",
+            "nvme,drive=nvme1,serial=ltvm-d-a-nvme1",
+        ]
+        for n, path in enumerate(vm.nvme_paths()):
+            assert (
+                f"id=nvme{n},file={path},format=raw,if=none,"
+                "discard=ignore,detect-zeroes=off,cache=none"
+            ) in argv
+
+    def test_long_vm_names_get_distinct_nvme_serials(
+        self, vm_dirs: Any
+    ) -> None:
+        vm = _vm("long-vm-name-for-nvme-serials", nvme_sizes=[1 << 30] * 2)
+        for path in vm.nvme_paths():
+            path.touch()
+        args = qemu_run.nvme_disk_args(vm)
+        serials = [arg.split("serial=")[1] for arg in args[3::4]]
+        assert len(set(serials)) == 2
+        assert all(len(serial) <= 20 for serial in serials)
 
 
 # ── create validation ────────────────────────────────────
@@ -381,6 +436,28 @@ class TestCreateDisks:
         ]
         assert not list(overlays.glob("*-disk*.img"))
 
+    @pytest.mark.parametrize("prealloc", ["", "falloc"])
+    def test_nvme_files_use_individual_sizes(
+        self, vm_dirs: Any, prealloc: str
+    ) -> None:
+        _, _, disks = vm_dirs
+        vm = _vm(
+            "d-a",
+            disk_dir=str(disks),
+            disk_prealloc=prealloc,
+            nvme_sizes=[2 << 30, 512 << 20],
+        )
+        rec = _Recorder()
+        _create(vm, rec)
+        if prealloc:
+            created = [c[-2:] for c in rec.cmds if "-o" in c]
+        else:
+            created = [[c[-1], c[-2]] for c in rec.cmds if c[0] == "truncate"]
+        assert created == [
+            [str(disks / "d-a-nvme0.img"), str(2 << 30)],
+            [str(disks / "d-a-nvme1.img"), str(512 << 20)],
+        ]
+
     def test_unwritable_disk_dir_goes_through_sudo(self, vm_dirs: Any) -> None:
         _, overlays, disks = vm_dirs
         vm = VMInfo(name="d-a", ip="", ost_disks=1, disk_dir=str(disks))
@@ -437,11 +514,12 @@ class TestCreateDisks:
         vm = VMInfo(
             name="d-a",
             ip="",
-            ost_disks=2,
+            ost_disks=1,
             disk_dir=str(disks),
             disk_prealloc="full",
+            nvme_sizes=[2 << 30, 1 << 30],
         )
-        rec = _Recorder(fail_on=str(disks / "d-a-disk2.img"))
+        rec = _Recorder(fail_on=str(disks / "d-a-nvme1.img"))
         with pytest.raises(RuntimeError):
             _create(vm, rec)
         assert not list(disks.iterdir())
@@ -453,12 +531,15 @@ class TestCreateDisks:
 class TestDestroy:
     def test_removes_disks_in_the_disk_dir_only(self, vm_dirs: Any) -> None:
         _, _, disks = vm_dirs
-        vm = _vm("d-a", mdt=1, ost=1, disk_dir=str(disks))
+        vm = _vm("d-a", mdt=1, ost=1, disk_dir=str(disks), nvme_sizes=[1 << 30])
+        vm.nvme_paths()[0].touch()
         vm.overlay_path.write_text("")
         keep = [
             disks / "notes.txt",
             disks / "d-ab-disk1.img",
             disks / "d-a-disk1.img.bak",
+            disks / "d-ab-nvme0.img",
+            disks / "d-a-nvme0.img.bak",
         ]
         for f in keep:
             f.write_text("")
@@ -575,6 +656,30 @@ class TestCluster:
         argv = self._argv(vm_cluster.parse_node_spec("oss:d-oss:2"))
         assert not [a for a in argv if a.startswith("--disk-")]
 
+    def test_client_and_node_nvme_are_additive(self) -> None:
+        nodes = [
+            vm_cluster.parse_node_spec(spec)
+            for spec in ["mgs+mds+client:d-m", "client:d-c", "oss:d-o"]
+        ]
+        sizes = vm_cluster._node_nvme_sizes(
+            nodes, ["2G", "1G"], ["d-m=512M", "d-m=64M", "d-o=4G"]
+        )
+        assert sizes == {
+            "d-m": [2 << 30, 1 << 30, 512 << 20, 64 << 20],
+            "d-c": [2 << 30, 1 << 30],
+            "d-o": [4 << 30],
+        }
+        argv = self._argv(nodes[0], nvme_sizes=sizes["d-m"])
+        assert [
+            argv[i + 1] for i, item in enumerate(argv) if item == "--nvme"
+        ] == ["2G", "1G", "512M", "64M"]
+
+    @pytest.mark.parametrize("value", ["d-c", "d-c=", "d-unknown=8G", "d-c=8"])
+    def test_bad_node_nvme(self, value: str) -> None:
+        node = vm_cluster.parse_node_spec("client:d-c")
+        with pytest.raises(SystemExit):
+            vm_cluster._node_nvme_sizes([node], [], [value])
+
     def test_partner_gets_none_of_them(self) -> None:
         partner = ClusterNode(
             name="d-p", roles=["failover"], failover_for="d-m"
@@ -647,6 +752,42 @@ def parser() -> argparse.ArgumentParser:
 
 
 class TestParser:
+    @pytest.mark.parametrize("command", [["create"], ["vm", "create"]])
+    def test_nvme_flags(
+        self, parser: argparse.ArgumentParser, command: list[str]
+    ) -> None:
+        a = parser.parse_args(
+            [*command, "co1-x", "--nvme", "2G", "--nvme=512m"]
+        )
+        assert [vm_commands.parse_nvme_size(s) for s in a.nvme] == [
+            2 << 30,
+            512 << 20,
+        ]
+
+    @pytest.mark.parametrize("value", ["", "8", "8T", "0M", "63M", "101G"])
+    def test_bad_nvme_size(self, value: str) -> None:
+        with pytest.raises(SystemExit):
+            vm_commands.parse_nvme_size(value)
+
+    def test_cluster_nvme_flags(self, parser: argparse.ArgumentParser) -> None:
+        a = parser.parse_args(
+            [
+                "cluster",
+                "create",
+                "co1",
+                "mgs+mds:co1-m",
+                "client:co1-c",
+                "--client-nvme",
+                "8G",
+                "--client-nvme=1G",
+                "--node-nvme",
+                "co1-m=2G",
+                "--node-nvme=co1-c=64M",
+            ]
+        )
+        assert a.client_nvme == ["8G", "1G"]
+        assert a.node_nvme == ["co1-m=2G", "co1-c=64M"]
+
     def test_defaults_are_unset(self, parser: argparse.ArgumentParser) -> None:
         a = parser.parse_args(["create", "co1-x"])
         assert (a.disk_dir, a.disk_cache, a.disk_prealloc) == (None, None, None)

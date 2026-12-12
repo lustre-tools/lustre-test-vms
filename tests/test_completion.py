@@ -50,6 +50,17 @@ def _args(**kw: object) -> argparse.Namespace:
 # ── completers: the happy paths ───────────────────────────
 
 
+def test_node_nvme_completes_node_specs_then_sizes() -> None:
+    args = _args(specs=["rocky10", "mgs+mds:co1-m:1", "client:co1-c"])
+    assert completion.complete_node_nvme(parsed_args=args) == [
+        "co1-m=",
+        "co1-c=",
+    ]
+    assert "co1-c=8G" in completion.complete_node_nvme(
+        prefix="co1-c=", parsed_args=args
+    )
+
+
 class TestTargetAndArchCompleters:
     def test_targets_come_from_the_registry(self) -> None:
         names = completion.complete_targets()

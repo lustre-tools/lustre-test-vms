@@ -97,6 +97,11 @@ VM's own OS disk (default 8G). Both are fixed at create time, so a VM
 that needs room for a debug build or a vmcore wants `--root-size 20G`
 when it is created, not after.
 
+Use `ltvm create co1-pcc --mdt-disks 0 --ost-disks 0 --nvme 8G` to
+give the guest `/dev/nvme0n1` for a client-side cache such as PCC.
+Repeat `--nvme SIZE` for more local drives. `--disk-dir`,
+`--disk-cache` and `--disk-prealloc` apply to NVMe drives too.
+
 The MDT/OST disks are sparse files in the VM directory, which QEMU
 opens through the host page cache. To measure a real host device (an
 HDD, say), put them on it and take the cache out:
@@ -456,6 +461,10 @@ ltvm cluster create co2 --kernel 5.14-rhel9.3 mgs+mds:co2-mds:1 oss:co2-oss:2
 `--wait`, and `cluster destroy` accepts `--force`/`--yes` though it
 never prompts.
 
+`--client-nvme 8G` adds a local drive to every node with the client
+role. `--node-nvme co2-client=2G` adds a drive to one node. Repeat
+either flag for more drives. `cluster status` shows each node's drives.
+
 `--node-target VM=TARGET` (repeatable) boots one node on its own
 target, so one cluster can mix targets.  That node boots its target's
 default kernel and base variant (`--kernel` and `--variant` name things
@@ -629,8 +638,8 @@ ltvm suite run co2 replay-single --only '0a 0b' --wait
 ```
 
 The partner is a new node (not a node spec) with the role `failover`.
-The partner has no disks of its own.  Its QEMU opens the primary's
-disks, so `/dev/vdb` is the same MDT on both guests.  `cluster deploy`
+Its QEMU opens the primary's MDT and OST disks, so `/dev/vdb` is the
+same MDT on both guests.  `cluster deploy`
 writes the partner into `cfg/local.sh` as `mds1failover_HOST`.  When
 the primary is the MGS, it also writes `mgsfailover_HOST` and puts both
 NIDs in `MGSNID`.  The framework formats the target with `--failnode`,

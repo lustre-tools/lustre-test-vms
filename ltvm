@@ -255,6 +255,8 @@ try:
         complete_fetch_filter,
         complete_kernels,
         complete_mofed_versions,
+        complete_node_nvme,
+        complete_nvme_sizes,
         complete_snapshot_tags,
         complete_suite_targets,
         complete_targets,
@@ -351,10 +353,13 @@ def _add_target_arg(
 _COMPLETERS_BY_OPTION: dict[str, Any] = {
     "--arch": complete_arches,
     "--build": complete_directories,
+    "--client-nvme": complete_nvme_sizes,
     "--kernel": complete_kernels,
     "--lustre-tree": complete_directories,
     "--mod-dir": complete_directories,
     "--mofed-version": complete_mofed_versions,
+    "--node-nvme": complete_node_nvme,
+    "--nvme": complete_nvme_sizes,
     "--outdir": complete_directories,
     "--variant": complete_variants,
     "--zfs-version": complete_zfs_versions,
@@ -366,13 +371,13 @@ def _add_disk_option_args(
 ) -> None:
     """--disk-dir, --disk-cache and --disk-prealloc, for create and
     cluster create."""
-    each = " on every node (failover partners excepted)" if every_node else ""
+    each = " on every node with its own disks" if every_node else ""
     disk_dir = parser.add_argument(
         "--disk-dir",
         dest="disk_dir",
         default=None,
         metavar="DIR",
-        help="Create the MDT/OST data disks in DIR (absolute, existing) "
+        help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
         "instead of the overlays directory, e.g. on another filesystem" + each,
     )
     disk_dir.completer = complete_directories  # type: ignore[attr-defined]
@@ -382,7 +387,7 @@ def _add_disk_option_args(
         choices=DISK_CACHE_MODES,
         default=None,
         metavar="MODE",
-        help="QEMU cache= mode for the data disks: "
+        help="QEMU cache= mode for the MDT/OST and NVMe disks: "
         + ", ".join(DISK_CACHE_MODES)
         + ".  Unset, QEMU uses its own default (writeback); 'none' "
         "bypasses the host page cache" + each,
@@ -395,7 +400,7 @@ def _add_disk_option_args(
         choices=DISK_PREALLOC_MODES,
         default=None,
         metavar="MODE",
-        help="Create the data disks fully allocated rather than sparse: "
+        help="Create MDT/OST and NVMe disks fully allocated: "
         "falloc (the default; full when the filesystem will not) or "
         "--disk-prealloc=full to write them out.  The guest's discards "
         "then leave them allocated" + each,
@@ -1700,12 +1705,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--nvme",
+        action="append",
+        metavar="SIZE",
+        help="Add a local NVMe drive, e.g. 2G or 512M (64M to 100G). "
+        "Repeat for more drives.",
+    )
+    _vm_create_args.add_argument(
         "--share-disks",
         dest="share_disks",
         action="store_true",
         help=(
             "Let one failover partner (a VM made with --disks-from "
-            "this one) open this VM's data disks at the same time.  "
+            "this one) open this VM's MDT/OST disks at the same time.  "
             "The disks bypass the host page cache (cache=none)."
         ),
     )
@@ -1715,7 +1727,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="VM",
         help=(
-            "Make a failover partner: attach the data disks of VM, "
+            "Make a failover partner: attach the MDT/OST disks of VM, "
             "which needs --share-disks, in the same order (vdb, ...) "
             "instead of disks of its own"
         ),
@@ -2831,6 +2843,20 @@ def build_parser() -> argparse.ArgumentParser:
         dest="disk_size",
         default=None,
         help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
+    )
+    ccp.add_argument(
+        "--client-nvme",
+        action="append",
+        metavar="SIZE",
+        help="Add a local NVMe drive to every node with the client role. "
+        "Repeat for more drives. Same size syntax as create --nvme.",
+    )
+    ccp.add_argument(
+        "--node-nvme",
+        action="append",
+        metavar="VM=SIZE",
+        help="Add a local NVMe drive to the named node, in addition to "
+        "any drives from --client-nvme. Repeat for more drives.",
     )
     ccp.add_argument(
         "--root-size",

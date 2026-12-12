@@ -554,6 +554,7 @@ class TestIdleVms:
                 last_deploy=0,
                 overlay_path=ov,
                 disk_dir="",
+                nvme_paths=lambda: [],
                 running=running,
             )
 

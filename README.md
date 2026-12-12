@@ -227,8 +227,9 @@ ltvm vm         <action> ...    VM inspection / crash / snapshot (see below);
 ltvm cluster    <action> ...    Multi-node cluster management (see below)
 ltvm create     <name>          Create a VM (idempotent; --root-size sets
                                 the OS disk, --disk-size the MDT/OST ones,
+                                --nvme adds local NVMe drives,
                                 --disk-dir/--disk-cache/--disk-prealloc
-                                where and how those are kept,
+                                apply to MDT/OST and NVMe disks,
                                 --kernel-args adds boot parameters,
                                 --no-ksm keeps its memory unmerged,
                                 --wait SECONDS waits for host memory)
@@ -248,6 +249,16 @@ ltvm doctor                     Host health check (--fix on request)
 ltvm skills                     Link the agent skill into ~/.claude/skills
 ltvm telemetry  <action> ...    Anonymous check-in: status/show/on/off/send
 ```
+
+Use `ltvm create co1-client --mdt-disks 0 --ost-disks 0 --nvme 8G`
+to give a client a local drive for Lustre's Persistent Client Cache
+(PCC). Repeat `--nvme SIZE` for more drives. Use sizes from `64M` to
+`100G`. The guest sees `/dev/nvme0n1`, `/dev/nvme1n1`, and so on. MDT
+and OST disks still start at `/dev/vdb`. The NVMe files are sparse by
+default, survive stop and start, and are removed by `destroy`.
+The guest kernel needs `CONFIG_BLK_DEV_NVME` to use the drives.
+`list` and `cluster status` show the drives. Their JSON output gives
+the ordered sizes in bytes under `nvme_sizes`.
 
 `build` sub-actions:
 
@@ -365,10 +376,14 @@ deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
 
+Use `--client-nvme 8G` to add a drive to every node with the client
+role. Use `--node-nvme co2-c=2G` to add a drive to one named node.
+Repeat either option for more drives. Client drives come first on a
+node that gets both.
+
 `cluster create --failover PARTNER=PRIMARY` adds a failover partner for
-a server node. ltvm creates PARTNER with no data disks of its own. The
-QEMU of PARTNER opens the data disks of PRIMARY in the same order. Thus
-both guests see each target under one name (`/dev/vdb`, `/dev/vdc`).
+a server node. The partner opens the primary's MDT and OST disks in
+the same order, so both guests see the same `/dev/vd*` names.
 Both QEMUs open these disks with `share-rw=on` and `cache=none`.
 `cluster deploy` writes PARTNER into `cfg/local.sh` as the
 `mds<N>failover_HOST` or `ost<N>failover_HOST` of each target on

@@ -278,6 +278,47 @@ def complete_fetch_filter(
 
 # Roles a node spec accepts, per vm_cluster.parse_node_spec.
 CLUSTER_ROLES = ("mgs", "mds", "oss", "client")
+NVME_SIZES = (
+    "64M",
+    "128M",
+    "256M",
+    "512M",
+    "1G",
+    "2G",
+    "4G",
+    "8G",
+    "16G",
+    "32G",
+    "64G",
+    "100G",
+)
+
+
+@_safe
+def complete_nvme_sizes(**kwargs: Any) -> list[str]:
+    return list(NVME_SIZES)
+
+
+@_safe
+def complete_node_nvme(
+    prefix: str = "",
+    parsed_args: argparse.Namespace | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    names = [
+        spec.split(":", 2)[1]
+        for spec in getattr(parsed_args, "specs", None) or []
+        if ":" in spec
+    ]
+    names.extend(
+        item.partition("=")[0]
+        for item in getattr(parsed_args, "failover", None) or []
+        if "=" in item
+    )
+    name, sep, _ = prefix.partition("=")
+    if sep and name in names:
+        return [f"{name}={size}" for size in NVME_SIZES]
+    return [f"{name}=" for name in dict.fromkeys(names) if name]
 
 
 @_safe

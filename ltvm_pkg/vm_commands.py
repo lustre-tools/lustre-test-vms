@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -660,6 +661,25 @@ def _parse_disk_size(value: str | int | None) -> int:
     )
 
 
+def parse_nvme_size(value: str, flag: str = "--nvme") -> int:
+    size = _parse_size(
+        value,
+        default=0,
+        flag=flag,
+        minimum=_MIN_DISK_BYTES,
+        min_label="64M",
+    )
+    if not size:
+        die(f"{flag} requires a size with suffix M or G (e.g. 2G)")
+    return size
+
+
+def nvme_summary(sizes: list[int]) -> str:
+    return "+".join(
+        f"{count}x{_size_label(size)}" for size, count in Counter(sizes).items()
+    )
+
+
 def _parse_root_size(value: str | int | None) -> int:
     """Parse the root (OS) disk size (``--root-size``) to bytes.
 
@@ -740,13 +760,8 @@ def _validate_vm_name_for_lookup(name: str) -> None:
     Deliberately weaker than ``_validate_vm_name``: commands that act
     on an *existing* VM must stay able to address one created before
     the create-time charset rules existed.  What they must not do is
-    treat the name as a pattern -- ``_destroy_vm_artifacts`` feeds it
-    straight into ``OVERLAYS.glob(f"{name}-disk*.img")``, so
-    ``ltvm destroy 'co1-*'`` (a plausible stab at a bulk destroy)
-    would unlink the data disks of every co1-* VM on the host while
-    leaving their .info files and QEMU processes running.  ``..`` and
-    a path separator would likewise escape the VM directory into a
-    ``sudo rm -f``.
+    accept a pattern as a name. A path separator would let an artifact
+    lookup escape the VM directory.
     """
     if not name:
         die("VM name is empty")
@@ -798,6 +813,7 @@ _RESOURCE_FLAGS = {
     "mdt_disks": "--mdt-disks",
     "ost_disks": "--ost-disks",
     "disk_size": "--disk-size",
+    "nvme_sizes": "--nvme",
     "root_size": "--root-size",
     "kernel_args": "--kernel-args",
     "disable_nesting": "--disable-nesting",
@@ -871,6 +887,12 @@ def _warn_ignored_resource_flags(
                 f"{_RESOURCE_FLAGS[dest]}: requested {requested}, "
                 f"VM has {_size_label(current)}"
             )
+        elif dest == "nvme_sizes":
+            if requested != current:
+                ignored.append(
+                    f"--nvme: requested {nvme_summary(requested)}, "
+                    f"VM has {nvme_summary(current) or '(none)'}"
+                )
         elif str(current) != str(_FLAG_NORMALIZERS.get(dest, str)(requested)):
             ignored.append(
                 f"{_RESOURCE_FLAGS[dest]}: requested "
@@ -1082,6 +1104,7 @@ def _allocate_and_persist_vm(
             disk_dir=getattr(args, "disk_dir", "") or "",
             disk_cache=getattr(args, "disk_cache", "") or "",
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
+            nvme_sizes=getattr(args, "nvme_sizes", []),
             eth0_speed=getattr(args, "eth0_speed", None),
         )
         problem = numa_problem(
@@ -1125,6 +1148,11 @@ def _print_create_report(vm: VMInfo, args: argparse.Namespace) -> None:
                 + _disk_option_desc(
                     vm.disk_dir, vm.disk_cache, vm.disk_prealloc
                 )
+            )
+            + (
+                f"\n  nvme:  {nvme_summary(vm.nvme_sizes)}"
+                if vm.nvme_sizes
+                else ""
             )
         )
 
@@ -1189,6 +1217,7 @@ def _print_create_plan(
         "disk_dir": getattr(args, "disk_dir", "") or "",
         "disk_cache": getattr(args, "disk_cache", "") or "",
         "disk_prealloc": getattr(args, "disk_prealloc", "") or "",
+        "nvme_sizes": getattr(args, "nvme_sizes", []),
         "eth0_speed": getattr(args, "eth0_speed", None),
         "owner_id": getattr(args, "owner_id", None),
     }
@@ -1228,6 +1257,8 @@ def _print_create_plan(
                 getattr(args, "disk_prealloc", "") or "",
             )
         )
+    if plan["nvme_sizes"]:
+        print(f"  nvme:    {nvme_summary(plan['nvme_sizes'])}")
     print(f"  root:    {_size_label(root_size)}")
     # The IP is claimed under a lock by the step this stops short of, so
     # there is no honest way to name the one a real run would get.
@@ -1538,8 +1569,7 @@ def _validate_disk_options(args: argparse.Namespace) -> None:
 
     The directory must already exist: an unmounted mount point is the
     usual reason one does not, and creating it would put the disks on
-    the wrong filesystem.  A failover partner has no disks of its own,
-    and a shared disk must be cache=none on both sides.
+    the wrong filesystem. A shared disk must be cache=none on both sides.
     """
     disk_dir = getattr(args, "disk_dir", None) or ""
     cache = getattr(args, "disk_cache", None) or ""
@@ -1564,7 +1594,9 @@ def _validate_disk_options(args: argparse.Namespace) -> None:
                 f"--disk-dir {disk_dir}: no such directory (ltvm does not "
                 f"create it; mount or make it first)"
             )
-    if getattr(args, "disks_from", None):
+    if getattr(args, "disks_from", None) and not getattr(
+        args, "nvme_sizes", []
+    ):
         if disk_dir or prealloc:
             die(
                 "--disks-from attaches the other VM's disks; it takes no "
@@ -1692,6 +1724,9 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
         _user_can_write(vm.disk_dir_path) if vm.disk_dir else as_user
     )
     make_disk = _checked if disks_as_user else _sudo_checked
+    data_disks = vm.disk_paths()
+    disks = data_disks + vm.nvme_paths()
+    sizes = [vm.disk_size] * len(data_disks) + vm.nvme_sizes
     try:
         make(
             [
@@ -1712,13 +1747,13 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
         # boot (rc.local).
         make([QEMU_IMG, "resize", str(vm.overlay_path), str(vm.root_size)])
 
-        for disk in vm.disk_paths():
+        for disk, size in zip(disks, sizes):
             if vm.disk_prealloc:
-                _create_preallocated_disk(vm, disk, make_disk)
+                _create_preallocated_disk(vm, disk, size, make_disk)
             else:
-                make_disk(["truncate", "-s", str(vm.disk_size), str(disk)])
+                make_disk(["truncate", "-s", str(size), str(disk)])
     except BaseException:
-        leftovers = [vm.overlay_path] + vm.disk_paths()
+        leftovers = [vm.overlay_path, *disks]
         stuck: list[Path] = []
         for f in leftovers:
             try:
@@ -1736,7 +1771,7 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
 
 
 def _create_preallocated_disk(
-    vm: VMInfo, disk: Path, make: Callable[[list[str]], None]
+    vm: VMInfo, disk: Path, size: int, make: Callable[[list[str]], None]
 ) -> None:
     """Create one fully allocated data disk.
 
@@ -1756,7 +1791,7 @@ def _create_preallocated_disk(
                 "-o",
                 f"preallocation={mode}",
                 str(disk),
-                str(vm.disk_size),
+                str(size),
             ]
         )
 
@@ -1792,7 +1827,7 @@ def _chown_disks_to_sudo_user(vm: VMInfo) -> None:
     if target_user == "root":
         return  # nothing to hand off
 
-    files = [vm.overlay_path] + vm.disk_paths()
+    files = [vm.overlay_path, *vm.disk_paths(), *vm.nvme_paths()]
     sudo_run(
         ["chown", f"{target_user}:", *(str(f) for f in files)],
         check=False,
@@ -1907,6 +1942,9 @@ def cmd_create(args: argparse.Namespace) -> None:
     except ValueError as e:
         die(str(e))
     args.kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
+    args.nvme_sizes = [
+        parse_nvme_size(size) for size in getattr(args, "nvme", None) or []
+    ]
     if getattr(args, "no_ksm", False) and is_macos():
         print(_NO_KSM_MACOS, file=sys.stderr)
     if (getattr(args, "numa_nodes", 0) or 0) < 0:
@@ -2189,18 +2227,16 @@ def _destroy_vm_artifacts(name: str) -> None:
     only root has write+exec on them, so unlink fails with EACCES
     for the user.  Fall back to ``sudo rm -f`` on PermissionError.
     """
-    # Belt-and-braces: this function globs and sudo-rm's, so never
-    # let a pattern reach it even if a future caller forgets.
     _validate_vm_name_for_lookup(name)
     overlay = OVERLAYS / f"{name}.qcow2"
-    targets = [overlay] + list(OVERLAYS.glob(f"{name}-disk*.img"))
+    targets = [overlay, *_disk_dir_files(OVERLAYS, name)]
     # Disks made with --disk-dir are found through the .info file, so
     # read it before it goes.
     try:
         vm = VMInfo.load(name)
     except (VMNotFound, ValueError, OSError):
         vm = None
-    if vm is not None and vm.disk_dir:
+    if vm is not None and vm.disk_dir and vm.disk_dir_path != OVERLAYS:
         targets += _disk_dir_files(vm.disk_dir_path, name)
     for ext in ("qmp", "pid", "info", "log"):
         targets.append(SOCKETS / f"{name}.{ext}")
@@ -2220,18 +2256,26 @@ def _destroy_vm_artifacts(name: str) -> None:
         )
 
 
-def _disk_dir_files(directory: Path, name: str | None = None) -> list[Path]:
-    """The ltvm data disks (``<vm>-disk<N>.img``) in a --disk-dir.
+_DISK_IMAGE_SUFFIX = r"-(?:disk|nvme)\d+"
 
-    Matched exactly, unlike the overlays glob: the directory is the
-    user's and may hold anything else.  *name* limits it to one VM.
+
+def _disk_dir_files(directory: Path, name: str | None = None) -> list[Path]:
+    """The ltvm MDT/OST and NVMe disk images in a directory.
+
+    Match exact names since --disk-dir may hold other files.
     """
-    pattern = re.compile(rf"{re.escape(name) if name else '.+'}-disk\d+\.img")
+    pattern = re.compile(
+        rf"{re.escape(name) if name else '.+'}{_DISK_IMAGE_SUFFIX}\.img"
+    )
     try:
         entries = sorted(directory.iterdir())
     except OSError:
         return []
-    return [f for f in entries if pattern.fullmatch(f.name) and f.is_file()]
+    return [
+        f
+        for f in entries
+        if pattern.fullmatch(f.name) and (f.is_symlink() or f.is_file())
+    ]
 
 
 def _refuse_orphaned_partners(names: list[str]) -> None:
@@ -2525,6 +2569,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "no_ksm": vm.no_ksm,
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
+                "nvme_sizes": vm.nvme_sizes,
                 "disk": disk_mb,
                 "root_size_mb": vm.root_size // 1048576,
                 "created": vm.created,
@@ -2594,6 +2639,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             disks = ""
             if e["mdt_disks"] + e["ost_disks"] > 0:
                 disks = f"mdt={e['mdt_disks']} ost={e['ost_disks']}"
+            if e["nvme_sizes"]:
+                disks = f"{disks} nvme={nvme_summary(e['nvme_sizes'])}".lstrip()
             deploy = _ago(e["last_deploy"]) if e["last_deploy"] else "-"
             boot = _ago(e["last_boot"]) if e["last_boot"] else "-"
             os_id = e.get("os_id") or "-"
@@ -4168,20 +4215,21 @@ def _check_disk_dirs(fix: bool) -> tuple[int, int]:
             continue
         if vm.disk_dir:
             dirs.add(vm.disk_dir_path)
-        disks = vm.disk_paths()
+        disks = vm.disk_paths() + vm.nvme_paths()
         if vm.disk_dir and disks and not vm.disk_dir_path.is_dir():
             print(f"missing disk dir: {name} ({vm.disk_dir}; not mounted?)")
             issues += 1
             continue
-        for n, disk in enumerate(disks, start=1):
+        for disk in disks:
             if not disk.exists():
-                print(f"missing data disk: {name} disk{n} ({disk})")
+                slot = disk.stem.removeprefix(f"{name}-")
+                print(f"missing data disk: {name} {slot} ({disk})")
                 issues += 1
     for directory in sorted(dirs):
         for disk in _disk_dir_files(directory):
-            if re.sub(r"-disk\d+$", "", disk.stem) in names:
+            if re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem) in names:
                 continue
-            size = disk.stat().st_size // 1048576
+            size = disk.lstat().st_size // 1048576
             print(f"orphan disk: {disk} ({size}M)")
             issues += 1
             if fix:
@@ -4436,7 +4484,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             issues += 1
             if args.fix:
                 ok, err = _doctor_unlink(
-                    overlay, *OVERLAYS.glob(f"{oname}-disk*.img")
+                    overlay, *_disk_dir_files(OVERLAYS, oname)
                 )
                 if ok:
                     print("  fixed: removed")
@@ -4447,16 +4495,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Orphan data disks (overlay was removed but disks weren't, e.g.
     # crash between cmd_create's overlay create and disk truncate, or
     # the overlay was unlinked manually).
-    for disk in sorted(OVERLAYS.glob("*-disk*.img")):
-        # Strip "-diskN.img" off the end to get the VM name
-        stem = re.sub(r"-disk\d+$", "", disk.stem)
+    for disk in _disk_dir_files(OVERLAYS):
+        stem = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem)
         if not stem:
             continue
         if (OVERLAYS / f"{stem}.qcow2").exists():
             continue
         if (SOCKETS / f"{stem}.info").exists():
             continue
-        size = disk.stat().st_size // 1048576
+        size = disk.lstat().st_size // 1048576
         print(f"orphan disk: {disk.name} ({size}M)")
         issues += 1
         if args.fix:
