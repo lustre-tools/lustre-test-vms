@@ -7,6 +7,7 @@ LUSTRE-VERSION-GEN's DEFAULT_VERSION and skip every version-gated test.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,12 +15,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg.lustre_build import build_lustre
+from ltvm_pkg.lustre_build import _stamp_suffix, build_lustre
 from ltvm_pkg.lustre_version import (
     VERSION_FILE,
     LustreVersion,
     check_configured,
     pin_version,
+    refresh_configured_version,
+    version_numbers,
+    version_users,
 )
 
 # The part of Lustre's LUSTRE-VERSION-GEN that picks the version,
@@ -229,7 +233,9 @@ class TestCheckConfigured:
         assert "HEAD is 2.17.58_3_gabc1234" in out
 
 
-def _build(wt: Path, tmp_path: Path, *, force: bool = False) -> list[str]:
+def _build(
+    wt: Path, tmp_path: Path, *, force: bool = False, configured: bool = False
+) -> list[str]:
     """Run build_lustre up to the container; return LVF text and script."""
     (wt / "lustre" / "kernel_patches").mkdir(parents=True, exist_ok=True)
     kernel = tmp_path / "kernel"
@@ -254,7 +260,29 @@ def _build(wt: Path, tmp_path: Path, *, force: bool = False) -> list[str]:
         pytest.raises(RuntimeError),
     ):
         mock_tc.return_value.resolve_kernel.return_value = "5.14-rhel9.7"
-        build_lustre(wt, kernel, container_tag="ltvm-build-rocky9", force=force)
+        if configured:
+            # every check that decides on a reconfigure says no
+            with (
+                patch(
+                    "ltvm_pkg.lustre_build._needs_reconfigure",
+                    return_value=False,
+                ),
+                patch(
+                    "ltvm_pkg.lustre_build._tree_claim_changed",
+                    return_value=False,
+                ),
+                patch(
+                    "ltvm_pkg.lustre_build.configure_stamp_hash",
+                    return_value="flags",
+                ),
+            ):
+                stamp = f".ltvm-configure-{_stamp_suffix('rocky9', 'x86_64')}"
+                (wt / stamp).write_text("flags\n")
+                build_lustre(wt, kernel, container_tag="ltvm-build-rocky9")
+        else:
+            build_lustre(
+                wt, kernel, container_tag="ltvm-build-rocky9", force=force
+            )
     return seen
 
 
@@ -287,3 +315,186 @@ class TestBuild:
         (wt / "configure").write_text(f"PACKAGE_VERSION='{pin.version}'\n")
         _, script = _build(wt, tmp_path, force=True)
         assert "autom4te.cache" not in script
+
+
+def test_version_numbers() -> None:
+    """As config/lustre-version.m4's sed expressions derive them."""
+    assert version_numbers("2.17.58_116_g4a7bdda") == (2, 17, 58, 116)
+    assert version_numbers("2.17.58_116_g4a7bdda_dirty") == (2, 17, 58, 116)
+    assert version_numbers("2.17.0") == (2, 17, 0, 0)
+    assert version_numbers("2.14.0_ddn232") == (2, 14, 0, 232)
+    assert version_numbers("2.15.6.1") == (2, 15, 6, 1)
+    assert version_numbers("unknown") is None
+
+
+def _commit_all(tree: Path, msg: str) -> None:
+    git("-C", str(tree), "add", "-A")
+    git("-C", str(tree), "commit", "-q", "-m", msg)
+
+
+def _source_tree(tmp_path: Path) -> Path:
+    """A repo with sources that use the version in each way."""
+    main = make_repo(tmp_path)
+    files = {
+        "ver.h": "#define LUSTRE_VERSION_CODE \\\n"
+        "\tOBD_OCD_VERSION(LUSTRE_MAJOR, LUSTRE_MINOR, LUSTRE_PATCH, "
+        "LUSTRE_FIX)\n",
+        "libcfs.h": "#define LIBCFS_VERSION LUSTRE_VERSION_STRING\n",
+        "module.c": "MODULE_VERSION(LIBCFS_VERSION);\n",
+        "connect.c": "\tdata->ocd_version = LUSTRE_VERSION_CODE;\n",
+        "utils.c": 'printf("%s\\n", LUSTRE_VERSION_STRING);\n',
+        "gated.c": "#if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(2, 20, 53, 0)\n"
+        "int old;\n#endif\n",
+        "comment.c": "/* VERSION is not used here */\nint x;\n",
+        "plain.c": "int y;\n",
+        "inline.h": "static inline int v(void) { return LUSTRE_FIX; }\n",
+    }
+    for name, text in files.items():
+        (main / name).write_text(text)
+    _commit_all(main, "sources")
+    return main
+
+
+def _configure(tree: Path, version: str) -> None:
+    """What configure leaves: config.h and config.status, aged."""
+    fix = version_numbers(version)[3]  # type: ignore[index]
+    (tree / "config.h").write_text(
+        f"#define LUSTRE_FIX {fix}\n"
+        "#define LUSTRE_MAJOR 2\n"
+        f'#define LUSTRE_VERSION_STRING "{version}"\n'
+        f'#define PACKAGE_STRING "Lustre {version}"\n'
+        f'#define PACKAGE_VERSION "{version}"\n'
+        f'#define VERSION "{version}"\n'
+    )
+    (tree / "config.status").write_text(
+        f'S["PACKAGE_VERSION"]="{version}"\n'
+        f'D["LUSTRE_FIX"]=" {fix}"\n'
+        f'D["LUSTRE_VERSION_STRING"]=" \\"{version}\\""\n'
+    )
+    for p in tree.rglob("*"):
+        if ".git" not in p.parts and p.is_file():
+            os.utime(p, (1_000_000_000, 1_000_000_000))
+
+
+@needs_git
+@pytest.mark.usefixtures("git_env")
+class TestRefreshConfiguredVersion:
+    def test_users(self, tmp_path: Path) -> None:
+        """Code that compiles the version in, directly or through a
+        macro; not a conditional, a define, a comment or other code."""
+        tree = _source_tree(tmp_path)
+        assert version_users(tree) == [
+            "connect.c",
+            "inline.h",
+            "module.c",
+            "utils.c",
+        ]
+
+    def test_commit_part_rewritten_in_place(self, tmp_path: Path) -> None:
+        tree = _source_tree(tmp_path)
+        _configure(tree, "2.17.58_3_g1111111")
+        pin = LustreVersion("2.17.58_4_gabc1234", "git", "2.17.58")
+        assert refresh_configured_version(tree, pin) is False
+        h = (tree / "config.h").read_text()
+        assert '#define VERSION "2.17.58_4_gabc1234"' in h
+        assert '#define PACKAGE_STRING "Lustre 2.17.58_4_gabc1234"' in h
+        assert "#define LUSTRE_FIX 4\n" in h
+        assert "1111111" not in h
+        st = (tree / "config.status").read_text()
+        assert 'D["LUSTRE_FIX"]=" 4"' in st and "1111111" not in st
+        # make must not see a newer config.h: that rebuilds everything
+        for name in ("config.h", "config.status", "plain.c", "gated.c"):
+            assert (tree / name).stat().st_mtime == 1_000_000_000, name
+        for name in ("connect.c", "module.c", "utils.c", "inline.h"):
+            assert (tree / name).stat().st_mtime > 1_000_000_000, name
+
+    def test_dirty_alone_changes_nothing(self, tmp_path: Path) -> None:
+        tree = _source_tree(tmp_path)
+        _configure(tree, "2.17.58_3_g1111111")
+        before = (tree / "config.h").read_text()
+        pin = LustreVersion("2.17.58_3_g1111111_dirty", "git", "2.17.58")
+        assert refresh_configured_version(tree, pin) is False
+        assert (tree / "config.h").read_text() == before
+        assert (tree / "utils.c").stat().st_mtime == 1_000_000_000
+
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            ("2.17.58_3_g1111111", "2.17.59_1_gabc1234"),  # release bump
+            ("2.17.58", "2.17.58_1_gabc1234"),  # off the tag: FIX 0 -> 1
+        ],
+    )
+    def test_release_change_reconfigures(
+        self, tmp_path: Path, old: str, new: str
+    ) -> None:
+        tree = _source_tree(tmp_path)
+        _configure(tree, old)
+        pin = LustreVersion(new, "git", "2.17.58")
+        assert refresh_configured_version(tree, pin) is True
+        assert old in (tree / "config.h").read_text()
+
+    def test_fix_crossing_a_check_reconfigures(self, tmp_path: Path) -> None:
+        tree = _source_tree(tmp_path)
+        (tree / "check.c").write_text(
+            "#if LUSTRE_VERSION_CODE >= OBD_OCD_VERSION(2, 17, 58, 4)\n#endif\n"
+        )
+        _commit_all(tree, "check")
+        _configure(tree, "2.17.58_3_g1111111")
+        pin = LustreVersion("2.17.58_5_gabc1234", "git", "2.17.58")
+        assert refresh_configured_version(tree, pin) is True
+        # one that the move does not cross is no reason
+        pin = LustreVersion("2.17.58_8_gabc1234", "git", "2.17.58")
+        _configure(tree, "2.17.58_5_g1111111")
+        assert refresh_configured_version(tree, pin) is False
+
+    def test_not_from_git_is_left(self, tmp_path: Path) -> None:
+        tree = _source_tree(tmp_path)
+        _configure(tree, "2.17.58_3_g1111111")
+        pin = LustreVersion("2.17.58_4_gabc1234", "file", "2.17.58")
+        assert refresh_configured_version(tree, pin) is False
+        assert "1111111" in (tree / "config.h").read_text()
+
+    def test_version_header(self, tmp_path: Path) -> None:
+        """LU-21490 keeps it in a header of its own, which make follows."""
+        tree = _source_tree(tmp_path)
+        (tree / "config.h").write_text("#define LUSTRE_MAJOR 2\n")
+        hdr = tree / "include" / "lustre_build_version.h"
+        hdr.parent.mkdir()
+        hdr.write_text(
+            '#define LUSTRE_VERSION_STRING "2.17.58_3_g1111111"\n'
+            '#define PACKAGE_VERSION "2.17.58_3_g1111111"\n'
+        )
+        os.utime(hdr, (1_000_000_000, 1_000_000_000))
+        pin = LustreVersion("2.17.58_4_gabc1234", "git", "2.17.58")
+        assert refresh_configured_version(tree, pin) is False
+        assert "2.17.58_4_gabc1234" in hdr.read_text()
+        assert hdr.stat().st_mtime > 1_000_000_000
+        assert (tree / "utils.c").stat().st_mtime < hdr.stat().st_mtime
+
+    def test_incremental_build_takes_the_new_commit(
+        self, tmp_path: Path
+    ) -> None:
+        """A build that skips configure still gets HEAD's version."""
+        tree = _source_tree(tmp_path)
+        _configure(tree, "2.17.58_1_g1111111")
+        _, script = _build(tree, tmp_path, configured=True)
+        head = git("-C", str(tree), "rev-parse", "--short=7", "HEAD")
+        assert (
+            f'#define VERSION "2.17.58_4_g{head}"'
+            in (tree / "config.h").read_text()
+        )
+        assert "FORCE_RECONF=0" in script
+
+    def test_incremental_build_reconfigures_on_a_release_change(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _source_tree(tmp_path)
+        _configure(tree, "2.17.57_9_g1111111")
+        (tree / "configure").write_text(
+            "PACKAGE_VERSION='2.17.57_9_g1111111'\n"
+        )
+        _, script = _build(tree, tmp_path, configured=True)
+        assert "FORCE_RECONF=1" in script
+        assert script.index("rm -rf autom4te.cache configure") < script.index(
+            "bash autogen.sh"
+        )

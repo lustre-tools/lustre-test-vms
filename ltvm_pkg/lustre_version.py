@@ -114,23 +114,33 @@ def configure_is_stale(tree: Path, pin: LustreVersion) -> bool:
     return bool(pin.version and m and m.group(1) != pin.version)
 
 
+_VERSION_HOMES = {
+    "config.h": "VERSION",
+    "include/lustre_build_version.h": "PACKAGE_VERSION",
+}
+
+
+def configured_version_in(tree: Path, name: str) -> str | None:
+    """The version *name* (a key of _VERSION_HOMES) holds, if any."""
+    try:
+        text = (tree / name).read_text()
+    except OSError:
+        return None
+    macro = _VERSION_HOMES[name]
+    m = re.search(rf'^#define {macro} "([^"]*)"', text, re.MULTILINE)
+    return m.group(1) if m else None
+
+
 def configured_version(tree: Path) -> str | None:
     """The version configure baked into the tree, if any.
 
     Trees with LU-21490 keep it out of config.h, in
     include/lustre_build_version.h.
     """
-    for name, macro in (
-        ("config.h", "VERSION"),
-        ("include/lustre_build_version.h", "PACKAGE_VERSION"),
-    ):
-        try:
-            text = (tree / name).read_text()
-        except OSError:
-            continue
-        m = re.search(rf'^#define {macro} "([^"]*)"', text, re.MULTILINE)
-        if m:
-            return m.group(1)
+    for name in _VERSION_HOMES:
+        v = configured_version_in(tree, name)
+        if v is not None:
+            return v
     return None
 
 
@@ -169,3 +179,201 @@ def check_configured(tree: Path, pin: LustreVersion) -> list[str]:
         f"  Lustre version: {built} (HEAD is {pin.version}; configure has "
         f"not re-run since -- rebuild with --force to refresh it)"
     ]
+
+
+# --- refreshing the version of an already configured tree -------------
+
+# What configure derives from the version (config/lustre-version.m4).
+# MAJOR, MINOR and PATCH are left out: refresh_configured_version
+# reconfigures when they change.
+_VERSION_MACROS = frozenset(
+    {
+        "VERSION",
+        "PACKAGE_VERSION",
+        "PACKAGE_STRING",
+        "LUSTRE_VERSION_STRING",
+        "LUSTRE_FIX",
+    }
+)
+_VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+_FIX_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-._][a-z]*([0-9]+))?")
+
+
+def version_numbers(version: str) -> tuple[int, int, int, int] | None:
+    """MAJOR, MINOR, PATCH and FIX as lustre-version.m4 derives them."""
+    m = _VERSION_RE.match(version)
+    f = _FIX_RE.match(version)
+    if not m or not f:
+        return None
+    return (int(m[1]), int(m[2]), int(m[3]), int(f[1] or 0))
+
+
+def _logical_lines(text: str) -> list[str]:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text.replace("\\\n", " ").splitlines()
+
+
+def version_users(tree: Path, names: frozenset[str] | None = None) -> list[str]:
+    """The tracked C sources and headers whose code uses the version.
+
+    A macro defined from one of *names* (LIBCFS_VERSION,
+    LUSTRE_VERSION_CODE) joins them.  Preprocessor conditionals do not
+    count: refresh_configured_version only runs where none can change.
+    """
+    r = _git(tree, "ls-files", "-z", "--", "*.c", "*.h")
+    if r.returncode != 0:
+        raise OSError(f"git ls-files failed in {tree}: {r.stderr.strip()}")
+    files: dict[str, list[str]] = {}
+    for rel in r.stdout.split("\0"):
+        if not rel:
+            continue
+        try:
+            files[rel] = _logical_lines(
+                (tree / rel).read_text(errors="replace")
+            )
+        except OSError:
+            continue
+    define = re.compile(r"\s*#\s*define\s+(\w+)(.*)")
+    directive = re.compile(r"\s*#")
+    defines = [
+        (m[1], set(re.findall(r"\w+", m[2])))
+        for lines in files.values()
+        for ln in lines
+        if (m := define.match(ln))
+    ]
+    found = set(names or _VERSION_MACROS)
+    grew = True
+    while grew:
+        grew = False
+        for name, words in defines:
+            if name not in found and words & found:
+                found.add(name)
+                grew = True
+    return sorted(
+        rel
+        for rel, lines in files.items()
+        if any(
+            not directive.match(ln) and found & set(re.findall(r"\w+", ln))
+            for ln in lines
+        )
+    )
+
+
+def _thresholds_between(
+    tree: Path, nums: tuple[int, int, int, int], lo: int, hi: int
+) -> list[str]:
+    """OBD_OCD_VERSION(MAJOR, MINOR, PATCH, F) in the tree for this
+    release with lo < F <= hi: a comparison a FIX change can flip."""
+    r = _git(
+        tree,
+        "grep",
+        "-n",
+        "-E",
+        rf"OBD_OCD_VERSION\(\s*{nums[0]}\s*,\s*{nums[1]}\s*,\s*{nums[2]}"
+        r"\s*,\s*[0-9]+\s*\)",
+        "--",
+        "*.c",
+        "*.h",
+    )
+    hits = []
+    for ln in r.stdout.splitlines():
+        m = re.search(r",\s*([0-9]+)\s*\)", ln)
+        if m and lo < int(m[1]) <= hi:
+            hits.append(ln)
+    return hits
+
+
+def _replace_keeping_mtime(path: Path, text: str) -> None:
+    st = path.stat()
+    tmp = path.with_name(f".{path.name}.ltvm-{os.getpid()}")
+    tmp.write_text(text)
+    os.chmod(tmp, st.st_mode & 0o7777)
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, path)
+
+
+def refresh_configured_version(tree: Path, pin: LustreVersion) -> bool:
+    """Bring a configured tree's version up to *pin* without configure.
+
+    A build that skips configure keeps the version of the last one, so
+    its modules and tools report an old commit.  When only the commit
+    part moved, the new version is written into config.h and
+    config.status with their times kept (every object depends on
+    config.h, and a newer one rebuilds the whole tree), and the sources
+    that compile the version in are touched, so make rebuilds those
+    alone.  A tree that keeps it in lustre_build_version.h (LU-21490)
+    has that header rewritten, and make follows it.
+
+    Returns True when configure must run instead: the release number
+    changed, or the fix level crossed a version comparison in the code.
+    A change of _dirty alone is left be, as a file edit should not
+    rebuild anything.
+    """
+    built = configured_version(tree)
+    new = pin.version
+    if pin.source != "git" or not new or not built:
+        return False
+    if built.removesuffix("_dirty") == new.removesuffix("_dirty"):
+        return False
+    old_n, new_n = version_numbers(built), version_numbers(new)
+    if old_n is None or new_n is None or old_n[:3] != new_n[:3]:
+        print(f"  Lustre version changed ({built} -> {new}), reconfiguring")
+        return True
+    header = tree / "include" / "lustre_build_version.h"
+    # LU-21490 derives FIX without describe's suffix: it cannot move here
+    in_header = configured_version_in(tree, "config.h") is None
+    lo, hi = sorted((old_n[3], new_n[3]))
+    if not in_header and (lo == 0 or _thresholds_between(tree, new_n, lo, hi)):
+        print(
+            f"  Lustre fix level changed ({built} -> {new}) across a "
+            f"version check, reconfiguring"
+        )
+        return True
+    fix_old, fix_new = f" {old_n[3]}", f" {new_n[3]}"
+    status = tree / "config.status"
+    targets = [status, header if in_header else tree / "config.h"]
+    for path in targets:
+        try:
+            text = path.read_text()
+        except OSError:
+            if path is status:
+                continue
+            print(f"  Cannot read {path}, reconfiguring")
+            return True
+        text = text.replace(built, new)
+        text = re.sub(
+            r'^(D\["LUSTRE_FIX"\]=")' + re.escape(fix_old) + '"',
+            lambda m: m[1] + fix_new + '"',
+            text,
+            flags=re.MULTILINE,
+        )
+        text = re.sub(
+            rf"^(#define LUSTRE_FIX) {old_n[3]}$",
+            rf"\1 {new_n[3]}",
+            text,
+            flags=re.MULTILINE,
+        )
+        if path is header:
+            # make rebuilds what includes it
+            path.write_text(text)
+        else:
+            _replace_keeping_mtime(path, text)
+    if in_header:
+        print(f"  Lustre version: {built} -> {new} (in {header.name})")
+        return False
+    try:
+        users = version_users(tree)
+    except OSError as e:
+        print(f"  {e}, reconfiguring")
+        return True
+    for rel in users:
+        try:
+            os.utime(tree / rel)
+        except OSError:
+            pass
+    print(
+        f"  Lustre version: {built} -> {new} without configure "
+        f"({len(users)} sources that compile it in are rebuilt)"
+    )
+    return False

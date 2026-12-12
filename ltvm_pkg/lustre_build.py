@@ -35,6 +35,7 @@ from .lustre_version import (
     check_configured,
     configure_is_stale,
     pin_version,
+    refresh_configured_version,
     undetermined_warning,
 )
 from .podman_run import run_podman_with_cleanup
@@ -1625,6 +1626,9 @@ def _build_in_container(
         elif cfg_stamp.read_text().strip() != cfg_hash:
             print("  Configure flags changed, reconfiguring")
             need_reconf = True
+    if not need_reconf and not force:
+        # configure is skipped, so it will not bring the version along
+        need_reconf = refresh_configured_version(lustre_tree, version)
     if need_reconf:
         # Drop the stamp before any run that will reconfigure: if the
         # build dies between configure and the success-path stamp
@@ -1669,8 +1673,6 @@ def _build_in_container(
             "rm -rf conftest conftest.c conftest.dir _lpb"
             " kconftest.dir conftest.err confdefs.h 2>/dev/null || true"
         )
-        if configure_is_stale(lustre_tree, version):
-            script_parts.append("rm -rf autom4te.cache configure")
         # Remove stale config/compile lock dirs (*.d directories).
         # When a previous configure was killed mid-compile, it leaves
         # behind empty .d lock dirs that the next configure spins forever
@@ -1705,6 +1707,13 @@ def _build_in_container(
     # Shell block: run autogen+configure when force-requested OR when the
     # container's libtool version differs from the last autogen stamp.
     force_reconf_flag = "1" if need_reconf else "0"
+    # Whichever reason autogen.sh runs for, a configure generated for
+    # another version must go, or it keeps the old one.
+    drop_configure = (
+        "  rm -rf autom4te.cache configure\n"
+        if configure_is_stale(lustre_tree, version)
+        else ""
+    )
     # Cross builds install their sysroot in the run, and a ZFS build's
     # probes read a tree the key does not cover: both configure for real.
     cache_key = (
@@ -1724,7 +1733,7 @@ LTVER=$(libtool --version 2>/dev/null | head -1)
 STAMPED=$(cat .ltvm-container-libtool 2>/dev/null || echo '')
 if [ "$FORCE_RECONF" = "1" ] || [ "$LTVER" != "$STAMPED" ]; then
   [ "$LTVER" != "$STAMPED" ] && echo "  libtool changed, re-running autogen+configure"
-  bash autogen.sh
+{drop_configure}  bash autogen.sh
 {configure_cache_block(cfg, cache_key)}
   echo "$LTVER" > .ltvm-container-libtool
 else

@@ -1931,10 +1931,29 @@ then falls back to DEFAULT_VERSION, which skips every
 version-gated test.  The host writes LUSTRE-VERSION-FILE,
 which LUSTRE-VERSION-GEN reads when its own describe fails.
 autoconf cannot see a version change (it arrives through
-`m4_esyscmd`), so a reconfigure whose `configure` carries
+`m4_esyscmd`), so an autogen run whose `configure` carries
 another version removes it and `autom4te.cache` first.  A
 version nothing can determine (no tags, no version file) is a
 WARNING at the start and the end of the build.
+
+A build that skips configure would keep the last configure's
+version, so after a commit the modules and tools report the old
+one.  `refresh_configured_version` puts HEAD's in place without
+a reconfigure: it rewrites the version and `LUSTRE_FIX` in
+config.h and config.status with their mtimes kept (every object
+depends on config.h), and touches the tracked sources whose code
+compiles the version in (`version_users`: a use outside a
+preprocessor conditional of VERSION, PACKAGE_VERSION,
+PACKAGE_STRING, LUSTRE_VERSION_STRING or LUSTRE_FIX, or of a
+macro defined from one, such as LUSTRE_VERSION_CODE), about 50
+files on master, so make rebuilds those alone.  It reconfigures
+instead when MAJOR.MINOR.PATCH changed, or when FIX moved from or
+to 0 or across an `OBD_OCD_VERSION(M, m, p, F)` the tree compares
+against, since a conditional could then flip.  A `_dirty` change
+alone is left be.  An LU-21490 tree has its
+`lustre_build_version.h` rewritten, and make follows it.  The
+generated Makefiles, spec and .pc files keep the configured
+version until the next configure; nothing compiled reads them.
 
 ### Building on macOS: volumes, not virtiofs
 
