@@ -9,6 +9,9 @@ ubuntu-minimal
 # Extra repos / tools
 software-properties-common
 
+# NFS export for multi-client clusters using ubuntu2604-server.
+nfs-kernel-server
+
 # Debian kdump tooling (RHEL uses kexec-tools + crash from base)
 kdump-tools
 initramfs-tools

@@ -1439,6 +1439,13 @@ used to mean only `llmount.sh --server-only` and required `--mount`,
 while still building the tree for every node's target, the client's
 included; with `--mount` it still mounts the servers only.
 
+With at least two client nodes, every deploy, including
+`--userspace-only`, exports `/export/shared` from the MGS to the
+clients' management addresses and mounts it at `/mnt/shared` via
+`/etc/fstab`. The generated local.sh defaults `SHARED_DIRECTORY` to
+that path only after every client mounts it. This lets sanity-pcc and
+sanity-hsm pass their shared directory check.
+
 A servers-only mount (`cluster deploy --server-only --mount`, `cluster
 llmount --server-only`) runs on the MGS node with the servers' own test
 scripts, since the clients may hold another tree or none

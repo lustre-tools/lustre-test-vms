@@ -279,6 +279,8 @@ targets:
       - '6.18'
       config:
         CONFIG_XEN_PVH: y
+        # NFS export for multi-client clusters.
+        CONFIG_NFSD: m
         # PCI P2PDMA, for --p2pmem
         CONFIG_MEMORY_HOTPLUG: y
         CONFIG_MEMORY_HOTREMOVE: y

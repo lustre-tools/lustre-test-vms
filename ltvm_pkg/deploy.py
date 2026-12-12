@@ -823,7 +823,7 @@ def configure_test_disks(
 
 
 # The settings ltvm's blocks write that the environment still overrides.
-ENV_SAVED = ("MDSCOUNT", "OSTCOUNT", "FSTYPE")
+ENV_SAVED = ("MDSCOUNT", "OSTCOUNT", "FSTYPE", "SHARED_DIRECTORY")
 ENV_SAVE_BEGIN = "# --- ltvm: target counts from the environment"
 ENV_SAVE_END = "# --- END ltvm: target counts from the environment"
 

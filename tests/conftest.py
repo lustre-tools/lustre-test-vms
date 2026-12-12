@@ -625,6 +625,13 @@ def _neutralize_guest_helpers() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_shared_nfs() -> object:
+    """Keep cluster deploy from setting up NFS on fake nodes."""
+    with patch("ltvm_pkg.vm_cluster._setup_shared_nfs", new=_returns(False)):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_lustre_state() -> object:
     """Keep cluster status from probing fake nodes over ssh.
 

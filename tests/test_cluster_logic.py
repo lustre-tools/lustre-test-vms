@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -741,6 +742,26 @@ class TestClusterBlockKeepsTheStockLocalSh:
         )
         assert out.stdout.split() == ["1"]
 
+    def test_shared_nfs_overrides_the_stock_directory(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = tmp_path / "local.sh"
+        cfg.write_text(
+            self.STOCK + "SHARED_DIRECTORY=${SHARED_DIRECTORY:-/tmp}\n"
+        )
+        cluster = self._cluster()
+        cluster.nodes.append({"name": "co2-client2", "roles": ["client"]})
+
+        self._write(cfg, vm_cluster.generate_local_sh(cluster, shared_nfs=True))
+
+        assert self._source(cfg, "SHARED_DIRECTORY") == ["/mnt/shared"]
+        assert self._source(
+            cfg, "SHARED_DIRECTORY", env={"SHARED_DIRECTORY": "/custom"}
+        ) == ["/custom"]
+
+        self._write(cfg, vm_cluster.generate_local_sh(cluster))
+        assert self._source(cfg, "SHARED_DIRECTORY") == ["/tmp"]
+
 
 @needs_gnu_sed
 class TestGuestHostsBlock:
@@ -997,6 +1018,93 @@ class TestEnsurePdsh:
             text = Path(f"targets/{target}/image.Dockerfile").read_text()
             assert "repo=epel-10&arch=$basearch" in text, target
             assert "pdsh pdsh-rcmd-ssh" in text, target
+
+
+_SETUP_SHARED_NFS = vm_cluster._setup_shared_nfs
+
+
+class TestSharedNfs:
+    def _cluster(self) -> ClusterInfo:
+        return _cluster(
+            ("co2-mgs", ["mgs"], 0, 0, "10.0.0.1"),
+            ("co2-mds", ["mds"], 1, 0, "10.0.0.2"),
+            ("co2-c1", ["client"], 0, 0, "10.0.0.3"),
+            ("co2-c2", ["client"], 0, 0, "10.0.0.4"),
+        )
+
+    def test_single_client_does_not_use_nfs(self) -> None:
+        cluster = self._cluster()
+        cluster.nodes.pop()
+        with patch.object(vm_cluster, "run_ssh") as ssh:
+            assert not _SETUP_SHARED_NFS(cluster, {})
+        ssh.assert_not_called()
+
+    @pytest.mark.parametrize("failed_ip", [None, "10.0.0.1", "10.0.0.4"])
+    def test_exports_before_mounting_all_clients(
+        self, failed_ip: str | None, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._cluster()
+        ips = {n.name: n.ip for n in cluster.get_nodes()}
+
+        def run(ip: str, command: str, *, timeout: int):
+            if ip == failed_ip:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with patch.object(vm_cluster, "run_ssh", side_effect=run) as ssh:
+            ready = _SETUP_SHARED_NFS(cluster, ips)
+
+        server, *clients = [c.args for c in ssh.call_args_list]
+        assert server[0] == ips["co2-mgs"]
+        assert shlex.split(server[1])[-1].split() == [
+            "/export/shared",
+            "10.0.0.3(rw,sync,no_root_squash,no_subtree_check)",
+            "10.0.0.4(rw,sync,no_root_squash,no_subtree_check)",
+        ]
+        if failed_ip == server[0]:
+            assert not clients
+        else:
+            assert {ip for ip, _ in clients} == {ips["co2-c1"], ips["co2-c2"]}
+            for _, command in clients:
+                assert shlex.split(command)[-2:] == [
+                    "co2-mgs:/export/shared",
+                    "/mnt/shared",
+                ]
+        assert ready == (failed_ip is None)
+        assert (
+            "Leaving SHARED_DIRECTORY unset" in capsys.readouterr().err
+        ) == (failed_ip is not None)
+
+    def test_redeploy_keeps_one_mount_and_one_fstab_line(
+        self, tmp_path: Path
+    ) -> None:
+        fstab = tmp_path / "fstab"
+        original = "UUID=foo / ext4 defaults 0 1"
+        fstab.write_text(original)
+        script = """
+mount.nfs() { return 0; }
+flock() { return 0; }
+findmnt() {
+    case "$1" in
+        --fstab) return 1 ;;
+        -M) test -f mounted ;;
+        *) return 2 ;;
+    esac
+}
+mount() { echo mount >> calls; touch mounted; }
+timeout() { shift; "$@"; }
+systemctl() { echo "$@" >> calls; }
+""" + vm_cluster._NFS_MOUNT_SCRIPT.replace(
+            "/etc/fstab", shlex.quote(str(fstab))
+        )
+        cmd = ["bash", "-ec", script, "nfs", "srv:/export/shared", "shared"]
+        for _ in range(2):
+            subprocess.run(cmd, cwd=tmp_path, check=True)
+        assert (tmp_path / "calls").read_text() == "mount\ndaemon-reload\n"
+        assert fstab.read_text().splitlines() == [
+            original,
+            "srv:/export/shared shared nfs nofail,_netdev 0 0",
+        ]
 
 
 class TestMixedFamilies:

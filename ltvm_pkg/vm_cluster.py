@@ -59,6 +59,8 @@ GUEST_HELPERS = {
     POWER_HELPER: Path(__file__).parent / "ltvm-power.sh",
     ZPOOL_HELPER: Path(__file__).parent / "ltvm-zpool.sh",
 }
+SHARED_EXPORT = "/export/shared"
+SHARED_MOUNT = "/mnt/shared"
 
 
 def _sudo_prefix() -> list[str]:
@@ -380,6 +382,7 @@ def generate_local_sh(
     disk_sizes: dict[str, int] | None = None,
     ost_count: int = 0,
     ost_files: OstFilePlan | None = None,
+    shared_nfs: bool = False,
 ) -> str:
     """Generate the cluster block for cfg/local.sh.
 
@@ -404,6 +407,8 @@ def generate_local_sh(
 
     ``ost_count`` (--ost-count) replaces the count of OSS disks, and
     ``ost_files`` places the OSTs past those disks in files.
+
+    ``shared_nfs`` means every client has mounted the cluster share.
     """
     from ltvm_pkg.deploy import env_count, fstype_line, ost_file_path
 
@@ -544,6 +549,9 @@ def generate_local_sh(
         # init_clients_lists() sets it; empty, its key loop is a bash
         # syntax error and SHARED_KEY setup never copies the keys out.
         lines.append(f"CLIENTCOUNT=${{CLIENTCOUNT:-{len(client_list)}}}")
+    if shared_nfs:
+        lines.append("SHARED_DIRECTORY=${_ltvm_env_SHARED_DIRECTORY-}")
+        lines.append(f"SHARED_DIRECTORY=${{SHARED_DIRECTORY:-{SHARED_MOUNT}}}")
     lines.append("")
 
     lines.append(fstype_line(fstype))
@@ -1814,6 +1822,108 @@ def _parallel_cluster_op(
     return failed
 
 
+_NFS_EXPORT_SCRIPT = """\
+command -v exportfs >/dev/null || {
+    echo "exportfs is missing. Rebuild the server image with NFS support." >&2
+    exit 1
+}
+install -d -m 1777 "$1"
+mkdir -p /etc/exports.d
+printf '%s\\n' "$2" > /etc/exports.d/ltvm-shared.exports
+systemctl enable --now nfs-server.service
+exportfs -ra
+"""
+
+_NFS_MOUNT_SCRIPT = """\
+source=$1
+target=$2
+entry="$source $target nfs nofail,_netdev 0 0"
+command -v mount.nfs >/dev/null || {
+    echo "mount.nfs is missing. Rebuild the client image with NFS support." >&2
+    exit 1
+}
+exec 9>>/etc/fstab
+flock 9
+configured=false
+if grep -Fxq -- "$entry" /etc/fstab; then
+    configured=true
+elif findmnt --fstab --mountpoint "$target" >/dev/null; then
+    echo "$target already has a different /etc/fstab entry" >&2
+    exit 1
+fi
+
+if findmnt -M "$target" >/dev/null; then
+    if ! findmnt -M "$target" -S "$source" -t nfs,nfs4 -O rw >/dev/null; then
+        echo "$target is already mounted and is not a writable $source" >&2
+        exit 1
+    fi
+else
+    mkdir -p "$target"
+    timeout 30s mount -t nfs "$source" "$target"
+fi
+
+if ! "$configured"; then
+    [ -z "$(tail -c 1 /etc/fstab)" ] || echo >&9
+    printf '%s\\n' "$entry" >&9
+    systemctl daemon-reload
+fi
+"""
+
+
+def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
+    """Make the test share available on all clients, or warn and omit it."""
+    clients = cluster.client_nodes()
+    if len(clients) < 2:
+        return False
+    server = cluster.mgs_node()
+    export_line = " ".join(
+        [SHARED_EXPORT]
+        + [
+            f"{node_ips[n.name]}(rw,sync,no_root_squash,no_subtree_check)"
+            for n in clients
+        ]
+    )
+
+    def run_on(n: ClusterNode, script: str, *args: str) -> tuple[str, int, str]:
+        cmd = shlex.join(["bash", "-ec", script, "ltvm-shared-nfs", *args])
+        try:
+            result = run_ssh(node_ips[n.name], cmd, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            return n.name, 1, str(e)
+        return (
+            n.name,
+            result.returncode,
+            ((result.stdout or "") + (result.stderr or "")).strip(),
+        )
+
+    _, rc, output = run_on(
+        server, _NFS_EXPORT_SCRIPT, SHARED_EXPORT, export_line
+    )
+    if rc:
+        print(
+            f"Warning: {server.name}: NFS export of {SHARED_EXPORT} failed "
+            f"(rc={rc}). Leaving SHARED_DIRECTORY unset.\n{output}",
+            file=sys.stderr,
+        )
+        return False
+
+    failed = _parallel_cluster_op(
+        clients,
+        lambda n: run_on(
+            n, _NFS_MOUNT_SCRIPT, f"{server.name}:{SHARED_EXPORT}", SHARED_MOUNT
+        ),
+        success_verb=f"NFS mounted at {SHARED_MOUNT}",
+        failure_verb=f"NFS mount at {SHARED_MOUNT} FAILED",
+    )
+    if failed:
+        print(
+            f"Warning: NFS setup failed on {', '.join(sorted(failed))}. "
+            "Leaving SHARED_DIRECTORY unset.",
+            file=sys.stderr,
+        )
+    return not failed
+
+
 def _validate_lustre_source(path: Path) -> None:
     """Die with a clear message if path is not a Lustre source tree.
 
@@ -2196,18 +2306,6 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             disk_sizes,
             prune=not userspace_only,
         )
-    local_sh = generate_local_sh(
-        cluster,
-        os_family=os_family,
-        fstype=fstype,
-        lnet=lnet,
-        disk_sizes=disk_sizes,
-        ost_count=ost_count,
-        ost_files=ost_files,
-    )
-    print("\n--- Distributing cluster config (local.sh)...")
-    print(local_sh)
-
     # Again on every deploy: a cluster made before create wrote it, or a
     # node whose write failed then, gets it here.
     failed_hosts = _distribute_cluster_hosts(cluster.name, nodes, node_ips)
@@ -2239,6 +2337,18 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     failed_links = _link_lustre_libdirs(nodes, node_ips, node_families)
     if failed_links:
         die(f"Lustre directory links failed for: {', '.join(failed_links)}")
+    local_sh = generate_local_sh(
+        cluster,
+        os_family=os_family,
+        fstype=fstype,
+        lnet=lnet,
+        disk_sizes=disk_sizes,
+        ost_count=ost_count,
+        ost_files=ost_files,
+        shared_nfs=_setup_shared_nfs(cluster, node_ips),
+    )
+    print("\n--- Distributing cluster config (local.sh)...")
+    print(local_sh)
     failed_sh = _parallel_cluster_op(
         nodes,
         lambda node: _write_cluster_local_sh(

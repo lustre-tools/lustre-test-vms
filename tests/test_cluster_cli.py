@@ -2064,12 +2064,19 @@ class TestCmdClusterDeployFstype:
 class TestCmdClusterDeployUserspaceOnly:
     """--userspace-only ships the existing staging, without a build."""
 
-    def _deploy(self, tree: Path, **flags: object) -> tuple[MagicMock, ...]:
+    def _deploy(
+        self, tree: Path, shared_nfs: bool = False, **flags: object
+    ) -> tuple[MagicMock, ...]:
         class _TC:
             os_family = "rhel"
 
         cluster = ClusterInfo(
-            name="co3", nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}]
+            name="co3",
+            nodes=[
+                {"name": "co3-mds", "roles": ["mgs", "mds"]},
+                {"name": "co3-c1", "roles": ["client"]},
+                {"name": "co3-c2", "roles": ["client"]},
+            ],
         )
         node = MagicMock(
             os_id="rocky9",
@@ -2097,13 +2104,15 @@ class TestCmdClusterDeployUserspaceOnly:
                 "ltvm_pkg.cli.deploy._refresh_staged_sources",
                 return_value=None,
             ) as refresh,
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
+            patch.object(vm_cluster, "probe_mgs_lnet", return_value=None),
+            patch.object(
+                vm_cluster, "_setup_shared_nfs", return_value=shared_nfs
+            ) as setup,
             patch.object(
                 vm_cluster,
                 "_write_cluster_local_sh",
                 side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
+            ) as write,
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
             ),
@@ -2117,10 +2126,11 @@ class TestCmdClusterDeployUserspaceOnly:
                     **flags,
                 )
             )
-        return run, deploy_one, refresh
+        return run, deploy_one, refresh, setup, write
 
+    @pytest.mark.parametrize("shared_nfs", [False, True])
     def test_no_build_and_userspace_reaches_each_node(
-        self, tmp_path: Path
+        self, tmp_path: Path, shared_nfs: bool
     ) -> None:
         from ltvm_pkg.lustre_build import staging_path
 
@@ -2128,10 +2138,22 @@ class TestCmdClusterDeployUserspaceOnly:
             str(tmp_path), "rocky9", arch="x86_64", kernel="k", variant="base"
         )
         staging.mkdir(parents=True)
-        run, deploy_one, refresh = self._deploy(tmp_path)
+        run, deploy_one, refresh, setup, write = self._deploy(
+            tmp_path, shared_nfs=shared_nfs
+        )
         run.assert_not_called()
         assert deploy_one.call_args.kwargs["userspace_only"] is True
         assert refresh.call_args.args[0] == staging
+        setup.assert_called_once()
+        assert write.call_count == 3
+        for call in write.call_args_list:
+            block = call.args[2]
+            if shared_nfs:
+                assert "SHARED_DIRECTORY=${SHARED_DIRECTORY:-/mnt/shared}" in (
+                    block.splitlines()
+                )
+            else:
+                assert "SHARED_DIRECTORY=" not in block
 
     def test_no_staging_refuses(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):

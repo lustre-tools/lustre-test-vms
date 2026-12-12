@@ -376,6 +376,15 @@ deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
 
+For clusters with at least two clients, `cluster deploy` exports
+`/export/shared` from the MGS, mounts it at `/mnt/shared` on every
+client with a persistent NFS mount, and sets the default
+`SHARED_DIRECTORY` in `cfg/local.sh`. This lets `sanity-pcc` and
+`sanity-hsm` run without a `--env` override. If setup fails, deploy
+warns and leaves the default unset. Rebuild the Ubuntu 26.04 and
+Debian 13 images to get the NFS server package. Rebuild the mainline
+artifacts to get the kernel NFS server.
+
 Use `--client-nvme 8G` to add a drive to every node with the client
 role. Use `--node-nvme co2-c=2G` to add a drive to one named node.
 Repeat either option for more drives. Client drives come first on a
