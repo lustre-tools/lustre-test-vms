@@ -1344,7 +1344,9 @@ def _shmrdma_preflight(vm: VMInfo) -> None:
     for it if it uses that one."""
     from . import shmrdma_req
 
-    feats = shmrdma_req.features_of(vm.shmrdma, vm.nics, vm.host_node)
+    feats = shmrdma_req.features_of(
+        vm.shmrdma, vm.nics, vm.host_node, vm.p2pmem
+    )
     if not feats:
         return
     rdma = bool(vm.shmrdma) or any(n.type == "shmrdma" for n in vm.nics)

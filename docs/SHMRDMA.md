@@ -257,6 +257,13 @@ case is the misconfigured node.
 **Images.** An image built before `--p2pmem` has no driver
 (`p2pmem_kmod` in its meta.json); create and `vm set` refuse it, and a
 start warns when the guest has no published P2P memory.
+
+**QEMU.** The device is QEMU's ivshmem-plain, which QEMU builds only
+where there is eventfd.  ltvm's macOS QEMU has it from 11.1.3-2
+(`shmrdma/macos/qemu-ivshmem-non-linux.patch`); with an older one,
+create refuses `--p2pmem` and `ltvm doctor --fix --shmrdma` installs
+the current one.
+
 `p2pdma_io` (lustre/tests, on the p2pdma-tests branch for now) does
 O_DIRECT I/O through it and checks the data.
 

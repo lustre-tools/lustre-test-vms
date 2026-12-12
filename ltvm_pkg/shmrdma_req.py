@@ -1,4 +1,5 @@
-"""What shmrdma, shmnet NICs, --host-node and SMC need, and fixing it.
+"""What shmrdma, shmnet NICs, --p2pmem, --host-node and SMC need, and
+fixing it.
 
 One list of checks serves three callers: ``ltvm doctor --shmrdma``
 reports every one (and ``--fix`` repairs what it can), create and start
@@ -28,6 +29,7 @@ SMC = "smc"  # SMC sockets over the device (not a flag; never refuses)
 # NIC without a socket given by hand.  Not a flag of its own.
 OWN_DAEMON = "shmrdmad"
 SHMRDMA_NIC = "shmrdma-nic"  # --nic shmrdma
+P2PMEM = "p2pmem"  # --p2pmem
 
 # Host packages the features need, by the command that proves them.
 # `ltvm install` installs these with its other prerequisites.
@@ -156,6 +158,16 @@ def _qemu_has_vhost_user_netdev(qemu: str | None = None) -> bool | None:
     return "not compiled" not in r.stderr
 
 
+# What _qemu_caps probes; a cached entry missing one is probed again
+_CAPS = (
+    "vhost-user-fs-pci",
+    "shared-ram",
+    "vhost-user-netdev",
+    "binds-numa",
+    "ivshmem-plain",
+)
+
+
 def _caps_cache() -> Path:
     return shmrdma._cache_dir().parent / "qemu-caps.json"
 
@@ -182,7 +194,8 @@ def _qemu_caps(qemu: str) -> dict[str, bool]:
             raw = json.loads(cache_path.read_text())
             cache = raw if isinstance(raw, dict) else {}
             hit = cache[real]
-            if hit["id"] == ident:
+            # an entry from before a capability was probed is a miss
+            if hit["id"] == ident and set(hit["caps"]) >= set(_CAPS):
                 return {k: bool(v) for k, v in hit["caps"].items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
@@ -194,6 +207,7 @@ def _qemu_caps(qemu: str) -> dict[str, bool]:
         "shared-ram": shmrdma.SHARED_RAM_BACKEND in (objects or ""),
         "vhost-user-netdev": bool(netdev),
         "binds-numa": not is_macos() and qemu_binds_numa(qemu),
+        "ivshmem-plain": '"ivshmem-plain"' in (devices or ""),
     }
     # an empty device list is a probe that failed, not a QEMU without
     # devices; a probe that failed is asked again next time
@@ -353,6 +367,19 @@ def host_checks(arch: str | None = None) -> list[Req]:
             fix=qemu_fix,
             how=reinstall,
             recheck=_recheck("vhost-user-netdev"),
+        )
+    )
+    # QEMU builds ivshmem only with eventfd, so ltvm's macOS QEMU has
+    # ivshmem-plain only from 11.1.3-2, which patches that
+    reqs.append(
+        Req(
+            "QEMU ivshmem-plain",
+            frozenset({P2PMEM}),
+            caps["ivshmem-plain"],
+            qemu,
+            fix=qemu_fix,
+            how=reinstall,
+            recheck=_recheck("ivshmem-plain"),
         )
     )
     reqs.append(_run_dir_check())
@@ -612,9 +639,13 @@ def target_checks(t: Target) -> list[Req]:
     return reqs
 
 
-def features_of(shmrdma_flag: str, nics: list, host_node: int) -> set[str]:
+def features_of(
+    shmrdma_flag: str, nics: list, host_node: int, p2pmem: str = ""
+) -> set[str]:
     """The features a VM with these settings uses."""
     feats = set()
+    if p2pmem:
+        feats.add(P2PMEM)
     if shmrdma_flag or any(n.type == "shmrdma" for n in nics):
         feats |= {SHMRDMA, SMC}
     if any(n.type == "shmrdma" for n in nics):
