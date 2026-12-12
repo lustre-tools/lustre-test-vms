@@ -87,3 +87,59 @@ class TestFixtureArchOverrideStillWorks:
             tc = cfg.TargetConfig("rocky9")
         assert tc.arch_is_declared is True
         assert tc.arch == "aarch64"
+
+
+class TestCreateUsesTheDeclaredArch:
+    """`ltvm create <name> rocky9-64k` with no --arch must boot the
+    aarch64 artifacts, as `build all rocky9-64k` builds them; it looked
+    for x86_64 ones ("No kernels built for 'rocky9-64k' (arch=x86_64)")."""
+
+    class _Stop(Exception):
+        pass
+
+    def _create_arch(self, target: str, arch: str | None) -> str:
+        from unittest.mock import patch
+
+        from ltvm_pkg import vm_commands
+
+        seen: list[str] = []
+
+        def resolve(name, arch=None, **kw):
+            seen.append(arch)
+            raise self._Stop
+
+        ns = argparse.Namespace(target=target, arch=arch, image="", kernel="")
+        with patch.object(vm_commands, "resolve_os_artifacts", resolve):
+            try:
+                vm_commands._resolve_os_and_kernel(ns)
+            except self._Stop:
+                pass
+        (got,) = seen
+        return got
+
+    def test_declared_arch(self) -> None:
+        assert self._create_arch("rocky9-64k", None) == "aarch64"
+        assert self._create_arch("rocky10-16k", None) == "aarch64"
+
+    def test_undeclared_target_follows_host(self) -> None:
+        assert self._create_arch("rocky9", None) == host_arch()
+        assert self._create_arch("", None) == host_arch()
+
+    def test_explicit_flag_wins(self) -> None:
+        assert self._create_arch("rocky9-64k", "x86_64") == "x86_64"
+
+    def test_cluster_nodes_and_doctor_agree(self) -> None:
+        from unittest.mock import patch
+
+        from ltvm_pkg import shmrdma_req, vm_cluster
+
+        assert vm_cluster._node_arch("rocky9-64k", None) == "aarch64"
+        assert vm_cluster._node_arch("rocky9", None) == host_arch()
+        assert vm_cluster._node_arch(None, "x86_64") == "x86_64"
+        with patch.object(
+            shmrdma_req.vm_state,
+            "resolve_os_artifacts",
+            side_effect=RuntimeError("none"),
+        ):
+            t = shmrdma_req.resolve_target("rocky9-64k", None)
+        assert t.arch == "aarch64"

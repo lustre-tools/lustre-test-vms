@@ -186,7 +186,13 @@ def resolve_arch(args: argparse.Namespace, target: str | None) -> str | None:
     Returns None when the target's own default should stand, which is
     what TargetConfig expects for "no override".
     """
-    explicit = getattr(args, "arch", None)
+    return arch_for(target, getattr(args, "arch", None))
+
+
+def arch_for(target: str | None, explicit: str | None = None) -> str:
+    """:func:`resolve_arch` without an argparse namespace: *explicit*
+    (an --arch value), else the arch *target* declares, else the
+    host's."""
     if explicit:
         return str(explicit)
     if target:

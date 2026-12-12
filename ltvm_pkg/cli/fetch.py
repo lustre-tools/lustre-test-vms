@@ -30,6 +30,7 @@ from ltvm_pkg.cli.util import (
     _load_target,
     _load_target_args,
     _output,
+    arch_for,
     host_arch,
     resolve_arch,
 )
@@ -2875,7 +2876,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     kernel = getattr(args, "kernel", None)
     variant = getattr(args, "variant", None) or "base"
     image_mode = bool(getattr(args, "image", False))
-    arch = getattr(args, "arch", None) or host_arch()
+    arch = arch_for(target, getattr(args, "arch", None))
     cleanup_tag = bool(getattr(args, "cleanup_tag", False))
 
     if not tag:

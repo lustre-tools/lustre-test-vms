@@ -81,10 +81,11 @@ def resolve_target(
     arch: str | None = None,
 ) -> Target:
     """The image and kernel ltvm would create a VM of *name* from: for
-    *arch*, or the host's, as ``create`` picks it."""
-    from .cli.util import host_arch
+    *arch*, or the one ``create`` picks: the target's own, else the
+    host's."""
+    from .cli.util import arch_for
 
-    arch = arch or host_arch()
+    arch = arch_for(name, arch)
     t = Target(name, kernel, lustre_tree, arch=arch)
     try:
         arts = vm_state.resolve_os_artifacts(name, arch=arch, kernel=kernel)

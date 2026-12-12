@@ -1298,16 +1298,17 @@ def _resolve_os_and_kernel(
 
     Returns (os_arts, image, kernel, kver, os_target, variant).
     """
-    from .cli.util import host_arch
+    from .cli.util import arch_for
 
     os_target = getattr(args, "target", "") or ""
     explicit_image = getattr(args, "image", "")
     explicit_kernel = getattr(args, "kernel", "")
-    arch = getattr(args, "arch", None) or host_arch()
     variant = getattr(args, "variant", None) or "base"
     defaulted_target = not os_target
     if defaulted_target:
         os_target = DEFAULT_TARGET
+    # as build does: rocky9-64k is aarch64 wherever it is created
+    arch = arch_for(os_target, getattr(args, "arch", None))
     # Pass explicit_kernel (a name, not a path) through to resolve_os_artifacts
     # which will find the right kernel dir and pair the correct image with it.
     os_arts = resolve_os_artifacts(

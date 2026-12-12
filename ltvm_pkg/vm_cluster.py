@@ -786,14 +786,9 @@ _NODE_CREATE_HEADROOM = 270
 
 def _node_arch(os_target: str | None, arch: str | None) -> str:
     """The arch a node's `ltvm create` will boot."""
-    if arch:
-        return arch
-    from .target_config import TargetConfig
+    from .cli.util import arch_for
 
-    try:
-        return TargetConfig(os_target or DEFAULT_TARGET).arch
-    except Exception:
-        return "x86_64"
+    return arch_for(os_target or DEFAULT_TARGET, arch)
 
 
 def _node_create_timeout(arch: str = "x86_64") -> int:
@@ -1096,7 +1091,6 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     cluster_name = args.name
     # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
     # so it needs the same character whitelist as VM names.
-    from .cli.util import host_arch
     from .vm_commands import (
         _validate_disk_options,
         _validate_kernel_args,
@@ -1250,7 +1244,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     problem = (
         host_node_problem(host_node)
         or (
-            shared_numa_problem(numa_nodes, arch or host_arch())
+            shared_numa_problem(numa_nodes, _node_arch(os_target, arch))
             if shared_ram
             else None
         )
@@ -1261,7 +1255,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 host_node,
                 getattr(args, "p2pmem", "") or "",
             ),
-            arch=arch or host_arch(),
+            arch=_node_arch(os_target, arch),
         )
     )
     if problem:
