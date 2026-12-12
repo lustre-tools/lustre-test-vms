@@ -189,16 +189,41 @@ def _prebuild_tools_native(
     shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True)
 
-    # Ensure the native build container exists (build it if missing).
+    # Ensure the native build container exists, for the host's arch
+    # (build it if missing).  A target-arch image build pulls the base
+    # image for that arch under the same tag, so a build without
+    # --platform can make this container from it, and run it emulated:
+    # it then compiles nothing for the target, as it is not crossing.
+    from .cross_compile import podman_platform_for
+
+    host_platform = podman_platform_for(host_arch)
     r = subprocess.run(
-        ["podman", "image", "exists", build_tag], capture_output=True
+        [
+            "podman",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Architecture}}",
+            build_tag,
+        ],
+        capture_output=True,
+        text=True,
     )
-    if r.returncode != 0:
+    have = r.stdout.strip() if r.returncode == 0 else None
+    if have != host_platform.split("/")[1]:
+        if have:
+            log.info(
+                "Rebuilding %s: it is a %s image, not the host's",
+                build_tag,
+                have,
+            )
         log.info("Building native container %s for cross-compile...", build_tag)
         build_dockerfile = target_config.target_dir / "container.Dockerfile"
         cmd = [
             "podman",
             "build",
+            "--platform",
+            host_platform,
             "-t",
             build_tag,
             "--build-arg",

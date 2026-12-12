@@ -473,9 +473,19 @@ class TestPrebuildToolsNative:
     `podman run -c`, so its failure handling is the only thing standing
     between a partial cross build and a green image."""
 
-    def _script(self, tmp_path: Path) -> str:
-        import ltvm_pkg.image_build as image
+    def _calls(
+        self, tmp_path: Path, have: str | None = None
+    ) -> list[list[str]]:
+        """The podman commands a prebuild runs, its existing native
+        container being of arch *have* (the host's by default)."""
+        import platform
 
+        import ltvm_pkg.image_build as image
+        from ltvm_pkg.cross_compile import normalize_arch, podman_platform_for
+
+        if have is None:
+            have = podman_platform_for(normalize_arch(platform.machine()))
+            have = have.split("/")[1]
         tc = MagicMock()
         tc.name = "rocky9-64k"
         tc.arch = "aarch64"
@@ -486,10 +496,8 @@ class TestPrebuildToolsNative:
 
         def fake_run(cmd: list[str], **kw: object) -> MagicMock:
             calls.append(cmd)
-            return MagicMock(returncode=0, stdout="")
+            return MagicMock(returncode=0, stdout=have + "\n")
 
-        # fake_run returns returncode=0 for the `podman image exists`
-        # probe, so the native-container build branch is skipped.
         # The script's podman run goes through the cleanup wrapper.
         with (
             patch.object(image.subprocess, "run", side_effect=fake_run),
@@ -498,11 +506,40 @@ class TestPrebuildToolsNative:
             ),
         ):
             image._prebuild_tools_native(tc, tmp_path / "out")
+        return calls
+
+    def _script(self, tmp_path: Path) -> str:
+        calls = self._calls(tmp_path)
         # The podman run that carries the script is the one with -c.
         for cmd in calls:
             if "-c" in cmd:
                 return cmd[cmd.index("-c") + 1]
         raise AssertionError(f"no `-c` invocation among {calls}")
+
+    def test_native_container_of_the_host_arch_is_reused(
+        self, tmp_path: Path
+    ) -> None:
+        calls = self._calls(tmp_path)
+        assert not [c for c in calls if c[:2] == ["podman", "build"]]
+
+    def test_native_container_of_another_arch_is_rebuilt(
+        self, tmp_path: Path
+    ) -> None:
+        """A target-arch image build re-tags the base image as that
+        arch; a container built from it ran emulated and cross-compiled
+        nothing (cc took "aarch64" as a file)."""
+        import platform
+
+        from ltvm_pkg.cross_compile import normalize_arch, podman_platform_for
+
+        host = podman_platform_for(normalize_arch(platform.machine()))
+        other = "arm64" if host != "linux/arm64" else "amd64"
+        (build,) = [
+            c
+            for c in self._calls(tmp_path, other)
+            if c[:2] == ["podman", "build"]
+        ]
+        assert build[build.index("--platform") + 1] == host
 
     def test_zypper_installs_its_own_cross_toolchain(
         self, tmp_path: Path
