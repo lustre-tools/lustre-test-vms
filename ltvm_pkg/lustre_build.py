@@ -28,7 +28,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from . import build_timeout, build_volumes
 from .lustre_version import (
@@ -39,6 +39,9 @@ from .lustre_version import (
 )
 from .podman_run import run_podman_with_cleanup
 from .vm_state import DEFAULT_TARGET
+
+if TYPE_CHECKING:
+    from .cross_compile import CrossInfo
 
 
 def _show_configure_log(
@@ -705,6 +708,19 @@ def cross_host_tools_dir(
     root.mkdir(parents=True, exist_ok=True)
     return root / (
         f"{target}-{arch}-{build_tree.parent.name}-{ident}-{host_machine}"
+    )
+
+
+def cross_host_tools_script(
+    kernel: str, host_tools_dir: Path, xinfo: CrossInfo
+) -> str:
+    """The container command that gives the kernel tree mounted at
+    *kernel* (a ``:O`` overlay) host programs for this host, cached in
+    *host_tools_dir* (mounted under /hosttools) and /ltvm-common."""
+    return (
+        f"bash /ltvm-common/cross-host-tools.sh {kernel} "
+        f"/hosttools/{host_tools_dir.name} {xinfo.kbuild_arch} "
+        f"{xinfo.triple}-"
     )
 
 
@@ -1527,9 +1543,7 @@ def _build_in_container(
         )
         sysroot_dir = cross_sysroot_dir(container_tag, host_machine)
         script_parts.append(
-            "bash /ltvm-common/cross-host-tools.sh /kernel "
-            f"/hosttools/{host_tools_dir.name} {xinfo.kbuild_arch} "
-            f"{xinfo.triple}-"
+            cross_host_tools_script("/kernel", host_tools_dir, xinfo)
         )
 
     # Build the configure command line before the cleanup block below:

@@ -136,8 +136,9 @@ ltvm vm link co1-d eth2 up
   and goes on, and `create --shmrdma` refuses that image. Fetched
   images predate it: rebuild with `ltvm build image <target>`.  An
   image cross-built for another arch (`--arch aarch64` on an x86_64
-  host) never has it, since the module builds only in a native build
-  container: build that image on a host of its own arch.
+  host) has it too: the module is cross-compiled in the host-arch build
+  container, as Lustre is. One cross-built by an older ltvm does not,
+  and its inputs look unchanged, so rebuild it with `--force`.
 - **LNet.** `--shmrdma` adds `fc_shmrdma=1` to the guest's command
   line, and the boot-time lnet.conf emitter then puts eth0 on `o2ib`
   (the device takes its GIDs from eth0's addresses). An extra tcp or
@@ -283,7 +284,7 @@ command; they never build anything themselves.
 | a private runtime directory for the daemon | shmrdma, shmnet | creates it |
 | taskset (Linux) | --host-node | installs util-linux |
 | QEMU with libnuma, or numactl (Linux; optional: pinned vCPUs place most memory anyway) | --host-node | installs numactl |
-| TARGET's image built with the guest module (a fetched one is not) | shmrdma | `ltvm build image`; not a cross-arch image, which never has it |
+| TARGET's image built with the guest module (a fetched one is not) | shmrdma | `ltvm build image --force` |
 | TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image |
 
 `ltvm install` installs gcc and numactl with its other prerequisites.

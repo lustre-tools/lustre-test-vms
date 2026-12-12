@@ -13,8 +13,9 @@ Two halves, both built from the sources under ``shmrdma/``:
   attached guest's device until that VM restarts.
 
 * ``shmrdma.ko``, the guest driver.  It is built per kernel in the
-  target's build container and baked into the image (image_build), so a
-  VM gets the device at boot with no deploy step.
+  target's build container (cross-compiled there for an image of
+  another arch) and baked into the image (image_build), so a VM gets
+  the device at boot with no deploy step.
 """
 
 from __future__ import annotations
@@ -243,11 +244,60 @@ def _publish(path: Path, data: bytes) -> None:
         raise
 
 
+def _kmod_make(
+    tc: TargetConfig, build_tree: Path
+) -> tuple[str, list[str], str]:
+    """How the module is built against *build_tree*: the tree's mount,
+    any other mounts, and the container command.
+
+    A cross target's build container runs on the host's arch, as for
+    Lustre (lustre_build): the module is cross-compiled there, and a
+    tree built on the other arch first gets host programs that run
+    here, from the cache Lustre's cross builds share.
+    """
+    import platform
+
+    from .cross_compile import cross_info
+
+    host = platform.machine()
+    x = cross_info(str(tc.arch), host)
+    if not x.crossing:
+        return (
+            f"{build_tree}:/kbuild:ro",
+            [],
+            "make -C /kbuild M=/src/kmod modules",
+        )
+    from .lustre_build import cross_host_tools_dir, cross_host_tools_script
+    from .target_config import TARGETS_DIR
+
+    tools = cross_host_tools_dir(build_tree, tc.name, x.target_arch, host)
+    script = (
+        "set -e; "
+        f"command -v {x.triple}-gcc >/dev/null || "
+        f"{{ echo 'no {x.triple}-gcc in {tc.container_tag}' >&2; exit 1; }}; "
+        + cross_host_tools_script("/kbuild", tools, x)
+        + "; make -C /kbuild M=/src/kmod "
+        f"ARCH={x.kbuild_arch} CROSS_COMPILE={x.triple}- modules"
+    )
+    return (
+        # an overlay: the host programs are rebuilt in it
+        f"{build_tree}:/kbuild:O",
+        [
+            "-v",
+            f"{tools.parent}:/hosttools",
+            "-v",
+            f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
+        ],
+        script,
+    )
+
+
 def _build_kmod_into(
     tc: TargetConfig, build_tree: Path, kver: str, want: str, out: Path
 ) -> Path | None:
     out.mkdir(parents=True, exist_ok=True)
     ko = out / "shmrdma.ko"
+    tree_mount, mounts, script = _kmod_make(tc, build_tree)
     with tempfile.TemporaryDirectory(prefix="shmrdma-kmod-") as tmp:
         src = Path(tmp)
         for rel in KMOD_FILES:
@@ -260,14 +310,15 @@ def _build_kmod_into(
             "--security-opt",
             "label=disable",
             "-v",
-            f"{build_tree}:/kbuild:ro",
+            tree_mount,
             "-v",
             f"{src}:/src",
+            *mounts,
             "--entrypoint",
             "bash",
             tc.container_tag,
             "-c",
-            "make -C /kbuild M=/src/kmod modules",
+            script,
         ]
         log.info("Building shmrdma.ko for %s ...", kver)
         r = subprocess.run(cmd, capture_output=True, text=True)

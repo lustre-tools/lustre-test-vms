@@ -1194,7 +1194,6 @@ def build_image(
                     kernel,
                     kver,
                     inject_dir,
-                    cross=_is_cross_build(target_config),
                     mofed=mofed_rpms,
                 )
                 lines.extend(shm_lines)
@@ -1342,18 +1341,14 @@ def _shmrdma_lines(
     kernel: str | None,
     kver: str,
     inject_dir: Path,
-    cross: bool,
     mofed: bool,
 ) -> list[str]:
     """Dockerfile lines baking the shmrdma guest driver into the image,
     staged in *inject_dir*; none when it is left out.
 
-    Not for a cross build: the build container runs the target's arch.
-    Not over MOFED's kmods either: they replace the ib_core it is built
+    Not over MOFED's kmods: they replace the ib_core it is built
     against.
     """
-    if cross:
-        return []
     if mofed:
         log.warning(
             "shmrdma.ko is left out of this image: MOFED's kmods replace "

@@ -438,7 +438,10 @@ baked in at build time).  No kernel inside the image --
 QEMU passes it via `-kernel`.
 
 The shmrdma guest driver (`shmrdma/kmod/`) is built per kernel in the
-build container (`ltvm_pkg/shmrdma.py`, cached under
+build container (`ltvm_pkg/shmrdma.py`; for a cross-arch image it is
+cross-compiled there with `ARCH=`/`CROSS_COMPILE=`, against an overlay
+of the tree given host programs by `cross-host-tools.sh` as for
+Lustre's cross builds below; cached under
 `kernels/<k>/shmrdma/`, or `~/.cache/ltvm/shmrdma/` for a user who does
 not own the kernel, by ZFS's ownership rules) and copied into `/lib/modules/<kver>/extra/`
 in the final stage; its sources are an image hash input (not for a

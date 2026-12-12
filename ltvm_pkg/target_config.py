@@ -1536,8 +1536,8 @@ class TargetConfig:
             # The shmrdma guest driver is built and baked into the image
             # (image_build), so its sources are image inputs, except for
             # a MOFED variant's, which image_build always leaves out.
-            # Cross-arch images leave it out too, but are hashed alike:
-            # the hash must not depend on the host that builds them.
+            # The hash must not depend on the host that builds the image,
+            # which may cross-compile the module.
             mofed_v = self.variant_name if variant is None else variant
             if mofed_v == DEFAULT_VARIANT or not self.variant(
                 mofed_v

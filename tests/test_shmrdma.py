@@ -2131,23 +2131,32 @@ class TestRequirements:
         assert why is not None
         assert f"--shmrdma rocky10 --kernel 6.12 --arch {arch}`" in why
 
-    def test_cross_arch_image_offers_no_fix(self, tmp_path: Path) -> None:
-        """A cross-built image never has the module: no rebuild is offered."""
+    def test_cross_arch_image_offers_a_rebuild(self, tmp_path: Path) -> None:
+        """A cross-built image without the module is rebuilt like a
+        native one: the module is cross-compiled now."""
         from ltvm_pkg import shmrdma_req as sr
 
         other = "x86_64" if sr._native_arch() != "x86_64" else "aarch64"
         _image_dir(tmp_path, {"shmrdma_kmod": False})
         t = sr.Target(
-            "rocky10", image=tmp_path / NEW_IMG, kernel_dir=tmp_path, arch=other
+            "rocky10",
+            "6.12",
+            "/src",
+            image=tmp_path / NEW_IMG,
+            kernel_dir=tmp_path,
+            arch=other,
         )
         kmod = [r for r in sr.target_checks(t) if "module" in r.name][0]
-        assert not kmod.ok and kmod.fix is None
-        assert f"on a {other} host" in kmod.how
-        with patch("ltvm_pkg.shmrdma_req.host_checks", return_value=[]):
-            why = sr.refusal({sr.SHMRDMA}, t)
-        assert why is not None
-        assert f"on a {other} host" in why
-        assert "doctor --fix" not in why
+        assert not kmod.ok and kmod.fix is not None
+        assert f"--arch {other}" in kmod.how and "--force" in kmod.how
+        calls: list[tuple[str, ...]] = []
+        with patch(
+            "ltvm_pkg.shmrdma_req._ltvm", side_effect=lambda *a: calls.append(a)
+        ):
+            kmod.fix()
+        (c,) = calls
+        assert c[c.index("--arch") + 1] == other
+        assert "--force" in c
 
     def test_host_checks_read_qemu(self) -> None:
         from ltvm_pkg import shmrdma_req as sr
@@ -2571,7 +2580,7 @@ class TestImageLines:
         inject = tmp_path / "inject"
         inject.mkdir()
         with patch("ltvm_pkg.shmrdma.build_kmod", return_value=ko) as build:
-            args = {"cross": False, "mofed": False, **kw}
+            args = {"mofed": False, **kw}
             return (
                 _shmrdma_lines(MagicMock(), "k", "5.14.0", inject, **args),
                 build,
@@ -2604,10 +2613,13 @@ class TestImageLines:
         assert lines == []
         build.assert_not_called()
 
-    def test_left_out_of_a_cross_build(self, tmp_path: Path) -> None:
-        lines, build = self._lines(tmp_path, cross=True)
-        assert lines == []
-        build.assert_not_called()
+    def test_p2pmem_baked_beside_it(self, tmp_path: Path) -> None:
+        (tmp_path / shmrdma.P2PMEM_KO).write_bytes(b"p2p")
+        lines, _ = self._lines(tmp_path)
+        assert (
+            f"COPY shmrdma/{shmrdma.P2PMEM_KO} /lib/modules/5.14.0/extra/"
+            in lines
+        )
 
 
 class TestVMKmodRecord:
@@ -2736,6 +2748,14 @@ class TestFetchKeepsKmodImages:
         assert meta["shmrdma_kmod_images"] == {cur.name: True}
 
 
+def _host_arch() -> str:
+    import platform
+
+    from ltvm_pkg.cross_compile import normalize_arch
+
+    return normalize_arch(platform.machine())
+
+
 class TestKmodCache:
     @pytest.fixture
     def tc(self, tmp_path: Path) -> MagicMock:
@@ -2743,7 +2763,7 @@ class TestKmodCache:
         (kdir / "build-tree").mkdir(parents=True)
         (kdir / "meta.json").write_text('{"input_hash": "k"}')
         tc = MagicMock()
-        tc.name, tc.arch, tc.container_tag = "rocky10", "x86_64", "tag"
+        tc.name, tc.arch, tc.container_tag = "rocky10", _host_arch(), "tag"
         tc.kernel_output_dir.return_value = kdir
         tc.meta_path.return_value = kdir / "meta.json"
         return tc
@@ -2835,6 +2855,47 @@ class TestKmodCache:
         assert seen == [b"old"]
         assert ko is not None and ko.read_bytes() == b"new"
         assert not [p for p in out.iterdir() if p.name.startswith(".")]
+
+    def test_native_build_reads_the_tree(self, tc, podman) -> None:
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        cmd = podman.call_args.args[0]
+        tree = tc.kernel_output_dir.return_value / "build-tree"
+        assert f"{tree}:/kbuild:ro" in cmd
+        assert cmd[-1] == "make -C /kbuild M=/src/kmod modules"
+        assert "/hosttools" not in " ".join(cmd)
+
+    def test_cross_build_cross_compiles(
+        self, tc, podman, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A cross target's module is cross-compiled in its (host-arch)
+        build container, against an overlay given host programs by
+        cross-host-tools.sh, with the cache Lustre's cross builds use."""
+        from ltvm_pkg.cross_compile import cross_info
+
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        tc.arch = "x86_64" if _host_arch() != "x86_64" else "aarch64"
+        x = cross_info(tc.arch, _host_arch())
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        assert ko == shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        cmd = podman.call_args.args[0]
+        tree = tc.kernel_output_dir.return_value / "build-tree"
+        assert f"{tree}:/kbuild:O" in cmd
+        assert any(a.endswith(":/ltvm-common:ro") for a in cmd)
+        script = cmd[-1]
+        assert script.startswith("set -e; ")
+        assert "bash /ltvm-common/cross-host-tools.sh /kbuild /hosttools/" in (
+            script
+        )
+        assert script.endswith(
+            f"make -C /kbuild M=/src/kmod ARCH={x.kbuild_arch} "
+            f"CROSS_COMPILE={x.triple}- modules"
+        )
+        # the cache is Lustre's, keyed the same way
+        from ltvm_pkg.lustre_build import cross_host_tools_dir
+
+        tools = cross_host_tools_dir(tree, "rocky10", tc.arch, _host_arch())
+        assert f"/hosttools/{tools.name} " in script
+        assert f"{tools.parent}:/hosttools" in cmd
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root writes anywhere")
     def test_unwritable_kernel_dir_warns(self, tc, podman) -> None:
