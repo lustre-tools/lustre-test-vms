@@ -1255,7 +1255,12 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             else None
         )
         or shmrdma_req.refusal(
-            shmrdma_req.features_of(shmrdma_flag, nic_specs, host_node),
+            shmrdma_req.features_of(
+                shmrdma_flag,
+                nic_specs,
+                host_node,
+                getattr(args, "p2pmem", "") or "",
+            ),
             arch=arch or host_arch(),
         )
     )

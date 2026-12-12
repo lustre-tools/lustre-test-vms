@@ -2210,6 +2210,53 @@ class TestRequirements:
             sr._qemu_caps(str(qemu))
             assert qh.call_count == 4
 
+    def test_cache_entry_without_a_cap_probed_again(
+        self, tmp_path: Path
+    ) -> None:
+        """An entry cached before ivshmem-plain was probed is a miss."""
+        from ltvm_pkg import shmrdma_req as sr
+
+        qemu = tmp_path / "qemu"
+        qemu.write_text("v1")
+        helps = {"device": '"ivshmem-plain"', "object": ""}
+        with (
+            patch(
+                "ltvm_pkg.shmrdma_req._qemu_help",
+                side_effect=lambda what, q=None: helps[what],
+            ) as qh,
+            patch(
+                "ltvm_pkg.shmrdma_req._qemu_has_vhost_user_netdev",
+                return_value=True,
+            ),
+            patch("ltvm_pkg.qemu_run.qemu_binds_numa", return_value=False),
+        ):
+            assert sr._qemu_caps(str(qemu))["ivshmem-plain"]
+            path = sr._caps_cache()
+            cache = json.loads(path.read_text())
+            del cache[os.path.realpath(qemu)]["caps"]["ivshmem-plain"]
+            path.write_text(json.dumps(cache))
+            assert qh.call_count == 2
+            assert sr._qemu_caps(str(qemu))["ivshmem-plain"]
+            assert qh.call_count == 4
+
+    def test_p2pmem_needs_ivshmem_plain(self) -> None:
+        """--p2pmem is refused, naming the fix, by a QEMU without
+        ivshmem-plain (ltvm's macOS QEMU before 11.1.3-2)."""
+        from ltvm_pkg import shmrdma_req as sr
+
+        feats = sr.features_of("", [], -1, "64M")
+        assert feats == {sr.P2PMEM}
+        assert sr.P2PMEM not in sr.features_of("", [], -1)
+        caps = dict.fromkeys(sr._CAPS, True)
+        with (
+            patch("ltvm_pkg.shmrdma_req._qemu_caps", return_value=caps),
+            patch("ltvm_pkg.host_setup.is_macos", return_value=False),
+        ):
+            assert sr.refusal(feats, arch="aarch64") is None
+            caps["ivshmem-plain"] = False
+            why = sr.refusal(feats, arch="aarch64")
+        assert why is not None and "ivshmem-plain" in why
+
     def test_failed_probe_not_cached(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr
 

@@ -3,13 +3,16 @@
 # and package it the way ltvm publishes its own QEMU.
 #
 # Homebrew's QEMU is built without vhost-user, so it has no
-# vhost-user-fs-pci and no -netdev vhost-user.  This builds the same
-# release with vhost-user enabled.  QEMU's meson turns vhost-user off by
+# vhost-user-fs-pci and no -netdev vhost-user, and QEMU builds ivshmem
+# only on Linux, so it has no ivshmem-plain for --p2pmem.  This builds
+# the same release with both.  QEMU's meson turns vhost-user off by
 # default outside Linux.  The patch next to this script fixes two things
 # that break without eventfd: hw/net/vhost_net.c includes a Linux-only
 # header, and vhost-user's SET_VRING_KICK writes a kick into the kick
 # fd, which off Linux is the read end of a pipe (EBADF, and vhost start
-# fails).
+# fails).  qemu-ivshmem-non-linux.patch builds ivshmem-plain where there
+# is no eventfd: it maps a memory backend into a BAR and rings no
+# doorbells, so it needs none (ivshmem-doorbell refuses its peers' fds).
 #
 #   build-qemu.sh [OUTDIR]       default OUTDIR: .
 #
@@ -17,7 +20,7 @@
 # bin/qemu-system-aarch64, share/qemu, and lib/ with the few Homebrew
 # dylibs it loads (glib, pixman, libslirp, zstd and theirs), so it runs
 # without Homebrew.  share/doc/ltvm-qemu/ lists each component's
-# version, license and source, with the license files and the patch.
+# version, license and source, with the license files and the patches.
 # The release should also carry the QEMU source tarball, the patch, and
 # the source of each LGPL library (glib, gettext) with Homebrew's patch
 # and formula for it; see the release notes of qemu-macos-11.1.3-1.
@@ -39,7 +42,7 @@
 set -eu
 
 VERSION=v11.1.3
-REVISION=1
+REVISION=2
 here=$(cd "$(dirname "$0")" && pwd)
 outdir=$(cd "${1:-.}" && pwd)
 src=${QEMU_SRC:-$PWD/qemu-$VERSION}
@@ -50,10 +53,12 @@ if [ ! -d "$src" ]; then
 		https://gitlab.com/qemu-project/qemu.git "$src"
 fi
 cd "$src"
-if ! git apply --reverse --check "$here/qemu-vhost-user-non-linux.patch" \
-	2>/dev/null; then
-	git apply "$here/qemu-vhost-user-non-linux.patch"
-fi
+set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch"
+for p in "$@"; do
+	if ! git apply --reverse --check "$p" 2>/dev/null; then
+		git apply "$p"
+	fi
+done
 # Only the host features ltvm's guests use: no display, audio, USB,
 # TLS, curl or ssh, so the package carries four Homebrew dylibs.
 mkdir -p build-pkg
@@ -76,4 +81,4 @@ trap 'rm -rf "$stage"' EXIT
 DESTDIR="$stage" ninja install >/dev/null
 python3 "$here/package-qemu.py" "$stage/opt/qemu" \
 	"$src/accel/hvf/entitlements.plist" "$outdir/$name.tar.gz" \
-	"$src" "$here/qemu-vhost-user-non-linux.patch"
+	"$src" "$@"

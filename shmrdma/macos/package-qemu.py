@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package a QEMU install tree for macOS as a self-contained tarball.
 
-    package-qemu.py STAGE ENTITLEMENTS OUT.tar.gz QEMU_SRC PATCH
+    package-qemu.py STAGE ENTITLEMENTS OUT.tar.gz QEMU_SRC PATCH...
 
 STAGE is a `ninja install` tree laid out as <prefix>: bin/, share/qemu/.
 Every non-system dylib the binaries load (Homebrew's glib, pixman, ...)
@@ -14,8 +14,8 @@ accel/hvf/entitlements.plist), which HVF needs.
 
 share/doc/ltvm-qemu/ records what is in the tarball: VERSIONS (each
 component, its version, license and source), the license files of QEMU
-(QEMU_SRC) and of each bundled Homebrew package, and PATCH, the change
-made to QEMU.  A bundled package with no license file anywhere stops
+(QEMU_SRC) and of each bundled Homebrew package, and each PATCH, the
+changes made to QEMU.  A bundled package with no license file anywhere stops
 the packaging.
 
 Writes OUT.tar.gz (bin, lib, share) and OUT.tar.gz.sha256 next to it.
@@ -115,9 +115,12 @@ def _keg(path: Path) -> tuple[str, str, Path]:
 
 
 def write_docs(
-    stage: Path, origins: dict[str, Path], qemu_src: Path, patch: Path
+    stage: Path,
+    origins: dict[str, Path],
+    qemu_src: Path,
+    patches: list[Path],
 ) -> None:
-    """share/doc/ltvm-qemu: VERSIONS, licenses/, and the QEMU patch."""
+    """share/doc/ltvm-qemu: VERSIONS, licenses/, and the QEMU patches."""
     doc = stage / "share" / "doc" / "ltvm-qemu"
     lic = doc / "licenses"
     lic.mkdir(parents=True, exist_ok=True)
@@ -126,14 +129,16 @@ def write_docs(
         "component  version  license  source  (files in this tarball)",
         "",
         f"qemu  {qver}  GPL-2.0-only  "
-        f"https://download.qemu.org/qemu-{qver}.tar.xz + {patch.name}  "
+        f"https://download.qemu.org/qemu-{qver}.tar.xz + "
+        f"{' + '.join(p.name for p in patches)}  "
         f"(bin/, share/qemu)",
     ]
     (lic / "qemu").mkdir()
     for name in ("COPYING", "COPYING.LIB", "LICENSE"):
         if (qemu_src / name).is_file():
             shutil.copy2(qemu_src / name, lic / "qemu" / name)
-    shutil.copy2(patch, doc / patch.name)
+    for patch in patches:
+        shutil.copy2(patch, doc / patch.name)
 
     kegs: dict[str, tuple[str, Path, list[str]]] = {}
     for lib_name, src in sorted(origins.items()):
@@ -208,6 +213,9 @@ def check(stage: Path) -> None:
         out = run(str(b), "-M", "none", "-device", "help")
         if '"vhost-user-fs-pci"' not in out:
             sys.exit(f"{b} has no vhost-user-fs-pci")
+        # ltvm's --p2pmem
+        if '"ivshmem-plain"' not in out:
+            sys.exit(f"{b} has no ivshmem-plain")
         # -netdev help lists vhost-user even when it is not built in;
         # a build with it complains about the missing chardev instead
         r = subprocess.run(
@@ -228,10 +236,11 @@ def check(stage: Path) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 6:
+    if len(sys.argv) < 6:
         sys.exit(__doc__)
     stage, ent, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-    qemu_src, patch = Path(sys.argv[4]), Path(sys.argv[5])
+    qemu_src = Path(sys.argv[4])
+    patches = [Path(a) for a in sys.argv[5:]]
     # ninja install leaves an unsigned twin of each binary, and the
     # internal libfdt's static library; drop them
     for f in (stage / "bin").glob("*-unsigned"):
@@ -240,7 +249,7 @@ def main() -> None:
         shutil.rmtree(f) if f.is_dir() else f.unlink()
     shutil.rmtree(stage / "include", ignore_errors=True)
     binaries, origins = bundle(stage)
-    write_docs(stage, origins, qemu_src, patch)
+    write_docs(stage, origins, qemu_src, patches)
     sign(stage, binaries, ent)
     check(stage)
     with tarfile.open(out, "w:gz") as tar:

@@ -1,0 +1,60 @@
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1543ee6..b80ff4f 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -79,7 +79,7 @@ config MACIO
+ config IVSHMEM_DEVICE
+     bool
+     default y if PCI_DEVICES
+-    depends on PCI && LINUX && IVSHMEM && MSI_NONBROKEN
++    depends on PCI && IVSHMEM && MSI_NONBROKEN
+ 
+ config IVSHMEM_FLAT_DEVICE
+     bool
+diff --git a/hw/misc/ivshmem-pci.c b/hw/misc/ivshmem-pci.c
+index 372e9dc..0aad2c1 100644
+--- a/hw/misc/ivshmem-pci.c
++++ b/hw/misc/ivshmem-pci.c
+@@ -544,7 +544,18 @@ static void process_msg_connect(IVShmemState *s, uint16_t posn, int fd,
+     vector = peer->nb_eventfds++;
+ 
+     IVSHMEM_DPRINTF("eventfds[%d][%d] = %d\n", posn, vector, fd);
++#ifdef CONFIG_EVENTFD
+     event_notifier_init_fd(&peer->eventfds[vector], fd);
++#else
++    /*
++     * A peer's vector has to be an eventfd (see event_notifier.h); only
++     * ivshmem-plain, which has no peers, works without them.
++     */
++    peer->nb_eventfds--;
++    error_setg(errp, "ivshmem doorbells need eventfd, which this host lacks");
++    close(fd);
++    return;
++#endif
+ 
+     /* msix/irqfd poll non block */
+     if (!qemu_set_blocking(fd, false, errp)) {
+diff --git a/meson.build b/meson.build
+index 40e3f4e..d25693e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -3256,7 +3256,9 @@ disassemblers = {
+   'loongarch' : ['CONFIG_LOONGARCH_DIS'],
+ }
+ 
+-have_ivshmem = config_host_data.get('CONFIG_EVENTFD')
++# ivshmem-plain uses no eventfd, so macOS builds the ivshmem devices too
++# (ltvm's --p2pmem); the contrib server and client still need eventfd
++have_ivshmem = config_host_data.get('CONFIG_EVENTFD') or host_os == 'darwin'
+ host_kconfig = \
+   (get_option('fuzzing') ? ['CONFIG_FUZZ=y'] : []) + \
+   (have_tpm ? ['CONFIG_TPM=y'] : []) + \
+@@ -4567,7 +4569,7 @@ if have_tools
+     endif
+   endif
+ 
+-  if have_ivshmem
++  if config_host_data.get('CONFIG_EVENTFD')
+     subdir('contrib/ivshmem-client')
+     subdir('contrib/ivshmem-server')
+   endif

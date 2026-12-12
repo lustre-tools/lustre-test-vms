@@ -1366,6 +1366,7 @@ def _resolve_os_and_kernel(
         getattr(args, "shmrdma", "") or "",
         extra_nic_types or [],
         getattr(args, "host_node", -1),
+        getattr(args, "p2pmem", "") or "",
     )
     if feats:
         target = shmrdma_req.Target(

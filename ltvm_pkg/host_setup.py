@@ -2070,13 +2070,14 @@ def podman_idle_lock() -> Iterator[bool]:
 
 # ltvm's own qemu-system-aarch64 for macOS on Apple Silicon.  Homebrew's
 # QEMU is built without vhost-user, which --shmrdma and --nic shmnet
-# need.  Built and packaged by shmrdma/macos/build-qemu.sh and published
-# as the GitHub release qemu-macos-<version>; bump this with a new one,
+# need, and without ivshmem, which --p2pmem needs.  Built and packaged
+# by shmrdma/macos/build-qemu.sh and published as the GitHub release
+# qemu-macos-<version>; bump this with a new one,
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
-QEMU_MACOS_VERSION = "11.1.3-1"
+QEMU_MACOS_VERSION = "11.1.3-2"
 _QEMU_MACOS_SHA256 = (
-    "824be9e7ea045a6d276ec019fcfca7421e6406cc498b97a5438215465c4892ec"
+    "513b073974f7940a7cc14ed3050ae98adec18383e0615a56188379e24fcc5791"
 )
 _QEMU_MACOS_TAG = f"qemu-macos-{QEMU_MACOS_VERSION}"
 _QEMU_MACOS_ASSET = f"qemu-{QEMU_MACOS_VERSION}-macos-arm64.tar.gz"
