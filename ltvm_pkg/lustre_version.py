@@ -293,17 +293,34 @@ def _replace_keeping_mtime(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+# The sources refresh_configured_version rebuilds: those that show the
+# version at run time.  obdclass serves `lctl get_param version` and the
+# version ioctl; the rest are the userspace tools and their libraries.
+VISIBLE_PREFIXES = (
+    "lustre/obdclass/obd_sysfs.c",
+    "lustre/obdclass/class_obd.c",
+    "lib/",
+    "lustre/utils/",
+    "lnet/utils/",
+)
+
+
 def refresh_configured_version(tree: Path, pin: LustreVersion) -> bool:
     """Bring a configured tree's version up to *pin* without configure.
 
     A build that skips configure keeps the version of the last one, so
     its modules and tools report an old commit.  When only the commit
     part moved, the new version is written into config.h and
-    config.status with their times kept (every object depends on
-    config.h, and a newer one rebuilds the whole tree), and the sources
-    that compile the version in are touched, so make rebuilds those
-    alone.  A tree that keeps it in lustre_build_version.h (LU-21490)
-    has that header rewritten, and make follows it.
+    config.status (or LU-21490's lustre_build_version.h) with their
+    times kept, since every object depends on config.h and a newer one
+    rebuilds the whole tree.  Only the sources that show the version at
+    run time are touched for make to rebuild (:data:`VISIBLE_PREFIXES`):
+    obdclass's version file and ioctl (``lctl get_param version``) and
+    the userspace tools (``lctl --version``, ``lfs --version``,
+    mkfs.lustre, mount.lustre).  Everything else that compiles the
+    version in (each module's MODULE_VERSION, so modinfo, and the
+    version sent in connect data) keeps the old one until the next real
+    configure.
 
     Returns True when configure must run instead: the release number
     changed, or the fix level crossed a version comparison in the code.
@@ -354,16 +371,11 @@ def refresh_configured_version(tree: Path, pin: LustreVersion) -> bool:
             text,
             flags=re.MULTILINE,
         )
-        if path is header:
-            # make rebuilds what includes it
-            path.write_text(text)
-        else:
-            _replace_keeping_mtime(path, text)
-    if in_header:
-        print(f"  Lustre version: {built} -> {new} (in {header.name})")
-        return False
+        _replace_keeping_mtime(path, text)
     try:
-        users = version_users(tree)
+        users = [
+            u for u in version_users(tree) if u.startswith(VISIBLE_PREFIXES)
+        ]
     except OSError as e:
         print(f"  {e}, reconfiguring")
         return True
@@ -373,7 +385,8 @@ def refresh_configured_version(tree: Path, pin: LustreVersion) -> bool:
         except OSError:
             pass
     print(
-        f"  Lustre version: {built} -> {new} without configure "
-        f"({len(users)} sources that compile it in are rebuilt)"
+        f"  Lustre version: {built} -> {new} without configure, in lctl "
+        f"get_param version and the tools ({len(users)} sources rebuilt); "
+        f"modinfo keeps {built} until configure runs"
     )
     return False

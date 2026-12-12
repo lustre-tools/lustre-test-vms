@@ -340,9 +340,10 @@ def _source_tree(tmp_path: Path) -> Path:
         "\tOBD_OCD_VERSION(LUSTRE_MAJOR, LUSTRE_MINOR, LUSTRE_PATCH, "
         "LUSTRE_FIX)\n",
         "libcfs.h": "#define LIBCFS_VERSION LUSTRE_VERSION_STRING\n",
-        "module.c": "MODULE_VERSION(LIBCFS_VERSION);\n",
-        "connect.c": "\tdata->ocd_version = LUSTRE_VERSION_CODE;\n",
-        "utils.c": 'printf("%s\\n", LUSTRE_VERSION_STRING);\n',
+        "lnet/libcfs/module.c": "MODULE_VERSION(LIBCFS_VERSION);\n",
+        "lustre/llite/llite_lib.c": "\tdata->ocd_version = LUSTRE_VERSION_CODE;\n",
+        "lustre/obdclass/obd_sysfs.c": 'return sprintf(buf, "%s\\n", LUSTRE_VERSION_STRING);\n',
+        "lustre/utils/obd.c": 'printf("%s\\n", LUSTRE_VERSION_STRING);\n',
         "gated.c": "#if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(2, 20, 53, 0)\n"
         "int old;\n#endif\n",
         "comment.c": "/* VERSION is not used here */\nint x;\n",
@@ -350,6 +351,7 @@ def _source_tree(tmp_path: Path) -> Path:
         "inline.h": "static inline int v(void) { return LUSTRE_FIX; }\n",
     }
     for name, text in files.items():
+        (main / name).parent.mkdir(parents=True, exist_ok=True)
         (main / name).write_text(text)
     _commit_all(main, "sources")
     return main
@@ -384,10 +386,11 @@ class TestRefreshConfiguredVersion:
         macro; not a conditional, a define, a comment or other code."""
         tree = _source_tree(tmp_path)
         assert version_users(tree) == [
-            "connect.c",
             "inline.h",
-            "module.c",
-            "utils.c",
+            "lnet/libcfs/module.c",
+            "lustre/llite/llite_lib.c",
+            "lustre/obdclass/obd_sysfs.c",
+            "lustre/utils/obd.c",
         ]
 
     def test_commit_part_rewritten_in_place(self, tmp_path: Path) -> None:
@@ -402,10 +405,20 @@ class TestRefreshConfiguredVersion:
         assert "1111111" not in h
         st = (tree / "config.status").read_text()
         assert 'D["LUSTRE_FIX"]=" 4"' in st and "1111111" not in st
-        # make must not see a newer config.h: that rebuilds everything
-        for name in ("config.h", "config.status", "plain.c", "gated.c"):
+        # make must not see a newer config.h: that rebuilds everything.
+        # Of the users, only what shows the version at run time is
+        # rebuilt; MODULE_VERSION and connect data stay stale.
+        for name in (
+            "config.h",
+            "config.status",
+            "plain.c",
+            "gated.c",
+            "lnet/libcfs/module.c",
+            "lustre/llite/llite_lib.c",
+            "inline.h",
+        ):
             assert (tree / name).stat().st_mtime == 1_000_000_000, name
-        for name in ("connect.c", "module.c", "utils.c", "inline.h"):
+        for name in ("lustre/obdclass/obd_sysfs.c", "lustre/utils/obd.c"):
             assert (tree / name).stat().st_mtime > 1_000_000_000, name
 
     def test_dirty_alone_changes_nothing(self, tmp_path: Path) -> None:
@@ -415,7 +428,7 @@ class TestRefreshConfiguredVersion:
         pin = LustreVersion("2.17.58_3_g1111111_dirty", "git", "2.17.58")
         assert refresh_configured_version(tree, pin) is False
         assert (tree / "config.h").read_text() == before
-        assert (tree / "utils.c").stat().st_mtime == 1_000_000_000
+        assert (tree / "lustre/utils/obd.c").stat().st_mtime == 1_000_000_000
 
     @pytest.mark.parametrize(
         "old,new",
@@ -455,7 +468,8 @@ class TestRefreshConfiguredVersion:
         assert "1111111" in (tree / "config.h").read_text()
 
     def test_version_header(self, tmp_path: Path) -> None:
-        """LU-21490 keeps it in a header of its own, which make follows."""
+        """LU-21490 keeps it in a header of its own: rewritten in place
+        like config.h, and the same few sources rebuilt."""
         tree = _source_tree(tmp_path)
         (tree / "config.h").write_text("#define LUSTRE_MAJOR 2\n")
         hdr = tree / "include" / "lustre_build_version.h"
@@ -465,11 +479,12 @@ class TestRefreshConfiguredVersion:
             '#define PACKAGE_VERSION "2.17.58_3_g1111111"\n'
         )
         os.utime(hdr, (1_000_000_000, 1_000_000_000))
+        os.utime(tree / "lustre/utils/obd.c", (1_000_000_000, 1_000_000_000))
         pin = LustreVersion("2.17.58_4_gabc1234", "git", "2.17.58")
         assert refresh_configured_version(tree, pin) is False
         assert "2.17.58_4_gabc1234" in hdr.read_text()
-        assert hdr.stat().st_mtime > 1_000_000_000
-        assert (tree / "utils.c").stat().st_mtime < hdr.stat().st_mtime
+        assert hdr.stat().st_mtime == 1_000_000_000
+        assert (tree / "lustre/utils/obd.c").stat().st_mtime > 1_000_000_000
 
     def test_incremental_build_takes_the_new_commit(
         self, tmp_path: Path

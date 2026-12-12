@@ -1937,23 +1937,24 @@ version nothing can determine (no tags, no version file) is a
 WARNING at the start and the end of the build.
 
 A build that skips configure would keep the last configure's
-version, so after a commit the modules and tools report the old
-one.  `refresh_configured_version` puts HEAD's in place without
-a reconfigure: it rewrites the version and `LUSTRE_FIX` in
-config.h and config.status with their mtimes kept (every object
-depends on config.h), and touches the tracked sources whose code
-compiles the version in (`version_users`: a use outside a
-preprocessor conditional of VERSION, PACKAGE_VERSION,
-PACKAGE_STRING, LUSTRE_VERSION_STRING or LUSTRE_FIX, or of a
-macro defined from one, such as LUSTRE_VERSION_CODE), about 50
-files on master, so make rebuilds those alone.  It reconfigures
-instead when MAJOR.MINOR.PATCH changed, or when FIX moved from or
-to 0 or across an `OBD_OCD_VERSION(M, m, p, F)` the tree compares
-against, since a conditional could then flip.  A `_dirty` change
-alone is left be.  An LU-21490 tree has its
-`lustre_build_version.h` rewritten, and make follows it.  The
-generated Makefiles, spec and .pc files keep the configured
-version until the next configure; nothing compiled reads them.
+version, so after a commit the tools report the old one.
+`refresh_configured_version` puts HEAD's in place without a
+reconfigure: it rewrites the version and `LUSTRE_FIX` in config.h
+and config.status (an LU-21490 tree's `lustre_build_version.h`)
+with their mtimes kept, since every object depends on config.h.
+It then touches only the sources that show the version at run time
+(`VISIBLE_PREFIXES`): obdclass's `obd_sysfs.c` and `class_obd.c`
+(`lctl get_param version`, the version ioctl) and the userspace
+tools under `lib/`, `lustre/utils/` and `lnet/utils/` (`lctl
+--version`, `lfs --version`, mkfs.lustre, mount.lustre), so a
+one-commit build costs a few seconds more, not a rebuild.  Every
+other compiled-in use stays stale until the next real configure:
+each module's MODULE_VERSION (what `modinfo` shows; obdclass's is
+current), the `ocd_version` sent in connect data, and the generated
+Makefiles, spec and .pc files.  It reconfigures instead when
+MAJOR.MINOR.PATCH changed, or when FIX moved from or to 0 or across
+an `OBD_OCD_VERSION(M, m, p, F)` the tree compares against, since a
+conditional could then flip.  A `_dirty` change alone is left be.
 
 ### Building on macOS: volumes, not virtiofs
 
