@@ -682,6 +682,10 @@ class TargetConfig:
         self.target_dir = (
             Path(local_dirs[name]) if name in local_dirs else TARGETS_DIR / name
         )
+        # The checkout's targets/: its common/ holds the shared files
+        # (config fragments, overlay, package lists) every target uses,
+        # a local one included, whose target_dir is outside the checkout.
+        self.targets_dir = TARGETS_DIR
 
         defaults = {**_DEFAULTS, **registry.get("defaults", {})}
         raw = targets[name]

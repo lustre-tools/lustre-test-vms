@@ -66,6 +66,31 @@ class TestLocalTargets:
             cfg.TargetConfig("rocky9").target_dir == tree / "targets" / "rocky9"
         )
 
+    def test_kernel_config_takes_the_checkouts_shared_files(
+        self, tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A local target's kernel gets targets/common's fragment and
+        overlay, which are not beside its own directory."""
+        from ltvm_pkg.kernel_build import (
+            _build_config_fragment,
+            _build_config_overlay,
+        )
+
+        common = tree / "targets" / "common"
+        (common / "kernel-config.overlay").write_text("CONFIG_KPROBES=y\n")
+        before = (
+            _build_config_fragment(cfg.TargetConfig("rocky9-dbg")),
+            _build_config_overlay(cfg.TargetConfig("rocky9-dbg")),
+        )
+        monkeypatch.setenv(
+            cfg.LOCAL_TARGETS_ENV, str(move_to_local(tree, "rocky9-dbg"))
+        )
+        tc = cfg.TargetConfig("rocky9-dbg")
+        assert "CONFIG_VIRTIO=y" in _build_config_fragment(tc)
+        assert "CONFIG_KASAN=y" in _build_config_fragment(tc)
+        assert _build_config_overlay(tc) == "CONFIG_KPROBES=y\n"
+        assert (_build_config_fragment(tc), _build_config_overlay(tc)) == before
+
     def test_listed_with_the_checkouts(
         self, tree: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
