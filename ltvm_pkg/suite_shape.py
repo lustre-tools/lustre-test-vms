@@ -197,7 +197,9 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "slow": 0,
         "selinux": 0,
         "target": "",
-        "disk": str(cfg["disk_size"]).upper() if cfg.get("disk_size") else "",
+        "disk": str(cfg["disk_size"]).strip().upper()
+        if cfg.get("disk_size")
+        else "",
     }
 
 
@@ -206,7 +208,7 @@ def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     if cfg.get("vcpus"):
         d["vcpus"] = int(cfg["vcpus"])
     if cfg.get("disk_size"):
-        d["disk"] = str(cfg["disk_size"]).upper()
+        d["disk"] = str(cfg["disk_size"]).strip().upper()
     return d
 
 
