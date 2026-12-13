@@ -129,7 +129,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
                 "cluster create requires at least one node spec",
                 use_json,
                 hint="ltvm cluster create <name> [TARGET] "
-                "<roles:vm[:disks]> ...",
+                "<roles:vm[:disks[:osts]]> ...",
             )
 
     nodes = specs
@@ -139,8 +139,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             f"not a node spec: {bad[0]!r}; give per-node targets with "
             f"--node-target VM=TARGET",
             use_json,
-            hint="ltvm cluster create <name> [TARGET] <roles:vm[:disks]> "
-            "... [--node-target VM=TARGET]",
+            hint="ltvm cluster create <name> [TARGET] "
+            "<roles:vm[:disks[:osts]]> ... [--node-target VM=TARGET]",
         )
 
     # --node-target VM=TARGET gives one node its own target, so a cluster
