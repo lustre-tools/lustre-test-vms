@@ -1718,6 +1718,14 @@ and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.
 
+**A patch's run: `--review`.**  It adds the suites Autotest's review
+testing runs on a patch for the backend (`suite_plan.review_suites`,
+the `review` lists in full-suites.json): the full groups' suites less
+the optional review-dne-part-9 group (performance-sanity,
+sanity-benchmark, parallel-scale and its NFS variants, racer,
+obdfilter-survey), which runs on about 12% of review builds.  Use it to
+test one patch as Autotest does; `--full` is the batch run.
+
 **A full run: `--full`.**  It adds every suite Autotest's full groups
 ran to the suites given (`suite_queue.with_full`), the ZFS groups'
 (`full-zfs-part-N`) with `--zfs` and the ldiskfs groups'

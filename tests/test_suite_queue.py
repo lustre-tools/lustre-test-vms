@@ -638,6 +638,41 @@ class TestFull:
             "sanity-sec",
         ]
 
+    def test_review_list_by_backend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        f = tmp_path / "full.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "review": {
+                        "ldiskfs": ["sanity", "sanityn"],
+                        "zfs": ["sanity"],
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(sp, "FULL_SUITES", f)
+        assert sp.review_suites() == ["sanity", "sanityn"]
+        assert sp.review_suites(zfs=True) == ["sanity"]
+        assert sq.with_full(["sanityn@cluster"], False, review=True) == [
+            "sanityn@cluster",
+            "sanity",
+        ]
+
+    def test_bundled_review_list_leaves_out_part_9(self) -> None:
+        for zfs in (False, True):
+            names = set(sp.review_suites(zfs))
+            assert {"sanity", "conf-sanity", "sanity-ec"} <= names
+            assert not names & {
+                "performance-sanity",
+                "sanity-benchmark",
+                "parallel-scale",
+                "racer",
+                "obdfilter-survey",
+            }
+            assert names <= set(sp.full_suites(zfs)) | {"sanity-selinux"}
+
     def test_bundled_list_has_both_backends(self) -> None:
         for zfs in (False, True):
             names = sp.full_suites(zfs)

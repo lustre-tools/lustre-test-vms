@@ -846,6 +846,14 @@ def deal_order(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 FULL_SUITES = SUITE_DATA / "full-suites.json"
 
 
+def review_suites(zfs: bool = False) -> list[str]:
+    """The suites Autotest's review testing runs on a patch for the
+    backend (enforced, on most review builds), from the bundled
+    snapshot."""
+    review = json.loads(FULL_SUITES.read_text()).get("review", {})
+    return list(review.get("zfs" if zfs else "ldiskfs", []))
+
+
 def full_suites(zfs: bool = False) -> list[str]:
     """Every suite Autotest's full groups ran for the backend
     (full-zfs-part-N for ZFS, full-part-N for ldiskfs), from the
