@@ -1928,6 +1928,14 @@ A cluster shape estimates from its own, then CI's (which come from
 clusters), then the single VM's.  `ltvm suite timings --shape cluster`
 shows them.
 
+A suite that needs more OSTs than its shape has runs on a copy of the
+shape with them (`suite_shape.SUITE_OSTS`, `suite_queue.fit_shapes`):
+sanity-ec, which skips most subtests below 8, goes from `single` to
+`single-osts8` and from `cluster` to `cluster-osts8` (a cluster's OSTs
+spread over its OSS hosts).  The copy is added to the queue's shapes
+and keys its own timings (`single:osts=8`).  `sanity-ec:OSTCOUNT=7`
+still runs fewer, as Autotest's full groups do.
+
 `--subtests-key split` reads the cluster subsets file
 (`{suite: {single, cluster, unsure, whole_suite_on_cluster, shapes}}`,
 keys may carry the suite's environment, `sanity-sec:SHARED_KEY=true`)
