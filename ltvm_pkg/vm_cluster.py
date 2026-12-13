@@ -1691,10 +1691,12 @@ def _deploy_one_node(
     zfs_staging: Path | None = None,
     userspace_only: bool = False,
     need_zfs: bool = False,
+    zfs_arc_max: str | None = None,
 ) -> tuple[str, int, str]:
     """Deploy Lustre to one cluster node.
 
     ``need_zfs`` refuses a node that has no ZFS to run its targets on.
+    ``zfs_arc_max`` is --zfs-arc-max (deploy.configure_zfs_arc).
 
     Returns (node_name, returncode, output_message).
 
@@ -1702,6 +1704,7 @@ def _deploy_one_node(
     pointed at; it determines where the per-tree staging dir lives.
     """
     from ltvm_pkg.deploy import (
+        configure_zfs_arc,
         configure_zfs_mmp,
         deploy_to_vm,
         require_zfs_modules,
@@ -1738,6 +1741,7 @@ def _deploy_one_node(
         if need_zfs:
             require_zfs_modules(vm)
             configure_zfs_mmp(vm)
+            configure_zfs_arc(vm, zfs_arc_max)
         # No fstype here: the cluster block written further down
         # (generate_local_sh) sets FSTYPE for every node, after anything
         # written here.
@@ -1747,6 +1751,7 @@ def _deploy_one_node(
             os_family=os_family,
             zfs_staging=zfs_staging,
             userspace_only=userspace_only,
+            zfs_arc_max=zfs_arc_max,
         )
         return node_name, 0, "ok"
     except RuntimeError as e:
@@ -2555,6 +2560,14 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     zfs_source = getattr(args, "zfs_source", None)
     if zfs_source and zfs_version_arg:
         die("pass --zfs-version or --zfs-source, not both")
+    zfs_arc_max = getattr(args, "zfs_arc_max", None)
+    if zfs_arc_max is not None:
+        from ltvm_pkg.deploy import parse_zfs_arc_max
+
+        try:
+            zfs_arc_max = parse_zfs_arc_max(zfs_arc_max)
+        except ValueError as e:
+            die(f"--zfs-arc-max: {e}")
     if zfs_source:
         zfs_source = str(Path(zfs_source).expanduser().resolve())
     ship_zfs = (
@@ -2762,6 +2775,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     need_zfs=(
                         userspace_only and fstype == "zfs" and node.is_server
                     ),
+                    zfs_arc_max=zfs_arc_max,
                 ),
                 success_verb="deployed",
                 failure_verb="FAILED",

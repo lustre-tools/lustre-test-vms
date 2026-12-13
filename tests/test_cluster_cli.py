@@ -1652,7 +1652,7 @@ class TestCmdClusterDeployMountLimit:
                 vm_cluster,
                 "_deploy_one_node",
                 side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
+            ) as node_deploy,
             patch.object(vm_cluster, "probe_mgs_lnet"),
             patch.object(vm_cluster, "generate_local_sh", return_value=""),
             patch.object(
@@ -1675,7 +1675,24 @@ class TestCmdClusterDeployMountLimit:
                     **args,
                 )
             )
+        self.node_deploy = node_deploy
         return int(llmount.call_args.kwargs["timeout"])
+
+    def test_zfs_arc_max_reaches_every_node(self, tmp_path: Path) -> None:
+        with patch.object(vm_cluster, "_staged_zfs", return_value=None):
+            self._deploy(tmp_path, fstype="zfs", zfs_arc_max="768m")
+        got = {c.kwargs["zfs_arc_max"] for c in self.node_deploy.call_args_list}
+        assert got == {"768M"}
+
+    def test_zfs_arc_max_refused_before_deploying(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch.object(vm_cluster, "_staged_zfs", return_value=None),
+            pytest.raises(SystemExit),
+        ):
+            self._deploy(tmp_path, fstype="zfs", zfs_arc_max="lots")
+        assert "--zfs-arc-max" in capsys.readouterr().err
 
     def test_scales_with_the_targets(self, tmp_path: Path) -> None:
         from ltvm_pkg.deploy import llmount_timeout

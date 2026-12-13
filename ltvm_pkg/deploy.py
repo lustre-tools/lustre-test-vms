@@ -442,6 +442,7 @@ def deploy_to_vm(
     ost_count: int | None = None,
     lnet: bool = False,
     lnet_required: bool = False,
+    zfs_arc_max: str | None = None,
 ) -> None:
     """Stream a Lustre staging tree into a VM.
 
@@ -461,6 +462,9 @@ def deploy_to_vm(
     7. With ``lnet``, for a VM not in a cluster, set NETTYPE and MGSNID
        to the net its lnet.conf runs (configure_single_lnet); a net it
        cannot work out fails the deploy only with ``lnet_required``
+
+    A ZFS deploy also caps the ARC (configure_zfs_arc, ``zfs_arc_max``)
+    and turns off MMP's pool suspend (configure_zfs_mmp).
 
     Raises RuntimeError on failure.
     """
@@ -487,6 +491,7 @@ def deploy_to_vm(
                 ost_count=ost_count,
                 lnet=lnet,
                 lnet_required=lnet_required,
+                zfs_arc_max=zfs_arc_max,
             )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -535,6 +540,7 @@ def _deploy_to_vm(
     ost_count: int | None,
     lnet: bool,
     lnet_required: bool,
+    zfs_arc_max: str | None = None,
 ) -> None:
     if not staging.is_dir():
         raise RuntimeError(f"Staging directory not found: {staging}")
@@ -596,6 +602,7 @@ def _deploy_to_vm(
 
     if (zfs_staging is not None and not userspace_only) or fstype == "zfs":
         configure_zfs_mmp(vm)
+        configure_zfs_arc(vm, zfs_arc_max)
 
     # Configure test framework's local.sh with VM disk topology
     if vm.mdt_disks or vm.ost_disks:
@@ -948,6 +955,140 @@ def configure_zfs_mmp(vm: VMInfo) -> None:
         print(
             f"warning: could not turn off ZFS's MMP suspend on {vm.name} "
             f"({(r.stderr or '').strip()}); a stalled guest may panic",
+            file=sys.stderr,
+        )
+
+
+ZFS_ARC_CONF = "/etc/modprobe.d/ltvm-zfs-arc.conf"
+_ZFS_ARC_PARAM = "/sys/module/zfs/parameters/zfs_arc_max"
+ZFS_ARC_ENV = "LTVM_ZFS_ARC_MAX"
+# The default cap: this share of the VM's memory, and never under the
+# floor.  ZFS's own default on Linux is 5/8 of memory or all but 1 GiB,
+# whichever is more, which leaves a 2-3 GB test VM too little for the
+# client and the Lustre servers.
+ZFS_ARC_SHARE = 4
+ZFS_ARC_FLOOR_MB = 256
+# ZFS ignores a zfs_arc_max under 64 MiB (MIN_ARC_MAX).
+_ZFS_ARC_MIN_MB = 64
+_ARC_SIZE_RE = re.compile(r"^([0-9]+)([KMGT]?)i?B?$", re.IGNORECASE)
+_ARC_UNITS = {
+    "": 1 << 20,
+    "K": 1 << 10,
+    "M": 1 << 20,
+    "G": 1 << 30,
+    "T": 1 << 40,
+}
+
+
+def parse_zfs_arc_max(value: str) -> str:
+    """Check a --zfs-arc-max / LTVM_ZFS_ARC_MAX value; return it normalised.
+
+    ``auto`` (the cap scaled to the VM), ``off`` (ZFS's own default), a
+    percentage of the VM's memory (``30%``), or a size (``768M``, ``1G``;
+    a bare number is MiB).  Raises ValueError for anything else.
+    """
+    v = value.strip().lower()
+    if v in ("", "auto"):
+        return "auto"
+    if v in ("off", "default", "0"):
+        return "off"
+    if v.endswith("%"):
+        pct = v[:-1]
+        if not pct.isdigit() or not 0 < int(pct) < 100:
+            raise ValueError(
+                f"zfs_arc_max {value!r}: a percentage is 1% to 99%"
+            )
+        return f"{int(pct)}%"
+    if not _ARC_SIZE_RE.match(v):
+        raise ValueError(
+            f"zfs_arc_max {value!r}: give auto, off, a percentage (30%) "
+            f"or a size (768M, 1G)"
+        )
+    return v.upper()
+
+
+def zfs_arc_max_bytes(mem_mb: int, setting: str | None) -> int | None:
+    """The zfs_arc_max for a VM of *mem_mb* MiB, or None for ZFS's own.
+
+    *setting* is as parse_zfs_arc_max takes it; None means ``auto``: a
+    quarter of the memory with a 256 MiB floor, and never more than half
+    of it.  Raises ValueError for a setting ZFS would ignore.
+    """
+    s = parse_zfs_arc_max(setting or "auto")
+    if s == "off":
+        return None
+    mem = int(mem_mb) << 20
+    if s == "auto":
+        floor = ZFS_ARC_FLOOR_MB << 20
+        return min(max(mem // ZFS_ARC_SHARE, floor), mem // 2)
+    if s.endswith("%"):
+        n = mem * int(s[:-1]) // 100
+    else:
+        m = _ARC_SIZE_RE.match(s)
+        assert m is not None
+        n = int(m.group(1)) * _ARC_UNITS[m.group(2).upper()]
+    if n < _ZFS_ARC_MIN_MB << 20 or n >= mem:
+        raise ValueError(
+            f"zfs_arc_max {setting}: {n >> 20} MiB is outside what ZFS "
+            f"takes on a {mem_mb} MiB VM ({_ZFS_ARC_MIN_MB} MiB up to "
+            f"less than its memory)"
+        )
+    return n
+
+
+def _guest_mem_mb(vm: VMInfo) -> int:
+    """The guest kernel's MemTotal in MiB, else the VM's ``-m``.
+
+    ZFS sizes the ARC from what the kernel manages, which is the VM's
+    memory less kdump's reserve (crashkernel=, 512 MiB from 2 GiB up)
+    and the kernel's own: 1448 MiB of a 2048 MiB VM.
+    """
+    try:
+        r = run_ssh(
+            vm.ip,
+            "awk '/^MemTotal:/{print $2}' /proc/meminfo",
+            timeout=step_timeout(),
+        )
+        kb = int((r.stdout or "").strip() or 0) if r.returncode == 0 else 0
+    except (subprocess.TimeoutExpired, ValueError):
+        kb = 0
+    return kb // 1024 if kb > 0 else int(vm.mem)
+
+
+def configure_zfs_arc(vm: VMInfo, setting: str | None = None) -> None:
+    """Cap the ZFS ARC on *vm*, scaled to its memory.
+
+    The ARC grows to ZFS's default of most of RAM, and a 2-3 GB test VM
+    then runs out of memory.  *setting* (``--zfs-arc-max``), else
+    ``LTVM_ZFS_ARC_MAX``, else ``auto`` picks the cap from the guest's
+    MemTotal (zfs_arc_max_bytes); ``off`` removes ltvm's cap.  Written
+    to modprobe.d for the next load, and to the loaded module now.
+    Raises RuntimeError for a setting that is not valid on this VM.
+    """
+    if setting is None:
+        setting = os.environ.get(ZFS_ARC_ENV)
+    try:
+        parse_zfs_arc_max(setting or "auto")
+    except ValueError as e:
+        raise RuntimeError(f"{vm.name}: {e}") from None
+    try:
+        nbytes = zfs_arc_max_bytes(_guest_mem_mb(vm), setting)
+    except ValueError as e:
+        raise RuntimeError(f"{vm.name}: {e}") from None
+    if nbytes is None:
+        script = f"rm -f {ZFS_ARC_CONF}"
+    else:
+        script = (
+            f"echo 'options zfs zfs_arc_max={nbytes}' > {ZFS_ARC_CONF}"
+            f" && {{ [ ! -e {_ZFS_ARC_PARAM} ] || "
+            f"echo {nbytes} > {_ZFS_ARC_PARAM}; }}"
+        )
+    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        print(
+            f"warning: could not set the ZFS ARC cap on {vm.name} "
+            f"({(r.stderr or '').strip()}); a small VM may run out of "
+            f"memory",
             file=sys.stderr,
         )
 

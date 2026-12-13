@@ -856,3 +856,242 @@ class TestZfsSourceWiring:
         assert 'build_cmd += ["--zfs-source", zfs_source]' in src
         src = Path("ltvm_pkg/vm_cluster.py").read_text()
         assert 'build_cmd += ["--zfs-source", zfs_source]' in src
+
+
+class TestZfsArcCap:
+    """ZFS deploys cap the ARC, which otherwise ran small VMs out of memory."""
+
+    MiB = 1 << 20
+
+    @pytest.mark.parametrize(
+        ("mem", "want"),
+        [
+            (2048, 512),  # a quarter
+            (3072, 768),
+            (8192, 2048),
+            (768, 256),  # the floor
+            (384, 192),  # never more than half
+        ],
+    )
+    def test_auto_scales_with_the_vm(self, mem: int, want: int) -> None:
+        assert dp.zfs_arc_max_bytes(mem, None) == want * self.MiB
+        assert dp.zfs_arc_max_bytes(mem, "auto") == want * self.MiB
+
+    @pytest.mark.parametrize(
+        ("setting", "want"),
+        [
+            ("1G", 1024),
+            ("1g", 1024),
+            ("1GiB", 1024),
+            ("768M", 768),
+            ("768", 768),  # a bare number is MiB
+            ("65536K", 64),
+            ("25%", 512),
+            (" 30% ", 614),
+        ],
+    )
+    def test_explicit(self, setting: str, want: int) -> None:
+        assert dp.zfs_arc_max_bytes(2048, setting) == pytest.approx(
+            want * self.MiB, abs=self.MiB
+        )
+
+    @pytest.mark.parametrize("setting", ["off", "OFF", "default", "0"])
+    def test_off_leaves_zfs_its_default(self, setting: str) -> None:
+        assert dp.zfs_arc_max_bytes(2048, setting) is None
+
+    @pytest.mark.parametrize(
+        "setting", ["lots", "1.5G", "0%", "100%", "32M", "2G", "4G", "-1G"]
+    )
+    def test_refuses_what_zfs_would_ignore(self, setting: str) -> None:
+        with pytest.raises(ValueError):
+            dp.zfs_arc_max_bytes(2048, setting)
+
+    def test_parse_normalises(self) -> None:
+        assert dp.parse_zfs_arc_max(" Auto ") == "auto"
+        assert dp.parse_zfs_arc_max("768m") == "768M"
+        assert dp.parse_zfs_arc_max("Default") == "off"
+
+    @staticmethod
+    def _guest(memtotal_mb: int | None) -> SimpleNamespace:
+        if memtotal_mb is None:
+            return SimpleNamespace(returncode=1, stdout="", stderr="no")
+        return SimpleNamespace(
+            returncode=0, stdout=f"{memtotal_mb * 1024}\n", stderr=""
+        )
+
+    def _run(
+        self,
+        tmp_path: Path,
+        mem: int = 2048,
+        setting: str | None = None,
+        memtotal: int | None = -1,
+    ) -> tuple[Path, Path]:
+        import subprocess
+
+        param = tmp_path / "param"
+        param.write_text("0\n")
+        conf = tmp_path / "arc.conf"
+        conf.write_text("old\n")
+        vm = _vm()
+        vm.mem = mem
+        with patch.object(dp, "run_ssh") as ssh:
+            guest = self._guest(mem if memtotal == -1 else memtotal)
+            ssh.side_effect = [guest, SimpleNamespace(returncode=0, stderr="")]
+            dp.configure_zfs_arc(vm, setting)
+        script = (
+            ssh.call_args.args[1]
+            .replace(dp.ZFS_ARC_CONF, str(conf))
+            .replace(dp._ZFS_ARC_PARAM, str(param))
+        )
+        subprocess.run(["bash", "-c", script], check=True)
+        return conf, param
+
+    def test_script_writes_modprobe_and_the_live_param(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        conf, param = self._run(tmp_path, mem=3072)
+        n = 768 * self.MiB
+        assert conf.read_text() == f"options zfs zfs_arc_max={n}\n"
+        assert param.read_text() == f"{n}\n"
+
+    def test_unloaded_module_gets_the_file_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        vm = _vm()
+        vm.mem = 2048
+        conf = tmp_path / "arc.conf"
+        with patch.object(dp, "run_ssh") as ssh:
+            ssh.return_value = self._guest(2048)
+            dp.configure_zfs_arc(vm)
+        script = (
+            ssh.call_args.args[1]
+            .replace(dp.ZFS_ARC_CONF, str(conf))
+            .replace(dp._ZFS_ARC_PARAM, str(tmp_path / "absent"))
+        )
+        subprocess.run(["bash", "-c", script], check=True)
+        assert conf.exists()
+        assert not (tmp_path / "absent").exists()
+
+    def test_sized_from_what_the_guest_kernel_has(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # a 2048 MiB VM keeps 1448 MiB after kdump's 512 MiB reserve
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        conf, _ = self._run(tmp_path, mem=2048, memtotal=1448)
+        assert conf.read_text() == f"options zfs zfs_arc_max={362 * self.MiB}\n"
+
+    def test_falls_back_to_the_vm_size(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        conf, _ = self._run(tmp_path, mem=2048, memtotal=None)
+        assert conf.read_text() == f"options zfs zfs_arc_max={512 * self.MiB}\n"
+
+    def test_environment_sets_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(dp.ZFS_ARC_ENV, "1G")
+        conf, _ = self._run(tmp_path)
+        assert conf.read_text() == f"options zfs zfs_arc_max={1 << 30}\n"
+
+    def test_argument_wins_over_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(dp.ZFS_ARC_ENV, "1G")
+        conf, _ = self._run(tmp_path, setting="384M")
+        assert conf.read_text() == (
+            f"options zfs zfs_arc_max={384 * self.MiB}\n"
+        )
+
+    def test_off_removes_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        conf, param = self._run(tmp_path, setting="off")
+        assert not conf.exists()
+        assert param.read_text() == "0\n"
+
+    def test_bad_setting_fails_the_deploy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(dp.ZFS_ARC_ENV, "lots")
+        vm = _vm()
+        vm.mem = 2048
+        with (
+            patch.object(dp, "run_ssh") as ssh,
+            pytest.raises(RuntimeError, match="co7-zfs"),
+        ):
+            dp.configure_zfs_arc(vm)
+        ssh.assert_not_called()
+
+    def _deploy(self, tmp_path: Path, **kw: object) -> MagicMock:
+        lustre = tmp_path / "lustre"
+        (lustre / "lib" / "modules").mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(dp, "_stream_tree"),
+            patch.object(dp, "verify_deployed_modules"),
+            patch.object(dp, "retire_stale_zfs"),
+            patch.object(dp, "configure_zfs_mmp"),
+            patch.object(dp, "configure_zfs_arc") as arc,
+            patch.object(dp, "run_ssh") as ssh,
+        ):
+            ssh.return_value = SimpleNamespace(
+                returncode=0, stdout="", stderr=""
+            )
+            dp.deploy_to_vm(_vm(), lustre, **kw)
+        return arc
+
+    def test_zfs_deploy_sets_it(self, tmp_path: Path) -> None:
+        arc = self._deploy(tmp_path, zfs_staging=tmp_path, zfs_arc_max="1G")
+        assert arc.call_args.args[1] == "1G"
+
+    def test_userspace_only_zfs_sets_it(self, tmp_path: Path) -> None:
+        arc = self._deploy(tmp_path, userspace_only=True, fstype="zfs")
+        assert arc.called and arc.call_args.args[1] is None
+
+    def test_ldiskfs_leaves_it(self, tmp_path: Path) -> None:
+        assert not self._deploy(tmp_path).called
+
+    def test_cluster_node_passes_it_on(self, tmp_path: Path) -> None:
+        node = MagicMock(
+            os_id="rocky9",
+            arch="x86_64",
+            variant="base",
+            kernel="/a/kernels/5.14-rhel9.7-5.14.0-611.55.1.el9_7/vmlinuz",
+        )
+        with (
+            patch.object(vc.VMInfo, "load", return_value=node),
+            patch.object(dp, "deploy_to_vm") as deploy,
+            patch.object(dp, "require_zfs_modules"),
+            patch.object(dp, "configure_zfs_mmp"),
+            patch.object(dp, "configure_zfs_arc") as arc,
+        ):
+            got = vc._deploy_one_node(
+                "co7-oss",
+                tmp_path,
+                userspace_only=True,
+                need_zfs=True,
+                zfs_arc_max="512M",
+            )
+        assert got[1] == 0, got
+        assert arc.call_args.args == (node, "512M")
+        assert deploy.call_args.kwargs["zfs_arc_max"] == "512M"
+
+    def test_both_deploy_commands_take_the_flag(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("ltvm_main", "ltvm")
+        spec = importlib.util.spec_from_loader("ltvm_main", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        parser = mod.build_parser()
+        for argv in (["deploy-lustre", "co1-x"], ["cluster", "deploy", "co1"]):
+            ns = parser.parse_args([*argv, "--zfs-arc-max", "1G"])
+            assert ns.zfs_arc_max == "1G", argv
+            assert parser.parse_args(argv).zfs_arc_max is None, argv

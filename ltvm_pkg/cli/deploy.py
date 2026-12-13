@@ -519,6 +519,15 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         except ZfsBuildError as e:
             return _error(str(e), use_json)
 
+    zfs_arc_max = getattr(args, "zfs_arc_max", None)
+    if zfs_arc_max is not None:
+        from ltvm_pkg.deploy import parse_zfs_arc_max
+
+        try:
+            zfs_arc_max = parse_zfs_arc_max(zfs_arc_max)
+        except ValueError as e:
+            return _error(f"--zfs-arc-max: {e}", use_json)
+
     # --userspace-only ships no modules, so it cannot install ZFS.  It
     # can still pin --fstype zfs on a VM that has ZFS already, which
     # deploy_to_vm checks.
@@ -800,6 +809,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 ost_count=ost_count,
                 lnet=True,
                 lnet_required=bool(args.mount),
+                zfs_arc_max=zfs_arc_max,
             )
         except RuntimeError as e:
             return _error(str(e), use_json)

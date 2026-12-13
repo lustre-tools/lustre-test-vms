@@ -747,6 +747,22 @@ host load had its pool suspended and, with failmode=panic, panicked.
 The setting keeps the MMP writes and import check and drops only the
 suspend.
 
+It also caps the ARC (`deploy.configure_zfs_arc`), in
+`/etc/modprobe.d/ltvm-zfs-arc.conf` and on the loaded module.  ZFS's own
+`zfs_arc_max` on Linux is 5/8 of memory or all but 1 GiB, whichever is
+more, and a 2-3 GB VM running the client and every server on ZFS ran out
+of memory under it.  `auto`, the default, is a quarter of the guest's
+MemTotal with a 256 MiB floor and at most half (`zfs_arc_max_bytes`):
+MemTotal rather than `-m`, because kdump's reserve (512 MiB from 2 GiB
+up) leaves a 2048 MiB VM 1448 MiB, so it gets 362 MiB.  `--zfs-arc-max`
+on `deploy-lustre` and `cluster deploy`, else `LTVM_ZFS_ARC_MAX`, takes
+`auto`, `off` (removes ltvm's file; the loaded module keeps its cap until
+it is reloaded), a size (`768M`, `1G`; a bare number is MiB) or a share
+(`30%`).  A value ZFS would ignore (under 64 MiB, or not under MemTotal)
+fails the deploy.  `suite queue` takes it as `--deploy-opt=--zfs-arc-max=N`
+and `--cluster-deploy-opt=...`, or from the environment, which its
+deploys inherit.
+
 For ZFS the test framework takes `MDSDEV*`/`OSTDEV*` as
 the **vdevs** to build pools on and derives the dataset
 names itself (`$FSNAME-mdt1/mdt1`), so the `/dev/vd*`
