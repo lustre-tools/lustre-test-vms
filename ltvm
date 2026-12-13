@@ -3497,24 +3497,24 @@ def build_parser() -> argparse.ArgumentParser:
     sqp = suite_sub.add_parser(
         "queue",
         parents=[common],
-        help="Run many suites over short-lived single VMs, split by local "
-        "timings",
+        help="Run many suites over short-lived VMs and clusters, split "
+        "by local timings",
         description=(
             "Cut each suite into contiguous jobs of about --chunk-minutes "
             "(local timings, else CI's scaled, else a flat guess), and run "
-            "them on up to --max-vms VMs made for the purpose: each worker "
-            "creates and deploys its VM, takes the longest job left, and "
-            "destroys the VM when none is left.  A VM that crashes or hangs "
-            "is remade and its job's remainder retried once.  Single VMs "
-            "only: clusters are not queued yet."
+            "them on up to --max-vms VMs and --max-clusters clusters made "
+            "for the purpose: each worker makes a machine of the shape the "
+            "longest pending job wants, runs the jobs of that shape, and "
+            "destroys it when none is left.  A machine that crashes or "
+            "hangs is remade and its job's remainder retried once."
         ),
     )
     sqp.add_argument(
         "suites",
         nargs="*",
-        metavar="SUITE[:VAR=VAL,...]",
-        help="Suites, each with optional environment "
-        "(sanity-sec:SHARED_KEY=true)",
+        metavar="SUITE[@SHAPE][:VAR=VAL,...]",
+        help="Suites, each with optional shape and environment "
+        "(sanity-krb5@cluster, sanity-sec:SHARED_KEY=true)",
     )
     sqp.add_argument(
         "--lustre-tree",
@@ -3580,6 +3580,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="VMs at once (default 4; never more than there are jobs)",
     )
     sqp.add_argument(
+        "--max-clusters",
+        dest="max_clusters",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Clusters at once (default 1; never more than there are "
+        "cluster jobs)",
+    )
+    sqp.add_argument(
+        "--shape",
+        action="append",
+        default=None,
+        metavar="NAME=SPEC",
+        help="Define or redefine a shape (repeatable): single[:k=v,...] "
+        "or cluster[:k=v,...], e.g. c3=cluster:clients=3 or "
+        "mgt=single:mgs=1,mdts=4; cluster defaults to 1 MGS+MDS host "
+        "(2 MDTs), 1 OSS host (4 OSTs), 2 clients, 2 vCPU and 2048 MB "
+        "per node",
+    )
+    sqp.add_argument(
+        "--default-shape",
+        dest="default_shape",
+        default=None,
+        metavar="NAME",
+        help="Shape for suites given none (default single)",
+    )
+    sqp.add_argument(
+        "--cluster-create-opt",
+        dest="cluster_create_opt",
+        action="append",
+        default=None,
+        metavar="OPT",
+        help="Another option for ltvm cluster create, repeatable, with =",
+    )
+    sqp.add_argument(
+        "--cluster-deploy-opt",
+        dest="cluster_deploy_opt",
+        action="append",
+        default=None,
+        metavar="OPT",
+        help="Another option for ltvm cluster deploy, repeatable, with =",
+    )
+    sqp.add_argument(
         "--chunk-minutes",
         dest="chunk_minutes",
         type=float,
@@ -3623,7 +3666,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="subtests_key",
         default=None,
         metavar="KEY",
-        help="Which list of each suite in --subtests-file (single, cluster)",
+        help="Which list of each suite in --subtests-file (single, "
+        "cluster), or split: each suite's single list on single VMs and "
+        "the rest of it on clusters",
     )
     sqp.add_argument(
         "--subtests-except",
@@ -3699,6 +3744,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["ldiskfs", "zfs"],
         default="ldiskfs",
         help="Which timings (default ldiskfs)",
+    )
+    stp.add_argument(
+        "--shape",
+        default=None,
+        metavar="TAG",
+        help="A shape's timings, by its tag (cluster, or "
+        "cluster:clients=3); default the plain single VM's",
     )
     _stp_import = stp.add_argument(
         "--import",

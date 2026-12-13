@@ -711,24 +711,39 @@ VM.  `run` now turns them into the options, with a note.
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
 suites into jobs of about `--chunk-minutes` by local timings, makes up
-to `--max-vms` VMs, runs the longest job first on each, and destroys
-each VM as soon as no job is left for it; a crashed or hung VM is
-remade and the rest of its job retried once:
+to `--max-vms` VMs and `--max-clusters` clusters (default 1), runs the
+longest job first on each, and destroys each as soon as no job is left
+for it; a crashed or hung one is remade and the rest of its job retried
+once:
 
 ```bash
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix co3q --dry-run
 ltvm suite queue ... --subtests sanity=0a..48e --except-subtests sanityn=77k
+ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
+ltvm suite queue --subtests-file cluster-subsets.json --subtests-key split \
+    --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 ```
+
+A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
+VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
+clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
+(`c3=cluster:clients=3`, `mgt=single:mgs=1,mdts=4`), and `SUITE@NAME`
+puts a suite on one.  With `--subtests-key split`, each suite in the
+file runs its `single` list on single VMs and everything else of it
+(`cluster`, `unsure`, and subtests in no list, which it notes) on a
+cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape
+`mgt` instead.  A suite the file does not name runs whole on
+`--default-shape`.
 
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
 of pass/fail/skip per suite, planned subtests that left no result
-(`not run`), and the VM-hours it cost.  Pick a `--prefix` no VM uses;
-it refuses names that exist, and never deploys to or destroys a VM
-another owner made.  Single VMs only: run cluster suites with `suite
-run`.
+(`not run`), and the VM-hours, vCPU-hours and GB-hours it cost, per
+shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
+exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
+to or destroys a VM or cluster another owner made.
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted

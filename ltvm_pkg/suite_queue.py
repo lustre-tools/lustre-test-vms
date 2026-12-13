@@ -1,4 +1,4 @@
-"""ltvm suite queue: run many suites over short-lived single VMs.
+"""ltvm suite queue: run many suites over short-lived VMs and clusters.
 
 A static split (one VM per suite, or per fixed START_AT/STOP_AT range,
 all made up front and kept to the end) left a December run 47% busy:
@@ -10,23 +10,27 @@ is work for them and destroys each as soon as there is none:
 
 - suite_plan cuts each suite into jobs of about --chunk-minutes by local
   timings;
-- up to --max-vms workers (never more than there are jobs) each make a
-  VM (`ltvm create` + `deploy-lustre`, the checkout's own ltvm as
-  `cluster create` runs it, so each step has its own process and log),
-  take the longest job left, run it through suite_run's recipe, wait on
-  the guest's run.sh rather than polling, collect, and take the next;
-- a worker with no job left destroys its VM at once;
+- each job has a shape (suite_shape): a single VM, or a cluster with its
+  node counts.  Up to --max-vms single-VM workers and --max-clusters
+  cluster workers (never more of a kind than it has jobs) each make a
+  machine of the shape the longest pending job wants (`ltvm create` +
+  `deploy-lustre`, or `cluster create` + `cluster deploy`, the
+  checkout's own ltvm, so each step has its own process and log), take
+  the longest job of that shape, run it through suite_run's recipe,
+  wait on the guest's run.sh rather than polling, collect, and take the
+  next of the same shape;
+- a worker with no job left of its machine's shape destroys it at once,
+  and makes one of another shape of its kind if that has jobs;
 - a VM that crashes, stops answering or hangs past the job's limit is
   destroyed and made again; its job is failed once and what was left of
   it requeued once.  A job that ran no subtest at all (a wedged VM) is
   requeued whole, once.
 
 Everything goes in the queue directory: queue.json (the state, rewritten
-on every change, which --resume reads), queue.log, vms/<vm>.log (create,
-deploy and destroy output), jobs/<job>/ (what `suite collect` makes; a
-retry in jobs/<job>.retry/) and summary.json.
-
-Single VMs only: clusters are not queued in this version.
+on every change, which --resume reads), queue.log, vms/<name>.log
+(create, deploy and destroy output, a cluster's under its name),
+jobs/<job>/ (what `suite collect` makes; a retry in jobs/<job>.retry/)
+and summary.json.
 """
 
 from __future__ import annotations
@@ -44,10 +48,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import suite_plan, suite_run
+from . import suite_plan, suite_run, suite_shape
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
-from .vm_state import EXIT_ERROR, EXIT_OK, VMInfo, VMNotFound
+from .vm_state import (
+    EXIT_ERROR,
+    EXIT_OK,
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+)
 
 STATE = "queue.json"
 LOG = "queue.log"
@@ -64,7 +75,10 @@ MAX_ATTEMPTS = 2
 MAX_SETUP_FAILURES = 2
 DEFAULT_PREFIX = "ltvmq"
 DEFAULT_MAX_VMS = 4
+DEFAULT_MAX_CLUSTERS = 1
 _CURRENT = re.compile(r"^== \S+ test (\S+?):")
+# What auster records beside the subtests: counted only when they fail.
+FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 
 
 def now() -> float:
@@ -86,7 +100,13 @@ def _fmt(seconds: float | None) -> str:
 
 
 class Ops:
-    """What a worker does to VMs and guests.  The tests replace it."""
+    """What a worker does to machines and guests.  The tests replace it.
+
+    A machine is a single VM or a cluster, named by the queue and made
+    to one of its shapes (suite_shape): the lifecycle methods take the
+    shape's name, which the config resolves.  The guest methods take
+    only the machine's name: a cluster is run from its local node, as
+    `suite run` runs it."""
 
     def __init__(self, cfg: dict[str, Any], qdir: Path) -> None:
         self.cfg = cfg
@@ -96,14 +116,28 @@ class Ops:
     def owner(self) -> str:
         return str(self.cfg.get("owner") or f"suite-queue:{self.qdir}")
 
-    # VM lifecycle, through the checkout's own ltvm.
-    def _ltvm(self, vm: str, args: list[str], timeout: float) -> bool:
+    def spec(self, shape: str) -> dict[str, Any]:
+        """The settings of shape *shape*.  A state from before shapes
+        knows only single VMs."""
+        shapes = self.cfg.get("shapes") or {}
+        if shape in shapes:
+            out: dict[str, Any] = shapes[shape]
+            return out
+        if shape == suite_shape.CLUSTER:
+            return suite_shape.cluster_default(self.cfg)
+        return suite_shape.single_default(self.cfg)
+
+    def is_cluster(self, shape: str) -> bool:
+        return bool(self.spec(shape)["kind"] == suite_shape.CLUSTER)
+
+    # Lifecycle, through the checkout's own ltvm.
+    def _ltvm(self, name: str, args: list[str], timeout: float) -> bool:
         from .vm_cluster import _ltvm
 
         # The queue's own owner, whatever the caller's: it is how a
         # worker tells its VMs from another queue's of the same names.
         env = dict(os.environ, LTVM_NO_UPDATE="1", LTVM_OWNER_ID=self.owner)
-        log = self.qdir / "vms" / f"{vm}.log"
+        log = self.qdir / "vms" / f"{name}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a") as f:
             f.write(f"\n$ ltvm {' '.join(args)}\n")
@@ -126,86 +160,216 @@ class Ops:
             f.write(f"(rc={r.returncode})\n")
         return r.returncode == 0
 
-    def create_argv(self, vm: str) -> list[str]:
+    def _common_create(self) -> list[str]:
         c = self.cfg
-        argv = ["create", vm]
-        if c.get("target"):
-            argv.append(c["target"])
+        argv: list[str] = []
         for flag, key in (
-            ("--vcpus", "vcpus"),
-            ("--mem", "mem"),
-            ("--mdt-disks", "mdt_disks"),
-            ("--ost-disks", "ost_disks"),
-            ("--disk-size", "disk_size"),
             ("--root-size", "root_size"),
             ("--disk-cache", "disk_cache"),
             ("--kernel", "kernel"),
         ):
             if c.get(key) is not None:
                 argv += [flag, str(c[key])]
+        return argv
+
+    def create_argv(self, name: str, shape: str = "single") -> list[str]:
+        c = self.cfg
+        s = self.spec(shape)
+        nics = ["--nic", "tcp"] * (int(s.get("nics") or 1) - 1)
+        if s["kind"] == suite_shape.CLUSTER:
+            argv = ["cluster", "create", name]
+            if c.get("target"):
+                argv += ["--target", c["target"]]
+            argv += [
+                "--vcpus",
+                str(s["vcpus"]),
+                "--mem",
+                str(s["mem"]),
+                "--disk-size",
+                str(s["disk"]),
+            ]
+            argv += self._common_create() + nics
+            if c.get("no_ksm"):
+                argv.append("--no-ksm")
+            argv += list(c.get("cluster_create_opts") or [])
+            argv += ["--wait", str(c.get("create_wait", 1800))]
+            argv += suite_shape.node_specs(name, s)
+            for pair in suite_shape.failover_pairs(name, s):
+                argv += ["--failover", pair]
+            return argv
+        argv = ["create", name]
+        if c.get("target"):
+            argv.append(c["target"])
+        argv += [
+            "--vcpus",
+            str(s["vcpus"]),
+            "--mem",
+            str(s["mem"]),
+            "--mdt-disks",
+            str(s["mdts"] + int(s.get("mgs") or 0)),
+            "--ost-disks",
+            str(s["osts"]),
+        ]
+        if c.get("disk_size") is not None:
+            argv += ["--disk-size", str(c["disk_size"])]
+        argv += self._common_create() + nics
         if c.get("no_ksm"):
             argv.append("--no-ksm")
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
 
-    def deploy_argv(self, vm: str) -> list[str]:
+    def deploy_argv(self, name: str, shape: str = "single") -> list[str]:
         c = self.cfg
-        argv = ["deploy-lustre", vm, "--lustre-tree", c["lustre_tree"]]
+        if self.is_cluster(shape):
+            argv = [
+                "cluster",
+                "deploy",
+                name,
+                "--lustre-tree",
+                c["lustre_tree"],
+            ]
+            opts = c.get("cluster_deploy_opts")
+        else:
+            argv = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
+            opts = c.get("deploy_opts")
         if c.get("zfs"):
             argv.append("--zfs")
-        return argv + list(c.get("deploy_opts") or [])
+        return argv + list(opts or [])
 
-    def create(self, vm: str) -> bool:
+    def create(self, name: str, shape: str = "single") -> bool:
+        wait = self.cfg.get("create_wait", 1800)
         return self._ltvm(
-            vm, self.create_argv(vm), self.cfg.get("create_wait", 1800) + 900
+            name,
+            self.create_argv(name, shape),
+            wait + (1800 if self.is_cluster(shape) else 900),
         )
 
-    def deploy(self, vm: str) -> bool:
-        return self._ltvm(vm, self.deploy_argv(vm), 3600)
+    def deploy(self, name: str, shape: str = "single") -> bool:
+        return self._ltvm(name, self.deploy_argv(name, shape), 3600)
 
-    def destroy(self, vm: str) -> bool:
-        return self._ltvm(vm, ["destroy", vm], 300)
-
-    def exists(self, vm: str) -> bool:
+    def nodes(self, name: str, shape: str) -> list[str]:
+        """The VMs the machine is made of: a cluster's record, and the
+        names its shape gives (a create that failed may leave some)."""
+        if not self.is_cluster(shape):
+            return [name]
+        out = suite_shape.node_names(name, self.spec(shape))
         try:
-            VMInfo.load(vm)
-        except VMNotFound:
+            for n in ClusterInfo.load(name).get_nodes():
+                if n.name not in out:
+                    out.append(n.name)
+        except (ClusterNotFound, RuntimeError, ValueError):
+            pass
+        return out
+
+    def destroy(self, name: str, shape: str = "single") -> bool:
+        """Destroy a machine the caller found to be the queue's: a
+        cluster through `cluster destroy`, then any node of its names
+        that is left and is the queue's."""
+        if not self.is_cluster(shape):
+            return self._ltvm(name, ["destroy", name], 300)
+        nodes = self.nodes(name, shape)
+        ok = True
+        if self._cluster_exists(name):
+            ok = self._ltvm(name, ["cluster", "destroy", name], 600)
+        for n in nodes:
+            if self._vm_owner(n) == self.owner:
+                ok = self._ltvm(name, ["destroy", n], 300) and ok
+        return ok
+
+    @staticmethod
+    def _cluster_exists(name: str) -> bool:
+        try:
+            ClusterInfo.load(name)
+        except ClusterNotFound:
             return False
+        except (RuntimeError, ValueError):
+            return True
         return True
 
-    def owned(self, vm: str) -> bool | None:
-        """Whether *vm* is this queue's (None: there is no such VM).
-        create on a name that exists converges on that VM, so a VM is
-        deployed to and destroyed only when its owner is the queue."""
+    @staticmethod
+    def _vm_owner(vm: str) -> str | None | bool:
+        """The VM's owner id; False when there is no such VM."""
         try:
-            return VMInfo.load(vm).owner_id == self.owner
+            return VMInfo.load(vm).owner_id
         except VMNotFound:
-            return None
+            return False
 
-    def shape(self, vm: str) -> tuple[int, int, float | None]:
-        """(vCPUs, MB, when QEMU started) for the VM just made.  create
-        waits for host memory before it starts QEMU, and that wait costs
-        no VM time."""
-        try:
-            info = VMInfo.load(vm)
-        except VMNotFound:
-            return (
-                int(self.cfg.get("vcpus") or 2),
-                int(self.cfg.get("mem") or 2048),
-                None,
-            )
-        return info.vcpus, info.mem, float(info.last_boot) or None
+    def exists(self, name: str, shape: str = "single") -> bool:
+        if self.is_cluster(shape) and self._cluster_exists(name):
+            return True
+        return any(
+            self._vm_owner(n) is not False for n in self.nodes(name, shape)
+        )
+
+    def owned(self, name: str, shape: str = "single") -> bool | None:
+        """Whether the machine is this queue's (None: nothing of it
+        exists).  create on a VM name that exists converges on that VM,
+        so a machine is deployed to and destroyed only when its owner,
+        and every node's, is the queue."""
+        found = False
+        if self.is_cluster(shape):
+            try:
+                if ClusterInfo.load(name).owner_id != self.owner:
+                    return False
+                found = True
+            except ClusterNotFound:
+                pass
+            except (RuntimeError, ValueError):
+                return False
+        for n in self.nodes(name, shape):
+            o = self._vm_owner(n)
+            if o is False:
+                continue
+            if o != self.owner:
+                return False
+            found = True
+        return True if found else None
+
+    def resources(
+        self, name: str, shape: str = "single"
+    ) -> tuple[int, int, float | None, int]:
+        """(vCPUs, MB, when QEMU started, nodes) for the machine just
+        made, summed over a cluster's nodes.  create waits for host
+        memory before it starts QEMU, and that wait costs no VM time."""
+        s = self.spec(shape)
+        n, vcpus, mem = suite_shape.size(s)
+        got_v = got_m = 0
+        boots: list[float] = []
+        for node in self.nodes(name, shape):
+            try:
+                info = VMInfo.load(node)
+            except VMNotFound:
+                continue
+            got_v += info.vcpus
+            got_m += info.mem
+            if float(info.last_boot or 0):
+                boots.append(float(info.last_boot))
+        if not got_v:
+            return vcpus, mem, None, n
+        return got_v, got_m, min(boots) if boots else None, n
 
     # The guest, through suite_run.
     @staticmethod
-    def _t(vm: str) -> SuiteTarget:
-        return SuiteTarget(vm, "vm", vm, [vm])
+    def _t(name: str) -> SuiteTarget:
+        try:
+            c = ClusterInfo.load(name)
+        except ClusterNotFound:
+            return SuiteTarget(name, "vm", name, [name])
+        return SuiteTarget(
+            name,
+            "cluster",
+            c.local_node().name,
+            [n.name for n in c.get_nodes()],
+        )
 
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         # auster unsets ONLY, EXCEPT, START_AT and STOP_AT from the
         # environment, so they go as its options.
-        env, sel = suite_run.split_selection(list(job.get("env") or []))
+        env, sel = suite_run.split_selection(
+            suite_shape.single_env(self.spec(job_shape(job)))
+            + list(job.get("env") or [])
+        )
         only = job.get("only")
         excl = " ".join(
             x
@@ -243,9 +407,25 @@ class Ops:
             return False
         return True
 
+    def _per_node(self, name: str, dest: Path) -> list[tuple[str, Path]]:
+        """Each VM of the machine, with where its files go: *dest* for
+        a single VM, dest/<node> for a cluster's."""
+        try:
+            t = self._t(name)
+        except (RuntimeError, ValueError):
+            return [(name, dest)]
+        if t.kind == "vm":
+            return [(name, dest)]
+        return [(n, dest / n) for n in t.nodes]
+
     def save_crash(self, vm: str, dest: Path) -> None:
         """The newest vmcore-dmesg's tail, and /var/crash itself, before
-        the VM is destroyed with them."""
+        the machine is destroyed with them: every node's, on a cluster."""
+        for node, d in self._per_node(vm, dest):
+            self._save_crash_node(node, d)
+
+    @staticmethod
+    def _save_crash_node(vm: str, dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
         try:
             r = suite_run._ssh(
@@ -284,15 +464,22 @@ class Ops:
             pass
 
     def save_console(self, vm: str, dest: Path) -> None:
-        """The last 256 KiB of the VM's serial console."""
-        dest.mkdir(parents=True, exist_ok=True)
-        try:
-            path = VMInfo.load(vm).log_path
-            with open(path, "rb") as f:
-                f.seek(max(0, path.stat().st_size - (256 << 10)))
-                (dest / "console-tail.log").write_bytes(f.read())
-        except (OSError, VMNotFound):
-            pass
+        """The last 256 KiB of each VM's serial console."""
+        for node, d in self._per_node(vm, dest):
+            d.mkdir(parents=True, exist_ok=True)
+            try:
+                path = VMInfo.load(node).log_path
+                with open(path, "rb") as f:
+                    f.seek(max(0, path.stat().st_size - (256 << 10)))
+                    (d / "console-tail.log").write_bytes(f.read())
+            except (OSError, VMNotFound):
+                pass
+
+
+def job_shape(job: dict[str, Any]) -> str:
+    """The shape a job runs on; a state from before shapes has only
+    its kind."""
+    return str(job.get("shape") or job.get("kind") or "single")
 
 
 # -- the queue -----------------------------------------------------------
@@ -322,7 +509,8 @@ class Queue:
         self.lock = threading.RLock()
         self.sleep = time.sleep
         self.lost_seconds = LOST_SECONDS
-        self.creating = 0
+        # Machines being made, per shape.
+        self.creating: dict[str, int] = {}
         # Set when the runner stops: workers change nothing after it, so
         # the state the runner saved last is what --resume reads.
         self.stopping = False
@@ -370,19 +558,31 @@ class Queue:
         p = self.cfg["prefix"]
         return f"{p}{idx}" if not p[-1:].isdigit() else f"{p}-{idx}"
 
+    def cluster_name(self, idx: int) -> str:
+        return f"{self.cfg['prefix']}-cl{idx}"
+
+    def machine_name(self, kind: str, idx: int) -> str:
+        if kind == suite_shape.CLUSTER:
+            return self.cluster_name(idx)
+        return self.vm_name(idx)
+
+    def kind_of(self, shape: str) -> str:
+        return str(self.ops.spec(shape)["kind"])
+
+    def max_of(self, kind: str) -> int:
+        if kind == suite_shape.CLUSTER:
+            return int(self.cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
+        return int(self.cfg["max_vms"])
+
     # -- jobs
 
-    def take(self, vm: str, kind: str = "single") -> dict[str, Any] | None:
-        """Reserve the longest pending job of *kind* for *vm*'s worker.
-
-        Only single-VM workers exist; a cluster worker would take the
-        "cluster" jobs, with an Ops that makes and deploys a cluster.
-        """
+    def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
+        """Reserve the longest pending job of *shape* for *vm*'s worker."""
         with self.lock:
             pending = [
                 j
                 for j in self.jobs()
-                if j["state"] == "pending" and j.get("kind", "single") == kind
+                if j["state"] == "pending" and job_shape(j) == shape
             ]
             if not pending or self.stopping:
                 return None
@@ -408,11 +608,16 @@ class Queue:
 
     # -- VMs
 
-    def vm_record(self, vm: str, idx: int) -> dict[str, Any]:
+    def vm_record(
+        self, vm: str, idx: int, shape: str = "single"
+    ) -> dict[str, Any]:
         with self.lock:
             rec: dict[str, Any] = {
                 "name": vm,
                 "index": idx,
+                "shape": shape,
+                "kind": self.kind_of(shape),
+                "nodes": suite_shape.size(self.ops.spec(shape))[0],
                 "created": now(),
                 "booted": None,
                 "up": None,
@@ -425,6 +630,13 @@ class Queue:
             self.save()
             return rec
 
+    def shape_of(self, vm: str) -> str:
+        """The shape of the machine of that name, by its last record."""
+        for rec in reversed(self.state["vms"]):
+            if rec["name"] == vm:
+                return str(rec.get("shape") or "single")
+        return "single"
+
     def live_record(self, vm: str) -> dict[str, Any] | None:
         for rec in reversed(self.state["vms"]):
             if rec["name"] == vm and rec["destroyed"] is None:
@@ -432,11 +644,12 @@ class Queue:
                 return r
         return None
 
-    def bring_up(self, vm: str, idx: int) -> bool:
-        rec = self.vm_record(vm, idx)
-        self.log(f"{vm}: creating")
-        ok = self.ops.create(vm)
-        if ok and self.ops.owned(vm) is False:
+    def bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
+        rec = self.vm_record(vm, idx, shape)
+        what = "" if shape == "single" else f" ({shape})"
+        self.log(f"{vm}: creating{what}")
+        ok = self.ops.create(vm, shape)
+        if ok and self.ops.owned(vm, shape) is False:
             # create found a VM of that name, someone else's, and
             # converged on it.  Leave it alone.
             with self.lock:
@@ -445,13 +658,13 @@ class Queue:
                 self.save()
             raise NotOurs(vm)
         if ok:
-            vcpus, mem, booted = self.ops.shape(vm)
+            vcpus, mem, booted, nodes = self.ops.resources(vm, shape)
             with self.lock:
-                rec["vcpus"], rec["mem"] = vcpus, mem
+                rec["vcpus"], rec["mem"], rec["nodes"] = vcpus, mem, nodes
                 rec["booted"] = booted or now()
                 self.save()
             self.log(f"{vm}: deploying")
-            ok = self.ops.deploy(vm)
+            ok = self.ops.deploy(vm, shape)
         if not ok:
             with self.lock:
                 rec["result"] = "setup failed"
@@ -459,7 +672,7 @@ class Queue:
                 f"{vm}: create or deploy failed; see "
                 f"{self.qdir / 'vms' / (vm + '.log')}"
             )
-            if not self.tear_down(vm):
+            if not self.tear_down(vm, shape):
                 raise NotOurs(vm)
             return False
         with self.lock:
@@ -473,17 +686,20 @@ class Queue:
         )
         return True
 
-    def tear_down(self, vm: str) -> bool:
-        """Destroy *vm* if it is the queue's.  False when a VM is left:
-        not ours, or destroy failed (its record stays live, and its
+    def tear_down(self, vm: str, shape: str | None = None) -> bool:
+        """Destroy machine *vm* if it is the queue's.  False when one is
+        left: not ours, or destroy failed (its record stays live, and its
         worker stops rather than make it again), or the runner is
-        stopping (--resume finds the VM)."""
+        stopping (--resume finds it)."""
         if self.stopping:
             return False
-        owned = self.ops.owned(vm)
+        shape = shape or self.shape_of(vm)
+        owned = self.ops.owned(vm, shape)
         gone = owned is None
         if owned:
-            gone = self.ops.destroy(vm) or self.ops.owned(vm) is None
+            gone = (
+                self.ops.destroy(vm, shape) or self.ops.owned(vm, shape) is None
+            )
         with self.lock:
             rec = self.live_record(vm)
             if rec is not None:
@@ -519,6 +735,7 @@ class Queue:
         att: dict[str, Any] = {
             "n": n,
             "vm": vm,
+            "shape": job_shape(job),
             "run_id": run_id,
             "only": job.get("only"),
             "started": now(),
@@ -600,7 +817,11 @@ class Queue:
             else {"counts": {}, "failures": [], "unfinished": []}
         )
         if verdict == "done":
-            suite_run.learn(dest, "zfs" if self.cfg.get("zfs") else None)
+            suite_run.learn(
+                dest,
+                "zfs" if self.cfg.get("zfs") else None,
+                suite_shape.tag(self.ops.spec(job_shape(job))),
+            )
         ran = sum(summary["counts"].values())
         if verdict == "done" and ran == 0:
             # A suite that skips itself (lnet-selftest without lst)
@@ -699,28 +920,47 @@ class Queue:
 
     # -- workers
 
-    def claim_vm(self) -> bool:
-        """Whether a VM is worth making: only while pending jobs
-        outnumber the VMs already being made for them."""
+    def pending_of(self, shape: str) -> int:
+        return sum(
+            1
+            for j in self.jobs()
+            if j["state"] == "pending" and job_shape(j) == shape
+        )
+
+    def claim_machine(self, kind: str) -> str | None:
+        """The shape to make a machine of *kind* to, or None when none is
+        worth making: a shape qualifies while its pending jobs outnumber
+        the machines being made for them, the one with the longest
+        pending job first."""
         with self.lock:
-            pending = sum(
-                1
+            if self.stopping:
+                return None
+            pending = [
+                j
                 for j in self.jobs()
                 if j["state"] == "pending"
-                and j.get("kind", "single") == "single"
-            )
-            if pending <= self.creating:
-                return False
-            self.creating += 1
-            return True
+                and self.kind_of(job_shape(j)) == kind
+            ]
+            for j in suite_plan.deal_order(pending):
+                shape = job_shape(j)
+                if self.pending_of(shape) > self.creating.get(shape, 0):
+                    self.creating[shape] = self.creating.get(shape, 0) + 1
+                    return shape
+            return None
 
     def worker(
         self,
         idx: int,
         adopt: dict[str, Any] | None = None,
+        kind: str = "single",
     ) -> None:
-        vm = self.vm_name(idx)
+        """Make machines of *kind* in slot *idx*, run jobs on them, and
+        destroy them.  A machine runs the jobs of its shape one after
+        another; when none is left of it, it is destroyed, and the slot
+        makes one of another shape of its kind if that has jobs."""
+        vm = self.machine_name(kind, idx)
         up = adopt is not None
+        shape = job_shape(adopt) if adopt is not None else ""
         job = adopt
         failures = errors = 0
         while not self.stopping:
@@ -729,17 +969,25 @@ class Queue:
                     outcome = self.follow(vm, job)
                     job = None
                     if outcome.rebuild:
-                        if not self.tear_down(vm):
+                        if not self.tear_down(vm, shape):
                             return
                         up = False
+                if up and not self.pending_of(shape):
+                    # Nothing left of this shape; another of the kind
+                    # may have jobs.
+                    if not self.tear_down(vm, shape):
+                        return
+                    up = False
                 if not up:
-                    if not self.claim_vm():
+                    claimed = self.claim_machine(kind)
+                    if claimed is None:
                         break
+                    shape = claimed
                     try:
-                        up = self.bring_up(vm, idx)
+                        up = self.bring_up(vm, idx, shape)
                     finally:
                         with self.lock:
-                            self.creating -= 1
+                            self.creating[shape] -= 1
                     if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
@@ -750,15 +998,16 @@ class Queue:
                             break
                         continue
                     failures = 0
-                # Taken only now the VM is up, so the longest job goes to
-                # the first VM ready, not to one still waiting for memory.
-                job = self.take(vm)
+                # Taken only now the machine is up, so the longest job
+                # goes to the first one ready, not to one still waiting
+                # for memory.
+                job = self.take(vm, shape)
                 if job is None:
-                    break
+                    continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
                 if outcome.rebuild:
-                    if not self.tear_down(vm):
+                    if not self.tear_down(vm, shape):
                         return
                     up = False
             except NotOurs:
@@ -770,9 +1019,9 @@ class Queue:
                 if job is not None:
                     self.drop_attempt(job)
                     job = None
-                # The VM's state is unknown: make a fresh one.
+                # The machine's state is unknown: make a fresh one.
                 if up or self.live_record(vm) is not None:
-                    if not self.tear_down(vm):
+                    if not self.tear_down(vm, shape or None):
                         return
                 up = False
                 if errors >= MAX_SETUP_FAILURES:
@@ -781,7 +1030,7 @@ class Queue:
         if self.stopping:
             return
         if up or self.live_record(vm) is not None:
-            self.tear_down(vm)
+            self.tear_down(vm, shape or None)
 
     def drop_attempt(self, job: dict[str, Any]) -> None:
         """Put a job a worker failed on back to pending, without the
@@ -798,38 +1047,48 @@ class Queue:
             self.save()
 
     def run(self) -> None:
-        """Run the workers until no job is left or none can run."""
+        """Run the workers until no job is left or none can run: up to
+        --max-vms single-VM slots and --max-clusters cluster slots,
+        never more of a kind than it has jobs."""
         threads: list[threading.Thread] = []
-        used: set[int] = set()
+        used: dict[str, set[int]] = {}
         for job in self.jobs():
             if job["state"] == "running" and job.get("vm"):
+                kind = self.kind_of(job_shape(job))
                 idx = self.index_of(job["vm"])
-                used.add(idx)
+                used.setdefault(kind, set()).add(idx)
                 self.log(f"{job['vm']}: following {job['id']}")
                 threads.append(
                     threading.Thread(
                         target=self.worker,
-                        args=(idx, job),
+                        args=(idx, job, kind),
                         name=job["vm"],
                         daemon=True,
                     )
                 )
-        pending = sum(1 for j in self.jobs() if j["state"] == "pending")
-        want = max(0, min(int(self.cfg["max_vms"]) - len(threads), pending))
-        idx = 0
-        while want > 0:
-            idx += 1
-            if idx in used:
-                continue
-            threads.append(
-                threading.Thread(
-                    target=self.worker,
-                    args=(idx,),
-                    name=self.vm_name(idx),
-                    daemon=True,
-                )
+        for kind in suite_shape.KINDS:
+            taken = used.get(kind, set())
+            pending = sum(
+                1
+                for j in self.jobs()
+                if j["state"] == "pending"
+                and self.kind_of(job_shape(j)) == kind
             )
-            want -= 1
+            want = max(0, min(self.max_of(kind) - len(taken), pending))
+            idx = 0
+            while want > 0:
+                idx += 1
+                if idx in taken:
+                    continue
+                threads.append(
+                    threading.Thread(
+                        target=self.worker,
+                        args=(idx, None, kind),
+                        name=self.machine_name(kind, idx),
+                        daemon=True,
+                    )
+                )
+                want -= 1
         for t in threads:
             t.start()
         for t in threads:
@@ -869,7 +1128,7 @@ def prepare_resume(q: Queue) -> None:
             vm = job.get("vm")
             att = job["attempts"][-1] if job["attempts"] else None
             alive = False
-            if vm and att and q.ops.owned(vm):
+            if vm and att and q.ops.owned(vm, q.shape_of(vm)):
                 try:
                     alive = q.ops.status(vm, att["run_id"]) is not None
                 except Unreachable:
@@ -884,10 +1143,11 @@ def prepare_resume(q: Queue) -> None:
     q.save()
     for rec in list(q.state["vms"]):
         if rec["destroyed"] is None and rec["name"] not in keep:
-            if q.ops.owned(rec["name"]):
+            shape = str(rec.get("shape") or "single")
+            if q.ops.owned(rec["name"], shape):
                 q.log(f"{rec['name']}: left by the last runner; destroying")
-                q.tear_down(rec["name"])
-            elif q.ops.exists(rec["name"]):
+                q.tear_down(rec["name"], shape)
+            elif q.ops.exists(rec["name"], shape):
                 rec["destroyed"] = rec.get("up") or rec["created"]
                 rec["result"] = "not ours"
             else:
@@ -951,7 +1211,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     suites: dict[str, dict[str, Any]] = {}
     jobs_out: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
-    busy = 0.0
+    busy: dict[str, float] = {}
     for job in state["jobs"]:
         res = job_results(qdir, job)
         missing = not_run(job, res)
@@ -962,6 +1222,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             {
                 "suite": job["suite"],
                 "env": job["env"],
+                "shape": job_shape(job),
                 "pass": 0,
                 "fail": 0,
                 "skip": 0,
@@ -974,8 +1235,10 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         s["jobs"] += 1
         if label not in ("pass", "fail", "skip"):
             s["jobs_failed"] += 1
-        for r in res.values():
+        for name, r in res.items():
             st = r.get("status")
+            if name in FRAMEWORK_STEPS and st in ("PASS", "SKIP"):
+                continue
             if not st:
                 s["unfinished"] += 1
                 failures.append({**r, "status": "unfinished"})
@@ -999,12 +1262,15 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         wall = 0.0
         for att in job["attempts"]:
             if att.get("ended"):
-                wall += att["ended"] - att["started"]
-        busy += wall
+                took = att["ended"] - att["started"]
+                wall += took
+                sh = str(att.get("shape") or job_shape(job))
+                busy[sh] = busy.get(sh, 0.0) + took
         jobs_out.append(
             {
                 "id": job["id"],
                 "suite": job["suite"],
+                "shape": job_shape(job),
                 "result": label,
                 "state": job["state"],
                 "est_s": job["est"],
@@ -1025,33 +1291,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             }
         )
     t_end = state.get("finished") or now()
-    vm_s = setup_s = vcpu_s = mb_s = wait_s = 0.0
-    for rec in state["vms"]:
-        end = rec["destroyed"] or t_end
-        # A VM costs from QEMU's start; before it, create waited for
-        # host memory, or failed.
-        born = rec.get("booted") or (rec["up"] and rec["created"])
-        if not born:
-            continue
-        wait_s += max(0.0, born - rec["created"])
-        life = max(0.0, end - born)
-        vm_s += life
-        setup_s += max(0.0, (rec["up"] or end) - born)
-        vcpu_s += life * float(
-            rec["vcpus"] or state["config"].get("vcpus") or 2
-        )
-        mb_s += life * float(rec["mem"] or state["config"].get("mem") or 2048)
-    cost = {
-        "vms_made": len(state["vms"]),
-        "vm_hours": round(vm_s / 3600, 3),
-        "vcpu_hours": round(vcpu_s / 3600, 3),
-        "gb_hours": round(mb_s / 1024 / 3600, 3),
-        "busy_hours": round(busy / 3600, 3),
-        "setup_hours": round(setup_s / 3600, 3),
-        "idle_hours": round(max(0.0, vm_s - busy - setup_s) / 3600, 3),
-        "busy_share": round(busy / vm_s, 3) if vm_s else None,
-        "memory_wait_hours": round(wait_s / 3600, 3),
-    }
+    cost = _cost(state, busy, t_end)
     started = state.get("started")
     return {
         "queue_dir": str(qdir),
@@ -1074,6 +1314,101 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cost(
+    state: dict[str, Any], busy: dict[str, float], t_end: float
+) -> dict[str, Any]:
+    """Machine time per shape and in all.  A machine costs from QEMU's
+    start (the first node's, on a cluster) to its destroy; before it,
+    create waited for host memory, or failed.  vm_hours counts each
+    node (a 4-node cluster's hour is 4 VM-hours), vcpu_hours and
+    gb_hours the guests' vCPUs and RAM summed over its nodes; busy,
+    setup and idle are shares of the machine's own time."""
+    cfg = state.get("config") or {}
+    keys = (
+        "machine",
+        "vm",
+        "vcpu",
+        "mb",
+        "setup",
+        "wait",
+        "busy",
+    )
+    per: dict[str, dict[str, float]] = {}
+    made: dict[str, list[int]] = {}
+
+    def acc(shape: str) -> dict[str, float]:
+        return per.setdefault(shape, {k: 0.0 for k in keys})
+
+    for rec in state["vms"]:
+        shape = str(rec.get("shape") or "single")
+        nodes = int(rec.get("nodes") or 1)
+        m = made.setdefault(shape, [0, 0])
+        m[0] += 1
+        m[1] += nodes
+        a = acc(shape)
+        end = rec["destroyed"] or t_end
+        born = rec.get("booted") or (rec["up"] and rec["created"])
+        if not born:
+            continue
+        a["wait"] += max(0.0, born - rec["created"])
+        life = max(0.0, end - born)
+        a["machine"] += life
+        a["vm"] += life * nodes
+        a["setup"] += max(0.0, (rec["up"] or end) - born)
+        a["vcpu"] += life * float(rec["vcpus"] or cfg.get("vcpus") or 2)
+        a["mb"] += life * float(rec["mem"] or cfg.get("mem") or 2048)
+    for shape, b in busy.items():
+        acc(shape)["busy"] += b
+
+    def out(a: dict[str, float], m: list[int]) -> dict[str, Any]:
+        return {
+            "machines_made": m[0],
+            "vms_made": m[1],
+            "machine_hours": round(a["machine"] / 3600, 3),
+            "vm_hours": round(a["vm"] / 3600, 3),
+            "vcpu_hours": round(a["vcpu"] / 3600, 3),
+            "gb_hours": round(a["mb"] / 1024 / 3600, 3),
+            "busy_hours": round(a["busy"] / 3600, 3),
+            "setup_hours": round(a["setup"] / 3600, 3),
+            "idle_hours": round(
+                max(0.0, a["machine"] - a["busy"] - a["setup"]) / 3600, 3
+            ),
+            "busy_share": (
+                round(a["busy"] / a["machine"], 3) if a["machine"] else None
+            ),
+            "memory_wait_hours": round(a["wait"] / 3600, 3),
+        }
+
+    total = {k: sum(a[k] for a in per.values()) for k in keys}
+    m_total = [
+        sum(m[0] for m in made.values()),
+        sum(m[1] for m in made.values()),
+    ]
+    cost = out(total, m_total)
+    cost["shapes"] = {
+        shape: out(a, made.get(shape, [0, 0])) for shape, a in per.items()
+    }
+    return cost
+
+
+def _cost_line(label: str, c: dict[str, Any]) -> str:
+    share = (
+        f"{c['busy_share'] * 100:.0f}%" if c["busy_share"] is not None else "-"
+    )
+    over = (
+        f"{c['vms_made']} VMs"
+        if c["vms_made"] == c["machines_made"]
+        else f"{c['machines_made']} machine"
+        f"{'' if c['machines_made'] == 1 else 's'}, {c['vms_made']} VMs"
+    )
+    return (
+        f"  {label:<10} {c['vm_hours']:.2f} VM-h over {over}: "
+        f"{c['vcpu_hours']:.2f} vCPU-h, {c['gb_hours']:.2f} GB-h; "
+        f"busy {share} (create+deploy {c['setup_hours']:.2f} h, "
+        f"idle {c['idle_hours']:.2f} h of {c['machine_hours']:.2f} h)"
+    )
+
+
 def print_summary(summary: dict[str, Any]) -> None:
     print(
         f"queue {summary['queue_dir']}: {len(summary['jobs'])} jobs, "
@@ -1091,7 +1426,7 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  {tag:<32} {s['pass']:>5} {s['fail']:>5} {s['skip']:>5} "
             f"{s['unfinished']:>5} {s['not_run']:>5}  {s['jobs']}{bad}"
         )
-    print(f"  {'job':<32} {'result':<12} {'est':>7} {'wall':>7}  VMs")
+    print(f"  {'job':<32} {'result':<12} {'est':>7} {'wall':>7}  machine")
     for j in summary["jobs"]:
         vms = ",".join(a["vm"] for a in j["attempts"]) or "-"
         print(
@@ -1104,15 +1439,11 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"({f.get('duration') or '?'}s, {f['job']}): {f['error']}"
         )
     c = summary["cost"]
-    share = (
-        f"{c['busy_share'] * 100:.0f}%" if c["busy_share"] is not None else "-"
-    )
-    print(
-        f"  VM time {c['vm_hours']:.2f} h over {c['vms_made']} VMs: "
-        f"{c['vcpu_hours']:.2f} vCPU-h, {c['gb_hours']:.2f} GB-h; "
-        f"busy {share} (create+deploy {c['setup_hours']:.2f} h, "
-        f"idle {c['idle_hours']:.2f} h)"
-    )
+    shapes = c.get("shapes") or {}
+    if len(shapes) > 1:
+        for name, sc in shapes.items():
+            print(_cost_line(name, sc))
+    print(_cost_line("total", c))
     if c["memory_wait_hours"]:
         print(
             f"  create waited {c['memory_wait_hours']:.2f} h for host "
@@ -1145,9 +1476,15 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     max_vms = DEFAULT_MAX_VMS if args.max_vms is None else args.max_vms
     if max_vms < 1:
         die("--max-vms must be at least 1")
+    max_clusters = getattr(args, "max_clusters", None)
+    max_clusters = (
+        DEFAULT_MAX_CLUSTERS if max_clusters is None else max_clusters
+    )
+    if max_clusters < 0:
+        die("--max-clusters must be 0 or more")
     if args.chunk_minutes <= 0:
         die("--chunk-minutes must be more than 0")
-    return {
+    cfg = {
         "lustre_tree": str(tree),
         "target": args.os_target,
         "kernel": args.kernel,
@@ -1169,47 +1506,156 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
+        "max_clusters": max_clusters,
+        "cluster_create_opts": list(
+            getattr(args, "cluster_create_opt", None) or []
+        ),
+        "cluster_deploy_opts": list(
+            getattr(args, "cluster_deploy_opt", None) or []
+        ),
     }
+    try:
+        cfg["shapes"] = suite_shape.shapes_from_args(
+            list(getattr(args, "shape", None) or []), cfg
+        )
+    except suite_shape.ShapeError as e:
+        die(str(e))
+    default = getattr(args, "default_shape", None) or suite_shape.SINGLE
+    if default not in cfg["shapes"]:
+        die(f"--default-shape {default}: no such shape")
+    cfg["default_shape"] = default
+    return cfg
 
 
 def selections_from_args(
-    args: argparse.Namespace,
+    args: argparse.Namespace, cfg: dict[str, Any] | None = None
 ) -> tuple[list[suite_plan.SuiteSpec], dict[str, list[suite_plan.Selection]]]:
-    """The suites to queue and what to run of each.
+    """The suites to queue, each with its shape and its file selection,
+    and the command line's selections by suite.
 
     --subtests and --except-subtests apply to suites on the command line
     and refuse a suite that is not queued or a subtest it lacks.  A
     --subtests-file covers many suites: entries for suites not queued are
     ignored, unknown subtests dropped, and with no suites given every
-    suite in the file with a non-empty list is queued.
+    suite in the file with a non-empty list is queued.  A file key may
+    carry the suite's environment (`sanity-sec:SHARED_KEY=true`); an
+    entry for the bare suite covers its specs that have none of their
+    own.
+
+    With --subtests-key split, each suite with an entry becomes a spec
+    per shape: its `single` list on the single shape, each list of its
+    `shapes` ({NAME: [...]}) on that shape, and everything else of it
+    (its `cluster` and `unsure` lists, and subtests in no list) on the
+    cluster shape; `whole_suite_on_cluster` runs that rest, the single
+    list included, whole on the cluster.  A suite with no entry, or one
+    given a shape (`SUITE@NAME`), runs on that shape or the default.
     """
-    sel: dict[str, suite_plan.Selection] = {}
+    cfg = cfg or {}
+    shapes: dict[str, Any] = cfg.get("shapes") or {
+        suite_shape.SINGLE: {"kind": suite_shape.SINGLE},
+        suite_shape.CLUSTER: {"kind": suite_shape.CLUSTER},
+    }
+    default = str(cfg.get("default_shape") or suite_shape.SINGLE)
+    split = args.subtests_key == "split"
     from_file: dict[str, suite_plan.Selection] = {}
+    splits: dict[str, suite_plan.Split] = {}
     if args.subtests_file:
-        from_file = suite_plan.load_selection_file(
-            Path(os.path.expanduser(args.subtests_file)),
-            args.subtests_key,
-            args.subtests_except,
-        )
+        path = Path(os.path.expanduser(args.subtests_file))
+        if split:
+            if args.subtests_except:
+                raise suite_plan.PlanError(
+                    "--subtests-except does not go with --subtests-key split"
+                )
+            splits = suite_plan.load_split_file(path)
+        else:
+            from_file = suite_plan.load_selection_file(
+                path, args.subtests_key, args.subtests_except
+            )
     elif args.subtests_key or args.subtests_except:
         raise suite_plan.PlanError(
             "--subtests-key and --subtests-except go with --subtests-file"
         )
-    specs = [suite_plan.parse_spec(x) for x in args.suites or []]
-    if not specs:
-        if not from_file:
+    files = {
+        suite_plan.parse_spec(k).base_tag: (suite_plan.parse_spec(k), v)
+        for k, v in from_file.items()
+    }
+    split_by = {e.spec.base_tag: e for e in splits.values()}
+    given = [suite_plan.parse_spec(x) for x in args.suites or []]
+    if not given:
+        if not files and not split_by:
             raise suite_plan.PlanError(
                 "give the suites to run, a --subtests-file, or --resume DIR"
             )
-        specs = [
-            suite_plan.SuiteSpec(name)
-            for name, v in from_file.items()
+        given = [
+            spec
+            for spec, v in files.values()
             if v.only or (v.only is None and args.subtests_except)
+        ] + [
+            e.spec
+            for e in split_by.values()
+            if e.single or e.cluster or e.unsure or e.whole
         ]
+
+    def with_shape(
+        spec: suite_plan.SuiteSpec,
+        shape: str,
+        extra: list[suite_plan.Selection],
+    ) -> suite_plan.SuiteSpec:
+        if shape not in shapes:
+            raise suite_plan.PlanError(
+                f"{spec.suite}@{shape}: no such shape (give --shape "
+                f"{shape}=SPEC)"
+            )
+        return suite_plan.SuiteSpec(
+            spec.suite,
+            list(spec.env),
+            shape,
+            str(shapes[shape]["kind"]),
+            list(spec.extra) + extra,
+        )
+
+    specs: list[suite_plan.SuiteSpec] = []
+    for spec in given:
+        found = files.get(spec.base_tag) or files.get(spec.suite)
+        extra = [found[1]] if found else []
+        entry = split_by.get(spec.base_tag) or split_by.get(spec.suite)
+        if spec.shape is not None or entry is None:
+            specs.append(with_shape(spec, spec.shape or default, extra))
+            continue
+        named = [t for names in entry.shapes.values() for t in names]
+        if entry.single and not entry.whole:
+            specs.append(
+                with_shape(
+                    spec,
+                    suite_shape.SINGLE,
+                    extra
+                    + [suite_plan.Selection(entry.single, [], strict=False)],
+                )
+            )
+        for name, names in entry.shapes.items():
+            specs.append(
+                with_shape(
+                    spec,
+                    name,
+                    extra + [suite_plan.Selection(names, [], strict=False)],
+                )
+            )
+        # The rest: the complement of every other spec's list, so no
+        # subtest is dropped or run twice.
+        rest = named + ([] if entry.whole else entry.single)
+        specs.append(
+            with_shape(
+                spec,
+                suite_shape.CLUSTER,
+                extra
+                + (
+                    [suite_plan.Selection(None, rest, strict=False)]
+                    if rest
+                    else []
+                ),
+            )
+        )
     queued = {x.suite for x in specs}
-    for name, v in from_file.items():
-        if name in queued:
-            sel[name] = v
     only = suite_plan.parse_limits(list(args.subtests or []))
     exclude = suite_plan.parse_limits(
         list(args.except_subtests or []), "--except-subtests"
@@ -1220,9 +1666,7 @@ def selections_from_args(
             f"--subtests or --except-subtests names a suite not queued: "
             f"{', '.join(sorted(stray))}"
         )
-    out: dict[str, list[suite_plan.Selection]] = {
-        n: [v] for n, v in sel.items()
-    }
+    out: dict[str, list[suite_plan.Selection]] = {}
     for name in queued:
         if name in only or name in exclude:
             # Strict, apart from the file's: a typo here is refused.
@@ -1232,7 +1676,37 @@ def selections_from_args(
     return specs, out
 
 
-def print_plan(jobs: list[dict[str, Any]], max_vms: int) -> None:
+def unclassified(
+    args: argparse.Namespace,
+    specs: list[suite_plan.SuiteSpec],
+    tree: Path,
+) -> dict[str, list[str]]:
+    """With --subtests-key split: per suite, the subtests its entry
+    lists nowhere.  They run on the cluster, the safe side, and the
+    file wants them added."""
+    if args.subtests_key != "split" or not args.subtests_file:
+        return {}
+    splits = suite_plan.load_split_file(
+        Path(os.path.expanduser(args.subtests_file))
+    )
+    by = {e.spec.base_tag: e for e in splits.values()}
+    out: dict[str, list[str]] = {}
+    for spec in specs:
+        if spec.shape != suite_shape.CLUSTER or spec.base_tag in out:
+            continue
+        e = by.get(spec.base_tag) or by.get(spec.suite)
+        tests = suite_plan.list_subtests(tree, spec.suite)
+        if e is None or e.whole or tests is None:
+            continue
+        known = set(e.single) | set(e.cluster) | set(e.unsure)
+        known |= {t for names in e.shapes.values() for t in names}
+        left = [t for t in tests if t not in known]
+        if left:
+            out[spec.base_tag] = left
+    return out
+
+
+def print_plan(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
         span = (
@@ -1242,12 +1716,28 @@ def print_plan(jobs: list[dict[str, Any]], max_vms: int) -> None:
         )
         src = " ".join(f"{k}={v}" for k, v in sorted(j["sources"].items()))
         print(f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  [{src}]")
-    total = sum(j["est"] for j in jobs)
-    vms = min(max_vms, len(jobs))
-    print(
-        f"{len(jobs)} jobs, {_fmt(total)} by estimate; about "
-        f"{_fmt(total / vms if vms else 0)} on {vms} VMs"
-    )
+    shapes = cfg.get("shapes") or {}
+    by: dict[str, list[dict[str, Any]]] = {}
+    for j in jobs:
+        by.setdefault(job_shape(j), []).append(j)
+    for shape, js in by.items():
+        spec = shapes.get(shape) or suite_shape.single_default(cfg)
+        kind = spec["kind"]
+        cap = (
+            int(cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
+            if kind == suite_shape.CLUSTER
+            else int(cfg.get("max_vms") or DEFAULT_MAX_VMS)
+        )
+        total = sum(j["est"] for j in js)
+        n = min(cap, len(js))
+        what = ("cluster" if kind == suite_shape.CLUSTER else "VM") + (
+            "" if n == 1 else "s"
+        )
+        print(
+            f"{shape} ({suite_shape.describe(spec)}): {len(js)} jobs, "
+            f"{_fmt(total)} by estimate; about {_fmt(total / n if n else 0)} "
+            f"on {n} {what}"
+        )
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
@@ -1262,6 +1752,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             die(f"cannot read {qdir / STATE}: {e}")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
+        if getattr(args, "max_clusters", None) is not None:
+            saved["config"]["max_clusters"] = args.max_clusters
         held = _lock(qdir)
         q = Queue(qdir, saved, Ops(saved["config"], qdir), use_json)
         q.log(f"resuming {qdir}")
@@ -1272,7 +1764,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die("--lustre-tree is required")
     cfg = config_from_args(args)
     try:
-        specs, selections = selections_from_args(args)
+        specs, selections = selections_from_args(args, cfg)
         jobs = suite_plan.plan(
             specs,
             Path(cfg["lustre_tree"]),
@@ -1280,16 +1772,35 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             fstype="zfs" if cfg["zfs"] else "ldiskfs",
             selections=selections,
             ci=None if args.no_ci else suite_plan.ci_means,
+            shape_tags={
+                n: suite_shape.tag(v) for n, v in cfg["shapes"].items()
+            },
         )
+        stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
     except suite_plan.PlanError as e:
         die(str(e))
     if not jobs:
         die("the selections leave no subtest to run")
+    if cfg["max_clusters"] < 1 and any(
+        j["kind"] == suite_shape.CLUSTER for j in jobs
+    ):
+        die("cluster jobs are planned but --max-clusters is 0")
+    for tag, left in stray.items():
+        print(
+            f"note: {tag}: {len(left)} subtests in no list of "
+            f"{args.subtests_file}, run on the cluster: {' '.join(left)}",
+            file=sys.stderr,
+        )
     if args.dry_run:
         if use_json:
-            print(json.dumps({"config": cfg, "jobs": jobs}, indent=2))
+            print(
+                json.dumps(
+                    {"config": cfg, "jobs": jobs, "unclassified": stray},
+                    indent=2,
+                )
+            )
         else:
-            print_plan(jobs, cfg["max_vms"])
+            print_plan(jobs, cfg)
         return EXIT_OK
 
     qdir = (
@@ -1311,20 +1822,23 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     }
     ops = Ops(cfg, qdir)
     q = Queue(qdir, state, ops, use_json)
-    taken = [
-        q.vm_name(i)
-        for i in range(1, cfg["max_vms"] + 1)
-        if ops.exists(q.vm_name(i))
-    ]
+    used = {job_shape(j) for j in jobs}
+    taken = []
+    for kind in suite_shape.KINDS:
+        kinds = [x for x in used if q.kind_of(x) == kind]
+        for i in range(1, q.max_of(kind) + 1 if kinds else 1):
+            name = q.machine_name(kind, i)
+            if any(ops.exists(name, x) for x in kinds):
+                taken.append(name)
     if taken:
         die(
-            f"VM {taken[0]} exists already; give another --prefix, or "
-            f"destroy it (ltvm destroy {' '.join(taken)})"
+            f"VM or cluster {taken[0]} exists already; give another "
+            f"--prefix, or destroy it ({' '.join(taken)})"
         )
     held = _lock(qdir)
     q.save()
     if not use_json:
-        print_plan(jobs, cfg["max_vms"])
+        print_plan(jobs, cfg)
     q.log(f"queue in {qdir}")
     return _run(q, held)
 
@@ -1364,7 +1878,8 @@ def _run(q: Queue, held: Any) -> int:
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     store = suite_plan.TimingStore()
-    fstype = args.fs
+    shape = getattr(args, "shape", None) or ""
+    fstype = suite_shape.store_key(args.fs, "" if shape == "single" else shape)
     added = 0
     for d in args.import_dirs or []:
         root = Path(os.path.expanduser(d))

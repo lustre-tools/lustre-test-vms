@@ -1,0 +1,832 @@
+"""suite_queue with job shapes: single VMs and clusters in one queue,
+the split of a suite between them, timings and cost per shape.  ltvm and
+the guest are replaced, as in test_suite_queue."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import suite_plan as sp
+from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.vm_state import ClusterNotFound, VMNotFound
+from tests.test_suite_plan import _script, _tree
+from tests.test_suite_queue import FakeOps, _args, _job, _pass, _queue
+
+CFG: dict[str, Any] = {"vcpus": 2, "mem": 3072, "mdt_disks": 1, "ost_disks": 2}
+
+
+@pytest.fixture(autouse=True)
+def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+
+
+def _cjob(jid: str, tests: list[str], est: int, shape: str = "cluster"):
+    j = _job(jid, tests, est)
+    j["shape"] = shape
+    j["kind"] = "cluster" if shape.startswith("c") else "single"
+    return j
+
+
+def _shapes(*defs: str) -> dict[str, Any]:
+    return ss.shapes_from_args(list(defs), CFG)
+
+
+class TestShapes:
+    def test_the_default_cluster_is_octobers(self) -> None:
+        c = _shapes()["cluster"]
+        assert ss.node_specs("q-cl1", c) == [
+            "mgs+mds:q-cl1-mds1:2",
+            "oss:q-cl1-oss1:4",
+            "client:q-cl1-c1",
+            "client:q-cl1-c2",
+        ]
+        assert ss.size(c) == (4, 8, 8192)
+        assert ss.tag(c) == "cluster"
+        assert ss.failover_pairs("q-cl1", c) == []
+
+    def test_counts_mgs_and_failover(self) -> None:
+        c = ss.parse("cluster:mds=2,clients=3,mgs=separate,failover=mds", CFG)
+        assert ss.node_specs("x", c) == [
+            "mgs:x-mgs",
+            "mds:x-mds1:2",
+            "mds:x-mds2:2",
+            "oss:x-oss1:4",
+            "client:x-c1",
+            "client:x-c2",
+            "client:x-c3",
+        ]
+        assert ss.failover_pairs("x", c) == ["x-mds1f=x-mds1"]
+        assert ss.node_names("x", c)[-1] == "x-mds1f"
+        assert ss.size(c)[0] == 8
+        assert ss.tag(c) == "cluster:mds=2,clients=3,mgs=separate,failover=mds"
+        c = ss.parse("cluster:mgs=oss", CFG)
+        assert ss.node_specs("x", c)[1] == "mgs+oss:x-oss1:4"
+
+    def test_a_separate_mgt_on_a_single_vm(self) -> None:
+        s = ss.parse("single:mgs=1,mdts=4", CFG)
+        assert ss.single_env(s) == ["MDSCOUNT=4", "MGSDEV=/dev/vdf"]
+        assert ss.tag(s) == "single:mgs=1"
+        assert ss.single_env(_shapes()["single"]) == []
+        assert ss.tag(_shapes()["single"]) == ""
+        ops = sq.Ops({**CFG, "shapes": {"mgt": s}}, Path("/q"))
+        argv = ops.create_argv("v", "mgt")
+        assert argv[argv.index("--mdt-disks") + 1] == "5"
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "pair",
+            "cluster:clients=x",
+            "cluster:color=red",
+            "cluster:mgs=moon",
+            "cluster:failover=client",
+            "cluster:clients=0",
+            "single:mgs=2",
+            "single:clients=2",
+        ],
+    )
+    def test_refused(self, spec: str) -> None:
+        with pytest.raises(ss.ShapeError):
+            ss.parse(spec, CFG)
+
+    def test_named_shapes(self) -> None:
+        shapes = _shapes("c3=cluster:clients=3", "cluster=cluster:oss=2")
+        assert shapes["c3"]["clients"] == 3
+        assert shapes["cluster"]["oss"] == 2
+        with pytest.raises(ss.ShapeError):
+            _shapes("C3=cluster")
+
+
+class TestClusterOps:
+    def _ops(self, **cfg: Any) -> sq.Ops:
+        base = {
+            **CFG,
+            "owner": "suite-queue:/q",
+            "target": "rocky9",
+            "lustre_tree": "/t",
+            "create_wait": 60,
+            "zfs": False,
+        }
+        base.update(cfg)
+        base["shapes"] = ss.shapes_from_args(list(cfg.get("defs", [])), base)
+        return sq.Ops(base, Path("/q"))
+
+    def test_create_and_deploy_argv(self) -> None:
+        ops = self._ops(cluster_create_opts=["--pin"], zfs=True)
+        assert ops.create_argv("q-cl1", "cluster") == [
+            "cluster",
+            "create",
+            "q-cl1",
+            "--target",
+            "rocky9",
+            "--vcpus",
+            "2",
+            "--mem",
+            "2048",
+            "--disk-size",
+            "3G",
+            "--pin",
+            "--wait",
+            "60",
+            "mgs+mds:q-cl1-mds1:2",
+            "oss:q-cl1-oss1:4",
+            "client:q-cl1-c1",
+            "client:q-cl1-c2",
+        ]
+        assert ops.deploy_argv("q-cl1", "cluster") == [
+            "cluster",
+            "deploy",
+            "q-cl1",
+            "--lustre-tree",
+            "/t",
+            "--zfs",
+        ]
+        ops = self._ops(defs=["fo=cluster:failover=mds,nics=2"])
+        argv = ops.create_argv("q-cl1", "fo")
+        assert argv[-2:] == ["--failover", "q-cl1-mds1f=q-cl1-mds1"]
+        assert argv.count("--nic") == 1
+
+    def _fake_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vms: dict[str, str | None],
+        cluster: str | None,
+    ) -> None:
+        def vm_load(name: str) -> Any:
+            if name not in vms:
+                raise VMNotFound(name)
+            return SimpleNamespace(
+                owner_id=vms[name], vcpus=2, mem=2048, last_boot=100.0
+            )
+
+        def cl_load(name: str) -> Any:
+            if cluster is None:
+                raise ClusterNotFound(name)
+            return SimpleNamespace(
+                owner_id=cluster,
+                get_nodes=lambda: [SimpleNamespace(name=n) for n in vms],
+            )
+
+        monkeypatch.setattr(sq.VMInfo, "load", staticmethod(vm_load))
+        monkeypatch.setattr(sq.ClusterInfo, "load", staticmethod(cl_load))
+
+    def test_owned_only_when_the_cluster_and_every_node_are(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ops = self._ops()
+        me = ops.owner
+        nodes = ss.node_names("q-cl1", ops.spec("cluster"))
+        self._fake_state(monkeypatch, {n: me for n in nodes}, me)
+        assert ops.owned("q-cl1", "cluster") is True
+        assert ops.resources("q-cl1", "cluster") == (8, 8192, 100.0, 4)
+        self._fake_state(monkeypatch, {n: me for n in nodes}, "other")
+        assert ops.owned("q-cl1", "cluster") is False
+        # No record, but a node of its names belongs to someone else.
+        self._fake_state(monkeypatch, {nodes[2]: "other"}, None)
+        assert ops.owned("q-cl1", "cluster") is False
+        self._fake_state(monkeypatch, {}, None)
+        assert ops.owned("q-cl1", "cluster") is None
+        assert not ops.exists("q-cl1", "cluster")
+
+    def test_destroy_leaves_nodes_that_are_not_ours(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ops = self._ops()
+        nodes = ss.node_names("q-cl1", ops.spec("cluster"))
+        # A create that failed left two of its nodes: one ours, one not.
+        self._fake_state(
+            monkeypatch, {nodes[0]: ops.owner, nodes[1]: "other"}, None
+        )
+        ran: list[list[str]] = []
+        monkeypatch.setattr(
+            ops, "_ltvm", lambda name, argv, timeout: ran.append(argv) or True
+        )
+        assert ops.destroy("q-cl1", "cluster")
+        assert ran == [["destroy", nodes[0]]]
+        self._fake_state(monkeypatch, {n: ops.owner for n in nodes}, ops.owner)
+        ran.clear()
+        ops.destroy("q-cl1", "cluster")
+        assert ran[0] == ["cluster", "destroy", "q-cl1"]
+
+    def test_a_jobs_shape_puts_its_mgt_in_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+        )
+        ops = self._ops(defs=["mgt=single:mgs=1"])
+        job = _cjob("conf-sanity+mgt", ["5f"], 60, shape="mgt")
+        job["env"] = ["A=1"]
+        ops.start("tt-q1", job, "x.1")
+        assert got[0]["env"] == ["MDSCOUNT=1", "MGSDEV=/dev/vdc", "A=1"]
+
+
+class TestMixedQueue:
+    def test_each_job_runs_on_its_shape(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("rs.1of2", ["0a", "0b"], 300),
+            _job("rs.2of2", ["1", "2"], 200),
+            _cjob("rs+cluster", ["61d", "66b"], 250),
+            _cjob("sn+cluster", ["0"], 100),
+        ]
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        on = {j["id"]: j["attempts"][0]["vm"] for j in jobs}
+        assert on == {
+            "rs.1of2": "tt-q1",
+            "rs.2of2": "tt-q1",
+            "rs+cluster": "tt-q-cl1",
+            "sn+cluster": "tt-q-cl1",
+        }
+        # Each machine made once and reused for its shape's jobs.
+        assert sorted(ops.made) == [
+            ("tt-q-cl1", "cluster"),
+            ("tt-q1", "single"),
+        ]
+        assert ops.vms == set()
+        recs = {r["name"]: r for r in q.state["vms"]}
+        assert recs["tt-q-cl1"]["nodes"] == 4 and recs["tt-q1"]["nodes"] == 1
+        # Timings go under each shape's key (FakeOps reports "sanity").
+        store = sp.TimingStore()
+        assert set(store.durations("ldiskfs@cluster", "sanity")) == {
+            "61d",
+            "66b",
+            "0",
+        }
+        assert set(store.durations("ldiskfs", "sanity")) == {
+            "0a",
+            "0b",
+            "1",
+            "2",
+        }
+
+    def test_no_cluster_slot_no_cluster_job_taken(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60), _cjob("b+cluster", ["1"], 90)]
+        ops = FakeOps({"a": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=2, max_clusters=1)
+        assert q.take("tt-q1", "single")["id"] == "a"  # type: ignore[index]
+        assert q.take("tt-q1", "single") is None
+        assert q.take("tt-q-cl1", "cluster")["id"] == "b+cluster"  # type: ignore[index]
+
+    def test_a_slot_switches_shape_within_its_kind(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            _job("a", ["1"], 300),
+            _cjob("b+mgt", ["5f"], 100, shape="mgt"),
+            _job("c", ["2"], 200),
+        ]
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(
+            tmp_path,
+            jobs,
+            ops,
+            max_vms=1,
+            shapes=_shapes("mgt=single:mgs=1"),
+        )
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        # Both single-shape jobs on one VM, then that VM remade as mgt.
+        assert ops.made == [("tt-q1", "single"), ("tt-q1", "mgt")]
+        assert [r["shape"] for r in q.state["vms"]] == ["single", "mgt"]
+
+    def test_a_crashed_cluster_is_remade_and_the_job_retried(
+        self, tmp_path: Path
+    ) -> None:
+        crash = {
+            "verdict": "crash",
+            "results": [("1", "PASS", 3)],
+            "unfinished": "2",
+        }
+        jobs = [_cjob("rs+cluster", ["1", "2", "3"], 300)]
+        ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert jobs[0]["state"] == "done"
+        assert ops.made == [("tt-q-cl1", "cluster")] * 2
+        assert ("save_crash", "tt-q-cl1") in ops.calls
+
+    def test_resume_follows_a_cluster_run_and_destroys_strays(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_cjob("a+cluster", ["1"], 60), _job("b", ["1"], 60)]
+        ops = FakeOps({"b": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        t0 = sq.now()
+        q.state["vms"] = [
+            {
+                "name": "tt-q-cl1",
+                "index": 1,
+                "shape": "cluster",
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "result": "up",
+            },
+            {
+                "name": "tt-q1",
+                "index": 1,
+                "shape": "single",
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "result": "up",
+            },
+        ]
+        ops.vms = {"tt-q-cl1", "tt-q1"}
+        jobs[0].update(state="running", vm="tt-q-cl1")
+        jobs[0]["attempts"] = [
+            {
+                "n": 1,
+                "vm": "tt-q-cl1",
+                "shape": "cluster",
+                "run_id": "a.1",
+                "only": ["1"],
+                "started": t0,
+                "ended": None,
+                "verdict": None,
+                "dest": "jobs/a",
+            }
+        ]
+        ops.runs["a.1"] = ("tt-q-cl1", _pass(["1"]))
+        sq.prepare_resume(q)
+        assert ("destroy", "tt-q1") in ops.calls
+        assert ("destroy", "tt-q-cl1") not in ops.calls
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert jobs[1]["attempts"][0]["vm"] == "tt-q1"
+        assert ops.vms == set()
+
+
+def test_setup_and_cleanup_count_only_when_they_fail(tmp_path: Path) -> None:
+    jobs = [_job("sanity", ["1"], 60)]
+    rows = [("setup", "PASS", 4), ("1", "PASS", 3), ("cleanup", "FAIL", 2)]
+    ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
+    q = _queue(tmp_path, jobs, ops, max_vms=1)
+    q.run()
+    s = sq.summarize(tmp_path, q.state)["suites"][0]
+    assert (s["pass"], s["fail"]) == (1, 1)
+
+
+class TestCostPerShape:
+    def test_cluster_hours_count_every_node(self, tmp_path: Path) -> None:
+        single = _job("a", ["1"], 60)
+        cl = _cjob("b+cluster", ["1"], 60)
+        for j, vm, sh in ((single, "v1", "single"), (cl, "c1", "cluster")):
+            j["state"] = "done"
+            j["attempts"] = [
+                {
+                    "vm": vm,
+                    "shape": sh,
+                    "started": 1100.0,
+                    "ended": 1700.0,
+                    "verdict": "done",
+                    "dest": f"jobs/{j['id']}",
+                }
+            ]
+        recs = [
+            {
+                "name": "v1",
+                "shape": "single",
+                "nodes": 1,
+                "created": 1000.0,
+                "booted": 1000.0,
+                "up": 1100.0,
+                "destroyed": 1900.0,
+                "vcpus": 2,
+                "mem": 3072,
+            },
+            {
+                "name": "c1",
+                "shape": "cluster",
+                "nodes": 4,
+                "created": 1000.0,
+                "booted": 1000.0,
+                "up": 1100.0,
+                "destroyed": 1900.0,
+                "vcpus": 8,
+                "mem": 8192,
+            },
+        ]
+        state = {
+            "config": {},
+            "jobs": [single, cl],
+            "vms": recs,
+            "started": 1000.0,
+            "finished": 2000.0,
+        }
+        c = sq.summarize(tmp_path, state)["cost"]
+        h = 900 / 3600
+        assert c["shapes"]["cluster"]["vm_hours"] == round(4 * h, 3)
+        assert c["shapes"]["cluster"]["machine_hours"] == round(h, 3)
+        assert c["shapes"]["cluster"]["vcpu_hours"] == round(8 * h, 3)
+        assert c["shapes"]["cluster"]["gb_hours"] == round(8 * h, 3)
+        assert c["shapes"]["cluster"]["busy_share"] == round(600 / 900, 3)
+        assert c["shapes"]["single"]["vm_hours"] == round(h, 3)
+        assert c["vm_hours"] == round(5 * h, 3)
+        assert c["vcpu_hours"] == round(10 * h, 3)
+        assert c["vms_made"] == 5 and c["machines_made"] == 2
+        assert c["busy_share"] == round(1200 / 1800, 3)
+
+    def test_print_has_a_line_per_shape(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        jobs = [_job("a", ["1"], 60), _cjob("b+cluster", ["1"], 60)]
+        ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        sq.print_summary(sq.summarize(tmp_path, q.state))
+        out = capsys.readouterr().out
+        assert "  single " in out and "  cluster " in out
+        cluster = next(
+            x for x in out.splitlines() if x.startswith("  cluster ")
+        )
+        assert "1 machine, 4 VMs" in cluster and "  total " in out
+
+
+SUBSETS = {
+    "rs": {
+        "single": ["0a", "0b", "75", "80"],
+        "cluster": ["75a", "61d"],
+        "unsure": ["80"],
+        "whole_suite_on_cluster": False,
+    },
+    "sec:SHARED_KEY=true": {
+        "single": [],
+        "cluster": ["1", "2"],
+        "whole_suite_on_cluster": True,
+    },
+    "sec": {"single": ["1"], "cluster": ["2"]},
+    "krb": {"single": [], "cluster": ["1"]},
+}
+
+
+def _subsets_tree(tmp_path: Path) -> tuple[Path, Path]:
+    tree = _tree(
+        tmp_path,
+        {
+            "rs.sh": _script(["0a", "0b", "61d", "75", "75a", "80", "90"]),
+            "sec.sh": _script(["1", "2"]),
+            "krb.sh": _script(["1"]),
+            "plain.sh": _script(["1", "2"]),
+        },
+    )
+    f = tmp_path / "subsets.json"
+    f.write_text(json.dumps(SUBSETS))
+    return tree, f
+
+
+def _split(tmp_path: Path, suites: list[str], **kw: Any):
+    tree, f = _subsets_tree(tmp_path)
+    cfg = {
+        **CFG,
+        "shapes": _shapes(*kw.pop("defs", [])),
+        "default_shape": kw.pop("default", "single"),
+    }
+    args = _args(
+        suites=suites, subtests_file=str(f), subtests_key="split", **kw
+    )
+    specs, sel = sq.selections_from_args(args, cfg)
+    jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
+    return args, specs, jobs, tree
+
+
+class TestSplit:
+    def test_every_subtest_once_on_the_shape_its_list_says(
+        self, tmp_path: Path
+    ) -> None:
+        _, specs, jobs, _ = _split(tmp_path, ["rs"])
+        by = {j["shape"]: j for j in jobs}
+        assert set(by) == {"single", "cluster"}
+        # 80 is in single and unsure: the cluster has it.  90 is in no
+        # list: the cluster too.
+        assert by["single"]["only"] == ["0a", "0b", "75"]
+        assert by["cluster"]["only"] == ["61d", "75a", "80", "90"]
+        assert by["single"]["kind"] == "single"
+        assert by["cluster"]["kind"] == "cluster"
+        assert by["cluster"]["id"] == "rs+cluster"
+        # --only 75 would run 75a too, which is the cluster's.
+        assert by["single"]["except"] == ["75a"]
+        assert by["cluster"]["except"] == []
+        ran = [t for j in jobs for t in j["only"]]
+        assert sorted(ran) == sorted(sp.list_subtests(_tree_of(tmp_path), "rs"))
+
+    def test_file_keys_with_environment_and_whole_suites(
+        self, tmp_path: Path
+    ) -> None:
+        _, specs, jobs, _ = _split(
+            tmp_path, ["sec", "sec:SHARED_KEY=true", "krb", "plain"]
+        )
+        got = {(j["id"], j["shape"]): j["only"] for j in jobs}
+        assert got == {
+            ("sec", "single"): ["1"],
+            ("sec+cluster", "cluster"): ["2"],
+            # Whole on the cluster, as one suite: no --only.
+            ("sec+SHARED_KEY-true+cluster", "cluster"): None,
+            ("krb+cluster", "cluster"): None,
+            # No entry: whole, on the default shape.
+            ("plain", "single"): None,
+        }
+
+    def test_with_no_suites_the_file_queues_its_entries(
+        self, tmp_path: Path
+    ) -> None:
+        _, specs, jobs, _ = _split(tmp_path, [])
+        assert {s.base_tag for s in specs} == {
+            "rs",
+            "sec",
+            "sec+SHARED_KEY-true",
+            "krb",
+        }
+
+    def test_a_named_shape_overrides_the_split(self, tmp_path: Path) -> None:
+        _, specs, jobs, _ = _split(
+            tmp_path,
+            ["rs@c3"],
+            defs=["c3=cluster:clients=3"],
+            subtests=["rs=0a..61d"],
+        )
+        assert [(j["id"], j["shape"], j["kind"]) for j in jobs] == [
+            ("rs+c3", "c3", "cluster")
+        ]
+        assert jobs[0]["only"] == ["0a", "0b", "61d"]
+
+    def test_command_line_narrows_both_shapes(self, tmp_path: Path) -> None:
+        _, _, jobs, _ = _split(tmp_path, ["rs"], subtests=["rs=0b..75a"])
+        assert {j["shape"]: j["only"] for j in jobs} == {
+            "single": ["0b", "75"],
+            "cluster": ["61d", "75a"],
+        }
+
+    def test_unknown_shape_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(sp.PlanError, match="no such shape"):
+            _split(tmp_path, ["rs@nope"])
+
+    def test_subtests_in_no_list_are_reported(self, tmp_path: Path) -> None:
+        args, specs, _, tree = _split(tmp_path, ["rs", "sec"])
+        assert sq.unclassified(args, specs, tree) == {"rs": ["90"]}
+
+    def test_a_single_key_reads_a_file_with_environment_keys(
+        self, tmp_path: Path
+    ) -> None:
+        tree, f = _subsets_tree(tmp_path)
+        args = _args(
+            suites=["sec:SHARED_KEY=true", "sec"],
+            subtests_file=str(f),
+            subtests_key="cluster",
+        )
+        specs, sel = sq.selections_from_args(args, {})
+        jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
+        assert {j["id"]: j["only"] for j in jobs} == {
+            "sec+SHARED_KEY-true": ["1", "2"],
+            "sec": ["2"],
+        }
+
+
+class TestSplitToNamedShapes:
+    def _run(self, tmp_path: Path, entry: dict[str, Any], defs: list[str]):
+        tree = _tree(
+            tmp_path,
+            {"cs.sh": _script(["1", "5f", "21d", "24a", "30", "30a", "40"])},
+        )
+        f = tmp_path / "subsets.json"
+        f.write_text(json.dumps({"cs": entry}))
+        cfg = {**CFG, "shapes": _shapes(*defs), "default_shape": "single"}
+        args = _args(suites=["cs"], subtests_file=str(f), subtests_key="split")
+        specs, sel = sq.selections_from_args(args, cfg)
+        return sp.plan(specs, tree, 3600, selections=sel, ci=None)
+
+    def test_a_shapes_list_takes_its_subtests_from_the_others(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = self._run(
+            tmp_path,
+            {
+                "single": ["1", "5f", "21d", "30"],
+                "cluster": ["40", "24a"],
+                "shapes": {"mgt": ["5f", "21d"], "c3": ["30a", "24a"]},
+            },
+            ["mgt=single:mgs=1", "c3=cluster:clients=3"],
+        )
+        got = {j["shape"]: (j["only"], j["except"]) for j in jobs}
+        assert got == {
+            "single": (["1", "30"], ["30a"]),
+            "mgt": (["5f", "21d"], []),
+            "c3": (["24a", "30a"], []),
+            "cluster": (["40"], []),
+        }
+        ran = sorted(t for j in jobs for t in j["only"])
+        assert ran == sorted(["1", "5f", "21d", "24a", "30", "30a", "40"])
+
+    def test_a_whole_suite_cluster_leaves_out_a_shapes_list(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = self._run(
+            tmp_path,
+            {
+                "cluster": ["1"],
+                "whole_suite_on_cluster": True,
+                "shapes": {"fo": ["40"]},
+            },
+            ["fo=cluster:failover=mds"],
+        )
+        got = {j["shape"]: j["only"] for j in jobs}
+        assert got == {
+            "fo": ["40"],
+            "cluster": ["1", "5f", "21d", "24a", "30", "30a"],
+        }
+
+    def test_a_subtest_in_two_shapes_lists_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(sp.PlanError, match="in shapes"):
+            self._run(
+                tmp_path,
+                {"shapes": {"a": ["40"], "b": ["40"]}},
+                ["a=single:mgs=1", "b=cluster:clients=3"],
+            )
+
+    def test_a_shape_the_queue_lacks_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(sp.PlanError, match="no such shape"):
+            self._run(tmp_path, {"shapes": {"mgt": ["5f"]}}, [])
+
+
+def _tree_of(tmp_path: Path) -> Path:
+    return tmp_path / "tree"
+
+
+class TestTimingsPerShape:
+    def test_a_cluster_estimates_from_its_own_then_ci_then_single(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"rs.sh": _script(["1", "2", "3", "4"])})
+        store = sp.TimingStore()
+        mk = lambda rows: [  # noqa: E731
+            {"name": "rs", "submission": str(len(rows)), "subtests": rows}
+        ]
+        store.record(
+            "ldiskfs",
+            mk(
+                [
+                    {"name": f"test_{t}", "status": "PASS", "duration": 5}
+                    for t in ("1", "2", "3")
+                ]
+            ),
+        )
+        store.record(
+            "ldiskfs@cluster",
+            mk([{"name": "test_1", "status": "PASS", "duration": 50}]),
+        )
+        spec = sp.SuiteSpec("rs", shape="cluster", kind="cluster")
+        jobs = sp.plan(
+            [spec],
+            tree,
+            36000,
+            ci=lambda s: {"2": 40.0},
+            shape_tags={"cluster": "cluster"},
+        )
+        assert jobs[0]["weights"] == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
+        assert jobs[0]["sources"] == {
+            "local": 1,
+            "ci": 1,
+            "single": 1,
+            "default": 1,
+        }
+
+    def test_learn_files_a_cluster_run_under_its_shape(
+        self, tmp_path: Path
+    ) -> None:
+        from tests.test_suite_plan import results_yml
+
+        d = tmp_path / "run" / "logs"
+        d.mkdir(parents=True)
+        (d / "results.yml").write_text(
+            results_yml("rs", [("1", "PASS", 7)], "x")
+        )
+        assert sq.suite_run.learn(tmp_path / "run", "ldiskfs", "cluster") == 1
+        assert sp.TimingStore().durations("ldiskfs@cluster", "rs") == {"1": [7]}
+        assert sp.TimingStore().durations("ldiskfs", "rs") == {}
+
+    def test_timings_command_reads_a_shape(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        sp.TimingStore().record(
+            "ldiskfs@cluster",
+            [
+                {
+                    "name": "rs",
+                    "subtests": [
+                        {"name": "test_1", "status": "PASS", "duration": 9}
+                    ],
+                }
+            ],
+        )
+        args = argparse.Namespace(
+            fs="ldiskfs",
+            shape="cluster",
+            import_dirs=None,
+            suites=["rs"],
+            json=True,
+        )
+        assert sq.cmd_suite_timings(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["fstype"] == "ldiskfs@cluster"
+        assert out["suites"][0]["median_s"] == {"1": 9.0}
+
+
+class TestCommandWithShapes:
+    def test_dry_run_split(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, f = _subsets_tree(tmp_path)
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "rs",
+                "--lustre-tree",
+                str(tree),
+                "--subtests-file",
+                str(f),
+                "--subtests-key",
+                "split",
+                "--max-clusters",
+                "2",
+                "--shape",
+                "cluster=cluster:clients=3",
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        cap = capsys.readouterr()
+        out = json.loads(cap.out)
+        assert {j["shape"] for j in out["jobs"]} == {"single", "cluster"}
+        assert out["config"]["max_clusters"] == 2
+        assert out["config"]["shapes"]["cluster"]["clients"] == 3
+        assert out["unclassified"] == {"rs": ["90"]}
+        assert "in no list" in cap.err
+
+    def test_cluster_jobs_need_a_cluster_slot(self, tmp_path: Path) -> None:
+        tree, f = _subsets_tree(tmp_path)
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "krb@cluster",
+                "--lustre-tree",
+                str(tree),
+                "--max-clusters",
+                "0",
+                "--dry-run",
+                "--no-ci",
+            ]
+        )
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(args)
+
+    def test_refuses_an_existing_cluster_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree, _ = _subsets_tree(tmp_path)
+        monkeypatch.setattr(
+            sq.Ops,
+            "exists",
+            lambda self, vm, shape="single": vm == "tt-q-cl1",
+        )
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "krb@cluster",
+                "plain",
+                "--lustre-tree",
+                str(tree),
+                "--prefix",
+                "tt-q",
+                "--no-ci",
+                "--queue-dir",
+                str(tmp_path / "q"),
+            ]
+        )
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(args)

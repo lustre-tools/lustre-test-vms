@@ -55,13 +55,15 @@ class FakeOps(sq.Ops):
         self.unreachable: set[str] = set()
         self.gates: dict[str, threading.Event] = {}
         self.started = threading.Event()
+        self.made: list[tuple[str, str]] = []
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
             self.calls.append((what, vm))
 
-    def create(self, vm: str) -> bool:
+    def create(self, vm: str, shape: str = "single") -> bool:
         self._call("create", vm)
+        self.made.append((vm, shape))
         gate = self.gates.get(vm)
         if gate is not None:
             assert gate.wait(10)
@@ -70,11 +72,11 @@ class FakeOps(sq.Ops):
         self.vms.add(vm)
         return True
 
-    def deploy(self, vm: str) -> bool:
+    def deploy(self, vm: str, shape: str = "single") -> bool:
         self._call("deploy", vm)
         return True
 
-    def destroy(self, vm: str) -> bool:
+    def destroy(self, vm: str, shape: str = "single") -> bool:
         self._call("destroy", vm)
         if vm in self.fail_destroy:
             return False
@@ -82,10 +84,10 @@ class FakeOps(sq.Ops):
         self.existing.discard(vm)
         return True
 
-    def exists(self, vm: str) -> bool:
+    def exists(self, vm: str, shape: str = "single") -> bool:
         return vm in self.vms or vm in self.existing or vm in self.foreign
 
-    def owned(self, vm: str) -> bool | None:
+    def owned(self, vm: str, shape: str = "single") -> bool | None:
         """self.existing: VMs a dead runner of this queue left;
         self.foreign: another owner's VMs of the queue's names."""
         if vm in self.foreign:
@@ -94,8 +96,12 @@ class FakeOps(sq.Ops):
             return True
         return None
 
-    def shape(self, vm: str) -> tuple[int, int, float | None]:
-        return 2, 3072, None
+    def resources(
+        self, vm: str, shape: str = "single"
+    ) -> tuple[int, int, float | None, int]:
+        if self.is_cluster(shape):
+            return 8, 8192, None, 4
+        return 2, 3072, None, 1
 
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         self._call(f"start {job['id']}", vm)
@@ -156,12 +162,14 @@ def _queue(
 ) -> sq.Queue:
     state = {
         "version": 1,
-        "config": {"prefix": "tt-q", "max_vms": max_vms, **cfg},
+        "config": {**ops.cfg, "prefix": "tt-q", "max_vms": max_vms, **cfg},
         "jobs": jobs,
         "vms": [],
         "started": sq.now(),
         "finished": None,
     }
+    # One config, as the runner has it.
+    ops.cfg = state["config"]
     q = sq.Queue(tmp_path, state, ops)
     q.sleep = lambda s: None
     return q
@@ -542,7 +550,8 @@ class TestSelectionsFromArgs:
             )
         )
         assert set(sel) == {"sanity"}
-        file_sel, cli = sel["sanity"]
+        (file_sel,) = specs[0].extra
+        (cli,) = sel["sanity"]
         assert file_sel.only == ["1"] and not file_sel.strict
         assert cli.only is None and cli.exclude == ["3"] and cli.strict
 
@@ -592,7 +601,9 @@ class TestCommand:
         from tests.test_suite_plan import _script, _tree
 
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
-        monkeypatch.setattr(sq.Ops, "exists", lambda self, vm: vm == "tt-q2")
+        monkeypatch.setattr(
+            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q2"
+        )
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(

@@ -1656,6 +1656,8 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --vcpus 2 --mem 3072 --chunk-minutes 20 [--zfs] [--dry-run]
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-file cluster-subsets.json --subtests-key single
+ltvm suite queue --subtests-file cluster-subsets.json --subtests-key split \
+    --max-vms 6 --max-clusters 2 --shape c3=cluster:clients=3
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
 
@@ -1709,9 +1711,64 @@ subtests with no result (`not run`, which fail the queue), per job wall
 time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
-destroy, with the busy share.  Jobs carry a `kind` ("single"); a cluster
-worker would take "cluster" jobs with its own `Ops`.  Clusters are not
-queued yet.
+destroy, with the busy share.
+
+**Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
+job carries a `shape`, a name the queue's config resolves to every
+setting (`config.shapes`, kept in queue.json so `--resume` makes the
+same machines), and the shape's `kind`, single or cluster.  `single` is
+the `--vcpus`/`--mem`/`--mdt-disks` VM; `cluster` is the October
+burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
+client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
+NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
+`cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
+`single:mgs=1,mdts=4`, `nics=2` on either); `SUITE@NAME` puts a suite on
+it, `--default-shape` the suites given none.  A single VM's `mgs=1` is
+one more MDT-slot disk that the job names as `MGSDEV` with `MDSCOUNT`
+one lower (`single_env`): deploy writes no MGSDEV, so the environment's
+value stands.
+
+Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
+1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
+`PREFIX-cl<n>-mds1`...  A slot makes a machine of the shape of the
+longest pending job of its kind (`claim_machine`, the same
+pending-over-being-made rule per shape), runs that shape's jobs on it
+one after another, and when none is left destroys it and makes one of
+another shape of the kind if that has jobs.  A cluster is made with
+`cluster create --wait` (the host memory check covers every node) and
+`cluster deploy`, run from its local node like `suite run`, and on a
+crash or loss every node's crash dump and console tail go to
+`jobs/<job>/<node>/`.  The owner check covers every node: a cluster is
+the queue's only when its record's owner and every VM of its names,
+the record's or the shape's (a failed create can leave some), are the
+queue's; destroy is `cluster destroy` and then `destroy` of any node of
+its names left that is the queue's.  Cost is per shape and in all:
+`vm_hours` counts each node, vCPU-h and GB-h sum the nodes, busy share
+is of the machine's own time.
+
+Timings are per shape: a plain single VM's under the fstype, as
+always, any other's under `<fstype>@<tag>` (`suite_shape.tag`: the kind
+and the layout settings that differ from its default, `ldiskfs@cluster`).
+A cluster shape estimates from its own, then CI's (which come from
+clusters), then the single VM's.  `ltvm suite timings --shape cluster`
+shows them.
+
+`--subtests-key split` reads the cluster subsets file
+(`{suite: {single, cluster, unsure, whole_suite_on_cluster, shapes}}`,
+keys may carry the suite's environment, `sanity-sec:SHARED_KEY=true`)
+and makes a spec per shape: `Selection(only=single)` on `single`,
+`Selection(only=list)` for each `shapes: {NAME: [...]}` list on that
+queue shape (it must be defined with `--shape`), and
+`Selection(exclude=single + those lists)` on `cluster`.  The last is the
+complement of the others by construction, so no subtest is dropped or
+run twice.  A `shapes` list wins over the other lists and a name may be
+in only one of them; a name in the single list and the cluster or
+unsure list counts as cluster; subtests in no list go to the cluster
+with a note (`unclassified`).  `whole_suite_on_cluster`, or an empty
+single list, runs the rest whole on the cluster, without `--only`
+unless a `shapes` list takes some out.  The sibling `--except` still applies per job, so `75` on a
+single VM excludes the cluster's `75a`.  A suite given `@NAME`, or with
+no entry, runs on its shape whole.
 
 ## Target Configuration
 

@@ -870,12 +870,14 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
         time.sleep(seconds)
 
 
-def learn(dest: Path, fstype: str | None = None) -> int:
+def learn(dest: Path, fstype: str | None = None, shape_tag: str = "") -> int:
     """Add the durations in a collected run to the timing store.
 
     The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
-    the caller knows.  Returns the subtests recorded; a store that
-    cannot be written is warned about, not fatal.
+    the caller knows.  *shape_tag* (suite_shape.tag) files them under
+    the shape the run had, '' being the plain single VM.  Returns the
+    subtests recorded; a store that cannot be written is warned about,
+    not fatal.
     """
     from .suite_plan import TimingStore
 
@@ -892,7 +894,10 @@ def learn(dest: Path, fstype: str | None = None) -> int:
     if not suites:
         return 0
     try:
-        return TimingStore().record(fstype or "ldiskfs", suites)
+        key = fstype or "ldiskfs"
+        return TimingStore().record(
+            f"{key}@{shape_tag}" if shape_tag else key, suites
+        )
     except (OSError, ValueError) as e:
         print(f"warning: timing store not updated: {e}", file=sys.stderr)
         return 0

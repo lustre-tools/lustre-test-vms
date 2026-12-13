@@ -64,15 +64,23 @@ class PlanError(ValueError):
 
 @dataclass
 class SuiteSpec:
-    """One suite to run, with its environment: `sanity-sec:SHARED_KEY=true`
-    or `sanity:A=1,B=2`."""
+    """One suite to run, with its environment and the shape it runs on:
+    `sanity-sec:SHARED_KEY=true`, `sanity:A=1,B=2`, `sanity-krb5@cluster`.
+
+    *shape* names one of the queue's shapes (None: the queue's default)
+    and *kind* is that shape's kind.  *extra* holds selections that
+    belong to this spec alone: a file's entry for it, or its share of a
+    split between shapes."""
 
     suite: str
     env: list[str] = field(default_factory=list)
+    shape: str | None = None
+    kind: str = "single"
+    extra: list[Selection] = field(default_factory=list)
 
     @property
-    def tag(self) -> str:
-        """The job id stem: the suite, plus its environment."""
+    def base_tag(self) -> str:
+        """The suite, plus its environment."""
         if not self.env:
             return self.suite
         parts = [self.suite]
@@ -81,16 +89,30 @@ class SuiteSpec:
             parts.append(re.sub(r"[^A-Za-z0-9._-]", "-", f"{k}-{v}"))
         return "+".join(parts)
 
+    @property
+    def tag(self) -> str:
+        """The job id stem: base_tag, plus the shape unless that is the
+        plain single VM."""
+        if self.shape in (None, "single"):
+            return self.base_tag
+        return f"{self.base_tag}+{self.shape}"
+
+
+_SHAPE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
 
 def parse_spec(text: str) -> SuiteSpec:
-    suite, sep, envs = text.partition(":")
+    head, sep, envs = text.partition(":")
+    suite, at, shape = head.partition("@")
     if not _NAME_RE.match(suite):
         raise PlanError(f"bad suite {suite!r}: use letters, digits and ._+-")
+    if at and not _SHAPE_NAME_RE.match(shape):
+        raise PlanError(f"bad shape {shape!r} in {text!r}: use a-z, 0-9, -")
     env = [e for e in envs.split(",") if e] if sep else []
     for e in env:
         if not _ENV_RE.match(e):
             raise PlanError(f"bad environment {e!r} in {text!r}: want VAR=val")
-    return SuiteSpec(suite, env)
+    return SuiteSpec(suite, env, shape if at else None)
 
 
 def subtest_name(name: str) -> str:
@@ -134,40 +156,124 @@ class Selection:
     strict: bool = True
 
 
-def load_selection_file(
-    path: Path, key: str | None = None, invert: bool = False
-) -> dict[str, Selection]:
-    """Selections from a JSON file: {suite: [subtests]}, or with *key*,
-    {suite: {key: [subtests], ...}} (the cluster subsets file:
-    {suite: {"cluster": [...], "single": [...], "unsure": [...]}}).
-    *invert* makes the lists exclusions: everything but them."""
+def _read_selection_file(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         raise PlanError(f"cannot read {path}: {e}") from None
     if not isinstance(data, dict):
         raise PlanError(f"{path}: want an object keyed by suite")
+    return data
+
+
+def _file_key(path: Path, key: str) -> SuiteSpec:
+    """A file's suite key: a suite, or a suite with its environment
+    (`sanity-sec:SHARED_KEY=true`), as on the command line."""
+    try:
+        spec = parse_spec(key)
+    except PlanError:
+        raise PlanError(f"{path}: bad suite {key!r}") from None
+    if spec.shape is not None:
+        raise PlanError(f"{path}: {key!r}: a file names no shape")
+    return spec
+
+
+def _names(path: Path, suite: str, value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = _words(value)
+    if not isinstance(value, list) or not all(
+        isinstance(v, str) for v in value
+    ):
+        raise PlanError(f"{path}: {suite} wants a list of subtests")
+    return [subtest_name(v) for v in value]
+
+
+def load_selection_file(
+    path: Path, key: str | None = None, invert: bool = False
+) -> dict[str, Selection]:
+    """Selections from a JSON file: {suite: [subtests]}, or with *key*,
+    {suite: {key: [subtests], ...}} (the cluster subsets file:
+    {suite: {"cluster": [...], "single": [...], "unsure": [...]}}).
+    *invert* makes the lists exclusions: everything but them.
+
+    Keyed as the file keys them; a key may carry the suite's
+    environment, `sanity-sec:SHARED_KEY=true` (parse_spec reads it)."""
+    data = _read_selection_file(path)
     out: dict[str, Selection] = {}
     for suite, value in data.items():
+        _file_key(path, suite)
         if key is not None:
             if not isinstance(value, dict):
                 raise PlanError(
                     f"{path}: {suite} is not an object with {key!r}"
                 )
             value = value.get(key, [])
-        if isinstance(value, str):
-            value = _words(value)
-        if not isinstance(value, list) or not all(
-            isinstance(v, str) for v in value
-        ):
-            raise PlanError(f"{path}: {suite} wants a list of subtests")
-        if not _NAME_RE.match(suite):
-            raise PlanError(f"{path}: bad suite {suite!r}")
-        names = [subtest_name(v) for v in value]
+        names = _names(path, suite, value)
         out[suite] = (
             Selection(None, names, strict=False)
             if invert
             else Selection(names, [], strict=False)
+        )
+    return out
+
+
+@dataclass
+class Split:
+    """A file entry's subtests by shape: `single` runs on single VMs,
+    each list in *shapes* on the queue shape it is named for, and the
+    rest of the suite (its `cluster` and `unsure` lists, and any subtest
+    in no list) on a cluster.  *whole* runs all the rest on the cluster
+    as one suite."""
+
+    spec: SuiteSpec
+    single: list[str]
+    cluster: list[str]
+    unsure: list[str]
+    whole: bool
+    shapes: dict[str, list[str]] = field(default_factory=dict)
+
+
+def load_split_file(path: Path) -> dict[str, Split]:
+    """The cluster subsets file read for a split between shapes:
+    {suite: {"single": [...], "cluster": [...], "unsure": [...],
+    "whole_suite_on_cluster": bool, "shapes": {NAME: [...]}}}, keyed as
+    the file keys them.  A name in a `shapes` list goes to that shape
+    whatever else lists it, and may be in only one; a name in the
+    single list and in the cluster or unsure list goes to the cluster."""
+    data = _read_selection_file(path)
+    out: dict[str, Split] = {}
+    for suite, value in data.items():
+        spec = _file_key(path, suite)
+        if not isinstance(value, dict):
+            raise PlanError(f"{path}: {suite} is not an object of lists")
+        lists = {
+            k: _names(path, suite, value.get(k, []))
+            for k in ("single", "cluster", "unsure")
+        }
+        named = value.get("shapes") or {}
+        if not isinstance(named, dict):
+            raise PlanError(f"{path}: {suite}: shapes wants {{NAME: [...]}}")
+        shapes: dict[str, list[str]] = {}
+        placed: dict[str, str] = {}
+        for name, names in named.items():
+            if not _SHAPE_NAME_RE.match(str(name)):
+                raise PlanError(f"{path}: {suite}: bad shape {name!r}")
+            shapes[name] = _names(path, f"{suite} {name}", names)
+            for t in shapes[name]:
+                if t in placed:
+                    raise PlanError(
+                        f"{path}: {suite} {t} is in shapes {placed[t]} "
+                        f"and {name}"
+                    )
+                placed[t] = name
+        held = set(lists["cluster"]) | set(lists["unsure"])
+        out[suite] = Split(
+            spec,
+            [t for t in lists["single"] if t not in held and t not in placed],
+            [t for t in lists["cluster"] if t not in placed],
+            [t for t in lists["unsure"] if t not in placed],
+            bool(value.get("whole_suite_on_cluster")),
+            shapes,
         )
     return out
 
@@ -351,11 +457,17 @@ def timings_path() -> Path:
 
 
 _STORE_LOCK = threading.Lock()
+# An fstype, then for a shape other than the plain single VM its tag
+# (suite_shape.tag): ldiskfs, zfs, ldiskfs@cluster,
+# ldiskfs@cluster:clients=3.
+_STORE_KEY_RE = re.compile(r"^[a-z0-9]+(@[A-Za-z0-9:=,+._-]+)?$")
 
 
 class TimingStore:
     """Recent local durations per fstype, suite and subtest, in one JSON
     file under ltvm's state directory (`LTVM_SUITE_TIMINGS` moves it).
+    A shape other than the plain single VM keeps its own under
+    `<fstype>@<shape tag>`, since a subtest's time on a cluster differs.
 
     Writes are read-merge-replace under a flock, so queue workers and
     separate `suite collect` runs can all add to it.
@@ -382,7 +494,7 @@ class TimingStore:
     def record(self, fstype: str, suites: list[dict[str, Any]]) -> int:
         """Add the subtests of parsed results.yml suites; returns how
         many durations were added."""
-        if not re.match(r"^[a-z0-9]+$", fstype):
+        if not _STORE_KEY_RE.match(fstype):
             raise ValueError(f"bad fstype {fstype!r}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = self.path.with_name(self.path.name + ".lock")
@@ -469,11 +581,17 @@ def estimate(
     tests: list[str],
     local: dict[str, list[int]],
     ci: dict[str, float],
+    fallback: dict[str, list[int]] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Seconds per subtest and where each figure came from (local, ci,
-    default).  CI means are scaled by this suite's own local/CI ratio
-    where five or more subtests have both, else by CI_SCALE."""
+    single, default).  CI means are scaled by this suite's own local/CI
+    ratio where five or more subtests have both, else by CI_SCALE.
+    *fallback* is a single VM's times, for a cluster shape that has
+    none of its own: after CI's, which come from clusters."""
     med = {t: float(statistics.median(v)) for t, v in local.items() if v}
+    fb = {
+        t: float(statistics.median(v)) for t, v in (fallback or {}).items() if v
+    }
     both = [t for t in med if t in ci and ci[t] > 0]
     scale = CI_SCALE
     if len(both) >= 5:
@@ -487,6 +605,8 @@ def estimate(
             secs[t], src[t] = med[t], "local"
         elif t in ci:
             secs[t], src[t] = ci[t] * scale, "ci"
+        elif t in fb:
+            secs[t], src[t] = fb[t], "single"
         else:
             secs[t], src[t] = DEFAULT_SUBTEST_SECONDS, "default"
     return secs, src
@@ -527,19 +647,24 @@ def plan(
     selections: Mapping[str, Selection | list[Selection]] | None = None,
     store: TimingStore | None = None,
     ci: Callable[[str], dict[str, float]] | None = ci_means,
-    kind: str = "single",
+    shape_tags: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
-    the queue's state file: id, kind (the worker type that runs it; only
-    "single" exists), suite, env, tests (its subtests, None when unknown),
+    the queue's state file: id, kind (single or cluster: the workers that
+    run it), shape (the queue's name for what it runs on), suite, env,
+    tests (its subtests, None when unknown),
     only (what --only gets; None runs the whole suite), weights (seconds
     per subtest), est (seconds, with JOB_OVERHEAD_SECONDS) and sources
     (how many subtest figures came from where).
 
     *selections* narrows suites to some of their subtests, each of a
-    suite's selections in turn (a file's and the command line's both
-    apply), and so does a spec's own ONLY, EXCEPT, START_AT or STOP_AT;
-    a suite left with nothing gets no job.  A job also gets "except":
+    suite's selections in turn, and so do a spec's own extra selections
+    (a file's entry, a split between shapes) and its ONLY, EXCEPT,
+    START_AT or STOP_AT; a suite left with nothing gets no job.
+
+    Timings come from the store under the spec's shape (*shape_tags*
+    maps a shape to suite_shape.tag; '' or missing is the plain single
+    VM's, which a cluster shape falls back to after CI's).  A job also gets "except":
     subtests of a group whose bare number it runs (185 with 185a) but
     which the selection left out, since --only 185 would run them.
 
@@ -563,6 +688,10 @@ def plan(
         env, vars_ = _split_selection(spec.env)
         given = selections.get(spec.suite, [])
         sels = [given] if isinstance(given, Selection) else list(given)
+        sels += spec.extra
+        shape = spec.shape or "single"
+        kind = spec.kind
+        stag = (shape_tags or {}).get(shape, "")
         if "ONLY" in vars_ or "EXCEPT" in vars_:
             sels.append(
                 Selection(
@@ -599,22 +728,35 @@ def plan(
             limited = False
             if unexcluded:
                 env.append("EXCEPT=" + " ".join(unexcluded))
-        local = store.durations(fstype, spec.suite)
+        local = store.durations(
+            f"{fstype}@{stag}" if stag else fstype, spec.suite
+        )
+        single = store.durations(fstype, spec.suite) if stag else {}
         if spec.suite not in ci_cache:
             missing = tests is None or any(t not in local for t in tests)
             ci_cache[spec.suite] = ci(spec.suite) if ci and missing else {}
         ci_s = ci_cache[spec.suite]
         if tests is None:
             # Run whole; guess its length from whatever is known.
-            secs, src = estimate(list(local) or list(ci_s), local, ci_s)
+            secs, src = estimate(
+                list(local) or list(ci_s) or list(single), local, ci_s, single
+            )
             est = sum(secs.values()) or chunk_seconds
             jobs.append(
                 _job(
-                    spec, env, kind, spec.tag, None, None, {}, est, _count(src)
+                    spec,
+                    env,
+                    kind,
+                    spec.tag,
+                    None,
+                    None,
+                    {},
+                    est,
+                    _count(src),
                 )
             )
             continue
-        secs, src = estimate(tests, local, ci_s)
+        secs, src = estimate(tests, local, ci_s, single)
         pieces = split(groups(tests), secs, chunk_seconds)
         for i, piece in enumerate(pieces):
             n = len(pieces)
@@ -687,6 +829,7 @@ def _job(
         "id": jid,
         "tag": spec.tag,
         "kind": kind,
+        "shape": spec.shape or "single",
         "suite": spec.suite,
         "env": env,
         "tests": tests,
