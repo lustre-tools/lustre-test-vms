@@ -229,8 +229,10 @@ try:
         cmd_snapshot,
         cmd_status,
         cmd_suite_collect,
+        cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
+        cmd_suite_timings,
         cmd_target_archive,
         cmd_target_export,
         cmd_target_restore,
@@ -3317,7 +3319,8 @@ def build_parser() -> argparse.ArgumentParser:
     suite_parser = sub.add_parser(
         "suite",
         parents=[common],
-        help="Run a Lustre test suite on a VM or cluster (run/status/collect)",
+        help="Run Lustre test suites on VMs or clusters "
+        "(run/status/collect/queue/timings)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -3454,6 +3457,223 @@ def build_parser() -> argparse.ArgumentParser:
         "are left behind by default",
     )
     scp.set_defaults(func=cmd_suite_collect)
+
+    sqp = suite_sub.add_parser(
+        "queue",
+        parents=[common],
+        help="Run many suites over short-lived single VMs, split by local "
+        "timings",
+        description=(
+            "Cut each suite into contiguous jobs of about --chunk-minutes "
+            "(local timings, else CI's scaled, else a flat guess), and run "
+            "them on up to --max-vms VMs made for the purpose: each worker "
+            "creates and deploys its VM, takes the longest job left, and "
+            "destroys the VM when none is left.  A VM that crashes or hangs "
+            "is remade and its job's remainder retried once.  Single VMs "
+            "only: clusters are not queued yet."
+        ),
+    )
+    sqp.add_argument(
+        "suites",
+        nargs="*",
+        metavar="SUITE[:VAR=VAL,...]",
+        help="Suites, each with optional environment "
+        "(sanity-sec:SHARED_KEY=true)",
+    )
+    sqp.add_argument(
+        "--lustre-tree",
+        "--build",
+        dest="lustre_tree",
+        default=None,
+        metavar="DIR",
+        help="Built Lustre tree to deploy, as for deploy-lustre",
+    )
+    _sqp_target = sqp.add_argument(
+        "--target",
+        dest="os_target",
+        default=None,
+        help="OS target for the VMs (default: create's)",
+    )
+    _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
+    sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
+    sqp.add_argument("--vcpus", type=int, default=2, help="Per VM (default 2)")
+    sqp.add_argument(
+        "--mem", type=int, default=3072, help="MB per VM (default 3072)"
+    )
+    sqp.add_argument(
+        "--mdt-disks", dest="mdt_disks", type=int, default=1, help="Default 1"
+    )
+    sqp.add_argument(
+        "--ost-disks", dest="ost_disks", type=int, default=2, help="Default 2"
+    )
+    sqp.add_argument("--disk-size", dest="disk_size", default=None)
+    sqp.add_argument("--root-size", dest="root_size", default=None)
+    sqp.add_argument(
+        "--disk-cache",
+        dest="disk_cache",
+        default=None,
+        choices=["none", "writeback", "writethrough", "directsync", "unsafe"],
+    )
+    sqp.add_argument("--no-ksm", dest="no_ksm", action="store_true")
+    sqp.add_argument(
+        "--create-opt",
+        dest="create_opt",
+        action="append",
+        default=None,
+        metavar="OPT",
+        help="Another option for ltvm create, repeatable; give it with = "
+        "(--create-opt=--numa-nodes=2)",
+    )
+    sqp.add_argument(
+        "--deploy-opt",
+        dest="deploy_opt",
+        action="append",
+        default=None,
+        metavar="OPT",
+        help="Another option for deploy-lustre, repeatable, with =",
+    )
+    sqp.add_argument(
+        "--zfs", action="store_true", help="Targets on ZFS (deploy --zfs)"
+    )
+    sqp.add_argument(
+        "--max-vms",
+        dest="max_vms",
+        type=int,
+        default=None,
+        metavar="N",
+        help="VMs at once (default 4; never more than there are jobs)",
+    )
+    sqp.add_argument(
+        "--chunk-minutes",
+        dest="chunk_minutes",
+        type=float,
+        default=20.0,
+        metavar="M",
+        help="Target length of one job (default 20)",
+    )
+    sqp.add_argument(
+        "--prefix",
+        default=None,
+        help="VM name prefix; VMs are PREFIX1, PREFIX2... (default ltvmq)",
+    )
+    sqp.add_argument(
+        "--subtests",
+        action="append",
+        default=None,
+        metavar="SUITE=LIST",
+        help="Run only these subtests of SUITE (repeatable): names or "
+        "ranges A..B of its run order, comma-separated (sanity=0a..27z,56a)",
+    )
+    sqp.add_argument(
+        "--except-subtests",
+        dest="except_subtests",
+        action="append",
+        default=None,
+        metavar="SUITE=LIST",
+        help="Run all of SUITE but these (repeatable), same form",
+    )
+    _sqp_file = sqp.add_argument(
+        "--subtests-file",
+        dest="subtests_file",
+        default=None,
+        metavar="FILE",
+        help="JSON selections, {suite: [subtests]}, or with --subtests-key "
+        "{suite: {KEY: [subtests]}}; with no suites given, queues every "
+        "suite it names",
+    )
+    _sqp_file.completer = complete_directories  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--subtests-key",
+        dest="subtests_key",
+        default=None,
+        metavar="KEY",
+        help="Which list of each suite in --subtests-file (single, cluster)",
+    )
+    sqp.add_argument(
+        "--subtests-except",
+        dest="subtests_except",
+        action="store_true",
+        help="--subtests-file lists what not to run",
+    )
+    sqp.add_argument(
+        "--slow", action="store_true", help="Run slow subtests (auster -s)"
+    )
+    sqp.add_argument(
+        "--debug-logs",
+        dest="debug_logs",
+        action="store_true",
+        help="Also collect the Lustre debug logs",
+    )
+    sqp.add_argument(
+        "--job-timeout",
+        dest="job_timeout",
+        type=float,
+        default=None,
+        metavar="MINUTES",
+        help="Limit on one job (default 4x its estimate, at least an hour "
+        "over it)",
+    )
+    sqp.add_argument(
+        "--create-wait",
+        dest="create_wait",
+        type=int,
+        default=1800,
+        metavar="SECONDS",
+        help="How long create waits for host memory (default 1800)",
+    )
+    sqp.add_argument(
+        "--no-ci",
+        dest="no_ci",
+        action="store_true",
+        help="Do not ask Rainshadow for CI timings",
+    )
+    _sqp_qdir = sqp.add_argument(
+        "--queue-dir",
+        dest="queue_dir",
+        default=None,
+        metavar="DIR",
+        help="Where the queue keeps its state and results (default "
+        "./ltvm-suite/queue-<date>-<time>)",
+    )
+    _sqp_qdir.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_resume = sqp.add_argument(
+        "--resume",
+        default=None,
+        metavar="DIR",
+        help="Continue the queue in DIR after its runner died",
+    )
+    _sqp_resume.completer = complete_directories  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--dry-run",
+        "-n",
+        dest="dry_run",
+        action="store_true",
+        help="Print the jobs and their estimates; make no VM",
+    )
+    sqp.set_defaults(func=cmd_suite_queue)
+
+    stp = suite_sub.add_parser(
+        "timings",
+        parents=[common],
+        help="Show or import the local subtest timings queue plans by",
+    )
+    stp.add_argument("suites", nargs="*", help="Suites to show (default all)")
+    stp.add_argument(
+        "--fs",
+        choices=["ldiskfs", "zfs"],
+        default="ldiskfs",
+        help="Which timings (default ldiskfs)",
+    )
+    _stp_import = stp.add_argument(
+        "--import",
+        dest="import_dirs",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="Add every results.yml under DIR (repeatable)",
+    )
+    _stp_import.completer = complete_directories  # type: ignore[attr-defined]
+    stp.set_defaults(func=cmd_suite_timings)
 
     def _suite_no_action(args: argparse.Namespace) -> int:
         suite_parser.print_help()

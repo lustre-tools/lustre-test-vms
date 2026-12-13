@@ -1153,3 +1153,30 @@ def test_cli_maps_a_missing_target_to_not_found(
         argparse.Namespace(target="nope", run_id=None, json=False)
     )
     assert rc == suite_run.EXIT_NOT_FOUND
+
+
+class TestWaitFor:
+    def test_waits_in_the_guest_for_done_or_the_pid(self) -> None:
+        cmd = suite_run.wait_command(RID, 120)
+        d = f"/root/ltvm-suite/{RID}"
+        assert f"[[ -s {d}/done ]] && exit 0" in cmd
+        assert f"/{RID}/run.sh" in cmd and "sleep 2" in cmd
+        assert "end=$((SECONDS + 120))" in cmd
+
+    def test_ssh_failure_is_unreachable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = suite_run.SuiteTarget("v", "vm", "v", ["v"])
+        monkeypatch.setattr(
+            suite_run,
+            "_ssh",
+            lambda node, cmd, timeout=60: subprocess.CompletedProcess(
+                [], 255, "", "no route"
+            ),
+        )
+        with pytest.raises(suite_run.Unreachable):
+            suite_run.wait_for(t, RID, 5)
+
+    def test_run_sh_records_the_fstype(self) -> None:
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
+        assert f"> /root/ltvm-suite/{RID}/fstype" in s

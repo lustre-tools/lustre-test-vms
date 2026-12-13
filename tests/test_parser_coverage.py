@@ -342,6 +342,8 @@ _SUITE_ARGS: dict[str, list[str]] = {
     "run": ["co1-single", "sanity", "--only", "42a 42b", "--env", "A=b"],
     "status": ["co1-single"],
     "collect": ["co1-single", "sanity-20261008-120000"],
+    "queue": ["sanity", "sanity-pfl", "--lustre-tree", "/t", "--max-vms", "2"],
+    "timings": ["sanity"],
 }
 
 

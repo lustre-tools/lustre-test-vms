@@ -1,0 +1,443 @@
+"""suite_plan: the subtest order a suite runs in, the timing store, the
+estimates and the cut into jobs.  Suite scripts are written into a
+scratch tree; nothing runs."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import suite_plan as sp
+from ltvm_pkg import suite_run
+
+
+def _tree(tmp_path: Path, scripts: dict[str, str]) -> Path:
+    tests = tmp_path / "tree" / "lustre" / "tests"
+    tests.mkdir(parents=True)
+    for name, text in scripts.items():
+        path = tests / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return tmp_path / "tree"
+
+
+def _script(names: list[str]) -> str:
+    return "".join(f'run_test {n} "subtest {n}"\n' for n in names)
+
+
+def results_yml(suite: str, rows: list[tuple[str, str, int]], when: str) -> str:
+    """A results.yml as auster writes it, in the indentation parse_results
+    reads."""
+    out = [
+        "Tests:",
+        "-",
+        f"        name: {suite}",
+        f"        submission: {when}",
+        "        SubTests:",
+    ]
+    for name, status, dur in rows:
+        out += [
+            "        -",
+            f"            name: test_{name}",
+            f"            status: {status}",
+            f"            duration: {dur}",
+        ]
+    return "\n".join(out) + "\n"
+
+
+class TestSpecs:
+    def test_environment_and_tag(self) -> None:
+        s = sp.parse_spec("sanity-sec:SHARED_KEY=true,A=b c")
+        assert s.suite == "sanity-sec"
+        assert s.env == ["SHARED_KEY=true", "A=b c"]
+        assert s.tag == "sanity-sec+SHARED_KEY-true+A-b-c"
+        assert suite_run._NAME_RE.match(s.tag)
+
+    def test_plain_suite(self) -> None:
+        assert sp.parse_spec("sanity") == sp.SuiteSpec("sanity", [])
+        assert sp.parse_spec("sanity").tag == "sanity"
+
+    @pytest.mark.parametrize("bad", ["", "-x", "sanity:NOVALUE", "a b"])
+    def test_refused(self, bad: str) -> None:
+        with pytest.raises(sp.PlanError):
+            sp.parse_spec(bad)
+
+
+class TestSubtestList:
+    def test_script_order_and_variants(self, tmp_path: Path) -> None:
+        tree = _tree(
+            tmp_path,
+            {
+                "sanity.sh": "run_test 2 x\n  run_test 1 y\n"
+                "run_test_must_fail 3a z\nrun_test 2 again\n"
+                "# run_test 9 commented\n"
+            },
+        )
+        assert sp.list_subtests(tree, "sanity") == ["2", "1", "3a"]
+
+    def test_script_without_extension(self, tmp_path: Path) -> None:
+        tree = _tree(tmp_path, {"racer": _script(["1"])})
+        assert sp.list_subtests(tree, "racer") == ["1"]
+
+    def test_a_variable_name_means_run_whole(self, tmp_path: Path) -> None:
+        tree = _tree(tmp_path, {"pjd.sh": "run_test 1 x\nrun_test $t y\n"})
+        assert sp.list_subtests(tree, "pjd") is None
+
+    def test_missing(self, tmp_path: Path) -> None:
+        assert sp.list_subtests(_tree(tmp_path, {}), "nope") is None
+
+    def test_ltsh_files_merge_as_ltsh_sh_does(self, tmp_path: Path) -> None:
+        tree = _tree(
+            tmp_path,
+            {
+                "sanity.sh": _script(["1", "230h", "230j", "300", "x"]),
+                "sanity.d/test_230i.ltsh": "# ---\ntest_230i() {\n}\n"
+                "test_230A() {\n}\n",
+                "sanity.d/test_5.ltsh": "test_5() {\n\ttrue\n}\n",
+                "sanity.d/test_999.ltsh": "test_999() {\n}\n",
+            },
+        )
+        assert sp.list_subtests(tree, "sanity") == [
+            "1",
+            "5",
+            "230h",
+            "230i",
+            "230j",
+            "230A",
+            "300",
+            "x",
+            "999",
+        ]
+
+    def test_sort_key_inverts_case(self) -> None:
+        keys = sorted(["27I", "27a", "27aa", "27b", "3", "x"], key=sp.sort_key)
+        assert keys == ["3", "27a", "27aa", "27b", "27I", "x"]
+
+    def test_groups_keep_a_number_together(self) -> None:
+        assert sp.groups(["55", "56a", "56b", "56aa", "57", "x", "y"]) == [
+            ["55"],
+            ["56a", "56b", "56aa"],
+            ["57"],
+            ["x"],
+            ["y"],
+        ]
+
+
+class TestSelection:
+    tests = ["0a", "0b", "1", "2a", "2b", "3"]
+
+    def test_names_and_ranges_in_run_order(self) -> None:
+        assert sp.select(self.tests, ["3", "0b..1", "test_0a"], "s") == [
+            "0a",
+            "0b",
+            "1",
+            "3",
+        ]
+        assert sp.select(self.tests, ["..0b"], "s") == ["0a", "0b"]
+        assert sp.select(self.tests, ["2b.."], "s") == ["2b", "3"]
+
+    def test_strict_refuses_unknown(self) -> None:
+        with pytest.raises(sp.PlanError, match="no subtest '9'"):
+            sp.select(self.tests, ["9"], "s")
+        assert sp.select(self.tests, ["9", "1"], "s", strict=False) == ["1"]
+
+    def test_backwards_range(self) -> None:
+        with pytest.raises(sp.PlanError, match="backwards"):
+            sp.select(self.tests, ["3..1"], "s")
+
+    def test_except(self) -> None:
+        sel = sp.Selection(None, ["1", "2a..2b"])
+        assert sp.resolve(self.tests, sel, "s") == (["0a", "0b", "3"], [])
+
+    def test_only_less_except(self) -> None:
+        sel = sp.Selection(["0a..2b"], ["1"])
+        assert sp.resolve(self.tests, sel, "s") == (
+            ["0a", "0b", "2a", "2b"],
+            [],
+        )
+
+    def test_unknown_order(self) -> None:
+        assert sp.resolve(None, sp.Selection(None, ["5"]), "s") == (None, ["5"])
+        assert sp.resolve(None, sp.Selection(["2", "1"]), "s") == (
+            ["2", "1"],
+            [],
+        )
+        with pytest.raises(sp.PlanError, match="range"):
+            sp.resolve(None, sp.Selection(["1..2"]), "s")
+
+    def test_parse_limits(self) -> None:
+        assert sp.parse_limits(["sanity=1, 2a..3", "sanity=9"]) == {
+            "sanity": ["1", "2a..3", "9"]
+        }
+        with pytest.raises(sp.PlanError):
+            sp.parse_limits(["sanity"])
+        with pytest.raises(sp.PlanError):
+            sp.parse_limits(["sanity="])
+
+    def test_file_with_key(self, tmp_path: Path) -> None:
+        f = tmp_path / "sel.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "sanity": {"cluster": ["test_1", "2a"], "single": []},
+                    "sanityn": {"single": ["3"]},
+                }
+            )
+        )
+        sel = sp.load_selection_file(f, "cluster")
+        assert sel["sanity"].only == ["1", "2a"]
+        assert sel["sanityn"].only == []
+        assert not sel["sanity"].strict
+        inv = sp.load_selection_file(f, "cluster", invert=True)
+        assert inv["sanity"].only is None
+        assert inv["sanity"].exclude == ["1", "2a"]
+
+    def test_file_plain_lists(self, tmp_path: Path) -> None:
+        f = tmp_path / "sel.json"
+        f.write_text(json.dumps({"sanity": ["1", "2"]}))
+        assert sp.load_selection_file(f)["sanity"].only == ["1", "2"]
+
+    @pytest.mark.parametrize(
+        "body", ["[]", '{"sanity": 3}', '{"sanity": {"x": [1]}}', "nope"]
+    )
+    def test_bad_files(self, tmp_path: Path, body: str) -> None:
+        f = tmp_path / "sel.json"
+        f.write_text(body)
+        with pytest.raises(sp.PlanError):
+            sp.load_selection_file(f, "x" if "x" in body else None)
+
+
+class TestTimingStore:
+    def _suites(
+        self, rows: list[tuple[str, str, int]], when: str = "t1"
+    ) -> Any:
+        return suite_run.parse_results(results_yml("sanity", rows, when))
+
+    def test_records_and_keeps_the_last_few(self, tmp_path: Path) -> None:
+        store = sp.TimingStore(tmp_path / "t.json")
+        for i in range(sp.KEEP + 2):
+            store.record("ldiskfs", self._suites([("1", "PASS", i)], f"t{i}"))
+        d = store.durations("ldiskfs", "sanity")
+        assert d["1"] == list(range(2, sp.KEEP + 2))
+        assert store.durations("zfs", "sanity") == {}
+
+    def test_a_run_read_twice_counts_once(self, tmp_path: Path) -> None:
+        store = sp.TimingStore(tmp_path / "t.json")
+        rows = [("1", "PASS", 5), ("2", "SKIP", 0), ("3", "", 9)]
+        assert store.record("ldiskfs", self._suites(rows)) == 2
+        assert store.record("ldiskfs", self._suites(rows)) == 0
+        assert store.durations("ldiskfs", "sanity") == {"1": [5], "2": [0]}
+
+    def test_writers_in_threads_lose_nothing(self, tmp_path: Path) -> None:
+        store = sp.TimingStore(tmp_path / "t.json")
+
+        def add(i: int) -> None:
+            sp.TimingStore(store.path).record(
+                "ldiskfs", self._suites([(str(i), "PASS", i)], f"w{i}")
+            )
+
+        threads = [threading.Thread(target=add, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(store.durations("ldiskfs", "sanity")) == 8
+
+    def test_default_path_is_under_state(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.delenv("LTVM_SUITE_TIMINGS", raising=False)
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        assert sp.timings_path() == tmp_path / "ltvm" / "suite-timings.json"
+        monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "x.json"))
+        assert sp.timings_path() == tmp_path / "x.json"
+
+    def test_corrupt_file_reads_empty(self, tmp_path: Path) -> None:
+        (tmp_path / "t.json").write_text("{nope")
+        assert (
+            sp.TimingStore(tmp_path / "t.json").durations("ldiskfs", "s") == {}
+        )
+
+    def test_learn_reads_the_runs_fstype(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "t.json"))
+        dest = tmp_path / "run"
+        (dest / "logs" / "x").mkdir(parents=True)
+        (dest / "logs" / "x" / "results.yml").write_text(
+            results_yml("sanity", [("1", "PASS", 7)], "t")
+        )
+        (dest / "fstype").write_text("zfs\n")
+        assert suite_run.learn(dest) == 1
+        assert sp.TimingStore().durations("zfs", "sanity") == {"1": [7]}
+
+
+class TestEstimate:
+    def test_local_then_ci_then_default(self) -> None:
+        secs, src = sp.estimate(
+            ["1", "2", "3"], {"1": [10, 30, 20]}, {"1": 999.0, "2": 100.0}
+        )
+        assert secs == {
+            "1": 20.0,
+            "2": 100 * sp.CI_SCALE,
+            "3": sp.DEFAULT_SUBTEST_SECONDS,
+        }
+        assert src == {"1": "local", "2": "ci", "3": "default"}
+
+    def test_scale_learned_from_the_suite(self) -> None:
+        local = {str(i): [10] for i in range(5)}
+        ci = {str(i): 40.0 for i in range(6)}
+        secs, _ = sp.estimate(["5"], local, ci)
+        assert secs["5"] == pytest.approx(10.0)
+
+
+class TestSplit:
+    def test_even_contiguous_pieces(self) -> None:
+        tests = [str(i) for i in range(10)]
+        secs = {t: 60.0 for t in tests}
+        pieces = sp.split(sp.groups(tests), secs, 240)
+        assert len(pieces) == 3
+        assert [t for p in pieces for t in p] == tests
+        assert sorted(len(p) for p in pieces) == [3, 3, 4]
+
+    def test_a_group_is_never_cut(self) -> None:
+        tests = ["1", "2a", "2b", "2c", "3"]
+        secs = {t: 100.0 for t in tests}
+        pieces = sp.split(sp.groups(tests), secs, 200)
+        assert all(
+            set(p) >= {"2a", "2b", "2c"} or not set(p) & {"2a", "2b", "2c"}
+            for p in pieces
+        )
+
+    def test_short_suite_is_one_piece(self) -> None:
+        assert sp.split([["1"], ["2"]], {"1": 5.0, "2": 5.0}, 600) == [
+            ["1", "2"]
+        ]
+
+
+class TestPlan:
+    def _store(self, tmp_path: Path, durs: dict[str, int]) -> sp.TimingStore:
+        store = sp.TimingStore(tmp_path / "t.json")
+        rows = [(n, "PASS", d) for n, d in durs.items()]
+        store.record(
+            "ldiskfs", suite_run.parse_results(results_yml("sanity", rows, "x"))
+        )
+        return store
+
+    def test_chunks_by_local_time_in_order(self, tmp_path: Path) -> None:
+        names = [str(i) for i in range(1, 13)]
+        tree = _tree(
+            tmp_path, {"sanity.sh": _script(names), "pfl.sh": _script(["1"])}
+        )
+        store = self._store(tmp_path, {n: 100 for n in names})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity"), sp.SuiteSpec("pfl")],
+            tree,
+            400,
+            store=store,
+            ci=None,
+        )
+        ids = [j["id"] for j in jobs]
+        assert ids == ["sanity.1of3", "sanity.2of3", "sanity.3of3", "pfl"]
+        assert [t for j in jobs[:3] for t in j["only"]] == names
+        assert jobs[0]["est"] == 400 + sp.JOB_OVERHEAD_SECONDS
+        assert jobs[0]["sources"] == {"local": 4}
+        # A suite run whole passes no --only, so nothing the parse
+        # missed is left out.
+        assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
+        assert jobs[3]["kind"] == "single"
+
+    def test_ci_only_asked_when_local_is_short(self, tmp_path: Path) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2"])})
+        asked: list[str] = []
+
+        def ci(suite: str) -> dict[str, float]:
+            asked.append(suite)
+            return {"2": 60.0}
+
+        store = self._store(tmp_path, {"1": 5, "2": 5})
+        sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store, ci=ci)
+        assert asked == []
+        store2 = sp.TimingStore(tmp_path / "empty.json")
+        jobs = sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store2, ci=ci)
+        assert asked == ["sanity"]
+        assert jobs[0]["weights"] == {
+            "1": sp.DEFAULT_SUBTEST_SECONDS,
+            "2": 30.0,
+        }
+
+    def test_selection_keeps_order_and_passes_only(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3", "4"])})
+        store = sp.TimingStore(tmp_path / "t.json")
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            3600,
+            store=store,
+            ci=None,
+            selections={"sanity": sp.Selection(["4", "1..2"])},
+        )
+        assert [j["only"] for j in jobs] == [["1", "2", "4"]]
+
+    def test_selection_leaving_nothing_makes_no_job(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            600,
+            store=sp.TimingStore(tmp_path / "t.json"),
+            ci=None,
+            selections={"sanity": sp.Selection([], strict=False)},
+        )
+        assert jobs == []
+
+    def test_except_without_an_order_goes_to_except(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"pjd.sh": "run_test $x y\n"})
+        jobs = sp.plan(
+            [sp.SuiteSpec("pjd", ["A=1"])],
+            tree,
+            600,
+            store=sp.TimingStore(tmp_path / "t.json"),
+            ci=None,
+            selections={"pjd": sp.Selection(None, ["7"])},
+        )
+        assert len(jobs) == 1
+        assert jobs[0]["only"] is None and jobs[0]["tests"] is None
+        assert jobs[0]["env"] == ["A=1", "EXCEPT=7"]
+
+    def test_missing_script_and_duplicates(self, tmp_path: Path) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
+        store = sp.TimingStore(tmp_path / "t.json")
+        with pytest.raises(sp.PlanError, match="no nope.sh"):
+            sp.plan([sp.SuiteSpec("nope")], tree, 600, store=store, ci=None)
+        with pytest.raises(sp.PlanError, match="twice"):
+            sp.plan(
+                [sp.SuiteSpec("sanity"), sp.SuiteSpec("sanity")],
+                tree,
+                600,
+                store=store,
+                ci=None,
+            )
+
+    def test_deal_order_is_longest_first(self) -> None:
+        jobs = [
+            {"id": "a", "est": 10},
+            {"id": "b", "est": 30},
+            {"id": "c", "est": 30},
+        ]
+        assert [j["id"] for j in sp.deal_order(jobs)] == ["b", "c", "a"]
+
+
+def test_ci_means_without_rainshadow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.shutil, "which", lambda name: None)
+    assert sp.ci_means("sanity") == {}

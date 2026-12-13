@@ -203,6 +203,9 @@ def run_script(
         f"export LUSTRE={libdir}",
         "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
         " cfg/local.sh",
+        # For the timing store: ldiskfs and ZFS durations differ.
+        "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
+        f" cut -d- -f2 > {d}/fstype",
         f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1",
         " ".join(env_assignments(env or []) + [shlex.join(auster)]),
         f"echo rc=$? > {d}/done",
@@ -453,7 +456,7 @@ def query(t: SuiteTarget, run_id: str | None = None) -> list[RunStatus]:
 # -- results.yml --------------------------------------------------------
 
 
-_SUITE_LINE = re.compile(r"^ {8}(name|status|duration):\s?(.*)")
+_SUITE_LINE = re.compile(r"^ {8}(name|status|duration|submission):\s?(.*)")
 _SUB_NAME = re.compile(r"^ {12}name:\s?(\S+)")
 _SUB_FIELD = re.compile(r"^ {12}(status|duration|return_code|error):\s?(.*)")
 
@@ -770,6 +773,126 @@ def _ensure_layout(
         )
 
 
+def start(
+    t: SuiteTarget,
+    run_id: str,
+    suite: str,
+    *,
+    only: str | None = None,
+    except_: str | None = None,
+    start_at: str | None = None,
+    stop_at: str | None = None,
+    env: list[str] | None = None,
+    reformat: bool = True,
+    slow: bool = False,
+) -> None:
+    """Write run.sh for *suite* and start it detached on the target.
+
+    Raises Unreachable when the node does not answer and RuntimeError
+    when the launch fails; a bad layout still dies, as for `suite run`.
+    """
+    from .vm_commands import _os_family_for_vm
+
+    exec_vm = VMInfo.load(t.exec_node)
+    os_family = _os_family_for_vm(exec_vm, "libdir")
+    libdir = lustre_libdir(os_family)
+    _ensure_layout(t, exec_vm, os_family, libdir)
+    if t.kind == "cluster":
+        from .cluster_failover import require_no_moved_facets
+
+        require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+    script = run_script(
+        run_id,
+        libdir,
+        suite,
+        only=only,
+        except_=except_,
+        start_at=start_at,
+        stop_at=stop_at,
+        env=env,
+        reformat=reformat,
+        slow=slow,
+    )
+    r = _ssh(
+        t.exec_node,
+        launch_command(run_id, boot_ids(t.nodes)),
+        stdin=script,
+        timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"could not start {run_id} on {t.exec_node}: {r.stderr.strip()}"
+        )
+
+
+def wait_command(run_id: str, seconds: int) -> str:
+    """Shell that returns when the run ends, or after *seconds*.
+
+    It looks every 2 seconds, in the guest, so the caller learns of the
+    end at once without an ssh per look.
+    """
+    d = run_dir(run_id)
+    return "\n".join(
+        [
+            f"pid=$(cat {d}/pid 2>/dev/null)",
+            f"end=$((SECONDS + {int(seconds)}))",
+            "while ((SECONDS < end)); do",
+            f"\t[[ -s {d}/done ]] && exit 0",
+            "\t[[ -n $pid ]] && grep -aqF "
+            f"{shlex.quote(f'/{run_id}/run.sh')} /proc/$pid/cmdline "
+            "2>/dev/null || exit 0",
+            "\tsleep 2",
+            "done",
+        ]
+    )
+
+
+def wait_for(t: SuiteTarget, run_id: str, seconds: int) -> None:
+    """Block until the run ends or *seconds* pass.  Raises Unreachable
+    when the node stops answering (ssh's keepalives notice in 45s)."""
+    r = _ssh(t.exec_node, wait_command(run_id, seconds), timeout=seconds + 60)
+    if r.returncode != 0:
+        raise Unreachable(
+            f"{t.exec_node}: wait failed (rc={r.returncode}): "
+            f"{r.stderr.strip()}"
+        )
+
+
+def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
+    try:
+        wait_for(t, run_id, seconds)
+    except Unreachable:
+        time.sleep(seconds)
+
+
+def learn(dest: Path, fstype: str | None = None) -> int:
+    """Add the durations in a collected run to the timing store.
+
+    The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
+    the caller knows.  Returns the subtests recorded; a store that
+    cannot be written is warned about, not fatal.
+    """
+    from .suite_plan import TimingStore
+
+    if fstype is None:
+        try:
+            fstype = (dest / "fstype").read_text().strip() or None
+        except OSError:
+            fstype = None
+    suites = [
+        s
+        for path in _results_files(dest)
+        for s in parse_results(path.read_text(errors="replace"))
+    ]
+    if not suites:
+        return 0
+    try:
+        return TimingStore().record(fstype or "ldiskfs", suites)
+    except (OSError, ValueError) as e:
+        print(f"warning: timing store not updated: {e}", file=sys.stderr)
+        return 0
+
+
 def cmd_suite_run(args: argparse.Namespace) -> int:
     check_name("suite", args.suite)
     if args.timeout is not None and not args.wait:
@@ -820,43 +943,27 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             f"  ltvm suite status {t.name} {busy[0].run_id}"
         )
 
-    from .vm_commands import _os_family_for_vm
-
-    exec_vm = VMInfo.load(t.exec_node)
-    os_family = _os_family_for_vm(exec_vm, "libdir")
-    libdir = lustre_libdir(os_family)
-    _ensure_layout(t, exec_vm, os_family, libdir)
-    if t.kind == "cluster":
-        from .cluster_failover import require_no_moved_facets
-
-        require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     dest = results_dest(results_dir, t.name, run_id)
     if args.wait:
         check_dest(dest)
-    script = run_script(
-        run_id,
-        libdir,
-        args.suite,
-        only=chosen["only"],
-        except_=chosen["except_"],
-        start_at=chosen["start_at"],
-        stop_at=chosen["stop_at"],
-        env=env,
-        reformat=not args.no_reformat,
-        slow=args.slow,
-    )
     try:
-        r = _ssh(
-            t.exec_node,
-            launch_command(run_id, boot_ids(t.nodes)),
-            stdin=script,
-            timeout=60,
+        start(
+            t,
+            run_id,
+            args.suite,
+            only=chosen["only"],
+            except_=chosen["except_"],
+            start_at=chosen["start_at"],
+            stop_at=chosen["stop_at"],
+            env=env,
+            reformat=not args.no_reformat,
+            slow=args.slow,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
-    if r.returncode != 0:
-        die(f"could not start {run_id} on {t.exec_node}: {r.stderr.strip()}")
+    except RuntimeError as e:
+        die(str(e))
 
     if not args.wait:
         if args.json:
@@ -939,9 +1046,10 @@ def _wait_and_collect(
                 file=sys.stderr,
             )
             return EXIT_TIMEOUT
-        time.sleep(POLL_SECONDS)
+        _pause(t, run_id, POLL_SECONDS)
 
     skipped = collect(t, run_id, dest, debug_logs)
+    learn(dest)
     summary = summarize(dest)
     if use_json:
         _emit(_collect_json(t, status, summary, dest, skipped))
@@ -1030,6 +1138,8 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     check_dest(dest)
     _note(f"collecting {args.run_id} to {dest}", args.json)
     skipped = collect(t, args.run_id, dest, getattr(args, "debug_logs", False))
+    if status.state != "running":
+        learn(dest)
     summary = summarize(dest)
     if args.json:
         _emit(_collect_json(t, status, summary, dest, skipped))
@@ -1038,3 +1148,15 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
         if status.state == "running":
             print("  (still running: these results are partial)")
     return EXIT_OK
+
+
+def cmd_suite_queue(args: argparse.Namespace) -> int:
+    from .suite_queue import cmd_suite_queue as run
+
+    return run(args)
+
+
+def cmd_suite_timings(args: argparse.Namespace) -> int:
+    from .suite_queue import cmd_suite_timings as run
+
+    return run(args)

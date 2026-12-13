@@ -160,8 +160,10 @@ from ltvm_pkg.cli.setup import (  # noqa: E402
 )
 from ltvm_pkg.cli.suite import (  # noqa: E402
     cmd_suite_collect,
+    cmd_suite_queue,
     cmd_suite_run,
     cmd_suite_status,
+    cmd_suite_timings,
 )
 from ltvm_pkg.cli.targets import (  # noqa: E402
     _VALIDATE_EXIT,
@@ -305,8 +307,10 @@ __all__ = [
     "cmd_snapshot",
     "cmd_status",
     "cmd_suite_collect",
+    "cmd_suite_queue",
     "cmd_suite_run",
     "cmd_suite_status",
+    "cmd_suite_timings",
     "cmd_target_archive",
     "cmd_target_export",
     "cmd_target_restore",
