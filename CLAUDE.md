@@ -1665,9 +1665,12 @@ The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
 without splitting a subtest number's group (ONLY=56 runs every 56*),
-and estimates each subtest from the store, else CI's mean time
-from `ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI
-ratio (0.5 without one; skipped with `--no-ci`), else 10 s.  That file
+and estimates each subtest from CI's mean time in
+`ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI ratio
+(0.5 without one; skipped with `--no-ci`), else from the store (new
+subtests, suites Autotest does not run), else 10 s.  CI comes first
+because it rests on a month of runs, where the store holds a few local
+ones; the store does not record skips.  That file
 is a snapshot that ships with ltvm; ltvm never asks a CI service at
 run time.  `suite-data/cluster-subsets.json` is the subtests file for
 `--subtests-key split` (each suite's `single` and `cluster` lists and

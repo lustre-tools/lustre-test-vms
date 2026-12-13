@@ -311,16 +311,16 @@ class TestTimingStore:
 
 
 class TestEstimate:
-    def test_local_then_ci_then_default(self) -> None:
+    def test_ci_then_local_then_default(self) -> None:
         secs, src = sp.estimate(
-            ["1", "2", "3"], {"1": [10, 30, 20]}, {"1": 999.0, "2": 100.0}
+            ["1", "2", "3"], {"1": [10, 30, 20], "2": [7]}, {"1": 100.0}
         )
         assert secs == {
-            "1": 20.0,
-            "2": 100 * sp.CI_SCALE,
+            "1": 100 * sp.CI_SCALE,
+            "2": 7.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert src == {"1": "local", "2": "ci", "3": "default"}
+        assert src == {"1": "ci", "2": "local", "3": "default"}
 
     def test_scale_learned_from_the_suite(self) -> None:
         local = {str(i): [10] for i in range(5)}
@@ -385,8 +385,8 @@ class TestPlan:
         assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
         assert jobs[3]["kind"] == "single"
 
-    def test_ci_only_asked_when_local_is_short(self, tmp_path: Path) -> None:
-        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2"])})
+    def test_ci_comes_first_and_is_asked_once(self, tmp_path: Path) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3"])})
         asked: list[str] = []
 
         def ci(suite: str) -> dict[str, float]:
@@ -394,15 +394,14 @@ class TestPlan:
             return {"2": 60.0}
 
         store = self._store(tmp_path, {"1": 5, "2": 5})
-        sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store, ci=ci)
-        assert asked == []
-        store2 = sp.TimingStore(tmp_path / "empty.json")
-        jobs = sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store2, ci=ci)
+        jobs = sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store, ci=ci)
         assert asked == ["sanity"]
         assert jobs[0]["weights"] == {
-            "1": sp.DEFAULT_SUBTEST_SECONDS,
-            "2": 30.0,
+            "1": 5.0,
+            "2": 60.0 * sp.CI_SCALE,
+            "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
+        assert jobs[0]["sources"] == {"local": 1, "ci": 1, "default": 1}
 
     def test_selection_keeps_order_and_passes_only(
         self, tmp_path: Path
