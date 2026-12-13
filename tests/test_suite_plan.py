@@ -90,6 +90,22 @@ class TestSubtestList:
     def test_missing(self, tmp_path: Path) -> None:
         assert sp.list_subtests(_tree(tmp_path, {}), "nope") is None
 
+    def test_a_wrapper_lists_the_suite_it_runs(self, tmp_path: Path) -> None:
+        """parallel-scale-nfsv3.sh runs parallel-scale-nfs.sh."""
+        tree = _tree(
+            tmp_path,
+            {
+                "nfs.sh": _script(["1", "2"]),
+                "nfsv3.sh": ". $LUSTRE/tests/test-framework.sh\n"
+                "${LUSTRE}/tests/nfs.sh 3\n",
+                "loop.sh": "$LUSTRE/tests/loop.sh\n",
+                "gone.sh": "$LUSTRE/tests/none.sh\n",
+            },
+        )
+        assert sp.list_subtests(tree, "nfsv3") == ["1", "2"]
+        assert sp.list_subtests(tree, "loop") is None
+        assert sp.list_subtests(tree, "gone") is None
+
     def test_ltsh_files_merge_as_ltsh_sh_does(self, tmp_path: Path) -> None:
         tree = _tree(
             tmp_path,
