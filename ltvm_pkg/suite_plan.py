@@ -14,8 +14,9 @@ them: each file subtest runs just before the first script subtest that
 sorts after it.
 
 Durations come from the local timing store, which every collected run
-feeds; then Rainshadow's CI means scaled to local speed (local runs take
-about half CI's time, 0.2x to 0.9x per job); then a flat default.
+feeds; then CI's mean times from suite-data/ci-timings.json, a snapshot
+that ships with ltvm, scaled to local speed (local runs take about half
+CI's time, 0.2x to 0.9x per job); then a flat default.
 """
 
 from __future__ import annotations
@@ -25,9 +26,7 @@ import json
 import math
 import os
 import re
-import shutil
 import statistics
-import subprocess
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -553,41 +552,21 @@ class TimingStore:
 # -- estimates -----------------------------------------------------------
 
 
+SUITE_DATA = Path(__file__).with_name("suite-data")
+CI_TIMINGS = SUITE_DATA / "ci-timings.json"
+_ci_cache: dict[str, dict[str, float]] | None = None
+
+
 def ci_means(suite: str) -> dict[str, float]:
-    """Rainshadow's CI mean per subtest over 30 days of master, or {} when
-    the rainshadow CLI is missing or its server does not answer."""
-    exe = shutil.which("rainshadow")
-    if not exe:
-        return {}
-    try:
-        r = subprocess.run(
-            [
-                exe,
-                "timings",
-                "tests",
-                "--suite",
-                suite,
-                "--days",
-                "30",
-                "--code-branch",
-                "master",
-                "--limit",
-                "0",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        rows = json.loads(r.stdout).get("rows", []) if r.returncode == 0 else []
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
-    out: dict[str, float] = {}
-    for row in rows:
+    """CI's mean seconds per subtest of *suite* from the bundled snapshot,
+    or {} for a suite it does not have."""
+    global _ci_cache
+    if _ci_cache is None:
         try:
-            out[subtest_name(row["subtest"])] = float(row["mean_s"])
-        except (KeyError, TypeError, ValueError):
-            continue
-    return out
+            _ci_cache = json.loads(CI_TIMINGS.read_text()).get("suites", {})
+        except (OSError, ValueError):
+            _ci_cache = {}
+    return {k: float(v) for k, v in _ci_cache.get(suite, {}).items()}
 
 
 def estimate(

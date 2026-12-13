@@ -1655,8 +1655,8 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix sk2q \
     --vcpus 2 --mem 3072 --chunk-minutes 20 [--zfs] [--dry-run]
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
-ltvm suite queue --subtests-file cluster-subsets.json --subtests-key single
-ltvm suite queue --subtests-file cluster-subsets.json --subtests-key split \
+ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
+ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 --shape c3=cluster:clients=3
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
@@ -1665,9 +1665,14 @@ The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
 without splitting a subtest number's group (ONLY=56 runs every 56*),
-and estimates each subtest from the store, else Rainshadow's CI mean
-times the suite's local/CI ratio (0.5 without one; skipped when the
-`rainshadow` CLI is missing or `--no-ci`), else 10 s.  A suite whose
+and estimates each subtest from the store, else CI's mean time
+from `ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI
+ratio (0.5 without one; skipped with `--no-ci`), else 10 s.  That file
+is a snapshot that ships with ltvm; ltvm never asks a CI service at
+run time.  `suite-data/cluster-subsets.json` is the subtests file for
+`--subtests-key split` (each suite's `single` and `cluster` lists and
+its extra `shapes`), used when `--subtests-key` is given without
+`--subtests-file`.  A suite whose
 script names a subtest through a variable runs whole.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
 `--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do

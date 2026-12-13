@@ -438,9 +438,26 @@ class TestPlan:
         assert [j["id"] for j in sp.deal_order(jobs)] == ["b", "c", "a"]
 
 
-def test_ci_means_without_rainshadow(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sp.shutil, "which", lambda name: None)
-    assert sp.ci_means("sanity") == {}
+def test_ci_means_reads_the_bundled_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    f = tmp_path / "ci.json"
+    f.write_text(json.dumps({"suites": {"sanity": {"0a": 1.5, "51f": 90}}}))
+    monkeypatch.setattr(sp, "CI_TIMINGS", f)
+    monkeypatch.setattr(sp, "_ci_cache", None)
+    assert sp.ci_means("sanity") == {"0a": 1.5, "51f": 90.0}
+    assert sp.ci_means("sanityn") == {}
+
+
+def test_bundled_ci_timings_load() -> None:
+    data = json.loads(sp.CI_TIMINGS.read_text())
+    assert "0a" in data["suites"]["sanity"]
+
+
+def test_the_planner_asks_no_ci_service() -> None:
+    src = Path(sp.__file__).read_text()
+    assert "subprocess" not in src
+    assert "rainshadow" not in src.lower()
 
 
 class TestReviewFixesPlan:
@@ -514,3 +531,9 @@ class TestReviewFixesPlan:
             },
         )
         assert jobs[0]["only"] == ["1", "2"]
+
+
+def test_bundled_cluster_subsets_split() -> None:
+    data = json.loads((sp.SUITE_DATA / "cluster-subsets.json").read_text())
+    assert data["recovery-small"]["single"]
+    assert "cluster" in data["recovery-small"]

@@ -1918,6 +1918,8 @@ def print_plan(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
     use_json = args.json
+    if getattr(args, "subtests_key", None) and not args.subtests_file:
+        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if args.resume:
         if args.suites:
             die("--resume continues a queue; give no suites with it")

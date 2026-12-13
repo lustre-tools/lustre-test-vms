@@ -3670,7 +3670,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="KEY",
         help="Which list of each suite in --subtests-file (single, "
         "cluster), or split: each suite's single list on single VMs and "
-        "the rest of it on clusters",
+        "the rest of it on clusters.  Without --subtests-file, the "
+        "bundled suite-data/cluster-subsets.json",
     )
     sqp.add_argument(
         "--subtests-except",
@@ -3708,7 +3709,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-ci",
         dest="no_ci",
         action="store_true",
-        help="Do not ask Rainshadow for CI timings",
+        help="Do not use the bundled CI timings (suite-data/ci-timings.json)",
     )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",

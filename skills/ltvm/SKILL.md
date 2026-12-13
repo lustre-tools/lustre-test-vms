@@ -721,7 +721,7 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix co3q --dry-run
 ltvm suite queue ... --subtests sanity=0a..48e --except-subtests sanityn=77k
 ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
-ltvm suite queue --subtests-file cluster-subsets.json --subtests-key split \
+ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 ```
