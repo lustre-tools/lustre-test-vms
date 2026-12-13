@@ -1045,6 +1045,36 @@ podman machine with it.  Linux PSI is not read.  Nothing acts after
 a launch: a guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
+**Measured packing:** `[memory] packing = measured` in
+`/etc/ltvm.conf` (`mem_packing.py`; `reserved`, the default, is the
+count above) is for hosts that only run guests.  `settings()` returns
+None (reserved count, with a note) unless host KSM is running, because
+the hold below is what KSM leaves.  `memory_budget()` then takes the
+larger of `packing_cap` (3) and `overcommit` as the overcommit, so the
+`-m` sum is a hard cap, and `live_headroom` becomes
+`_measured_headroom`: MemAvailable less the reserve (not the 1 GiB
+floor) less what each running guest may still grow into,
+`packing_hold` (0.5) of its `-m` less its PSS from
+`/proc/<pid>/smaps_rollup` (PSS, not RSS, because KSM's shared pages
+are divided among the guests that map them; another user's QEMU, whose
+smaps_rollup is unreadable, falls back to its RSS from `statm`).  The
+new guest needs room for its expected hold (`admitted_mb`).
+`live_admits()` decides for `create` and `cluster create` alike, and
+also admits whatever `_reserved_room` (the reserved count's live check)
+would, so measured never packs tighter than reserved; on Sookie, with
+KSM off and other users' guests, it once admitted 3 of 40.  An
+unmerged guest (`unmerged_ram`) is expected to hold all of its `-m`.
+Memory PSI `some avg10` above `packing_psi` (5) makes the pressure
+critical, which refuses every launch until it falls.  CPU too, in
+`_cpu_shortfall`, called after the memory check in the launch loop:
+running vCPUs plus the new guest's at most `packing_vcpu_ratio` (1)
+times the CPUs in this process's affinity, and CPU PSI `some avg10` at
+most `packing_cpu_psi` (5).  The reserved mode checks no CPU.  Linux
+only.  The defaults come from the design docs'
+`plans/ltvm-test-time/research/free-page-reporting.md`: rocky9 guests
+running sanity, sanityn and recovery-small with KSM, where tests slowed
+past about one vCPU per host thread.
+
 **No KSM for one VM:** `--no-ksm` (`create`, `cluster create`; `vm set
 --ksm on|off` on a stopped VM) is `NO_KSM` in the `.info` file, and
 `qemu_run.mem_merge_arg()` adds `mem-merge=off` to `-machine`, so QEMU

@@ -1064,10 +1064,9 @@ def _require_cluster_memory(
     """
     from .qemu_run import (
         PODMAN_LABEL,
-        REFUSING_PRESSURE,
         charged_mb,
         guest_memory_budget,
-        live_headroom,
+        live_admits,
         podman_machine_memory,
         running_vm_memory,
     )
@@ -1101,12 +1100,15 @@ def _require_cluster_memory(
         # Each node's create checks live memory for itself only, so
         # without --wait the last nodes found no room and rolled the
         # first back.
-        room = None if wait_seconds else live_headroom()
-        if room is None:
+        verdict = (
+            None
+            if wait_seconds
+            else live_admits(list(sizes.values()), unmerged_ram)
+        )
+        if verdict is None:
             return
-        headroom, live = room
-        total = sum(sizes.values())
-        if live.pressure != REFUSING_PRESSURE and total <= headroom:
+        fits, total, headroom, live = verdict
+        if fits:
             return
         die(
             f"not enough free host memory for the cluster's "
@@ -1114,7 +1116,11 @@ def _require_cluster_memory(
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
             f"{live.available_mb} MiB available"
-            + (f"\n  memory pressure: {live.pressure}" if live.pressure else "")
+            + (
+                f"\n  memory pressure: {live.describe_pressure()}"
+                if live.pressure
+                else ""
+            )
             + "\n  running VMs and other programs hold this memory; close "
             "programs, stop VMs, or --wait SECONDS"
         )
