@@ -639,6 +639,47 @@ page_reporting = off
 ltvm vm set co1-single --page-reporting off   # on, off or default
 ```
 
+#### Packing a dedicated test host
+
+The count above keeps a developer's machine safe, and it leaves a
+host that runs nothing but test VMs (a CI host, a shared build box)
+mostly empty: with KSM merging, a guest running sanity holds about a
+third of its `--mem` on average and half at its peak. Such a host can
+admit guests by what they hold instead:
+
+```ini
+# /etc/ltvm.conf -- only on a host that does nothing but run VMs
+[memory]
+packing = measured
+```
+
+Then a VM starts when the host's available memory holds, after the
+reserve, both what the new VM is expected to take at its peak
+(`packing_hold` of its `--mem`, 0.5 unless set) and what the running
+VMs may still grow into (each one's expected peak less what it holds
+now: its PSS, or its RSS when another user's PSS cannot be read). A
+VM with `--no-ksm` or shared memory is expected to take all of its
+`--mem`. Nothing starts while the kernel reports memory pressure (PSI
+`some avg10` above `packing_psi`, 5% unless set), and the running VMs'
+`--mem` together never passes `packing_cap` times the budget (3 unless
+set, or `overcommit` if that is larger), whatever they hold. A VM the
+reserved count would admit is always admitted, short of memory
+pressure, so the mode never packs tighter than the default.
+
+The hold only holds with KSM merging, so the mode needs KSM running on
+the host; without it ltvm says so and uses the reserved count.
+
+Packed by memory, a host runs more guests than its CPUs keep up with,
+so CPU is checked too: the running VMs' vCPUs together stay within
+`packing_vcpu_ratio` times the host's CPUs (1 unless set), and nothing
+starts while CPU PSI `some avg10` is above `packing_cpu_psi` (5% unless
+set). On a 28-thread host, tests ran at full speed with 0.8 vCPUs per
+thread; at 1.0 to 1.3 the same tests took 1.6 to 2.4 times as long and
+burned two to three times the CPU. `--wait` waits for all of it, and
+`ltvm list` shows the mode next to the budget. It is off by default,
+and it is not for a desktop: the guests then hold most of the host's
+memory, and a burst in one can push the host into swap.
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on

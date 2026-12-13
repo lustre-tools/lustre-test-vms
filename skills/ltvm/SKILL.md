@@ -152,6 +152,17 @@ unless set; the same goes for it. When overcommit is unset, a refusal
 says whether KSM is on; `ltvm install` and `ltvm doctor --fix` turn it
 on. Pass the suggestion to the user rather than act on it.
 
+On a dedicated test host the admin may have set `[memory] packing =
+measured`: VMs are then admitted by the memory the running guests hold
+(their PSS against MemAvailable) rather than by their `--mem`, with a
+hard cap on the total, and nothing starts while the host is under
+memory pressure. It also caps running vCPUs at the host's CPU count
+and waits out CPU pressure, so `--wait` may be waiting on CPU, not
+memory. It needs KSM on and falls back to the reserved count without
+it. `ltvm list` shows it next to the budget. It is the
+admin's setting, as overcommit is; do not change it to get past a
+refusal.
+
 `--no-ksm` keeps one VM's memory out of the host's page merging (KSM).
 Use it for timing runs: on a host with KSM on, a guest that writes a
 merged page waits for a host page fault, and a test that fills a lot of
