@@ -2439,9 +2439,11 @@ class TestClusterNodeDiskArgs:
         argv = run.call_args.args[0]
         assert argv[argv.index("--wait") + 1] == "600"
         # A node that waits for memory must not be killed for waiting.
-        assert run.call_args.kwargs["timeout"] == (
-            vm_cluster._node_create_timeout() + 600
+        # the budget for the arch the node boots (on an arm64 host, aarch64)
+        budget = vm_cluster._node_create_timeout(
+            vm_cluster._node_arch(None, None)
         )
+        assert run.call_args.kwargs["timeout"] == budget + 600
 
     def test_wait_omitted_when_not_asked_for(self) -> None:
         from ltvm_pkg import vm_cluster
@@ -2451,8 +2453,8 @@ class TestClusterNodeDiskArgs:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             vm_cluster._create_one_node(node, vcpus=2, mem=None)
         assert "--wait" not in run.call_args.args[0]
-        assert (
-            run.call_args.kwargs["timeout"] == vm_cluster._node_create_timeout()
+        assert run.call_args.kwargs["timeout"] == (
+            vm_cluster._node_create_timeout(vm_cluster._node_arch(None, None))
         )
 
     def test_refused_kernel_args_create_no_node(self, tmp_path: Path) -> None:

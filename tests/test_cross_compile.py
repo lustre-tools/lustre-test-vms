@@ -342,9 +342,11 @@ def test_foreign_elf_finds_and_strips_only_the_other_arch(tmp_path) -> None:
 
     from ltvm_pkg.target_config import TARGETS_DIR
 
-    host, other = {"x86_64": (62, 183), "aarch64": (183, 62)}[
-        os.uname().machine
-    ]
+    host, other = {
+        "x86_64": (62, 183),
+        "aarch64": (183, 62),
+        "arm64": (183, 62),
+    }[os.uname().machine]
     tool = TARGETS_DIR / "common" / "foreign-elf.py"
     (tmp_path / "scripts").mkdir()
     _elf(tmp_path / "scripts" / "fixdep", other)

@@ -15,7 +15,7 @@ import os
 import struct
 import sys
 
-HOST = {"x86_64": 62, "aarch64": 183}[os.uname().machine]
+HOST = {"x86_64": 62, "aarch64": 183, "arm64": 183}[os.uname().machine]
 
 
 def machine(path: str) -> int | None:

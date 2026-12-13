@@ -337,6 +337,8 @@ class TestKernelChangeDistclean:
             ),
             patch("ltvm_pkg.lustre_build._container_exists", return_value=True),
             patch("ltvm_pkg.target_config.TargetConfig") as mock_tc,
+            # an x86_64 host: a native build on any CI runner
+            patch("platform.machine", return_value="x86_64"),
         ):
             mock_tc.return_value.resolve_kernel.return_value = "5.14-rhel9.7"
             try:
@@ -402,6 +404,8 @@ class TestTreeClaim:
             ),
             patch("ltvm_pkg.lustre_build._container_exists", return_value=True),
             patch("ltvm_pkg.target_config.TargetConfig") as mock_tc,
+            # an x86_64 host: a native build on any CI runner
+            patch("platform.machine", return_value="x86_64"),
         ):
             mock_tc.return_value.resolve_kernel.return_value = "5.14-rhel9.7"
             try:
@@ -988,6 +992,8 @@ class TestO2ibDetection:
             ),
             patch("ltvm_pkg.lustre_build._container_exists", return_value=True),
             patch("ltvm_pkg.target_config.TargetConfig") as mock_tc,
+            # an x86_64 host: a native build on any CI runner
+            patch("platform.machine", return_value="x86_64"),
         ):
             mock_tc.return_value.resolve_kernel.return_value = "5.14-rhel9.7"
             try:

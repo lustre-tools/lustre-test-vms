@@ -17,7 +17,9 @@ from tests.test_qemu_run import (  # noqa: F401
     _run_launch,
     tmp_vmdir,
 )
-from tests.test_shmrdma import own_daemon  # noqa: F401
+
+# tmp_path too: a short one, as own_daemon binds unix sockets under it
+from tests.test_shmrdma import own_daemon, tmp_path  # noqa: F401
 
 
 class TestParse:
@@ -153,7 +155,7 @@ def test_launch_puts_device_under_the_switch(
     assert VMInfo.load(vm.name).p2pmem == "64M"
 
 
-def test_image_has_p2pmem(tmp_path: Path) -> None:
+def test_image_has_p2pmem(tmp_path: Path) -> None:  # noqa: F811
     img = tmp_path / "base-1.ext4"
     img.write_bytes(b"")
     (tmp_path / "current.ext4").symlink_to(img.name)
