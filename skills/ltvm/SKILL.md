@@ -743,7 +743,8 @@ one.  With `--subtests-key split`, each suite in the
 file runs its `single` list on single VMs and everything else of it
 (`cluster`, `unsure`, and subtests in no list, which it notes) on a
 cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape
-`mgt` instead, and a skip of one of those on its shape is an error in
+`mgt` instead (the file's `_shapes` defines each such shape, so the
+bundled file needs no `--shape`; a `--shape` of the same name wins), and a skip of one of those on its shape is an error in
 the summary (`--no-placed-skips-fail` turns that off): a shape too
 small for a subtest makes it skip, not fail.  A suite the file does not
 name runs whole on `--default-shape`.

@@ -171,6 +171,22 @@ def _read_selection_file(path: Path) -> dict[str, Any]:
     return data
 
 
+# A subtests file's key for the shapes its `shapes` lists name,
+# {NAME: SPEC}; keys starting with "_" are not suites.
+FILE_SHAPES = "_shapes"
+
+
+def load_file_shapes(path: Path) -> dict[str, str]:
+    """The shape specs a subtests file carries, {NAME: SPEC}."""
+    raw = _read_selection_file(path).get(FILE_SHAPES, {})
+    if not isinstance(raw, dict) or not all(
+        isinstance(k, str) and "=" not in k and isinstance(v, str)
+        for k, v in raw.items()
+    ):
+        raise PlanError(f"{path}: {FILE_SHAPES} wants {{NAME: SPEC}}")
+    return dict(raw)
+
+
 def _file_key(path: Path, key: str) -> SuiteSpec:
     """A file's suite key: a suite, or a suite with its environment
     (`sanity-sec:SHARED_KEY=true`), as on the command line."""
@@ -206,6 +222,8 @@ def load_selection_file(
     data = _read_selection_file(path)
     out: dict[str, Selection] = {}
     for suite, value in data.items():
+        if suite.startswith("_"):
+            continue
         _file_key(path, suite)
         if key is not None:
             if not isinstance(value, dict):
@@ -242,7 +260,8 @@ def load_split_file(path: Path, tree: Path | None = None) -> dict[str, Split]:
     """The cluster subsets file read for a split between shapes:
     {suite: {"single": [...], "cluster": [...], "unsure": [...],
     "whole_suite_on_cluster": bool, "shapes": {NAME: [...]}}}, keyed as
-    the file keys them.  A name in a `shapes` list goes to that shape
+    the file keys them; a top-level `_shapes` gives the specs of those
+    shapes (load_file_shapes).  A name in a `shapes` list goes to that shape
     whatever else lists it, and may be in only one; a name in the
     single list and in the cluster or unsure list goes to the cluster.
 
@@ -253,6 +272,8 @@ def load_split_file(path: Path, tree: Path | None = None) -> dict[str, Split]:
     data = _read_selection_file(path)
     out: dict[str, Split] = {}
     for suite, value in data.items():
+        if suite.startswith("_"):
+            continue
         spec = _file_key(path, suite)
         if not isinstance(value, dict):
             raise PlanError(f"{path}: {suite} is not an object of lists")

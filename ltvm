@@ -3611,7 +3611,8 @@ def build_parser() -> argparse.ArgumentParser:
         "file system on disks), nis2=single:nics=2 (two LNet NICs), "
         "fo=cluster:failover=mds+oss or slow=single:slow=1 (SLOW=yes); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node",
+        "(4 OSTs), 2 clients, 4 vCPU and 2048 MB per node.  With "
+        "--subtests-key split the subtests file's _shapes come first",
     )
     sqp.add_argument(
         "--default-shape",

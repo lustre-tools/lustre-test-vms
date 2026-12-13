@@ -1756,10 +1756,25 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
             getattr(args, "cluster_deploy_opt", None) or []
         ),
     }
+    flags = list(getattr(args, "shape", None) or [])
+    defs: list[str] = []
+    if getattr(args, "subtests_key", None) == "split" and getattr(
+        args, "subtests_file", None
+    ):
+        # The file's shapes, less those a --shape redefines.
+        given = {d.partition("=")[0] for d in flags}
+        try:
+            defs = [
+                f"{k}={v}"
+                for k, v in suite_plan.load_file_shapes(
+                    Path(os.path.expanduser(args.subtests_file))
+                ).items()
+                if k not in given
+            ]
+        except suite_plan.PlanError as e:
+            die(str(e))
     try:
-        cfg["shapes"] = suite_shape.shapes_from_args(
-            list(getattr(args, "shape", None) or []), cfg
-        )
+        cfg["shapes"] = suite_shape.shapes_from_args(defs + flags, cfg)
     except suite_shape.ShapeError as e:
         die(str(e))
     default = getattr(args, "default_shape", None) or suite_shape.SINGLE

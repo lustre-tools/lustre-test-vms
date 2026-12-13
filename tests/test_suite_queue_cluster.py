@@ -1362,32 +1362,7 @@ class TestQueueDefaults:
 
     def test_placed_skips_default_on_with_split(self, tmp_path: Path) -> None:
         def cfg(**kw: Any) -> dict[str, Any]:
-            base = dict(
-                lustre_tree=str(tmp_path),
-                prefix=None,
-                max_vms=None,
-                max_clusters=None,
-                chunk_minutes=40.0,
-                os_target=None,
-                kernel=None,
-                vcpus=None,
-                mem=3072,
-                mdt_disks=1,
-                ost_disks=2,
-                disk_size=None,
-                root_size=None,
-                disk_cache=None,
-                no_ksm=False,
-                create_opt=None,
-                deploy_opt=None,
-                zfs=False,
-                slow=False,
-                debug_logs=False,
-                job_timeout=None,
-                create_wait=1800,
-            )
-            base.update(kw)
-            return sq.config_from_args(argparse.Namespace(**base))
+            return _config(tmp_path, **kw)
 
         assert cfg(subtests_key="split")["placed_skips_fail"] is True
         assert cfg(subtests_key="single")["placed_skips_fail"] is False
@@ -1399,6 +1374,36 @@ class TestQueueDefaults:
             is False
         )
         assert cfg(placed_skips_fail=True)["placed_skips_fail"] is True
+
+
+def _config(tmp_path: Path, **kw: Any) -> dict[str, Any]:
+    """config_from_args on the queue's arguments, defaults and *kw*."""
+    base = dict(
+        lustre_tree=str(tmp_path),
+        prefix=None,
+        max_vms=None,
+        max_clusters=None,
+        chunk_minutes=40.0,
+        os_target=None,
+        kernel=None,
+        vcpus=None,
+        mem=None,
+        mdt_disks=1,
+        ost_disks=2,
+        disk_size=None,
+        root_size=None,
+        disk_cache=None,
+        no_ksm=False,
+        create_opt=None,
+        deploy_opt=None,
+        zfs=False,
+        slow=False,
+        debug_logs=False,
+        job_timeout=None,
+        create_wait=1800,
+    )
+    base.update(kw)
+    return sq.config_from_args(argparse.Namespace(**base))
 
 
 class TestPlacedSubtests:
@@ -1605,3 +1610,107 @@ class TestPlacedSkips:
         q = sq.Queue(tmp_path / "third", state, FakeOps({}))
         q.run = lambda: None  # type: ignore[method-assign]
         assert sq._run(q, open(tmp_path / "lock2", "a")) == sq.EXIT_OK
+
+
+class TestFileShapes:
+    """A subtests file's `_shapes` define the shapes its lists name."""
+
+    def _file(self, tmp_path: Path, shapes: Any) -> Path:
+        f = tmp_path / "subsets.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "_shapes": shapes,
+                    "rs": {"single": ["1"], "shapes": {"c2": ["2"]}},
+                }
+            )
+        )
+        return f
+
+    def test_the_file_defines_its_shapes(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
+        assert cfg["shapes"]["c2"]["servers"] == "combined"
+        assert cfg["shapes"]["c2"]["clients"] == 1
+        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 4096)
+
+    def test_a_shape_flag_of_the_same_name_wins(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            shape=["c2=cluster:clients=1"],
+        )
+        assert cfg["shapes"]["c2"]["servers"] == "separate"
+
+    def test_only_a_split_reads_them(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="single")
+        assert "c2" not in cfg["shapes"]
+
+    def test_a_shape_flag_replaces_a_bad_file_spec(
+        self, tmp_path: Path
+    ) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=many"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            shape=["c2=cluster:clients=1"],
+        )
+        assert cfg["shapes"]["c2"]["clients"] == 1
+
+    @pytest.mark.parametrize(
+        "bad", [["c2"], None, False, {"c2=cluster:clients": "1"}, {"c2": 1}]
+    )
+    def test_bad_shapes_are_refused(self, tmp_path: Path, bad: Any) -> None:
+        f = self._file(tmp_path, bad)
+        with pytest.raises(sp.PlanError, match="_shapes wants"):
+            sp.load_file_shapes(f)
+
+    def test_a_bad_spec_is_refused(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=many"})
+        with pytest.raises(SystemExit):
+            _config(tmp_path, subtests_file=str(f), subtests_key="split")
+
+    def test_a_disk_size_with_spaces_is_taken(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            disk_size="3g ",
+        )
+        assert cfg["shapes"]["c2"]["disk"] == "3G"
+        assert cfg["shapes"]["single"]["disk"] == "3G"
+
+    def test_the_loaders_skip_it(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        assert list(sp.load_split_file(f)) == ["rs"]
+        assert list(sp.load_selection_file(f, "single")) == ["rs"]
+        assert sp.load_file_shapes(tmp_path / "subsets.json") == {
+            "c2": "cluster:servers=combined,clients=1"
+        }
+
+    def test_the_bundled_file_needs_no_shape_flags(
+        self, tmp_path: Path
+    ) -> None:
+        f = sp.SUITE_DATA / "cluster-subsets.json"
+        data = json.loads(f.read_text())
+        named = {
+            n
+            for k, v in data.items()
+            if not k.startswith("_")
+            for n in (v.get("shapes") or {})
+        }
+        assert named == set(sp.load_file_shapes(f))
+        assert {"c2", "c3"} <= named
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
+        assert cfg["shapes"]["c2"]["servers"] == "combined"
+        assert cfg["shapes"]["c3"]["clients"] == 2
+        # Every suite the file names plans onto shapes the queue knows.
+        args = _args(subtests_file=str(f), subtests_key="split")
+        specs, _ = sq.selections_from_args(args, cfg)
+        assert {x.shape for x in specs} == named | {"single", "cluster"}
+        assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)
