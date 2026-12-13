@@ -43,6 +43,7 @@ import re
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from collections.abc import Callable
@@ -1627,10 +1628,13 @@ def print_summary(summary: dict[str, Any]) -> None:
         )
     d = summary.get("dial")
     if d:
+        where = d.get("table") or (
+            f"{Path(summary['queue_dir']) / 'summary.json'}, under "
+            "dial.left_out_by"
+        )
         print(
             f"  dial {d['pct']}%: {d['left_out']} subtests left out of this "
-            f"run, listed under dial.left_out_by in "
-            f"{Path(summary['queue_dir']) / 'summary.json'}"
+            f"run, listed in {where}"
         )
 
 
@@ -1900,10 +1904,13 @@ def dial_from_args(
     pct = getattr(args, "dial", None)
     rotate = getattr(args, "dial_rotate", None)
     key = getattr(args, "dial_key", None)
+    table = getattr(args, "dial_table", None)
     if pct is None:
-        if rotate is not None or key is not None:
-            die("--dial-rotate and --dial-key go with --dial")
+        if rotate is not None or key is not None or table is not None:
+            die("--dial-rotate, --dial-key and --dial-table go with --dial")
         return None
+    if table is not None and table.endswith(".json"):
+        die("--dial-table names the TSV file; the JSON goes beside it")
     if not 1 <= pct <= 100:
         die("--dial wants a percentage from 1 to 100")
     if rotate is not None and rotate < 2:
@@ -1942,6 +1949,32 @@ def dial_from_args(
     )
 
 
+DIAL_TABLE = "dial-table.tsv"
+
+
+def write_dial_table(rows: list[dict[str, Any]], tsv: Path) -> Path:
+    """The dial's rows as TSV in *tsv* and as JSON beside it; returns
+    the TSV's absolute path."""
+    tsv = Path(os.path.abspath(os.path.expanduser(str(tsv))))
+    tsv.parent.mkdir(parents=True, exist_ok=True)
+    cols = suite_plan.DIAL_TABLE_COLUMNS
+
+    def cell(v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, float):
+            return f"{v:.6g}"
+        return str(v)
+
+    lines = ["\t".join(cols)]
+    lines += ["\t".join(cell(r[c]) for c in cols) for r in rows]
+    tsv.write_text("\n".join(lines) + "\n")
+    tsv.with_suffix(".json").write_text(
+        json.dumps({"columns": list(cols), "rows": rows}, indent=1)
+    )
+    return tsv
+
+
 def dial_lines(d: dict[str, Any]) -> list[str]:
     """The dial's record in a few lines."""
 
@@ -1976,6 +2009,23 @@ def dial_lines(d: dict[str, Any]) -> list[str]:
                 if whole
                 else ""
             )
+        )
+    curve = d.get("curve") or []
+    if curve:
+        out.append("  other settings for this selection, without rotation:")
+        out.append("    --dial     " + "".join(f"{c['pct']:>5}" for c in curve))
+        out.append(
+            "    GB-hours   "
+            + "".join(f"{pct(c['gb_share']):>5}" for c in curve)
+        )
+        out.append(
+            "    catches    "
+            + "".join(f"{pct(c['catch_share']):>5}" for c in curve)
+        )
+    if d.get("table"):
+        out.append(
+            f"  per subtest: {d['table']} (and .json); "
+            "ltvm suite dial explains it"
         )
     return out
 
@@ -2078,11 +2128,19 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     record = dial.record if dial else None
+    table = getattr(args, "dial_table", None)
+    if dial and table:
+        dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
     if args.dry_run:
         if use_json:
-            out = {"config": cfg, "jobs": jobs, "unclassified": stray}
-            if record:
-                out["dial"] = record
+            out: dict[str, Any] = {
+                "config": cfg,
+                "jobs": jobs,
+                "unclassified": stray,
+            }
+            if dial:
+                out["dial"] = dial.record
+                out["dial_table"] = dial.rows
             print(json.dumps(out, indent=2))
         else:
             print_plan(jobs, cfg, record)
@@ -2096,6 +2154,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if (qdir / STATE).exists():
         die(f"{qdir} already holds a queue; continue it with --resume {qdir}")
     qdir.mkdir(parents=True, exist_ok=True)
+    if dial:
+        dial.record["table"] = str(
+            write_dial_table(dial.rows, qdir / DIAL_TABLE)
+        )
     cfg["owner"] = f"suite-queue:{qdir}"
     state: dict[str, Any] = {
         "version": 1,
@@ -2171,6 +2233,98 @@ def _run(q: Queue, held: Any) -> int:
         print_summary(summary)
     ok = all(j["result"] in ("pass", "skip") for j in summary["jobs"])
     return EXIT_OK if ok else EXIT_ERROR
+
+
+# -- ltvm suite dial --------------------------------------------------------
+
+
+def dial_explanation(meta: dict[str, Any], fstype: str) -> list[str]:
+    """How --dial works, in paragraphs, with the bundled file's figures
+    for *fstype*."""
+    n = meta["backends"].get(fstype) or {"suites": 0, "subtests": 0}
+    alpha = meta.get("alpha")
+    alpha_s = f"{alpha:,.0f}" if isinstance(alpha, (int, float)) else "?"
+    pair = "zfs and zfs DNE" if fstype == "zfs" else "ldiskfs and ldiskfs DNE"
+    return [
+        "ltvm suite queue --dial PCT runs the subtests with the most "
+        "estimated bugs caught per GB-hour of VM RAM, until PCT% of the "
+        "GB-hours of the subtests it has data for is spent.",
+        f"Value.  Each subtest has a value: the estimated bugs it catches "
+        f"per run on this backend ({fstype}).  It is a shrunk catch rate, "
+        f"(catches + alpha x suite rate) / (runs + alpha), where catches "
+        f"and runs are the subtest's own record in Autotest review testing "
+        f"from {meta.get('bugs_from')} to {meta.get('bugs_to')}, the suite "
+        f"rate is its suite's average, and alpha is {alpha_s} runs.  A "
+        f"catch is a failure Rainshadow traced to a fault in the patch "
+        f"under test.  The two configurations of the backend ({pair}) "
+        f"are summed.  A subtest with few runs is pulled toward its "
+        f"suite's rate; one with many keeps its own.",
+        f"The values ship with ltvm in {meta['path']}, made "
+        f"{meta.get('generated')}: {n['subtests']} subtests of "
+        f"{n['suites']} suites for {fstype}.  ltvm asks no service for "
+        f"them.",
+        "Cost.  A subtest costs GB-hours: ltvm's estimated seconds for it "
+        "times the RAM of the shape it runs on, summed over all the "
+        "shape's nodes, so a subtest on a 4-node cluster pays for every "
+        "node.  The seconds come from Autotest's mean times scaled to "
+        "this host (ci), else this host's recent runs (local), else a "
+        "single VM's times for a cluster shape with none of its own "
+        "(single), else 10 seconds (default).",
+        "Budget.  The subtests with a value are ranked by value per "
+        "GB-hour, best first.  The dial takes them in that order while "
+        "they fit in PCT% of their total GB-hours.  One that does not fit "
+        "is left out and the next one tried, so a cheaper one further "
+        "down can still fit.  At 100 nothing is left out.  A subtest "
+        "estimated at 0 seconds costs nothing and ranks first.",
+        "Always run.  These run outside the budget: subtests the data "
+        "has no value for (added since, or not run in review testing), "
+        "suites the data lacks, and suites ltvm runs whole because it "
+        "cannot list their subtests.  Having no data says nothing about "
+        "their worth.",
+        "Rotation.  With --dial-rotate N, a left-out subtest still runs "
+        "when the SHA-1 of the key, suite and subtest is 0 mod N.  The key "
+        "is the Lustre tree's HEAD commit, or --dial-key.  The same commit "
+        "always gets the same extra slice and an amended one another.  "
+        "The slice does not count against the budget.",
+        "Share of catches.  The plan reports the share of the summed "
+        "value of the subtests with data that the kept ones hold.  If "
+        "last year's review testing predicts this run, that is the share "
+        "of this run's catches on those subtests, on this backend, that "
+        "the dial keeps.  It is an estimate, not a guarantee: a new bug "
+        "can fail a low-ranked subtest, and subtests with no data are not "
+        "in it.  Autotest still runs every subtest on the pushed patch.",
+        "Output.  With --dial the plan prints the shares kept, the "
+        "subtests left out, and what --dial 10, 20 ... 100 would keep of "
+        "the same selection.  The queue writes one row per subtest of the "
+        f"plan to {DIAL_TABLE} and dial-table.json in its directory: the "
+        "estimate and its source, the cost, the value (also per 10,000 "
+        "runs), value per GB-hour, rank, the GB-hour and catch shares of "
+        "every subtest up to that rank, and the decision.  A dry run "
+        "writes them with --dial-table FILE, or prints them with --json.",
+    ]
+
+
+def cmd_suite_dial(args: argparse.Namespace) -> int:
+    fstype = "zfs" if args.zfs else "ldiskfs"
+    try:
+        meta = suite_plan.dial_meta()
+    except suite_plan.PlanError as e:
+        die(str(e))
+    paras = dial_explanation(meta, fstype)
+    if args.json:
+        print(
+            json.dumps(
+                {"fstype": fstype, **meta, "explanation": paras}, indent=2
+            )
+        )
+        return EXIT_OK
+    print(
+        "\n\n".join(
+            textwrap.fill(p, 72, break_on_hyphens=False, break_long_words=False)
+            for p in paras
+        )
+    )
+    return EXIT_OK
 
 
 # -- ltvm suite timings ----------------------------------------------------

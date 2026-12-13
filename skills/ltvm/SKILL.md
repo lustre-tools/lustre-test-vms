@@ -733,7 +733,10 @@ says what share of the estimated catches that keeps and which subtests
 it leaves out.  Subtests with no data always run.  `--dial-rotate N`
 also runs 1 in N of the left-out ones, a different slice for each
 commit.  Use it for a quick local check; Autotest still runs everything
-on the pushed patch.
+on the pushed patch.  The plan also shows what 10% to 100% would keep,
+and `dial-table.tsv` in the queue dir (`--dial-table FILE` on a dry
+run) has every subtest's cost, value, rank and decision.  `ltvm suite
+dial` explains how it works and where the numbers come from.
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
