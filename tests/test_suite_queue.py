@@ -60,6 +60,12 @@ class FakeOps(sq.Ops):
         self.in_create: dict[str, int] = {}
         self.most_in_create: dict[str, int] = {}
         self.create_seconds = 0.0
+        self.cond = threading.Condition(self.lock)
+        # A create of a shape waits until this many of it are in create.
+        self.overlap: dict[str, int] = {}
+        # The first hold_starts job starts wait until that many began.
+        self.hold_starts = 0
+        self.n_started = 0
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
@@ -68,10 +74,17 @@ class FakeOps(sq.Ops):
     def create(self, vm: str, shape: str = "single") -> bool:
         self._call("create", vm)
         self.made.append((vm, shape))
-        with self.lock:
+        with self.cond:
             self.in_create[shape] = self.in_create.get(shape, 0) + 1
             self.most_in_create[shape] = max(
                 self.most_in_create.get(shape, 0), self.in_create[shape]
+            )
+            self.cond.notify_all()
+            assert self.cond.wait_for(
+                lambda: (
+                    self.most_in_create[shape] >= self.overlap.get(shape, 0)
+                ),
+                10,
             )
         time.sleep(self.create_seconds)
         with self.lock:
@@ -118,6 +131,12 @@ class FakeOps(sq.Ops):
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         self._call(f"start {job['id']}", vm)
         self.started.set()
+        with self.cond:
+            self.n_started += 1
+            self.cond.notify_all()
+            assert self.cond.wait_for(
+                lambda: self.n_started >= self.hold_starts, 10
+            )
         script = self.scripts[job["id"]].pop(0)
         if script.get("raise"):
             raise ValueError("a bug in the worker")
@@ -211,15 +230,19 @@ class TestWorkers:
         ops = FakeOps(
             {j["id"]: [_pass(j["tests"])] for j in jobs},
         )
+        # Neither job ends before both VMs have taken one, as when each
+        # runs for minutes; FakeOps jobs end at once.
+        ops.hold_starts = 2
         q = _queue(tmp_path, jobs, ops)
         q.run()
         assert all(j["state"] == "done" for j in jobs)
         assert ops.vms == set()
         made = [vm for what, vm in ops.calls if what == "create"]
         assert sorted(made) == ["tt-q1", "tt-q2"]
-        # Longest first: the two first starts are the 900 s and 600 s jobs.
+        # Longest first: the 900 s and 600 s jobs, then the 300 s one.
         starts = [w.split()[1] for w, _ in ops.calls if w.startswith("start")]
         assert set(starts[:2]) == {"sanity.2of3", "sanity.3of3"}
+        assert starts[2:] == ["sanity.1of3"]
         assert all(r["destroyed"] for r in q.state["vms"])
         # Each run's durations went into the timing store.
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
