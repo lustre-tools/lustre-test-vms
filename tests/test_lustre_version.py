@@ -19,6 +19,7 @@ from ltvm_pkg.lustre_build import _stamp_suffix, build_lustre
 from ltvm_pkg.lustre_version import (
     VERSION_FILE,
     LustreVersion,
+    _thresholds_between,
     check_configured,
     pin_version,
     refresh_configured_version,
@@ -459,6 +460,20 @@ class TestRefreshConfiguredVersion:
         pin = LustreVersion("2.17.58_8_gabc1234", "git", "2.17.58")
         _configure(tree, "2.17.58_5_g1111111")
         assert refresh_configured_version(tree, pin) is False
+
+    def test_version_check_pattern_is_posix(self, tmp_path: Path) -> None:
+        """git grep -E on macOS has no \\s: a check there was never found."""
+        tree = _source_tree(tmp_path)
+        (tree / "check.c").write_text(
+            "#if X >= OBD_OCD_VERSION(2,\t17, 58,4)\n#endif\n"
+        )
+        _commit_all(tree, "check")
+        hits = _thresholds_between(tree, (2, 17, 58, 0), 3, 5)
+        assert len(hits) == 1
+        with patch("ltvm_pkg.lustre_version._git") as git:
+            git.return_value = MagicMock(stdout="")
+            _thresholds_between(tree, (2, 17, 58, 0), 3, 5)
+        assert not any("\\s" in str(a) for a in git.call_args.args)
 
     def test_not_from_git_is_left(self, tmp_path: Path) -> None:
         tree = _source_tree(tmp_path)

@@ -260,6 +260,10 @@ def version_users(tree: Path, names: frozenset[str] | None = None) -> list[str]:
     )
 
 
+# git grep -E takes POSIX classes everywhere; macOS's regex has no \s.
+_S = "[[:space:]]*"
+
+
 def _thresholds_between(
     tree: Path, nums: tuple[int, int, int, int], lo: int, hi: int
 ) -> list[str]:
@@ -270,8 +274,8 @@ def _thresholds_between(
         "grep",
         "-n",
         "-E",
-        rf"OBD_OCD_VERSION\(\s*{nums[0]}\s*,\s*{nums[1]}\s*,\s*{nums[2]}"
-        r"\s*,\s*[0-9]+\s*\)",
+        rf"OBD_OCD_VERSION\({_S}{nums[0]}{_S},{_S}{nums[1]}{_S},{_S}{nums[2]}"
+        rf"{_S},{_S}[0-9]+{_S}\)",
         "--",
         "*.c",
         "*.h",
