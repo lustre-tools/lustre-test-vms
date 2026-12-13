@@ -1829,9 +1829,18 @@ subtest anyway when sha1 of `key\tsuite\tsubtest` is 0 mod N, the key
 being the tree's HEAD commit or `--dial-key`, so each commit runs a
 fixed slice of the rest.  The record (`Dial.record`: shares of GB-hours
 and of estimated catches kept, the always-run counts, `left_out_by`
-spec tag) goes in queue.json as `dial`, into the `--json` dry run and
-summary.json, and is printed with the plan; `--resume` reads it and the
-jobs from the state, so it neither replans nor takes `--dial`.
+spec tag, and a `curve` of the GB-hour and catch shares `--dial` 10 to
+100 would give the same selection, from the same budget rule) goes in
+queue.json as `dial`, into the `--json` dry run and summary.json, and is
+printed with the plan; `--resume` reads it and the jobs from the state,
+so it neither replans nor takes `--dial`.  One row per subtest of the
+plan (`Dial.rows`, `DIAL_TABLE_COLUMNS`: estimate and its source, cost,
+value, rank, cumulative shares in rank order, decision) goes to
+`dial-table.tsv` and `.json` in the queue dir, not into queue.json,
+which is rewritten on every change; a dry run writes them with
+`--dial-table FILE` or prints them under `--json`.  `ltvm suite dial`
+(`dial_explanation`) explains all of this in plain words, with the
+values file's window, alpha and date.
 
 ## Target Configuration
 
