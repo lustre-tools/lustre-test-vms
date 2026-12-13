@@ -441,3 +441,76 @@ class TestPlan:
 def test_ci_means_without_rainshadow(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sp.shutil, "which", lambda name: None)
     assert sp.ci_means("sanity") == {}
+
+
+class TestReviewFixesPlan:
+    def _plan(self, tmp_path: Path, names: list[str], **kw: Any) -> list[Any]:
+        tree = _tree(tmp_path, {"sanity.sh": _script(names)})
+        return sp.plan(
+            kw.pop("specs", [sp.SuiteSpec("sanity", [])]),
+            tree,
+            600,
+            store=sp.TimingStore(tmp_path / "t.json"),
+            ci=None,
+            **kw,
+        )
+
+    def test_a_group_number_names_its_subtests(self, tmp_path: Path) -> None:
+        jobs = self._plan(
+            tmp_path,
+            ["55", "56a", "56b", "57"],
+            selections={"sanity": sp.Selection(["56"])},
+        )
+        assert jobs[0]["only"] == ["56a", "56b"]
+
+    def test_excluding_a_sibling_of_a_bare_number(self, tmp_path: Path) -> None:
+        jobs = self._plan(
+            tmp_path,
+            ["184", "185", "185a", "186"],
+            selections={"sanity": sp.Selection(None, ["185a"])},
+        )
+        assert jobs[0]["only"] == ["184", "185", "186"]
+        assert jobs[0]["except"] == ["185a"]
+
+    def test_spec_selection_variables_select(self, tmp_path: Path) -> None:
+        jobs = self._plan(
+            tmp_path,
+            ["1", "2", "3", "4", "5"],
+            specs=[
+                sp.SuiteSpec(
+                    "sanity", ["A=1", "START_AT=2", "STOP_AT=4", "EXCEPT=3"]
+                )
+            ],
+        )
+        assert jobs[0]["only"] == ["2", "4"]
+        assert jobs[0]["env"] == ["A=1"]
+
+    def test_command_line_stays_strict_with_a_file(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(sp.PlanError, match="no subtest"):
+            self._plan(
+                tmp_path,
+                ["1", "2", "3"],
+                selections={
+                    "sanity": [
+                        sp.Selection(["1", "9"], [], strict=False),
+                        sp.Selection(None, ["typo"]),
+                    ]
+                },
+            )
+
+    def test_a_strict_exclude_outside_a_files_list(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = self._plan(
+            tmp_path,
+            ["1", "2", "3"],
+            selections={
+                "sanity": [
+                    sp.Selection(["1", "2"], [], strict=False),
+                    sp.Selection(None, ["3"]),
+                ]
+            },
+        )
+        assert jobs[0]["only"] == ["1", "2"]

@@ -50,6 +50,9 @@ class FakeOps(sq.Ops):
         self.runs: dict[str, tuple[str, dict[str, Any]]] = {}
         self.fail_create: set[str] = set()
         self.existing: set[str] = set()
+        self.foreign: set[str] = set()
+        self.fail_destroy: set[str] = set()
+        self.unreachable: set[str] = set()
         self.gates: dict[str, threading.Event] = {}
         self.started = threading.Event()
 
@@ -73,11 +76,23 @@ class FakeOps(sq.Ops):
 
     def destroy(self, vm: str) -> bool:
         self._call("destroy", vm)
+        if vm in self.fail_destroy:
+            return False
         self.vms.discard(vm)
+        self.existing.discard(vm)
         return True
 
     def exists(self, vm: str) -> bool:
-        return vm in self.vms or vm in self.existing
+        return vm in self.vms or vm in self.existing or vm in self.foreign
+
+    def owned(self, vm: str) -> bool | None:
+        """self.existing: VMs a dead runner of this queue left;
+        self.foreign: another owner's VMs of the queue's names."""
+        if vm in self.foreign:
+            return False
+        if vm in self.vms or vm in self.existing:
+            return True
+        return None
 
     def shape(self, vm: str) -> tuple[int, int, float | None]:
         return 2, 3072, None
@@ -86,6 +101,8 @@ class FakeOps(sq.Ops):
         self._call(f"start {job['id']}", vm)
         self.started.set()
         script = self.scripts[job["id"]].pop(0)
+        if script.get("raise"):
+            raise ValueError("a bug in the worker")
         script["only"] = job.get("only")
         self.runs[run_id] = (vm, script)
 
@@ -93,6 +110,10 @@ class FakeOps(sq.Ops):
         pass
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
+        if vm in self.unreachable:
+            raise Unreachable(f"{vm}: no answer")
+        if run_id not in self.runs:
+            return None
         _, s = self.runs[run_id]
         v = s["verdict"]
         if v == "lost":
@@ -110,6 +131,10 @@ class FakeOps(sq.Ops):
         (dest / "logs").mkdir(parents=True, exist_ok=True)
         rows = s.get("results", [])
         text = results_yml(s.get("suite", "sanity"), rows, run_id)
+        if s.get("suite_status"):
+            text += (
+                f"        duration: 1\n        status: {s['suite_status']}\n"
+            )
         if s.get("unfinished"):
             text += f"        -\n            name: test_{s['unfinished']}\n"
         (dest / "logs" / "results.yml").write_text(text)
@@ -517,7 +542,9 @@ class TestSelectionsFromArgs:
             )
         )
         assert set(sel) == {"sanity"}
-        assert sel["sanity"].only == ["1"] and sel["sanity"].exclude == ["3"]
+        file_sel, cli = sel["sanity"]
+        assert file_sel.only == ["1"] and not file_sel.strict
+        assert cli.only is None and cli.exclude == ["3"] and cli.strict
 
     def test_command_line_for_a_suite_not_queued(self) -> None:
         with pytest.raises(sp.PlanError, match="not queued"):
@@ -632,3 +659,182 @@ class TestCommand:
             "/t",
             "--zfs",
         ]
+
+
+class TestReviewFixes:
+    def test_a_suite_that_skips_itself_is_done(self, tmp_path: Path) -> None:
+        jobs = [_job("lnet-selftest", ["smoke", "brw"], 60, only=False)]
+        ops = FakeOps(
+            {
+                "lnet-selftest": [
+                    {
+                        "verdict": "done",
+                        "suite": "lnet-selftest",
+                        "suite_status": "SKIP",
+                    }
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert jobs[0]["state"] == "done"
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == ["skip"]
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "skip"
+        assert s["suites"][0]["not_run"] == 0
+
+    def test_nothing_run_without_a_suite_skip_is_setup_fail(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [{"verdict": "done"}, {"verdict": "done"}]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "setup-fail",
+            "setup-fail",
+        ]
+
+    def test_planned_subtests_with_no_result_are_reported(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        s = sq.summarize(tmp_path, q.state)
+        assert s["suites"][0]["not_run"] == 2
+        assert s["jobs"][0]["result"] == "fail"
+        assert [f["name"] for f in s["failures"]] == ["test_2", "test_3"]
+        assert {f["status"] for f in s["failures"]} == {"not run"}
+
+    def test_someone_elses_vm_is_neither_deployed_nor_destroyed(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        ops.foreign = {"tt-q1"}
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert ("deploy", "tt-q1") not in ops.calls
+        assert ("destroy", "tt-q1") not in ops.calls
+        assert jobs[0]["state"] == "pending"
+        assert q.state["vms"][0]["result"] == "not ours"
+
+    def test_a_failed_destroy_keeps_the_vm_and_stops_the_worker(
+        self, tmp_path: Path
+    ) -> None:
+        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [dict(crash), _pass(["1"])]})
+        ops.fail_destroy = {"tt-q1"}
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [w for w, _ in ops.calls].count("create") == 1
+        rec = q.state["vms"][0]
+        assert rec["destroyed"] is None and rec["result"] == "destroy failed"
+        assert jobs[0]["state"] == "pending"
+
+    def test_the_queue_sets_its_own_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: dict[str, Any] = {}
+
+        def run(argv: list[str], **kw: Any) -> Any:
+            seen.update(kw)
+            return argparse.Namespace(returncode=0)
+
+        monkeypatch.setenv("LTVM_OWNER_ID", "claude:someone")
+        monkeypatch.setattr(sq.subprocess, "run", run)
+        ops = sq.Ops({"owner": "suite-queue:/q"}, tmp_path)
+        assert ops.destroy("tt-q1")
+        assert seen["env"]["LTVM_OWNER_ID"] == "suite-queue:/q"
+        assert seen["start_new_session"] is True
+
+    def test_selection_variables_go_to_auster_as_options(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+        )
+        ops = sq.Ops({}, tmp_path)
+        job = _job("pjd", ["1"], 60, only=False)
+        job["tests"] = None
+        job["env"] = ["A=1", "EXCEPT=7", "START_AT=3"]
+        ops.start("tt-q1", job, "pjd.1")
+        assert got[0]["env"] == ["A=1"]
+        assert got[0]["except_"] == "7" and got[0]["start_at"] == "3"
+        assert got[0]["only"] is None
+        job = _job("sanity", ["185", "186"], 60)
+        job["except"] = ["185a"]
+        ops.start("tt-q1", job, "sanity.1")
+        assert got[1]["only"] == "185 186" and got[1]["except_"] == "185a"
+        assert got[1]["start_at"] is None
+
+    def test_a_worker_error_drops_the_attempt_and_goes_on(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [{"raise": True}, _pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert jobs[0]["state"] == "done"
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == ["done"]
+        assert [w for w, _ in ops.calls].count("create") == 2
+        assert not ops.vms
+
+    def test_after_stop_workers_change_nothing(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        q = _queue(tmp_path, jobs, FakeOps({}), max_vms=1)
+        q.stop()
+        before = (tmp_path / sq.STATE).read_text()
+        assert q.take("tt-q1") is None
+        jobs[0]["state"] = "failed"
+        q.save()
+        assert (tmp_path / sq.STATE).read_text() == before
+
+    def test_resume_follows_a_vm_that_does_not_answer(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = FakeOps({})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        t0 = sq.now()
+        q.state["vms"] = [
+            {
+                "name": "tt-q1",
+                "index": 1,
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "result": "up",
+            },
+            {
+                "name": "tt-q2",
+                "index": 2,
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "result": "up",
+            },
+        ]
+        ops.existing = {"tt-q1"}
+        ops.foreign = {"tt-q2"}
+        ops.unreachable = {"tt-q1"}
+        jobs[0].update(state="running", vm="tt-q1")
+        jobs[0]["attempts"] = [
+            {
+                "n": 1,
+                "vm": "tt-q1",
+                "run_id": "a.1",
+                "started": t0,
+                "ended": None,
+                "verdict": None,
+                "dest": "jobs/a",
+            }
+        ]
+        sq.prepare_resume(q)
+        assert jobs[0]["state"] == "running"
+        assert ops.calls == []
+        assert q.state["vms"][1]["result"] == "not ours"

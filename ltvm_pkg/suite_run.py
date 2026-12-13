@@ -113,6 +113,10 @@ def _ssh(
             capture_output=True,
             text=True,
             timeout=timeout,
+            # Out of the caller's process group: a queue runner's Ctrl-C
+            # must not kill its workers' ssh.  A Ctrl-C in the waiting
+            # thread still kills the child, as subprocess.run does.
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired as e:
         raise Unreachable(f"{node}: no answer in {timeout}s") from e
@@ -596,6 +600,7 @@ def collect(
             rsync_argv(t, run_id, dest, debug_logs),
             capture_output=True,
             text=True,
+            start_new_session=True,
         )
     except FileNotFoundError:
         die("rsync is not installed on this host")

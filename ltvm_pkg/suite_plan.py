@@ -29,7 +29,7 @@ import shutil
 import statistics
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -133,14 +133,6 @@ class Selection:
     exclude: list[str] = field(default_factory=list)
     strict: bool = True
 
-    def merge(self, other: Selection) -> Selection:
-        only = self.only
-        if other.only is not None:
-            only = (only or []) + other.only
-        return Selection(
-            only, self.exclude + other.exclude, self.strict and other.strict
-        )
-
 
 def load_selection_file(
     path: Path, key: str | None = None, invert: bool = False
@@ -214,30 +206,38 @@ def select(
             )
         return [subtest_name(w) for w in words]
     index = {t: i for i, t in enumerate(tests)}
+    members: dict[str, list[int]] = {}
+    for i, t in enumerate(tests):
+        members.setdefault(basetest(t), []).append(i)
 
-    def find(name: str) -> int | None:
+    def find(name: str) -> list[int] | None:
+        """The subtest, or every subtest of a group named by its number
+        (56 for 56a, 56b...), as the framework's ONLY=56 would run."""
         name = subtest_name(name)
-        if name not in index:
-            if strict:
-                raise PlanError(f"{suite} has no subtest {name!r}")
-            return None
-        return index[name]
+        if name in index:
+            return [index[name]]
+        if name in members:
+            return members[name]
+        if strict:
+            raise PlanError(f"{suite} has no subtest {name!r}")
+        return None
 
     picked: set[int] = set()
     for w in words:
         if ".." in w:
             a, _, b = w.partition("..")
-            lo = find(a) if a else 0
-            hi = find(b) if b else len(tests) - 1
-            if lo is None or hi is None:
+            lo_s = find(a) if a else [0]
+            hi_s = find(b) if b else [len(tests) - 1]
+            if lo_s is None or hi_s is None:
                 continue
+            lo, hi = min(lo_s), max(hi_s)
             if lo > hi:
                 raise PlanError(f"{suite}: {w} runs backwards")
             picked.update(range(lo, hi + 1))
         else:
-            i = find(w)
-            if i is not None:
-                picked.add(i)
+            found = find(w)
+            if found is not None:
+                picked.update(found)
     return [tests[i] for i in sorted(picked)]
 
 
@@ -417,7 +417,10 @@ class TimingStore:
                     added += 1
             data["seen"] = seen[-SEEN_MAX:]
             tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
-            tmp.write_text(json.dumps(data, sort_keys=True))
+            with open(tmp, "w") as f:
+                f.write(json.dumps(data, sort_keys=True))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
         return added
 
@@ -521,7 +524,7 @@ def plan(
     chunk_seconds: float,
     *,
     fstype: str = "ldiskfs",
-    selections: dict[str, Selection] | None = None,
+    selections: Mapping[str, Selection | list[Selection]] | None = None,
     store: TimingStore | None = None,
     ci: Callable[[str], dict[str, float]] | None = ci_means,
     kind: str = "single",
@@ -533,8 +536,16 @@ def plan(
     per subtest), est (seconds, with JOB_OVERHEAD_SECONDS) and sources
     (how many subtest figures came from where).
 
-    *selections* narrows suites to some of their subtests; a suite whose
-    selection leaves nothing gets no job."""
+    *selections* narrows suites to some of their subtests, each of a
+    suite's selections in turn (a file's and the command line's both
+    apply), and so does a spec's own ONLY, EXCEPT, START_AT or STOP_AT;
+    a suite left with nothing gets no job.  A job also gets "except":
+    subtests of a group whose bare number it runs (185 with 185a) but
+    which the selection left out, since --only 185 would run them.
+
+    Where the suite's order cannot be read, the selection goes to auster
+    as ONLY and EXCEPT words in the job's env, which the runner turns
+    into auster's options."""
     selections = selections or {}
     store = store or TimingStore()
     tags = [s.tag for s in specs]
@@ -549,18 +560,45 @@ def plan(
             raise PlanError(
                 f"no {spec.suite}.sh in {tree / 'lustre' / 'tests'}"
             )
-        limited = spec.suite in selections
-        env = list(spec.env)
-        tests = listed
-        if limited:
-            tests, unexcluded = resolve(
-                listed, selections[spec.suite], spec.suite
+        env, vars_ = _split_selection(spec.env)
+        given = selections.get(spec.suite, [])
+        sels = [given] if isinstance(given, Selection) else list(given)
+        if "ONLY" in vars_ or "EXCEPT" in vars_:
+            sels.append(
+                Selection(
+                    _words(vars_["ONLY"]) if "ONLY" in vars_ else None,
+                    _words(vars_.get("EXCEPT", "")),
+                )
             )
-            if tests == []:
-                continue
+        if listed is not None and ("START_AT" in vars_ or "STOP_AT" in vars_):
+            span = f"{vars_.get('START_AT', '')}..{vars_.get('STOP_AT', '')}"
+            sels.append(Selection([span]))
+        elif "START_AT" in vars_ or "STOP_AT" in vars_:
+            env += [
+                f"{k}={vars_[k]}" for k in ("START_AT", "STOP_AT") if k in vars_
+            ]
+        limited = bool(sels)
+        tests = listed
+        unexcluded: list[str] = []
+        for sel in sels:
+            # Each against the whole suite, so a strict name is checked
+            # against all its subtests; what they leave is what all keep.
+            got, left = resolve(listed, sel, spec.suite)
+            unexcluded += left
+            if got is not None:
+                keep = set(got)
+                tests = (
+                    got if tests is None else [t for t in tests if t in keep]
+                )
+        if tests is not None and unexcluded:
+            tests = [t for t in tests if t not in set(unexcluded)]
+            unexcluded = []
+        if tests == []:
+            continue
+        if tests is None:
+            limited = False
             if unexcluded:
                 env.append("EXCEPT=" + " ".join(unexcluded))
-                limited = False
         local = store.durations(fstype, spec.suite)
         if spec.suite not in ci_cache:
             missing = tests is None or any(t not in local for t in tests)
@@ -583,6 +621,18 @@ def plan(
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
             only = piece if (n > 1 or limited) else None
             w = {t: round(secs[t], 1) for t in piece}
+            bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
+            extra = (
+                [
+                    t
+                    for t in listed or []
+                    if t != basetest(t)
+                    and basetest(t) in bare
+                    and t not in piece
+                ]
+                if only
+                else []
+            )
             jobs.append(
                 _job(
                     spec,
@@ -594,9 +644,24 @@ def plan(
                     w,
                     sum(w.values()),
                     _count({t: src[t] for t in piece}),
+                    extra,
                 )
             )
     return jobs
+
+
+def _split_selection(env: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Take ONLY, EXCEPT, START_AT and STOP_AT out of a spec's env."""
+    rest: list[str] = []
+    found: dict[str, str] = {}
+    for item in env:
+        k, _, v = item.partition("=")
+        if k in ("ONLY", "EXCEPT", "START_AT", "STOP_AT"):
+            if v:
+                found[k] = v
+        else:
+            rest.append(item)
+    return rest, found
 
 
 def _count(src: dict[str, str]) -> dict[str, int]:
@@ -616,6 +681,7 @@ def _job(
     weights: dict[str, float],
     subtest_seconds: float,
     sources: dict[str, int],
+    except_: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": jid,
@@ -625,6 +691,7 @@ def _job(
         "env": env,
         "tests": tests,
         "only": only,
+        "except": list(except_ or []),
         "weights": weights,
         "est": round(subtest_seconds + JOB_OVERHEAD_SECONDS),
         "sources": sources,

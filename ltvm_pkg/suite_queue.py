@@ -92,12 +92,17 @@ class Ops:
         self.cfg = cfg
         self.qdir = qdir
 
+    @property
+    def owner(self) -> str:
+        return str(self.cfg.get("owner") or f"suite-queue:{self.qdir}")
+
     # VM lifecycle, through the checkout's own ltvm.
     def _ltvm(self, vm: str, args: list[str], timeout: float) -> bool:
         from .vm_cluster import _ltvm
 
-        env = dict(os.environ, LTVM_NO_UPDATE="1")
-        env.setdefault("LTVM_OWNER_ID", f"suite-queue:{self.qdir}")
+        # The queue's own owner, whatever the caller's: it is how a
+        # worker tells its VMs from another queue's of the same names.
+        env = dict(os.environ, LTVM_NO_UPDATE="1", LTVM_OWNER_ID=self.owner)
         log = self.qdir / "vms" / f"{vm}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a") as f:
@@ -111,6 +116,9 @@ class Ops:
                     stdin=subprocess.DEVNULL,
                     env=env,
                     timeout=timeout,
+                    # Out of the runner's process group: a Ctrl-C there
+                    # must not kill a create, deploy or destroy midway.
+                    start_new_session=True,
                 )
             except subprocess.TimeoutExpired:
                 f.write(f"(timed out after {timeout:.0f}s)\n")
@@ -166,6 +174,15 @@ class Ops:
             return False
         return True
 
+    def owned(self, vm: str) -> bool | None:
+        """Whether *vm* is this queue's (None: there is no such VM).
+        create on a name that exists converges on that VM, so a VM is
+        deployed to and destroyed only when its owner is the queue."""
+        try:
+            return VMInfo.load(vm).owner_id == self.owner
+        except VMNotFound:
+            return None
+
     def shape(self, vm: str) -> tuple[int, int, float | None]:
         """(vCPUs, MB, when QEMU started) for the VM just made.  create
         waits for host memory before it starts QEMU, and that wait costs
@@ -186,14 +203,25 @@ class Ops:
         return SuiteTarget(vm, "vm", vm, [vm])
 
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+        # auster unsets ONLY, EXCEPT, START_AT and STOP_AT from the
+        # environment, so they go as its options.
+        env, sel = suite_run.split_selection(list(job.get("env") or []))
         only = job.get("only")
+        excl = " ".join(
+            x
+            for x in [sel.get("except_"), " ".join(job.get("except") or [])]
+            if x
+        )
         try:
             suite_run.start(
                 self._t(vm),
                 run_id,
                 job["suite"],
-                only=" ".join(only) if only else None,
-                env=list(job.get("env") or []),
+                only=" ".join(only) if only else sel.get("only"),
+                except_=excl or None,
+                start_at=None if only else sel.get("start_at"),
+                stop_at=None if only else sel.get("stop_at"),
+                env=env,
                 slow=bool(self.cfg.get("slow")),
             )
         except SystemExit as e:
@@ -250,6 +278,7 @@ class Ops:
                 ],
                 capture_output=True,
                 timeout=1200,
+                start_new_session=True,
             )
         except (OSError, Unreachable, VMNotFound, subprocess.SubprocessError):
             pass
@@ -294,6 +323,9 @@ class Queue:
         self.sleep = time.sleep
         self.lost_seconds = LOST_SECONDS
         self.creating = 0
+        # Set when the runner stops: workers change nothing after it, so
+        # the state the runner saved last is what --resume reads.
+        self.stopping = False
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -315,11 +347,24 @@ class Queue:
             with open(self.qdir / LOG, "a") as f:
                 f.write(line + "\n")
 
-    def save(self) -> None:
+    def save(self, force: bool = False) -> None:
+        """Write the state.  Every change to it is made under self.lock,
+        which this holds while it serializes."""
         with self.lock:
+            if self.stopping and not force:
+                return
+            text = json.dumps(self.state, indent=1)
             tmp = self.qdir / f".{STATE}.tmp"
-            tmp.write_text(json.dumps(self.state, indent=1))
+            with open(tmp, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.qdir / STATE)
+
+    def stop(self) -> None:
+        with self.lock:
+            self.save(force=True)
+            self.stopping = True
 
     def vm_name(self, idx: int) -> str:
         p = self.cfg["prefix"]
@@ -339,7 +384,7 @@ class Queue:
                 for j in self.jobs()
                 if j["state"] == "pending" and j.get("kind", "single") == kind
             ]
-            if not pending:
+            if not pending or self.stopping:
                 return None
             job = suite_plan.deal_order(pending)[0]
             job["state"] = "assigned"
@@ -391,18 +436,31 @@ class Queue:
         rec = self.vm_record(vm, idx)
         self.log(f"{vm}: creating")
         ok = self.ops.create(vm)
+        if ok and self.ops.owned(vm) is False:
+            # create found a VM of that name, someone else's, and
+            # converged on it.  Leave it alone.
+            with self.lock:
+                rec["destroyed"] = now()
+                rec["result"] = "not ours"
+                self.save()
+            raise NotOurs(vm)
         if ok:
-            rec["vcpus"], rec["mem"], booted = self.ops.shape(vm)
-            rec["booted"] = booted or now()
+            vcpus, mem, booted = self.ops.shape(vm)
+            with self.lock:
+                rec["vcpus"], rec["mem"] = vcpus, mem
+                rec["booted"] = booted or now()
+                self.save()
             self.log(f"{vm}: deploying")
             ok = self.ops.deploy(vm)
         if not ok:
-            rec["result"] = "setup failed"
+            with self.lock:
+                rec["result"] = "setup failed"
             self.log(
                 f"{vm}: create or deploy failed; see "
                 f"{self.qdir / 'vms' / (vm + '.log')}"
             )
-            self.tear_down(vm)
+            if not self.tear_down(vm):
+                raise NotOurs(vm)
             return False
         with self.lock:
             rec["up"] = now()
@@ -415,16 +473,37 @@ class Queue:
         )
         return True
 
-    def tear_down(self, vm: str) -> None:
-        self.ops.destroy(vm)
+    def tear_down(self, vm: str) -> bool:
+        """Destroy *vm* if it is the queue's.  False when a VM is left:
+        not ours, or destroy failed (its record stays live, and its
+        worker stops rather than make it again), or the runner is
+        stopping (--resume finds the VM)."""
+        if self.stopping:
+            return False
+        owned = self.ops.owned(vm)
+        gone = owned is None
+        if owned:
+            gone = self.ops.destroy(vm) or self.ops.owned(vm) is None
         with self.lock:
             rec = self.live_record(vm)
             if rec is not None:
-                rec["destroyed"] = now()
-                if rec["result"] in ("up", "creating"):
-                    rec["result"] = "done"
+                if gone:
+                    rec["destroyed"] = now()
+                    if rec["result"] in ("up", "creating"):
+                        rec["result"] = "done"
+                elif owned is False:
+                    rec["destroyed"] = now()
+                    rec["result"] = "not ours"
+                else:
+                    rec["result"] = "destroy failed"
             self.save()
-        self.log(f"{vm}: destroyed")
+        if gone:
+            self.log(f"{vm}: destroyed")
+        elif owned is False:
+            self.log(f"{vm}: belongs to someone else; left alone")
+        else:
+            self.log(f"{vm}: destroy failed; left for: ltvm destroy {vm}")
+        return gone
 
     # -- running a job
 
@@ -512,7 +591,6 @@ class Queue:
     ) -> Outcome:
         att = job["attempts"][-1]
         dest = self.qdir / att["dest"]
-        att["ended"] = now()
         if verdict not in ("lost", "launch-failed"):
             if not self.ops.collect(vm, att["run_id"], dest):
                 self.log(f"{vm}: could not collect {att['run_id']}")
@@ -525,15 +603,30 @@ class Queue:
             suite_run.learn(dest, "zfs" if self.cfg.get("zfs") else None)
         ran = sum(summary["counts"].values())
         if verdict == "done" and ran == 0:
-            verdict = "setup-fail"
+            # A suite that skips itself (lnet-selftest without lst)
+            # records only its own SKIP; anything else ran nothing.
+            skipped = summary.get("suites") and all(
+                x.get("status") == "SKIP" for x in summary["suites"]
+            )
+            verdict = "skip" if skipped else "setup-fail"
         if verdict in ("crash", "lost", "died", "timeout", "vanished"):
             if verdict == "crash":
                 self.ops.save_crash(vm, dest)
             self.ops.save_console(vm, dest)
-        att["verdict"] = verdict
-        att["rc"] = status.rc if status else None
-        att["counts"] = summary["counts"]
+        with self.lock:
+            att["ended"] = now()
+            att["verdict"] = verdict
+            att["rc"] = status.rc if status else None
+            att["counts"] = summary["counts"]
+            self.save()
         took = _fmt(att["ended"] - att["started"])
+        if verdict == "skip":
+            with self.lock:
+                job["state"] = "done"
+                job["vm"] = None
+                self.save()
+            self.log(f"{vm}: {job['id']} skipped itself after {took}")
+            return Outcome("skip", rebuild=False)
         if verdict == "done":
             fails = len(summary["failures"]) + len(summary["unfinished"])
             with self.lock:
@@ -629,15 +722,16 @@ class Queue:
         vm = self.vm_name(idx)
         up = adopt is not None
         job = adopt
-        failures = 0
-        try:
-            if job is not None:
-                outcome = self.follow(vm, job)
-                job = None
-                if outcome.rebuild:
-                    self.tear_down(vm)
-                    up = False
-            while True:
+        failures = errors = 0
+        while not self.stopping:
+            try:
+                if job is not None:
+                    outcome = self.follow(vm, job)
+                    job = None
+                    if outcome.rebuild:
+                        if not self.tear_down(vm):
+                            return
+                        up = False
                 if not up:
                     if not self.claim_vm():
                         break
@@ -664,15 +758,44 @@ class Queue:
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
                 if outcome.rebuild:
-                    self.tear_down(vm)
+                    if not self.tear_down(vm):
+                        return
                     up = False
-        except Exception as e:  # noqa: BLE001 -- the worker must clean up
-            self.log(f"{vm}: worker error: {e!r}")
-            if job is not None and job["state"] in ("assigned", "running"):
-                self.release(job)
-        finally:
-            if up or self.live_record(vm) is not None:
-                self.tear_down(vm)
+            except NotOurs:
+                self.log(f"{vm}: the name is someone else's VM; worker stops")
+                return
+            except Exception as e:  # noqa: BLE001 -- the worker must clean up
+                errors += 1
+                self.log(f"{vm}: worker error: {e!r}")
+                if job is not None:
+                    self.drop_attempt(job)
+                    job = None
+                # The VM's state is unknown: make a fresh one.
+                if up or self.live_record(vm) is not None:
+                    if not self.tear_down(vm):
+                        return
+                up = False
+                if errors >= MAX_SETUP_FAILURES:
+                    self.log(f"{vm}: {errors} errors; this worker stops")
+                    break
+        if self.stopping:
+            return
+        if up or self.live_record(vm) is not None:
+            self.tear_down(vm)
+
+    def drop_attempt(self, job: dict[str, Any]) -> None:
+        """Put a job a worker failed on back to pending, without the
+        attempt it had not finished."""
+        with self.lock:
+            if job["state"] in ("assigned", "running"):
+                if (
+                    job["attempts"]
+                    and job["attempts"][-1].get("verdict") is None
+                ):
+                    job["attempts"].pop()
+                job["state"] = "pending"
+                job["vm"] = None
+            self.save()
 
     def run(self) -> None:
         """Run the workers until no job is left or none can run."""
@@ -720,6 +843,11 @@ class Queue:
         raise KeyError(vm)
 
 
+class NotOurs(RuntimeError):
+    """The VM name belongs to a VM this queue did not make, or one it
+    could not destroy."""
+
+
 def subname(name: str) -> str:
     return suite_plan.subtest_name(name)
 
@@ -729,9 +857,10 @@ def subname(name: str) -> str:
 
 def prepare_resume(q: Queue) -> None:
     """Put the state of a dead runner right: an assigned job back to
-    pending, a running job followed if its VM is still up and the run
-    still there, else pending again (not counted as an attempt), and
-    every other VM it left destroyed."""
+    pending; a running job followed if its VM is still the queue's and
+    the run is there, or the VM does not answer (it may be in kdump, and
+    following it saves the crash); else pending again (not counted as an
+    attempt); and every other VM of the queue it left destroyed."""
     keep: set[str] = set()
     for job in q.jobs():
         if job["state"] == "assigned":
@@ -740,11 +869,11 @@ def prepare_resume(q: Queue) -> None:
             vm = job.get("vm")
             att = job["attempts"][-1] if job["attempts"] else None
             alive = False
-            if vm and att and q.ops.exists(vm):
+            if vm and att and q.ops.owned(vm):
                 try:
                     alive = q.ops.status(vm, att["run_id"]) is not None
                 except Unreachable:
-                    alive = False
+                    alive = True
             if alive and vm:
                 keep.add(vm)
                 continue
@@ -755,9 +884,12 @@ def prepare_resume(q: Queue) -> None:
     q.save()
     for rec in list(q.state["vms"]):
         if rec["destroyed"] is None and rec["name"] not in keep:
-            if q.ops.exists(rec["name"]):
+            if q.ops.owned(rec["name"]):
                 q.log(f"{rec['name']}: left by the last runner; destroying")
                 q.tear_down(rec["name"])
+            elif q.ops.exists(rec["name"]):
+                rec["destroyed"] = rec.get("up") or rec["created"]
+                rec["result"] = "not ours"
             else:
                 rec["destroyed"] = rec.get("up") or rec["created"]
                 rec["result"] = "gone"
@@ -783,14 +915,31 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def job_label(job: dict[str, Any], results: dict[str, dict[str, Any]]) -> str:
+def not_run(
+    job: dict[str, Any], results: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Planned subtests with no result at all: the suite stopped early,
+    or a retry began past them.  A finished run leaves every planned
+    subtest a result, a skip included."""
+    if job["state"] not in ("done", "failed") or job.get("tests") is None:
+        return []
+    if job["attempts"] and job["attempts"][-1].get("verdict") == "skip":
+        return []
+    return [t for t in job["tests"] if t not in results]
+
+
+def job_label(
+    job: dict[str, Any],
+    results: dict[str, dict[str, Any]],
+    missing: list[str] | None = None,
+) -> str:
     if not job["attempts"]:
         return "not run" if job["state"] != "pending" else "pending"
     last = job["attempts"][-1]["verdict"]
     if job["state"] == "running":
         return "running"
     if last == "done":
-        bad = any(
+        bad = missing or any(
             not r.get("status") or r["status"] not in ("PASS", "SKIP")
             for r in results.values()
         )
@@ -805,7 +954,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     busy = 0.0
     for job in state["jobs"]:
         res = job_results(qdir, job)
-        label = job_label(job, res)
+        missing = not_run(job, res)
+        label = job_label(job, res, missing)
         tag = job.get("tag", job["suite"])
         s = suites.setdefault(
             tag,
@@ -816,12 +966,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 "fail": 0,
                 "skip": 0,
                 "unfinished": 0,
+                "not_run": 0,
                 "jobs": 0,
                 "jobs_failed": 0,
             },
         )
         s["jobs"] += 1
-        if label not in ("pass", "fail"):
+        if label not in ("pass", "fail", "skip"):
             s["jobs_failed"] += 1
         for r in res.values():
             st = r.get("status")
@@ -835,6 +986,16 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             else:
                 s["fail"] += 1
                 failures.append(r)
+        s["not_run"] += len(missing)
+        for t in missing:
+            failures.append(
+                {
+                    "suite": job["suite"],
+                    "name": f"test_{t}",
+                    "status": "not run",
+                    "job": job["id"],
+                }
+            )
         wall = 0.0
         for att in job["attempts"]:
             if att.get("ended"):
@@ -920,7 +1081,7 @@ def print_summary(summary: dict[str, Any]) -> None:
     )
     print(
         f"  {'suite':<32} {'pass':>5} {'fail':>5} {'skip':>5} "
-        f"{'unfin':>5}  jobs"
+        f"{'unfin':>5} {'norun':>5}  jobs"
     )
     for tag, s in zip(summary["suite_tags"], summary["suites"]):
         bad = (
@@ -928,7 +1089,7 @@ def print_summary(summary: dict[str, Any]) -> None:
         )
         print(
             f"  {tag:<32} {s['pass']:>5} {s['fail']:>5} {s['skip']:>5} "
-            f"{s['unfinished']:>5}  {s['jobs']}{bad}"
+            f"{s['unfinished']:>5} {s['not_run']:>5}  {s['jobs']}{bad}"
         )
     print(f"  {'job':<32} {'result':<12} {'est':>7} {'wall':>7}  VMs")
     for j in summary["jobs"]:
@@ -1013,7 +1174,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 def selections_from_args(
     args: argparse.Namespace,
-) -> tuple[list[suite_plan.SuiteSpec], dict[str, suite_plan.Selection]]:
+) -> tuple[list[suite_plan.SuiteSpec], dict[str, list[suite_plan.Selection]]]:
     """The suites to queue and what to run of each.
 
     --subtests and --except-subtests apply to suites on the command line
@@ -1059,11 +1220,16 @@ def selections_from_args(
             f"--subtests or --except-subtests names a suite not queued: "
             f"{', '.join(sorted(stray))}"
         )
+    out: dict[str, list[suite_plan.Selection]] = {
+        n: [v] for n, v in sel.items()
+    }
     for name in queued:
-        cli = suite_plan.Selection(only.get(name), exclude.get(name, []))
         if name in only or name in exclude:
-            sel[name] = sel[name].merge(cli) if name in sel else cli
-    return specs, sel
+            # Strict, apart from the file's: a typo here is refused.
+            out.setdefault(name, []).append(
+                suite_plan.Selection(only.get(name), exclude.get(name, []))
+            )
+    return specs, out
 
 
 def print_plan(jobs: list[dict[str, Any]], max_vms: int) -> None:
@@ -1134,6 +1300,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if (qdir / STATE).exists():
         die(f"{qdir} already holds a queue; continue it with --resume {qdir}")
     qdir.mkdir(parents=True, exist_ok=True)
+    cfg["owner"] = f"suite-queue:{qdir}"
     state: dict[str, Any] = {
         "version": 1,
         "config": cfg,
@@ -1166,7 +1333,7 @@ def _run(q: Queue, held: Any) -> int:
     try:
         q.run()
     except KeyboardInterrupt:
-        q.save()
+        q.stop()
         live = [r["name"] for r in q.state["vms"] if r["destroyed"] is None]
         print(
             f"\nstopped.  Runs in the guests go on; continue with: "
@@ -1188,7 +1355,7 @@ def _run(q: Queue, held: Any) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print_summary(summary)
-    ok = all(j["result"] == "pass" for j in summary["jobs"])
+    ok = all(j["result"] in ("pass", "skip") for j in summary["jobs"])
     return EXIT_OK if ok else EXIT_ERROR
 
 

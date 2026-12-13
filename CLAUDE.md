@@ -1643,8 +1643,15 @@ times the suite's local/CI ratio (0.5 without one; skipped when the
 `rainshadow` CLI is missing or `--no-ci`), else 10 s.  A suite whose
 script names a subtest through a variable runs whole.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
-`--subtests-key` `{suite: {key: [...]}}`) select per suite; a file's
-unknown names are dropped, the command line's refused.
+`--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do
+a spec's `ONLY=`, `EXCEPT=`, `START_AT=` and `STOP_AT=`
+(`sanity:START_AT=27a,STOP_AT=60`); every selection given applies.  A
+group number (`56`) names its subtests.  A file's unknown names are
+dropped, the command line's refused.  A job runs with `--only` (and
+`--except` for a lettered sibling of a bare-number subtest it left
+out, since ONLY=185 runs 185a too); for a suite run whole, the
+selection goes to auster as options, since auster clears those
+variables from the environment.
 
 Workers are threads, at most `--max-vms` and never more than the jobs.
 Each makes its VM with the checkout's own `ltvm create` and
@@ -1660,11 +1667,21 @@ VM that does not answer for 10 minutes, a run that dies, or one past
 its limit (`--job-timeout`, default 4x the estimate and at least an hour
 over it) saves the crash dmesg, /var/crash and the console tail, remakes
 the VM and retries the job once from the subtest it stopped in (after
-it, for a hang); a job that ran no subtest is retried whole.  The queue
-dir holds `queue.json` (rewritten on every change; `--resume` follows
-runs still going on VMs that are up and destroys other VMs the dead
-runner left), `queue.log`, `jobs/<job>[.retry]/` in `suite collect`'s
-layout and `summary.json`: per suite pass/fail/skip, per job wall time,
+it, for a hang); a job that ran no subtest is retried whole, unless the
+suite skipped itself (lnet-selftest without `lst`), which counts as
+done.  Each queue makes its VMs as its own owner (`suite-queue:<dir>`,
+whatever `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of
+that owner: `ltvm create` on a name that exists converges on that VM.
+A VM it cannot destroy stays in the state and its worker stops.
+Ctrl-C leaves the guests' runs and the ltvm children going (they run
+in their own sessions) and stops the workers changing the state.  The
+queue dir holds `queue.json` (rewritten on every change; `--resume`
+follows runs still going on its VMs that are up, or that do not answer
+(they may be in kdump), and destroys its other VMs the dead runner
+left), `queue.log`, `jobs/<job>[.retry]/` in `suite collect`'s layout
+and `summary.json`: per suite pass/fail/skip, unfinished and planned
+subtests with no result (`not run`, which fail the queue), per job wall
+time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.  Jobs carry a `kind` ("single"); a cluster

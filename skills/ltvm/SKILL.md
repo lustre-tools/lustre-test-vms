@@ -724,9 +724,11 @@ ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
-of pass/fail/skip per suite and the VM-hours it cost.  Pick a
-`--prefix` no VM uses; it refuses names that exist.  Single VMs only:
-run cluster suites with `suite run`.
+of pass/fail/skip per suite, planned subtests that left no result
+(`not run`), and the VM-hours it cost.  Pick a `--prefix` no VM uses;
+it refuses names that exist, and never deploys to or destroys a VM
+another owner made.  Single VMs only: run cluster suites with `suite
+run`.
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted
