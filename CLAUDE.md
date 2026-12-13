@@ -1606,9 +1606,67 @@ writable before launching, not after the suite.  `status` prints
 `collected to <dir>` (`results_dir` under `--json`) for a run found
 under the working directory, or in `$XDG_STATE_HOME/ltvm/suite/`
 (`suite_run.state_root()`), where collects went for a while on
-2026-10-13; nothing migrates or prunes them.  Out of scope on
-purpose: splitting a suite across VMs, queues, and rebuilding a crashed
-VM.
+2026-10-13; nothing migrates or prunes them.  `run --wait` waits in
+the guest (`wait_for`: a loop there that looks every 2 s, one ssh per 30
+s window), so it notices the end at once.
+
+Every collect also feeds the **timing store** (`suite_run.learn`,
+`suite_plan.TimingStore`): the last 5 durations per fstype, suite and
+subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
+(`LTVM_SUITE_TIMINGS` moves it), written read-merge-replace under a
+flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
+a results.yml already read is not counted twice.  `ltvm suite timings
+[SUITE] [--import DIR]` shows it and adds old results to it.
+
+**Many suites: `ltvm suite queue`**
+([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
+[ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than
+a VM per suite: a static split kept every VM up until the slowest suite
+ended (47% busy in December), and the burndown queue packed by CI
+estimates that are 0.2x to 0.9x off locally.
+
+```bash
+ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
+    --lustre-tree ~/lustre-release --max-vms 6 --prefix sk2q \
+    --vcpus 2 --mem 3072 --chunk-minutes 20 [--zfs] [--dry-run]
+ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
+ltvm suite queue --subtests-file cluster-subsets.json --subtests-key single
+ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
+```
+
+The planner lists a suite's subtests from its run_test lines merged
+with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
+`sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
+without splitting a subtest number's group (ONLY=56 runs every 56*),
+and estimates each subtest from the store, else Rainshadow's CI mean
+times the suite's local/CI ratio (0.5 without one; skipped when the
+`rainshadow` CLI is missing or `--no-ci`), else 10 s.  A suite whose
+script names a subtest through a variable runs whole.  `--subtests`,
+`--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
+`--subtests-key` `{suite: {key: [...]}}`) select per suite; a file's
+unknown names are dropped, the command line's refused.
+
+Workers are threads, at most `--max-vms` and never more than the jobs.
+Each makes its VM with the checkout's own `ltvm create` and
+`deploy-lustre` (subprocesses, as `cluster create` makes its nodes, each
+logged to `vms/<vm>.log`; create's `--wait` keeps the host memory
+check), takes the longest pending job, starts it with `suite_run.start`
+(the `suite run` recipe), waits with `wait_for`, collects, and destroys
+its VM as soon as no job is left.  A crash (died with a new boot_id), a
+VM that does not answer for 10 minutes, a run that dies, or one past
+its limit (`--job-timeout`, default 4x the estimate and at least an hour
+over it) saves the crash dmesg, /var/crash and the console tail, remakes
+the VM and retries the job once from the subtest it stopped in (after
+it, for a hang); a job that ran no subtest is retried whole.  The queue
+dir holds `queue.json` (rewritten on every change; `--resume` follows
+runs still going on VMs that are up and destroys other VMs the dead
+runner left), `queue.log`, `jobs/<job>[.retry]/` in `suite collect`'s
+layout and `summary.json`: per suite pass/fail/skip, per job wall time,
+and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
+(`last_boot`; create's wait for host memory is reported apart) to its
+destroy, with the busy share.  Jobs carry a `kind` ("single"); a cluster
+worker would take "cluster" jobs with its own `Ops`.  Clusters are not
+queued yet.
 
 ## Target Configuration
 

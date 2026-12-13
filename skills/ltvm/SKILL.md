@@ -708,6 +708,26 @@ never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
 before each suite, so as environment they ran the whole suite on every
 VM.  `run` now turns them into the options, with a note.
 
+**For more than one suite, or a suite split across VMs, use `ltvm
+suite queue`** rather than making a VM per suite by hand.  It cuts the
+suites into jobs of about `--chunk-minutes` by local timings, makes up
+to `--max-vms` VMs, runs the longest job first on each, and destroys
+each VM as soon as no job is left for it; a crashed or hung VM is
+remade and the rest of its job retried once:
+
+```bash
+ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
+    --lustre-tree ~/lustre-release --max-vms 6 --prefix co3q --dry-run
+ltvm suite queue ... --subtests sanity=0a..48e --except-subtests sanityn=77k
+ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
+```
+
+Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
+or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
+of pass/fail/skip per suite and the VM-hours it cost.  Pick a
+`--prefix` no VM uses; it refuses names that exist.  Single VMs only:
+run cluster suites with `suite run`.
+
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted
 during the run (a crash: look in `/var/crash`).  One suite at a time per
