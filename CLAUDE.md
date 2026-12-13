@@ -1650,7 +1650,10 @@ Workers are threads, at most `--max-vms` and never more than the jobs.
 Each makes its VM with the checkout's own `ltvm create` and
 `deploy-lustre` (subprocesses, as `cluster create` makes its nodes, each
 logged to `vms/<vm>.log`; create's `--wait` keeps the host memory
-check), takes the longest pending job, starts it with `suite_run.start`
+check) while pending jobs outnumber the VMs being made, takes the
+longest pending job once the VM is up (so the longest goes to the first
+VM ready, not to one still waiting for memory), starts it with
+`suite_run.start`
 (the `suite run` recipe), waits with `wait_for`, collects, and destroys
 its VM as soon as no job is left.  A crash (died with a new boot_id), a
 VM that does not answer for 10 minutes, a run that dies, or one past

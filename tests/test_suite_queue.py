@@ -50,6 +50,8 @@ class FakeOps(sq.Ops):
         self.runs: dict[str, tuple[str, dict[str, Any]]] = {}
         self.fail_create: set[str] = set()
         self.existing: set[str] = set()
+        self.gates: dict[str, threading.Event] = {}
+        self.started = threading.Event()
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
@@ -57,6 +59,9 @@ class FakeOps(sq.Ops):
 
     def create(self, vm: str) -> bool:
         self._call("create", vm)
+        gate = self.gates.get(vm)
+        if gate is not None:
+            assert gate.wait(10)
         if vm in self.fail_create:
             return False
         self.vms.add(vm)
@@ -79,6 +84,7 @@ class FakeOps(sq.Ops):
 
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         self._call(f"start {job['id']}", vm)
+        self.started.set()
         script = self.scripts[job["id"]].pop(0)
         script["only"] = job.get("only")
         self.runs[run_id] = (vm, script)
@@ -169,6 +175,17 @@ class TestWorkers:
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
             t: [3] for t in ["1", "2", "3", "4"]
         }
+
+    def test_the_first_vm_up_takes_the_longest_job(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("long", ["1"], 900), _job("short", ["1"], 60)]
+        ops = FakeOps({"long": [_pass(["1"])], "short": [_pass(["1"])]})
+        # tt-q1 waits for memory until tt-q2 has started a job.
+        ops.gates["tt-q1"] = ops.started
+        _queue(tmp_path, jobs, ops).run()
+        first = next((w, vm) for w, vm in ops.calls if w.startswith("start"))
+        assert first == ("start long", "tt-q2")
 
     def test_never_more_workers_than_jobs(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]

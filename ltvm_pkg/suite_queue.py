@@ -293,6 +293,7 @@ class Queue:
         self.lock = threading.RLock()
         self.sleep = time.sleep
         self.lost_seconds = LOST_SECONDS
+        self.creating = 0
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -407,7 +408,11 @@ class Queue:
             rec["up"] = now()
             rec["result"] = "up"
             self.save()
-        self.log(f"{vm}: up after {_fmt(rec['up'] - rec['created'])}")
+        waited = (rec["booted"] or rec["created"]) - rec["created"]
+        self.log(
+            f"{vm}: up after {_fmt(rec['up'] - rec['created'])}"
+            + (f" ({_fmt(waited)} waiting for memory)" if waited >= 5 else "")
+        )
         return True
 
     def tear_down(self, vm: str) -> None:
@@ -601,6 +606,21 @@ class Queue:
 
     # -- workers
 
+    def claim_vm(self) -> bool:
+        """Whether a VM is worth making: only while pending jobs
+        outnumber the VMs already being made for them."""
+        with self.lock:
+            pending = sum(
+                1
+                for j in self.jobs()
+                if j["state"] == "pending"
+                and j.get("kind", "single") == "single"
+            )
+            if pending <= self.creating:
+                return False
+            self.creating += 1
+            return True
+
     def worker(
         self,
         idx: int,
@@ -618,13 +638,15 @@ class Queue:
                     self.tear_down(vm)
                     up = False
             while True:
-                job = self.take(vm)
-                if job is None:
-                    break
                 if not up:
-                    if not self.bring_up(vm, idx):
-                        self.release(job)
-                        job = None
+                    if not self.claim_vm():
+                        break
+                    try:
+                        up = self.bring_up(vm, idx)
+                    finally:
+                        with self.lock:
+                            self.creating -= 1
+                    if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
                             self.log(
@@ -633,8 +655,12 @@ class Queue:
                             )
                             break
                         continue
-                    up = True
                     failures = 0
+                # Taken only now the VM is up, so the longest job goes to
+                # the first VM ready, not to one still waiting for memory.
+                job = self.take(vm)
+                if job is None:
+                    break
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
                 if outcome.rebuild:
