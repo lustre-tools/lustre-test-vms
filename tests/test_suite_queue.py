@@ -74,8 +74,8 @@ class FakeOps(sq.Ops):
     def exists(self, vm: str) -> bool:
         return vm in self.vms or vm in self.existing
 
-    def shape(self, vm: str) -> tuple[int, int]:
-        return 2, 3072
+    def shape(self, vm: str) -> tuple[int, int, float | None]:
+        return 2, 3072, None
 
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         self._call(f"start {job['id']}", vm)
@@ -409,7 +409,8 @@ class TestSummary:
             "vms": [
                 {
                     "name": "v1",
-                    "created": 1000.0,
+                    "created": 900.0,
+                    "booted": 1000.0,
                     "up": 1100.0,
                     "destroyed": 1900.0,
                     "vcpus": 2,
@@ -426,6 +427,27 @@ class TestSummary:
         assert c["busy_share"] == round(600 / 900, 3)
         assert c["setup_hours"] == round(100 / 3600, 3)
         assert c["idle_hours"] == round(200 / 3600, 3)
+        assert c["memory_wait_hours"] == round(100 / 3600, 3)
+
+    def test_a_vm_that_never_booted_costs_nothing(self, tmp_path: Path) -> None:
+        state = {
+            "config": {},
+            "jobs": [],
+            "vms": [
+                {
+                    "name": "v1",
+                    "created": 1000.0,
+                    "booted": None,
+                    "up": None,
+                    "destroyed": 1900.0,
+                    "vcpus": 2,
+                    "mem": 3072,
+                }
+            ],
+            "started": 1000.0,
+            "finished": 2000.0,
+        }
+        assert sq.summarize(tmp_path, state)["cost"]["vm_hours"] == 0
 
     def test_print(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

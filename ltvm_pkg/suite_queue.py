@@ -166,15 +166,19 @@ class Ops:
             return False
         return True
 
-    def shape(self, vm: str) -> tuple[int, int]:
-        """(vCPUs, MB) the VM was made with."""
+    def shape(self, vm: str) -> tuple[int, int, float | None]:
+        """(vCPUs, MB, when QEMU started) for the VM just made.  create
+        waits for host memory before it starts QEMU, and that wait costs
+        no VM time."""
         try:
             info = VMInfo.load(vm)
         except VMNotFound:
-            return int(self.cfg.get("vcpus") or 2), int(
-                self.cfg.get("mem") or 2048
+            return (
+                int(self.cfg.get("vcpus") or 2),
+                int(self.cfg.get("mem") or 2048),
+                None,
             )
-        return info.vcpus, info.mem
+        return info.vcpus, info.mem, float(info.last_boot) or None
 
     # The guest, through suite_run.
     @staticmethod
@@ -364,6 +368,7 @@ class Queue:
                 "name": vm,
                 "index": idx,
                 "created": now(),
+                "booted": None,
                 "up": None,
                 "destroyed": None,
                 "vcpus": None,
@@ -386,7 +391,8 @@ class Queue:
         self.log(f"{vm}: creating")
         ok = self.ops.create(vm)
         if ok:
-            rec["vcpus"], rec["mem"] = self.ops.shape(vm)
+            rec["vcpus"], rec["mem"], booted = self.ops.shape(vm)
+            rec["booted"] = booted or now()
             self.log(f"{vm}: deploying")
             ok = self.ops.deploy(vm)
         if not ok:
@@ -832,12 +838,18 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             }
         )
     t_end = state.get("finished") or now()
-    vm_s = setup_s = vcpu_s = mb_s = 0.0
+    vm_s = setup_s = vcpu_s = mb_s = wait_s = 0.0
     for rec in state["vms"]:
         end = rec["destroyed"] or t_end
-        life = max(0.0, end - rec["created"])
+        # A VM costs from QEMU's start; before it, create waited for
+        # host memory, or failed.
+        born = rec.get("booted") or (rec["up"] and rec["created"])
+        if not born:
+            continue
+        wait_s += max(0.0, born - rec["created"])
+        life = max(0.0, end - born)
         vm_s += life
-        setup_s += max(0.0, (rec["up"] or end) - rec["created"])
+        setup_s += max(0.0, (rec["up"] or end) - born)
         vcpu_s += life * float(
             rec["vcpus"] or state["config"].get("vcpus") or 2
         )
@@ -851,6 +863,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "setup_hours": round(setup_s / 3600, 3),
         "idle_hours": round(max(0.0, vm_s - busy - setup_s) / 3600, 3),
         "busy_share": round(busy / vm_s, 3) if vm_s else None,
+        "memory_wait_hours": round(wait_s / 3600, 3),
     }
     started = state.get("started")
     return {
@@ -913,6 +926,11 @@ def print_summary(summary: dict[str, Any]) -> None:
         f"busy {share} (create+deploy {c['setup_hours']:.2f} h, "
         f"idle {c['idle_hours']:.2f} h)"
     )
+    if c["memory_wait_hours"]:
+        print(
+            f"  create waited {c['memory_wait_hours']:.2f} h for host "
+            "memory (not counted)"
+        )
 
 
 # -- the command ---------------------------------------------------------
