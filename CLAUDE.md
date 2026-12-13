@@ -1729,13 +1729,25 @@ estimates that are 0.2x to 0.9x off locally.
 ```bash
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix sk2q \
-    --vcpus 2 --mem 3072 --chunk-minutes 20 [--zfs] [--dry-run]
+    --mem 3072 --chunk-minutes 40 [--zfs] [--dry-run]
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
 ltvm suite queue --subtests-key split \
-    --max-vms 6 --max-clusters 2 --shape c3=cluster:clients=3
+    --max-vms 6 --max-clusters 2 \
+    --shape c2=cluster:servers=combined,clients=1 \
+    --shape c3=cluster:servers=combined,clients=2
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
+
+Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
+shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
+default even though most suites run as fast on fewer; a lower count is
+allowed but loses that coverage.
+
+Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
+minute of setup and teardown, so 40-minute jobs halve what 20-minute
+ones paid, at the price of coarser packing at the end of a queue, which
+longest-first dealing mostly absorbs.
 
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
@@ -1804,10 +1816,11 @@ setting (`config.shapes`, kept in queue.json so `--resume` makes the
 same machines), and the shape's `kind`, single or cluster.  `single` is
 the `--vcpus`/`--mem`/`--mdt-disks` VM; `cluster` is the October
 burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
-client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
+client:<c>-c2` at 4 vCPU (`--vcpus`), 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
 `cluster:mds=2,mdt_placement=consecutive`,
+`cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
 `cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`,
 `selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
@@ -1852,6 +1865,18 @@ Autotest's review-dne-selinux-ssk-part-1 and -part-2 layout.  Before
 it makes anything, a queue with a selinux shape checks that the
 target declares the variant and that its image is built
 (`check_variants`), naming the `ltvm build image` to run.
+`servers=combined` puts the MDS
+and OSS roles on one host, `mgs+mds+oss:<c>-srv:<mdts>:<osts>` (or
+`mds+oss` beside `mgs=separate`): with `clients=1` that is two VMs, a
+server node holding every target and a client, for the subtests that
+need only the client apart from the servers (nodemap, SSK, client and
+server fail_locs kept apart), and with `clients=2` three.  It takes one
+MDS and one OSS and no failover; the targets keep their counts, so
+MDSCOUNT and OSTCOUNT are the same as on the 4-node cluster.  It keys
+its own timings (`cluster:clients=1,servers=combined`).  SOFT failover
+(ltvm's) stops and starts one target on the shared host and leaves the
+others up; HARD failover powers the host off, so subtests that use it
+stay on separate hosts.
 
 Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
 1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
@@ -1911,7 +1936,23 @@ in only one of them; a name in the single list and the cluster or
 unsure list counts as cluster; subtests in no list go to the cluster
 with a note (`unclassified`).  `whole_suite_on_cluster`, or an empty
 single list, runs the rest whole on the cluster, without `--only`
-unless a `shapes` list takes some out.  The sibling `--except` still applies per job, so `75` on a
+unless a `shapes` list takes some out.  A suite script that only runs
+another (parallel-scale-nfsv3.sh runs parallel-scale-nfs.sh) lists that
+one's subtests, so when the `shapes` lists take all of them there is no
+rest job; a suite whose subtests cannot be listed keeps its rest, run
+whole with the placed ones excepted.
+
+A subtest the file put on a shape that skips there usually means the
+shape is too small for it (a second client it lacks, MDS and OSS on one
+host), and a skip is not a failure.  So with `--subtests-key split` the
+queue counts such a skip as an error (`--placed-skips-fail`, default on
+for split runs; `--no-placed-skips-fail` turns it off): the summary
+lists them (`placed_skips` in summary.json, `SKIP@<shape>` lines) and
+the queue exits non-zero.  Only the `shapes` lists count, not `single`
+or the cluster's rest, and skips by the run's own exclusions
+("skipping excluded test", ALWAYS_EXCEPT, SLOW) do not.  A placed job
+whose suite skips itself before any subtest counts too.  The sibling
+`--except` still applies per job, so `75` on a
 single VM excludes the cluster's `75a`.  A suite given `@NAME`, or with
 no entry, runs on its shape whole.
 

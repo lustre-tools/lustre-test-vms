@@ -3563,7 +3563,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
-    sqp.add_argument("--vcpus", type=int, default=2, help="Per VM (default 2)")
+    sqp.add_argument(
+        "--vcpus",
+        type=int,
+        default=None,
+        help="Per VM, single or cluster node (default 4: fewer hide races; "
+        "a shape's vcpus= overrides it)",
+    )
     sqp.add_argument(
         "--mem", type=int, default=3072, help="MB per VM (default 3072)"
     )
@@ -3662,9 +3668,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-minutes",
         dest="chunk_minutes",
         type=float,
-        default=20.0,
+        default=40.0,
         metavar="M",
-        help="Target length of one job (default 20)",
+        help="Target length of one job (default 40)",
     )
     sqp.add_argument(
         "--prefix",
@@ -3706,6 +3712,15 @@ def build_parser() -> argparse.ArgumentParser:
         "cluster), or split: each suite's single list on single VMs and "
         "the rest of it on clusters.  Without --subtests-file, the "
         "bundled suite-data/cluster-subsets.json",
+    )
+    sqp.add_argument(
+        "--placed-skips-fail",
+        dest="placed_skips_fail",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Count a skip of a subtest the --subtests-file's shapes "
+        "lists put on a shape as an error, listed in the summary "
+        "(default: on with --subtests-key split)",
     )
     sqp.add_argument(
         "--subtests-except",

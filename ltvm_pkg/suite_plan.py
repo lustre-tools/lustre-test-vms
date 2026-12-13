@@ -55,6 +55,9 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 _SUBTEST_RE = re.compile(r"^[0-9A-Za-z_]+$")
 _RUN_TEST = re.compile(r"^\s*run_test(?:_must_fail|_should_fail)?\s+(\S+)")
+# A suite that only runs another (parallel-scale-nfsv3.sh runs
+# parallel-scale-nfs.sh): its subtests are that one's.
+_WRAPS = re.compile(r"^\s*\$\{?LUSTRE\}?/tests/([A-Za-z0-9_.-]+)\.sh\b")
 _LTSH_FUNC = re.compile(r"^test_([0-9A-Za-z_]+)\s*\(\)")
 
 
@@ -73,13 +76,16 @@ class SuiteSpec:
     *shape* names one of the queue's shapes (None: the queue's default)
     and *kind* is that shape's kind.  *extra* holds selections that
     belong to this spec alone: a file's entry for it, or its share of a
-    split between shapes."""
+    split between shapes.  *placed* marks a split's `shapes` list: the
+    file put these subtests on this shape, so a skip may mean the shape
+    is too small."""
 
     suite: str
     env: list[str] = field(default_factory=list)
     shape: str | None = None
     kind: str = "single"
     extra: list[Selection] = field(default_factory=list)
+    placed: bool = False
 
     @property
     def base_tag(self) -> str:
@@ -419,15 +425,20 @@ def merge_ltsh(script: list[str], files: list[str]) -> list[str]:
     return unique
 
 
-def list_subtests(tree: Path, suite: str) -> list[str] | None:
+def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
     """The suite's subtests in run order, or None when the script cannot
     be read or names a subtest through a variable (pjdfstest): such a
-    suite runs whole."""
+    suite runs whole.  A script with no run_test of its own that runs
+    another suite's script lists that one's."""
     path = suite_script(tree, suite)
     if path is None:
         return None
     names: list[str] = []
+    wraps: str | None = None
     for line in path.read_text(errors="replace").splitlines():
+        w = _WRAPS.match(line)
+        if w and wraps is None:
+            wraps = w.group(1)
         m = _RUN_TEST.match(line)
         if not m:
             continue
@@ -436,6 +447,8 @@ def list_subtests(tree: Path, suite: str) -> list[str] | None:
             return None
         if name not in names:
             names.append(name)
+    if not names and wraps and wraps != suite and _depth < 2:
+        return list_subtests(tree, wraps, _depth + 1)
     merged = merge_ltsh(names, ltsh_subtests(tree, suite))
     return merged or None
 
@@ -1191,6 +1204,7 @@ def _job(
         "weights": weights,
         "est": round(subtest_seconds + JOB_OVERHEAD_SECONDS),
         "sources": sources,
+        "placed": spec.placed,
         "state": "pending",
         "attempts": [],
     }
