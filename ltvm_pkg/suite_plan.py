@@ -475,6 +475,9 @@ _STORE_LOCK = threading.Lock()
 _STORE_KEY_RE = re.compile(r"^[a-z0-9]+(@[A-Za-z0-9:=,+._-]+)?$")
 
 
+STORE_VERSION = 2
+
+
 class TimingStore:
     """Recent local durations per fstype, suite and subtest, in one JSON
     file under ltvm's state directory (`LTVM_SUITE_TIMINGS` moves it).
@@ -483,6 +486,11 @@ class TimingStore:
 
     Writes are read-merge-replace under a flock, so queue workers and
     separate `suite collect` runs can all add to it.
+
+    A skipped subtest is not recorded: its 0 s says nothing about what
+    it costs when it runs.  Version 1 files recorded skips as 0 s; they
+    cannot be told from passes that took under a second, so every 0 in
+    a version 1 file is dropped as it is read.
     """
 
     def __init__(self, path: Path | None = None) -> None:
@@ -492,12 +500,22 @@ class TimingStore:
         try:
             data = json.loads(self.path.read_text())
         except (OSError, ValueError):
-            return {"version": 1, "fstypes": {}, "seen": []}
+            return {"version": STORE_VERSION, "fstypes": {}, "seen": []}
         if not isinstance(data, dict) or not isinstance(
             data.get("fstypes"), dict
         ):
-            return {"version": 1, "fstypes": {}, "seen": []}
+            return {"version": STORE_VERSION, "fstypes": {}, "seen": []}
         data.setdefault("seen", [])
+        if data.get("version", 1) < 2:
+            for suites in data["fstypes"].values():
+                for tests in suites.values():
+                    for name in list(tests):
+                        kept = [d for d in tests[name] if d]
+                        if kept:
+                            tests[name] = kept
+                        else:
+                            del tests[name]
+            data["version"] = STORE_VERSION
         return data
 
     def durations(self, fstype: str, suite: str) -> dict[str, list[int]]:
@@ -520,7 +538,9 @@ class TimingStore:
                 rows = [
                     (subtest_name(t["name"]), int(t["duration"]))
                     for t in s.get("subtests", [])
-                    if t.get("status") and str(t.get("duration", "")).isdigit()
+                    if t.get("status")
+                    and t["status"] != "SKIP"
+                    and str(t.get("duration", "")).isdigit()
                 ]
                 if not rows:
                     continue
