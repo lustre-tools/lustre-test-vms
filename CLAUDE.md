@@ -1835,6 +1835,29 @@ unless a `shapes` list takes some out.  The sibling `--except` still applies per
 single VM excludes the cluster's `75a`.  A suite given `@NAME`, or with
 no entry, runs on its shape whole.
 
+**The dial** (`--dial PCT`, off unless given).  `suite_plan.plan` works
+in two passes: `_resolve_specs` settles every spec's subtests and
+estimates, then the jobs are cut.  Between them `apply_dial` acts on all
+the specs at once, whatever selections, splits or shapes made them.
+Each subtest the bundled `suite-data/dial-values.json` has a value for
+(estimated bugs caught per run, by backend, from a year of Autotest
+review testing; made in lustre_design_docs
+`plans/test-selection-dials/`) costs its estimated seconds times its
+shape's GB of RAM over all nodes (`suite_shape.size`).  They are taken
+by value over cost until PCT% of their total GB-hours is spent; one
+that does not fit is left out and the next tried.  Subtests the file
+lacks, suites it lacks and suites run whole always run, outside the
+budget.  A left-out subtest leaves its spec limited, so its jobs get
+`--only`, and the bare-number rule above puts a left-out `185a` in the
+job's `--except` when `185` runs.  `--dial-rotate N` runs a left-out
+subtest anyway when sha1 of `key\tsuite\tsubtest` is 0 mod N, the key
+being the tree's HEAD commit or `--dial-key`, so each commit runs a
+fixed slice of the rest.  The record (`Dial.record`: shares of GB-hours
+and of estimated catches kept, the always-run counts, `left_out_by`
+spec tag) goes in queue.json as `dial`, into the `--json` dry run and
+summary.json, and is printed with the plan; `--resume` reads it and the
+jobs from the state, so it neither replans nor takes `--dial`.
+
 ## Target Configuration
 
 Targets live in [targets/targets.yaml](targets/targets.yaml).

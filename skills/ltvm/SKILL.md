@@ -726,6 +726,15 @@ ltvm suite queue --subtests-key split \
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 ```
 
+`--dial PCT` (try it with `--dry-run` first) runs only the subtests
+with the most bugs caught per GB-hour of VM RAM (by Autotest's last
+year of review testing), up to PCT% of the run's GB-hours; the plan
+says what share of the estimated catches that keeps and which subtests
+it leaves out.  Subtests with no data always run.  `--dial-rotate N`
+also runs 1 in N of the left-out ones, a different slice for each
+commit.  Use it for a quick local check; Autotest still runs everything
+on the pushed patch.
+
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
 clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more

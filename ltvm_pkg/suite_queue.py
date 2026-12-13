@@ -1466,7 +1466,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     t_end = state.get("finished") or now()
     cost = _cost(state, busy, t_end)
     started = state.get("started")
-    return {
+    out: dict[str, Any] = {
         "queue_dir": str(qdir),
         "wall_s": round(t_end - started) if started else None,
         "suites": list(suites.values()),
@@ -1485,6 +1485,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         ],
         "cost": cost,
     }
+    if state.get("dial"):
+        out["dial"] = state["dial"]
+    return out
 
 
 def _cost(
@@ -1621,6 +1624,13 @@ def print_summary(summary: dict[str, Any]) -> None:
         print(
             f"  create waited {c['memory_wait_hours']:.2f} h for host "
             "memory (not counted)"
+        )
+    d = summary.get("dial")
+    if d:
+        print(
+            f"  dial {d['pct']}%: {d['left_out']} subtests left out of this "
+            f"run, listed under dial.left_out_by in "
+            f"{Path(summary['queue_dir']) / 'summary.json'}"
         )
 
 
@@ -1882,7 +1892,99 @@ def unclassified(
     return out
 
 
-def print_plan(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
+def dial_from_args(
+    args: argparse.Namespace, cfg: dict[str, Any]
+) -> suite_plan.Dial | None:
+    """The --dial, with each queue shape's GB of RAM and, for
+    --dial-rotate, the key: --dial-key, else the tree's HEAD commit."""
+    pct = getattr(args, "dial", None)
+    rotate = getattr(args, "dial_rotate", None)
+    key = getattr(args, "dial_key", None)
+    if pct is None:
+        if rotate is not None or key is not None:
+            die("--dial-rotate and --dial-key go with --dial")
+        return None
+    if not 1 <= pct <= 100:
+        die("--dial wants a percentage from 1 to 100")
+    if rotate is not None and rotate < 2:
+        die("--dial-rotate wants 2 or more")
+    if key is not None and rotate is None:
+        die("--dial-key goes with --dial-rotate")
+    if rotate and key is None:
+        tree = cfg["lustre_tree"]
+        try:
+            key = subprocess.run(
+                ["git", "-C", tree, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            die(
+                f"--dial-rotate: cannot read the HEAD commit of {tree}; "
+                "give --dial-key"
+            )
+    fstype = "zfs" if cfg["zfs"] else "ldiskfs"
+    try:
+        values, generated = suite_plan.dial_values(fstype)
+    except suite_plan.PlanError as e:
+        die(str(e))
+    return suite_plan.Dial(
+        pct,
+        values,
+        {
+            name: suite_shape.size(shape)[2] / 1024
+            for name, shape in cfg["shapes"].items()
+        },
+        rotate or 0,
+        key or "",
+        generated,
+    )
+
+
+def dial_lines(d: dict[str, Any]) -> list[str]:
+    """The dial's record in a few lines."""
+
+    def pct(x: float | None) -> str:
+        return "-" if x is None else f"{x * 100:.0f}%"
+
+    by = sorted(d["left_out_by"].items(), key=lambda kv: -len(kv[1]))
+    shown = ", ".join(f"{tag} {len(names)}" for tag, names in by[:6])
+    if len(by) > 6:
+        shown += ", ..."
+    out = [
+        f"dial {d['pct']}%: keeps {pct(d['gb_share_kept'])} of the GB-hours "
+        f"({d['gb_hours_kept']:.1f} of {d['gb_hours']:.1f} by ltvm's "
+        f"estimate) and an estimated {pct(d['catch_share_kept'])} of their "
+        f"catches (Autotest data of {d['values_generated'] or '?'})",
+        f"  {d['left_out']} of {d['subtests']} subtests left out"
+        + (f": {shown}" if shown else ""),
+    ]
+    if d["rotate"]:
+        out.append(
+            f"  {d['rotated_in']} more run by rotation (1 in {d['rotate']}, "
+            f"key {d['key']})"
+        )
+    a = d["always_run"]
+    always = a["no_value"] + a["no_suite"]
+    if always or a["whole_suite_jobs"]:
+        whole = a["whole_suite_jobs"]
+        out.append(
+            f"  always run, with no catch data: {always} subtests"
+            + (
+                f" and {whole} whole-suite job{'' if whole == 1 else 's'}"
+                if whole
+                else ""
+            )
+        )
+    return out
+
+
+def print_plan(
+    jobs: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    dial: dict[str, Any] | None = None,
+) -> None:
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
         span = (
@@ -1914,6 +2016,8 @@ def print_plan(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
             f"{_fmt(total)} by estimate; about {_fmt(total / n if n else 0)} "
             f"on {n} {what}"
         )
+    for line in dial_lines(dial) if dial else []:
+        print(line)
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
@@ -1923,6 +2027,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if args.resume:
         if args.suites:
             die("--resume continues a queue; give no suites with it")
+        if getattr(args, "dial", None) is not None:
+            die("--resume keeps the queue's own dial; give no --dial with it")
         qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
         try:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
@@ -1941,6 +2047,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if not args.lustre_tree:
         die("--lustre-tree is required")
     cfg = config_from_args(args)
+    dial = dial_from_args(args, cfg)
     try:
         specs, selections = selections_from_args(args, cfg)
         jobs = suite_plan.plan(
@@ -1953,6 +2060,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             shape_tags={
                 n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
             },
+            dial=dial,
         )
         stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
     except suite_plan.PlanError as e:
@@ -1969,16 +2077,15 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             f"{args.subtests_file}, run on the cluster: {' '.join(left)}",
             file=sys.stderr,
         )
+    record = dial.record if dial else None
     if args.dry_run:
         if use_json:
-            print(
-                json.dumps(
-                    {"config": cfg, "jobs": jobs, "unclassified": stray},
-                    indent=2,
-                )
-            )
+            out = {"config": cfg, "jobs": jobs, "unclassified": stray}
+            if record:
+                out["dial"] = record
+            print(json.dumps(out, indent=2))
         else:
-            print_plan(jobs, cfg)
+            print_plan(jobs, cfg, record)
         return EXIT_OK
 
     qdir = (
@@ -1998,6 +2105,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         "started": now(),
         "finished": None,
     }
+    if record:
+        state["dial"] = record
     ops = Ops(cfg, qdir)
     q = Queue(qdir, state, ops, use_json)
     used = {job_shape(j) for j in jobs}
@@ -2016,7 +2125,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     held = _lock(qdir)
     q.save()
     if not use_json:
-        print_plan(jobs, cfg)
+        print_plan(jobs, cfg, record)
     q.log(f"queue in {qdir}")
     return _run(q, held)
 
