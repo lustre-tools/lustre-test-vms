@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import textwrap
 from collections.abc import Callable
@@ -14,6 +15,27 @@ import yaml
 
 if TYPE_CHECKING:
     from ltvm_pkg.target_config import TargetConfig
+
+# git exports GIT_DIR, GIT_CONFIG_PARAMETERS, GIT_PREFIX and others
+# to whatever it runs: hooks, `rebase -x`, a worktree's exec.  A
+# suite run there inherits them, and git obeys GIT_DIR over -C, so
+# the tests' throwaway repos became the real checkout: one run set
+# core.bare, wrote a [user] section into its config and tagged
+# v2_17_0.  Drop every GIT_* variable before any test or fixture
+# runs git, give commits an identity through the environment, and
+# keep the developer's global and system config out of it.
+for _var in [v for v in os.environ if v.startswith("GIT_")]:
+    del os.environ[_var]
+os.environ.update(
+    {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "ltvm test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "ltvm test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+)
 
 _ROCKY9_YAML: dict = {
     "defaults": {"arch": "x86_64", "os_family": "rhel"},
