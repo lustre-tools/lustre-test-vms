@@ -1235,3 +1235,19 @@ def deal_order(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Longest first, so the long jobs start while there are VMs to share
     the short ones out at the end; ties keep plan order."""
     return sorted(jobs, key=lambda j: -j["est"])
+
+
+FULL_SUITES = SUITE_DATA / "full-suites.json"
+
+
+def full_suites(zfs: bool = False) -> list[str]:
+    """Every suite Autotest's full groups ran for the backend
+    (full-zfs-part-N for ZFS, full-part-N for ldiskfs), from the
+    bundled snapshot, in group order."""
+    groups = json.loads(FULL_SUITES.read_text()).get("groups", {})
+    prefix = "full-zfs-part-" if zfs else "full-part-"
+    out: list[str] = []
+    for name in sorted(groups):
+        if name.startswith(prefix):
+            out += [s for s in groups[name] if s not in out]
+    return out

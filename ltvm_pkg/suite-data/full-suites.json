@@ -1,0 +1,90 @@
+{
+ "source": "Autotest lustre-master full groups (full-part-N ldiskfs, full-zfs-part-N ZFS): every suite they ran",
+ "sessions_from": "2026-11-16",
+ "sessions_to": "2026-12-10",
+ "generated": "2026-12-13",
+ "groups": {
+  "full-part-1": [
+   "insanity",
+   "large-scale",
+   "mds-survey",
+   "mmp",
+   "obdfilter-survey",
+   "ost-pools",
+   "parallel-scale",
+   "pjdfstest",
+   "recovery-small",
+   "replay-dual",
+   "replay-ost-single",
+   "replay-single",
+   "runtests",
+   "sanity-dom",
+   "sanity-flr",
+   "sanity-lfsck",
+   "sanity-lnet",
+   "sanity-lsnapshot",
+   "sanity-scrub"
+  ],
+  "full-part-2": [
+   "lnet-selftest",
+   "lustre-rsync-test",
+   "parallel-scale-nfsv3",
+   "replay-vbr",
+   "sanity",
+   "sanity-hsm",
+   "sanity-pcc",
+   "sanity-quota",
+   "sanity-sec"
+  ],
+  "full-part-3": [
+   "conf-sanity",
+   "parallel-scale-nfsv4",
+   "performance-sanity",
+   "sanity-benchmark",
+   "sanity-ec",
+   "sanity-pfl",
+   "sanityn"
+  ],
+  "full-zfs-part-1": [
+   "insanity",
+   "large-scale",
+   "mds-survey",
+   "mmp",
+   "obdfilter-survey",
+   "ost-pools",
+   "parallel-scale",
+   "pjdfstest",
+   "recovery-small",
+   "replay-dual",
+   "replay-ost-single",
+   "replay-single",
+   "runtests",
+   "sanity-dom",
+   "sanity-flr",
+   "sanity-lfsck",
+   "sanity-lnet",
+   "sanity-lsnapshot",
+   "sanity-scrub"
+  ],
+  "full-zfs-part-2": [
+   "lnet-selftest",
+   "lustre-rsync-test",
+   "parallel-scale-nfsv3",
+   "replay-vbr",
+   "sanity",
+   "sanity-hsm",
+   "sanity-pcc",
+   "sanity-quota",
+   "sanity-sec"
+  ],
+  "full-zfs-part-3": [
+   "conf-sanity",
+   "parallel-scale-nfsv4",
+   "performance-sanity",
+   "sanity-benchmark",
+   "sanity-ec",
+   "sanity-pfl",
+   "sanityn"
+  ]
+ }
+}
