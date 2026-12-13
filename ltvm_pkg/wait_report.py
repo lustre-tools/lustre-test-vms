@@ -70,10 +70,7 @@ TUNABLES: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = [
     ),
     (
         "reconnect (obd_timeout through the pinger and connect timeouts)",
-        re.compile(
-            r"import_state|reconnect|^clients?_up$|^all_mds_up$|osp_active"
-            r"|osc_import"
-        ),
+        re.compile(r"import_state|reconnect|osp_active|osc_import"),
         re.compile(r"^$"),
     ),
     (
