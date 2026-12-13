@@ -1732,10 +1732,7 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --chunk-minutes 40 [--zfs] [--dry-run]
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
-ltvm suite queue --subtests-key split \
-    --max-vms 6 --max-clusters 2 \
-    --shape c2=cluster:servers=combined,clients=1 \
-    --shape c3=cluster:servers=combined,clients=2
+ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
 
@@ -1772,8 +1769,9 @@ ones; the store does not record skips.  That file
 is a snapshot that ships with ltvm; ltvm never asks a CI service at
 run time.  `suite-data/cluster-subsets.json` is the subtests file for
 `--subtests-key split` (each suite's `single` and `cluster` lists and
-its extra `shapes`), used when `--subtests-key` is given without
-`--subtests-file`.  A suite whose
+its extra `shapes`, and a top-level `_shapes` with the spec of each
+shape those name, such as `"c2": "cluster:servers=combined,clients=1"`),
+used when `--subtests-key` is given without `--subtests-file`.  A suite whose
 script names a subtest through a variable runs whole.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
 `--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do
@@ -1937,7 +1935,8 @@ and, after reading each list against the suite's subtests (a group
 number stands for its lettered subtests, so overlaps are between
 subtests, not spellings), makes a spec per shape: `Selection(only=single)` on `single`,
 `Selection(only=list)` for each `shapes: {NAME: [...]}` list on that
-queue shape (it must be defined with `--shape`), and
+queue shape (defined by the file's `_shapes` or by `--shape`, which
+wins for the same name), and
 `Selection(exclude=single + those lists)` on `cluster`.  The last is the
 complement of the others by construction, so no subtest is dropped or
 run twice.  A `shapes` list wins over the other lists and a name may be
