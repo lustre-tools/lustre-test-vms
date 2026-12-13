@@ -573,6 +573,42 @@ class TestCmdBuildLustre:
         assert "ltvm build kernel rocky9" in err
         assert not bl.called
 
+    @pytest.mark.parametrize(
+        ("flag", "mode"),
+        [(None, None), ("--disable-server", "client")],
+    )
+    def test_gate_checks_the_mode_built(
+        self,
+        tmp_targets: Path,
+        lustre_tree: Path,
+        flag: str | None,
+        mode: str | None,
+    ) -> None:
+        """--disable-server is gated as a client build, not by the
+        target's lustre.mode."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        tc = _make_tc(tmp_targets)
+        vr = ValidationResult(
+            status="ok",
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="ok",
+        )
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(cli_mod, "validate_target", return_value=vr) as vt,
+            patch.object(cli_mod, "build_lustre"),
+        ):
+            _run_main(
+                ["build", "lustre", "rocky9", "--lustre-tree", str(lustre_tree)]
+                + ([flag] if flag else [])
+            )
+        got = vt.call_args.kwargs.get("mode")
+        assert (got.value if got else None) == mode
+
     def test_missing_container_distinctive_error(
         self,
         capsys: pytest.CaptureFixture[str],

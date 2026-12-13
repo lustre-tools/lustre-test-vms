@@ -767,6 +767,7 @@ def validate_target(
     lustre_tree: Path,
     kernel_build_tree: Path | None = None,
     kernel: str | None = None,
+    mode: LustreMode | None = None,
 ) -> ValidationResult:
     """Decide whether ``tc`` is supported by the given Lustre tree.
 
@@ -784,7 +785,9 @@ def validate_target(
     """
     from .target_config import LustreMode
 
-    mode = tc.lustre_mode
+    # ``mode`` is what is being built, when --enable/--disable-server
+    # overrides the target's lustre.mode.
+    mode = mode or tc.lustre_mode
     # which_patch / .target.in lookups are keyed on the short name.
     series = tc._short_kernel_name(kernel) if kernel else tc.default_kernel
 

@@ -268,7 +268,10 @@ ltvm build container <target>   Rebuild the build container
 ltvm build kernel <target>      Kernel (+ --kernel, --lustre-tree)
 ltvm build image <target>       Per-kernel VM image (+ --kernel)
 ltvm build lustre <target>      Lustre against target kernel (+ --lustre-tree, --kernel,
-                                --lnds kfi,efa to compile kfilnd/efalnd too)
+                                --lnds kfi,efa to compile kfilnd/efalnd too,
+                                --compile-only to stop after make)
+ltvm build check --targets T,T  Compile a tree against several targets at once and
+                                report pass/fail with the errors (CI); no image
 ltvm build mofed-kmods <t>      Per-kernel MOFED kernel modules
 ltvm build zfs <target>         ZFS against the target kernel (see --zfs)
 ltvm build shell <target>       Interactive shell in build container

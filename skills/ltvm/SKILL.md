@@ -309,6 +309,28 @@ deploy `modprobe kkfilnd kefalnd` works, but `lnetctl net add` fails
 only provider; HPE's Cassini simulator is not public) and efalnd an EFA
 device, and no software stand-in exists for either.
 
+To find out whether a tree compiles for several targets without
+deploying anything (a CI build stage, or a change touching kernel
+compat code), use `build check`:
+
+```bash
+ltvm build check --lustre-tree <tree> --targets rocky9,rocky10,ubuntu2404
+ltvm build check --lustre-tree <tree> --targets rocky10:6.12-rhel10.2 --json
+```
+
+Each target builds its own copy of the tree with `build lustre
+--compile-only` (configure and make, no install, no staging, no image),
+in parallel, and the report gives pass or fail per target with the time,
+the first compiler, linker or configure errors, and the full log's path;
+the exit status is non-zero if any target did not pass. A target whose
+container or kernel is not built here is reported `not-ready`, with the
+command that would build it; `--prepare` builds them first (never an
+image). Warnings fail the build as they do in Lustre's own CI (Lustre
+configures `-Werror` by default on x86_64). `--disable-server` builds
+clients only, `--configure` adds flags, and `--jobs` caps how many build
+at once (memory caps it too). It leaves the source tree and its staging
+alone.
+
 ltvm's build path detects two staleness traps that a host build still
 walks into, and both look like something else:
 
