@@ -117,13 +117,22 @@ class TestSubtestList:
         keys = sorted(["27I", "27a", "27aa", "27b", "3", "x"], key=sp.sort_key)
         assert keys == ["3", "27a", "27aa", "27b", "27I", "x"]
 
-    def test_groups_keep_a_number_together(self) -> None:
-        assert sp.groups(["55", "56a", "56b", "56aa", "57", "x", "y"]) == [
+    def test_groups_keep_a_bare_number_with_its_letters(self) -> None:
+        assert sp.groups(["55", "56", "56a", "56b", "57", "x", "y"]) == [
             ["55"],
-            ["56a", "56b", "56aa"],
+            ["56", "56a", "56b"],
             ["57"],
             ["x"],
             ["y"],
+        ]
+
+    def test_letters_without_a_bare_number_stand_alone(self) -> None:
+        assert sp.groups(["55", "56a", "56b", "56aa", "57"]) == [
+            ["55"],
+            ["56a"],
+            ["56b"],
+            ["56aa"],
+            ["57"],
         ]
 
 
@@ -338,14 +347,20 @@ class TestSplit:
         assert [t for p in pieces for t in p] == tests
         assert sorted(len(p) for p in pieces) == [3, 3, 4]
 
-    def test_a_group_is_never_cut(self) -> None:
-        tests = ["1", "2a", "2b", "2c", "3"]
+    def test_a_group_with_its_bare_number_is_never_cut(self) -> None:
+        tests = ["1", "2", "2a", "2b", "3"]
         secs = {t: 100.0 for t in tests}
         pieces = sp.split(sp.groups(tests), secs, 200)
         assert all(
-            set(p) >= {"2a", "2b", "2c"} or not set(p) & {"2a", "2b", "2c"}
+            set(p) >= {"2", "2a", "2b"} or not set(p) & {"2", "2a", "2b"}
             for p in pieces
         )
+
+    def test_lettered_subtests_split_across_jobs(self) -> None:
+        tests = ["32a", "32b", "32c", "32d"]
+        secs = {t: 600.0 for t in tests}
+        pieces = sp.split(sp.groups(tests), secs, 1200)
+        assert pieces == [["32a", "32b"], ["32c", "32d"]]
 
     def test_short_suite_is_one_piece(self) -> None:
         assert sp.split([["1"], ["2"]], {"1": 5.0, "2": 5.0}, 600) == [

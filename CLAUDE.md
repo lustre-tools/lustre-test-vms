@@ -1664,7 +1664,8 @@ ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
-without splitting a subtest number's group (ONLY=56 runs every 56*),
+without splitting a bare number from its lettered subtests (ONLY=56
+runs every 56*; 32a and 32b with no bare 32 split like any others),
 and estimates each subtest from CI's mean time in
 `ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI ratio
 (0.5 without one; skipped with `--no-ci`), else from the store (new

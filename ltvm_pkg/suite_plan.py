@@ -449,14 +449,24 @@ def basetest(name: str) -> str:
 
 
 def groups(tests: list[str]) -> list[list[str]]:
-    """Consecutive subtests sharing a basetest."""
+    """The units a job split never cuts: consecutive subtests sharing a
+    basetest when the bare number is one of them (185 with 185a), since
+    --only 185 runs 185a too; every other subtest alone.  Lettered
+    subtests without a bare number (32a, 32b) are named one by one, so
+    they split like any others."""
     out: list[list[str]] = []
     for t in tests:
         if out and basetest(out[-1][-1]) == basetest(t):
             out[-1].append(t)
         else:
             out.append([t])
-    return out
+    split: list[list[str]] = []
+    for g in out:
+        if any(t == basetest(t) for t in g):
+            split.append(g)
+        else:
+            split.extend([t] for t in g)
+    return split
 
 
 # -- the timing store ----------------------------------------------------
