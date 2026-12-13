@@ -222,7 +222,9 @@ class TestDataDiskArgs:
         _run_launch(VMInfo.load(vm.name), h)
         argv = h.qemu_argv or []
         devices = [
-            argv[i + 1] for i, arg in enumerate(argv) if arg == "-device"
+            argv[i + 1]
+            for i, arg in enumerate(argv)
+            if arg == "-device" and not argv[i + 1].startswith("virtio-balloon")
         ]
         assert devices[-4:] == [
             "virtio-blk-pci,drive=disk1",

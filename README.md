@@ -613,6 +613,32 @@ shared-memory VM it counts at overcommit times its size. `ltvm list`
 marks it `no-ksm` (`no_ksm` in `--json`). On macOS, which has no page
 merging, the flag is accepted and does nothing.
 
+Memory a guest frees (page cache it drops, test files it deletes,
+processes that exit) goes back to the host. Each VM has a
+virtio-balloon device with free page reporting: the guest kernel tells
+QEMU which 2 MiB blocks it has free, and QEMU gives them back to the
+host. The balloon is never inflated, so the guest keeps all of
+`--mem`. Without it, a guest that wrote 1 GB to tmpfs and deleted it
+kept that 1 GB on the host; with it, the host had about 750 MB of it
+back within ten seconds. On a host with KSM on, a queue of sanity,
+sanityn and recovery-small held the same with it or without, because
+KSM already merges most freed guest memory as zero pages; with KSM off,
+a guest running sanity held 63% of its `--mem` with it against 72%
+without. It did not slow the tests.
+`--no-page-reporting` leaves the device off
+(`create` and `cluster create`), and an admin can turn it off for
+every VM that does not ask for it:
+
+```ini
+# /etc/ltvm.conf
+[memory]
+page_reporting = off
+```
+
+```bash
+ltvm vm set co1-single --page-reporting off   # on, off or default
+```
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on

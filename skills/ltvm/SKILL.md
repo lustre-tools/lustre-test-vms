@@ -170,6 +170,16 @@ ltvm cluster create co1 mgs+mds:co1-mds:1 oss:co1-oss:2 client:co1-c --no-ksm
 ltvm stop co1-timing && ltvm vm set co1-timing --ksm on && ltvm start co1-timing
 ```
 
+Every VM has a virtio-balloon with free page reporting, so memory the
+guest frees goes back to the host within seconds instead of staying
+with the VM. The guest keeps all of its `--mem`; nothing to do. A guest
+running tests frees little (it keeps its page cache), so on a host with
+KSM on it makes no room for more VMs; with KSM off it saves about a
+tenth. It can
+be turned off per VM with `--no-page-reporting` (`ltvm vm set <name>
+--page-reporting off` on a stopped VM), or for the host with `[memory]
+page_reporting = off` in `/etc/ltvm.conf`.
+
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing
 Lustre CPTs (`cpu_npartitions`, `cpu_pattern`): the vCPUs, which N must
 divide, and the memory are split evenly, one socket per node. Unlike the
