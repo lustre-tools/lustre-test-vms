@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and install source-built tools used in VM images:
-#   IOR + mdtest, simul, metabench, iozone, pjdfstest, dbench loadfile,
-#   FlameGraph, drgn
+#   IOR + mdtest, simul, metabench, mib, fs_test, xdd, iozone, pjdfstest,
+#   dbench loadfile, FlameGraph, drgn
 #
 # Expects gcc, make, autoconf, automake, libtool, curl, pip3
 # to already be installed (via the package list install step).
@@ -26,6 +26,9 @@ CTHON04_REF="${CTHON04_REF:-86a4501a6e1e415844dc632894a85a5253cc1505}"
 TOOLKIT_REF="${TOOLKIT_REF:-3a62943ca32ddc63cac90679f2f43a38b608ea68}"
 DBENCH_LOADFILE_REF="${DBENCH_LOADFILE_REF:-a8e1c0fbb8bdb23ee22c0cc2e3f9b1049e537fff}"
 VMTOUCH_REF="${VMTOUCH_REF:-af86e27675843b3c7e4ddfee66ddbaf44eff43c4}"
+MIB_REF="${MIB_REF:-fe1f46bddf15cf7e7498eba755fc802fe6cb5ec7}"
+FS_TEST_REF="${FS_TEST_REF:-7e10c4180c73b0fb27df1f481cc037f53bcf09ff}"
+XDD_REF="${XDD_REF:-33e4de126db0450da0953f5267d61b9a0fb70ec1}"
 
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 HOST_ARCH="$(uname -m)"
@@ -139,6 +142,38 @@ if [[ -z "$CROSS_TRIPLE" ]]; then
 	make -C metabench CC=mpicc
 	cp metabench/metabench "$PREFIX/bin/"
 	cd /tmp && rm -rf /tmp/metabench
+
+	# mib, fs_test and xdd: parallel-scale's test_mib, test_fs_test and
+	# test_xdd skip without them.  Whamcloud's toolkit has none of the
+	# three, so they come from their own upstreams.  mib and fs_test call
+	# MPI_Errhandler_set, which Open MPI 5 dropped (MPI-3 removed it);
+	# MPI_Comm_set_errhandler takes the same arguments.
+	curl -fsSL "https://github.com/LLNL/mib/archive/${MIB_REF}.tar.gz" | tar xz
+	sed -i 's/MPI_Errhandler_set/MPI_Comm_set_errhandler/' \
+		"mib-${MIB_REF}/src/mpi_wrap.c"
+	make -C "mib-${MIB_REF}/src" CC=mpicc
+	cp "mib-${MIB_REF}/src/mib" "$PREFIX/bin/"
+	rm -rf "mib-${MIB_REF}"
+
+	# fs_test.x is the name run_fs_test looks for; ceil() needs libm.
+	curl -fsSL "https://github.com/fs-test/fs_test/archive/${FS_TEST_REF}.tar.gz" | tar xz
+	sed -i 's/MPI_Errhandler_set/MPI_Comm_set_errhandler/' \
+		"fs_test-${FS_TEST_REF}"/fs_test/*.c
+	make -C "fs_test-${FS_TEST_REF}/fs_test" MPI_LD=-lm
+	cp "fs_test-${FS_TEST_REF}/fs_test/fs_test.x" "$PREFIX/bin/"
+	rm -rf "fs_test-${FS_TEST_REF}"
+
+	# xdd: only the binary.  Its configure probes Python 2 modules for
+	# tools the suite does not run (PYTHON_BIN=true passes them), and
+	# its globals need -fcommon with GCC 10 and later.
+	curl -fsSL "https://github.com/bws/xdd/archive/${XDD_REF}.tar.gz" | tar xz
+	cd "xdd-${XDD_REF}"
+	autoconf
+	PYTHON_BIN=/bin/true CFLAGS="-O2 -fcommon" ./configure \
+		--disable-xfs --disable-numa --disable-ib --disable-xddmcp
+	make -j"$(nproc)" bin/xdd
+	cp bin/xdd "$PREFIX/bin/"
+	cd /tmp && rm -rf "xdd-${XDD_REF}"
 
 	# No RDMA in the VMs, and UCX costs ~90 MB per rank: the 32 mdsrate
 	# ranks per client of parallel-scale statahead OOM a 4 GB client.
