@@ -635,6 +635,77 @@ class TestDial:
         assert r["gb_hours"] == 6 and r["gb_hours_kept"] == 3
         assert r["catch_share_kept"] == round(12.1 / 21.1, 4)
 
+    def test_table_rows_rank_then_always_run(self, tmp_path: Path) -> None:
+        dial = self._dial(
+            50,
+            {"sanity": {"1": 10.0, "2": 9.0, "3": 2.0, "4": 0.1}},
+            rotate=2,
+            key="k",
+        )
+        self._plan(
+            tmp_path,
+            {"sanity": ["1", "2", "3", "4", "5"], "pjd": "run_test $x y\n"},
+            {"sanity": {"1": 3600, "2": 3 * 3600, "3": 3600, "4": 3600}},
+            dial,
+        )
+        rows = dial.rows
+        assert all(list(r) == list(sp.DIAL_TABLE_COLUMNS) for r in rows)
+        assert [(r["subtest"], r["rank"]) for r in rows] == [
+            ("1", 1),
+            ("2", 2),
+            ("3", 3),
+            ("4", 4),
+            ("5", None),
+            (None, None),
+        ]
+        two = (
+            sp.ROTATED_IN
+            if sp.rotated_in("k", "sanity", "2", 2)
+            else (sp.LEFT_OUT)
+        )
+        assert [r["decision"] for r in rows] == [
+            sp.KEPT,
+            two,
+            sp.KEPT,
+            sp.KEPT,
+            sp.NO_VALUE,
+            sp.WHOLE_SUITE,
+        ]
+        first = rows[0]
+        assert first["est_s"] == 3600 and first["est_source"] == "local"
+        assert first["shape_gb"] == 1.0 and first["cost_gb_h"] == 1.0
+        assert first["value_per_10k_runs"] == 1e5
+        assert first["value_per_gb_h"] == 10.0
+        assert first["cum_gb_share"] == round(1 / 6, 6)
+        assert rows[1]["cum_gb_share"] == round(4 / 6, 6)
+        assert rows[3]["cum_gb_share"] == 1.0
+        assert rows[3]["cum_catch_share"] == 1.0
+        assert rows[4]["value"] is None and rows[4]["cost_gb_h"] is not None
+        assert rows[5]["job_tag"] == "pjd" and rows[5]["est_source"] == "whole"
+
+    def test_curve_shows_each_budget(self, tmp_path: Path) -> None:
+        dial = self._dial(
+            50, {"sanity": {"1": 10.0, "2": 9.0, "3": 2.0, "4": 0.1}}
+        )
+        self._plan(
+            tmp_path,
+            {"sanity": ["1", "2", "3", "4"]},
+            {"sanity": {"1": 3600, "2": 3 * 3600, "3": 3600, "4": 3600}},
+            dial,
+        )
+        curve = {c["pct"]: c for c in dial.record["curve"]}
+        assert sorted(curve) == list(sp.CURVE)
+        # The same budget as the dial gives the same shares.
+        assert curve[50]["gb_share"] == dial.record["gb_share_kept"]
+        assert curve[50]["catch_share"] == dial.record["catch_share_kept"]
+        # 20% of 6 GB-h takes subtest 1 only.
+        assert curve[20] == {
+            "pct": 20,
+            "gb_share": round(1 / 6, 4),
+            "catch_share": round(10 / 21.1, 4),
+        }
+        assert curve[100]["gb_share"] == curve[100]["catch_share"] == 1.0
+
     def test_cost_is_the_shapes_memory(self, tmp_path: Path) -> None:
         # The same subtest at the same speed and value: the cluster's
         # copy costs 8 GB-h against 3, so half the budget keeps only the

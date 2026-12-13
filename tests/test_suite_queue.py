@@ -1079,3 +1079,110 @@ class TestDial:
         q.run()
         summary = sq.summarize(tmp_path, q.state)
         assert "dial" not in summary
+
+
+class TestDialOutputs:
+    """The per-subtest table, the curve in the plan, and suite dial."""
+
+    def test_dry_run_table_file_and_json(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        tsv = tmp_path / "out" / "sel.tsv"
+        args = t._args(
+            ltvm, tree, "--dry-run", "--dial", "50", "--dial-table", str(tsv)
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert f"per subtest: {tsv} (and .json)" in out
+        assert "--dial        10   20" in out
+        assert "catches" in out
+        lines = tsv.read_text().splitlines()
+        assert lines[0].split("\t") == list(sp.DIAL_TABLE_COLUMNS)
+        assert [ln.split("\t")[2] for ln in lines[1:]] == ["1", "3", "4", "2"]
+        assert lines[1].split("\t")[-1] == "kept"
+        assert lines[-1].split("\t")[-1] == "left out"
+        data = json.loads(tsv.with_suffix(".json").read_text())
+        assert data["columns"] == list(sp.DIAL_TABLE_COLUMNS)
+        assert [r["subtest"] for r in data["rows"]] == ["1", "3", "4", "2"]
+        got = t._dry(ltvm, tree, capsys, "--dial", "50")
+        assert [r["rank"] for r in got["dial_table"]] == [1, 2, 3, 4]
+        assert len(got["dial"]["curve"]) == 10
+
+    def test_table_options_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        for bad in (
+            ["--dial-table", "x.tsv"],
+            ["--dial", "50", "--dial-table", "x.json"],
+        ):
+            args = t._args(ltvm, tree, *bad)
+            with pytest.raises(SystemExit):
+                sq.dial_from_args(args, sq.config_from_args(args))
+
+    def test_a_queue_writes_its_table_and_points_to_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        seen: list[sq.Queue] = []
+
+        def run(q: sq.Queue, held: Any) -> int:
+            seen.append(q)
+            held.close()
+            return 0
+
+        monkeypatch.setattr(sq, "_run", run)
+        qdir = tmp_path / "q"
+        args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
+        assert sq.cmd_suite_queue(args) == 0
+        table = qdir / sq.DIAL_TABLE
+        assert table.is_file() and table.with_suffix(".json").is_file()
+        assert str(table) in capsys.readouterr().out
+        saved = json.loads((qdir / sq.STATE).read_text())
+        assert saved["dial"]["table"] == str(table)
+        # The rows stay out of queue.json, which is rewritten often.
+        assert "rows" not in saved["dial"]
+        summary = sq.summarize(qdir, seen[0].state)
+        assert summary["dial"]["table"] == str(table)
+        sq.print_summary(summary)
+        assert f"listed in {table}" in capsys.readouterr().out
+
+    def test_explanation(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(["suite", "dial"])
+        assert sq.cmd_suite_dial(args) == 0
+        out = capsys.readouterr().out
+        meta = sp.dial_meta()
+        for want in (
+            "(catches + alpha x suite rate) / (runs + alpha)",
+            f"from {meta['bugs_from']} to {meta['bugs_to']}",
+            "alpha is 10,000 runs",
+            f"made {meta['generated']}",
+            "(local)",
+            "(default)",
+            "--dial-rotate N",
+            "not a guarantee",
+            "Autotest still runs every subtest",
+        ):
+            assert want in " ".join(out.split()), want
+        assert out.isascii()
+        assert " - " not in out and " -- " not in out
+        args = ltvm.build_parser().parse_args(
+            ["suite", "dial", "--zfs", "--json"]
+        )
+        assert sq.cmd_suite_dial(args) == 0
+        got = json.loads(capsys.readouterr().out)
+        assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
+        assert "(zfs)" in " ".join(got["explanation"])

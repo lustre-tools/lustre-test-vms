@@ -889,6 +889,33 @@ def dial_values(
     return out, str(data.get("generated") or "")
 
 
+def dial_meta(path: Path | None = None) -> dict[str, Any]:
+    """What the values file says about itself: when it was made, the
+    window of review testing it counts, alpha, and how many suites and
+    subtests it has per backend."""
+    path = path or DIAL_VALUES
+    try:
+        data = json.loads(path.read_text())
+        counts = {
+            fs: {
+                "suites": len(v),
+                "subtests": sum(len(x) for x in v.values()),
+            }
+            for fs, v in data["values"].items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PlanError(f"cannot read {path}: {e}") from None
+    return {
+        "path": str(path),
+        "about": data.get("about"),
+        "generated": data.get("generated"),
+        "bugs_from": data.get("bugs_from"),
+        "bugs_to": data.get("bugs_to"),
+        "alpha": data.get("alpha"),
+        "backends": counts,
+    }
+
+
 @dataclass
 class Dial:
     """`suite queue --dial`: run the subtests with the most estimated
@@ -898,7 +925,10 @@ class Dial:
     *values* is dial_values()'s table for the queue's fstype, *shape_gb*
     the GB of RAM of each queue shape, all its nodes.  With *rotate* N,
     a subtest the budget leaves out still runs when the SHA-1 of *key*,
-    suite and subtest is 0 mod N, so each commit runs another slice."""
+    suite and subtest is 0 mod N, so each commit runs another slice.
+
+    apply_dial leaves its summary in *record* and one row per subtest
+    of the plan in *rows* (DIAL_TABLE_COLUMNS)."""
 
     pct: int
     values: Mapping[str, Mapping[str, float]]
@@ -907,6 +937,7 @@ class Dial:
     key: str = ""
     generated: str = ""
     record: dict[str, Any] = field(default_factory=dict)
+    rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def rotated_in(key: str, suite: str, subtest: str, n: int) -> bool:
@@ -914,24 +945,88 @@ def rotated_in(key: str, suite: str, subtest: str, n: int) -> bool:
     return int(digest, 16) % n == 0
 
 
+DIAL_TABLE_COLUMNS = (
+    "job_tag",
+    "suite",
+    "subtest",
+    "shape",
+    "est_s",
+    "est_source",
+    "shape_gb",
+    "cost_gb_h",
+    "value",
+    "value_per_10k_runs",
+    "value_per_gb_h",
+    "rank",
+    "cum_gb_share",
+    "cum_catch_share",
+    "decision",
+)
+KEPT = "kept"
+LEFT_OUT = "left out"
+ROTATED_IN = "rotated in"
+NO_VALUE = "always run: no value"
+NO_SUITE = "always run: suite not in data"
+WHOLE_SUITE = "always run: whole suite"
+# The budgets the curve shows, in percent.
+CURVE = tuple(range(10, 101, 10))
+
+
+def _fill(costs: list[float], budget: float, everything: bool) -> list[bool]:
+    """The budget rule over costs in rank order: take each that still
+    fits, skip one that does not and go on."""
+    used = 0.0
+    out = []
+    for c in costs:
+        fits = everything or used + c <= budget
+        if fits:
+            used += c
+        out.append(fits)
+    return out
+
+
 def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     """Leave out of *resolved* the subtests the dial does not keep, and
-    return what it did, for the queue's state.
+    return what it did, for the queue's state; dial.rows gets the table.
 
     A subtest with a value costs its estimated seconds times its shape's
     GB.  These are taken by value over cost, best first (ties in plan
     order), each while it still fits the budget; one that does not is
     left out and the next tried.  Subtests the values do not cover (new
-    ones, a suite they lack) and suites run whole always run."""
+    ones, a suite they lack) and suites run whole always run.  The
+    record's curve is what each of CURVE's budgets would keep of the
+    same subtests, without rotation."""
     items: list[tuple[_Resolved, str, float, float]] = []
-    no_value = no_suite = whole = 0
+    always: list[dict[str, Any]] = []
+
+    def row(
+        r: _Resolved, t: str | None, decision: str, **kw: Any
+    ) -> dict[str, Any]:
+        shape = r.spec.shape or "single"
+        gb = dial.shape_gb.get(shape)
+        secs = r.secs.get(t, 0.0) if t else sum(r.secs.values())
+        out: dict[str, Any] = {c: None for c in DIAL_TABLE_COLUMNS}
+        out.update(
+            job_tag=r.spec.tag,
+            suite=r.spec.suite,
+            subtest=t,
+            shape=shape,
+            est_s=round(secs, 1),
+            est_source=r.src.get(t) if t else "whole",
+            shape_gb=round(gb, 3) if gb is not None else None,
+            cost_gb_h=(round(secs / 3600 * gb, 6) if gb is not None else None),
+            decision=decision,
+        )
+        out.update(kw)
+        return out
+
     for r in resolved:
         if r.tests is None:
-            whole += 1
+            always.append(row(r, None, WHOLE_SUITE))
             continue
         vals = dial.values.get(r.spec.suite)
         if vals is None:
-            no_suite += len(r.tests)
+            always += [row(r, t, NO_SUITE) for t in r.tests]
             continue
         shape = r.spec.shape or "single"
         if shape not in dial.shape_gb:
@@ -941,24 +1036,65 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
             if t in vals:
                 items.append((r, t, vals[t], r.secs[t] / 3600 * gb))
             else:
-                no_value += 1
+                always.append(row(r, t, NO_VALUE))
     total = sum(i[3] for i in items)
     value = sum(i[2] for i in items)
-    budget = total * dial.pct / 100
     order = sorted(items, key=lambda i: -(i[2] / max(i[3], _MIN_COST)))
-    used = kept_cost = kept_value = 0.0
+    costs = [i[3] for i in order]
+
+    def shares(fit: list[bool]) -> tuple[float | None, float | None]:
+        c = sum(i[3] for i, f in zip(order, fit) if f)
+        v = sum(i[2] for i, f in zip(order, fit) if f)
+        return (
+            round(c / total, 4) if total else None,
+            round(v / value, 4) if value else None,
+        )
+
+    curve = []
+    for pct in CURVE:
+        gb_share, catch_share = shares(
+            _fill(costs, total * pct / 100, pct >= 100)
+        )
+        curve.append(
+            {"pct": pct, "gb_share": gb_share, "catch_share": catch_share}
+        )
+    fit = _fill(costs, total * dial.pct / 100, dial.pct >= 100)
+    kept_cost = kept_value = cum_cost = cum_value = 0.0
     rotated = 0
     out: dict[int, set[str]] = {}
-    for r, t, v, c in order:
-        if dial.pct >= 100 or used + c <= budget:
-            used += c
+    ranked: list[dict[str, Any]] = []
+    for rank, ((r, t, v, c), f) in enumerate(zip(order, fit), 1):
+        if f:
+            decision = KEPT
         elif dial.rotate and rotated_in(dial.key, r.spec.suite, t, dial.rotate):
+            decision = ROTATED_IN
             rotated += 1
         else:
+            decision = LEFT_OUT
             out.setdefault(id(r), set()).add(t)
-            continue
-        kept_cost += c
-        kept_value += v
+        if decision != LEFT_OUT:
+            kept_cost += c
+            kept_value += v
+        cum_cost += c
+        cum_value += v
+        ranked.append(
+            row(
+                r,
+                t,
+                decision,
+                value=v,
+                value_per_10k_runs=round(v * 1e4, 6),
+                value_per_gb_h=(
+                    float(f"{v / c:.6g}") if c >= _MIN_COST else None
+                ),
+                rank=rank,
+                cum_gb_share=round(cum_cost / total, 6) if total else None,
+                cum_catch_share=(
+                    round(cum_value / value, 6) if value else None
+                ),
+            )
+        )
+    dial.rows = ranked + always
     left_out: dict[str, list[str]] = {}
     for r in resolved:
         gone = out.get(id(r))
@@ -968,6 +1104,10 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         r.tests = [t for t in r.tests if t not in gone]
         r.limited = True
     n_out = sum(len(v) for v in left_out.values())
+
+    def count(decision: str) -> int:
+        return sum(1 for x in always if x["decision"] == decision)
+
     return {
         "pct": dial.pct,
         "rotate": dial.rotate or None,
@@ -982,10 +1122,11 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         "gb_share_kept": round(kept_cost / total, 4) if total else None,
         "catch_share_kept": round(kept_value / value, 4) if value else None,
         "always_run": {
-            "no_value": no_value,
-            "no_suite": no_suite,
-            "whole_suite_jobs": whole,
+            "no_value": count(NO_VALUE),
+            "no_suite": count(NO_SUITE),
+            "whole_suite_jobs": count(WHOLE_SUITE),
         },
+        "curve": curve,
         "left_out_by": left_out,
     }
 
