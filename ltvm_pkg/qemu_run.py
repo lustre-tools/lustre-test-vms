@@ -24,7 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import numa_dist, rootless, shmrdma, site_config, vcpu_pin, vm_state
+from . import (
+    numa_dist,
+    page_reporting,
+    rootless,
+    shmrdma,
+    site_config,
+    vcpu_pin,
+    vm_state,
+)
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
 from .nic_spec import speed_device_opts
@@ -1876,6 +1884,7 @@ def _start_qemu(vm: VMInfo) -> None:
 
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
+    qemu_args += page_reporting.qemu_args(vm)
 
     pin_plan = vcpu_pin.plan_for(vm)
     if vm.host_node >= 0:

@@ -1826,6 +1826,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Give the guest a virtio-balloon that reports the memory it "
+            "frees, which the host then takes back (free page reporting); "
+            "the guest keeps all of --mem.  On by default; "
+            "--no-page-reporting overrides [memory] page_reporting in "
+            "/etc/ltvm.conf.  Linux only; `ltvm vm set --page-reporting` "
+            "changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--pin",
         dest="pin",
         action=argparse.BooleanOptionalAction,
@@ -2223,6 +2237,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Bind to host NUMA node N (-1 for none)",
+    )
+    vsetp.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Free page reporting ('default' for [memory] page_reporting "
+        "in /etc/ltvm.conf), as `ltvm create --page-reporting`",
     )
     vsetp.add_argument(
         "--pin",
@@ -2930,6 +2952,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Bind every node to host NUMA node N, as "
         "`ltvm create --host-node`",
+    )
+    ccp.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Free page reporting on every node, as "
+        "`ltvm create --page-reporting`",
     )
     ccp.add_argument(
         "--pin",
