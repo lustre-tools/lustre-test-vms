@@ -228,9 +228,43 @@ class TestTimingStore:
     def test_a_run_read_twice_counts_once(self, tmp_path: Path) -> None:
         store = sp.TimingStore(tmp_path / "t.json")
         rows = [("1", "PASS", 5), ("2", "SKIP", 0), ("3", "", 9)]
-        assert store.record("ldiskfs", self._suites(rows)) == 2
+        assert store.record("ldiskfs", self._suites(rows)) == 1
         assert store.record("ldiskfs", self._suites(rows)) == 0
-        assert store.durations("ldiskfs", "sanity") == {"1": [5], "2": [0]}
+        assert store.durations("ldiskfs", "sanity") == {"1": [5]}
+
+    def test_skips_are_not_recorded(self, tmp_path: Path) -> None:
+        store = sp.TimingStore(tmp_path / "t.json")
+        rows = [("1", "PASS", 0), ("2", "SKIP", 0), ("3", "FAIL", 4)]
+        assert store.record("ldiskfs", self._suites(rows)) == 2
+        assert store.durations("ldiskfs", "sanity") == {"1": [0], "3": [4]}
+        assert json.loads(store.path.read_text())["version"] == 2
+
+    def test_skips_only_add_nothing(self, tmp_path: Path) -> None:
+        store = sp.TimingStore(tmp_path / "t.json")
+        assert store.record("ldiskfs", self._suites([("2", "SKIP", 0)])) == 0
+        assert store.durations("ldiskfs", "sanity") == {}
+
+    def test_version_1_zeros_are_dropped(self, tmp_path: Path) -> None:
+        f = tmp_path / "t.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "seen": ["k"],
+                    "fstypes": {
+                        "ldiskfs": {"sanity": {"1": [0, 0], "2": [0, 9, 0]}}
+                    },
+                }
+            )
+        )
+        store = sp.TimingStore(f)
+        assert store.durations("ldiskfs", "sanity") == {"2": [9]}
+        store.record("ldiskfs", self._suites([("3", "PASS", 0)]))
+        d = json.loads(f.read_text())
+        assert d["version"] == 2
+        assert d["seen"][0] == "k"
+        # a version 2 file keeps a pass's 0
+        assert store.durations("ldiskfs", "sanity") == {"2": [9], "3": [0]}
 
     def test_writers_in_threads_lose_nothing(self, tmp_path: Path) -> None:
         store = sp.TimingStore(tmp_path / "t.json")
