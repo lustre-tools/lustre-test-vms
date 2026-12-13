@@ -2036,6 +2036,16 @@ def selections_from_args(
     return specs, out
 
 
+def with_full(suites: list[str], zfs: bool) -> list[str]:
+    """*suites*, then each suite of Autotest's full groups for the
+    backend that none of them runs plainly (one given with a shape
+    counts; one given only with its own environment does not)."""
+    have = {suite_plan.parse_spec(x).base_tag for x in suites}
+    return list(suites) + [
+        s for s in suite_plan.full_suites(zfs) if s not in have
+    ]
+
+
 def unclassified(
     args: argparse.Namespace,
     specs: list[suite_plan.SuiteSpec],
@@ -2245,7 +2255,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if getattr(args, "subtests_key", None) and not args.subtests_file:
         args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if args.resume:
-        if args.suites:
+        if args.suites or getattr(args, "full", False):
             die("--resume continues a queue; give no suites with it")
         if getattr(args, "dial", None) is not None:
             die("--resume keeps the queue's own dial; give no --dial with it")
@@ -2268,6 +2278,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 
     if not args.lustre_tree:
         die("--lustre-tree is required")
+    if getattr(args, "full", False):
+        try:
+            args.suites = with_full(args.suites or [], bool(args.zfs))
+        except suite_plan.PlanError as e:
+            die(str(e))
     cfg = config_from_args(args)
     dial = dial_from_args(args, cfg)
     try:
