@@ -1062,6 +1062,30 @@ under `-machine <type>,help`.  Live, `/proc/<pid>/ksm_stat` of a
 `--no-ksm` guest says `ksm_mergeable: no` and its RAM mapping has no
 `mg` in VmFlags.
 
+**Free page reporting:** every VM gets `-device
+virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on`
+(`page_reporting.py`), last of the devices so nothing else changes PCI
+slot.  The guest kernel reports free blocks of pageblock_order (2 MiB on
+x86_64) and QEMU discards them with MADV_DONTNEED, so memory a guest
+frees goes back to the host instead of waiting for KSM to find it as
+zero pages, which it never does for stale data.  The balloon is never
+inflated.  The rocky9 and rocky10 kernels have `PAGE_REPORTING=y` and
+`VIRTIO_BALLOON=m`; udev loads the module from the device's modalias,
+so the image needs nothing.  The driver turns reporting off if the
+guest poisons freed pages with a nonzero value and QEMU cannot be told
+(it can: `page-poison` is on by default); `init_on_free=1` is
+compatible.  `PAGE_REPORTING` in the `.info` file: `1`/`0` as
+`--page-reporting`/`--no-page-reporting` asked (`create`, `cluster
+create`; `vm set --page-reporting on|off|default` on a stopped VM),
+empty for the host's default, `[memory] page_reporting` in
+`/etc/ltvm.conf`, which is on unless set.  macOS gets nothing: it has
+not been measured there.  On test queues it saved nothing with host
+KSM on (KSM already merges freed guest memory as zero pages) and cut a
+guest's hold from 72% to 63% of `-m` with KSM off; it cost no test
+time either way.  A test guest frees little, because it keeps its
+page cache.  Design docs:
+`plans/ltvm-test-time/research/free-page-reporting.md`.
+
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
 host, ahead of the per-user one minted into `config.json`, and is never

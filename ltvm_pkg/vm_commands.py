@@ -22,6 +22,7 @@ from . import (
     kernel_store,
     numa_dist,
     p2pmem,
+    page_reporting,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -1102,6 +1103,7 @@ def _allocate_and_persist_vm(
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
             pin=getattr(args, "pin", None),
+            page_reporting=getattr(args, "page_reporting", None),
             p2pmem=str(p2pmem.parse(args.p2pmem))
             if getattr(args, "p2pmem", "")
             else "",
@@ -1219,6 +1221,7 @@ def _print_create_plan(
         "numa_dist": getattr(args, "numa_dist", "") or "",
         "no_ksm": bool(getattr(args, "no_ksm", False)),
         "pin": getattr(args, "pin", None),
+        "page_reporting": getattr(args, "page_reporting", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1253,6 +1256,8 @@ def _print_create_plan(
         print(f"  ksm:     {_NO_KSM_DESC}")
     if plan["pin"] is not None:
         print(f"  pin:     {'on' if plan['pin'] else 'off'}")
+    if plan["page_reporting"] is not None:
+        print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -2579,6 +2584,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "mem_rss_mb": rss,
                 "no_ksm": vm.no_ksm,
                 "pin": vm.pin,
+                "page_reporting": vm.page_reporting,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
@@ -3679,6 +3685,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
+    reporting = getattr(args, "page_reporting", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3699,12 +3706,14 @@ def cmd_set(args: argparse.Namespace) -> None:
         and p2p is None
         and ksm is None
         and pin is None
+        and reporting is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --eth0-speed and/or --current-kernel"
+            "--p2pmem, --ksm, --pin, --page-reporting, --eth0-speed "
+            "and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3768,6 +3777,14 @@ def cmd_set(args: argparse.Namespace) -> None:
         if want != vm.pin:
             changes.append(f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}")
             vm.pin = want
+    if reporting is not None:
+        want = {"on": True, "off": False, "default": None}[reporting]
+        if want != vm.page_reporting:
+            changes.append(
+                f"page reporting {page_reporting.label(vm.page_reporting)}"
+                f" -> {page_reporting.label(want)}"
+            )
+            vm.page_reporting = want
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"

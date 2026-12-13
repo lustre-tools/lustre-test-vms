@@ -672,6 +672,10 @@ class VMInfo:
     # Guest RAM is kept out of the host's page merging (--no-ksm): QEMU
     # gets mem-merge=off.  Older .info files load as False.
     no_ksm: bool = False
+    # --page-reporting / --no-page-reporting: True or False as the VM
+    # asked, None for the host's default ([memory] page_reporting in
+    # /etc/ltvm.conf).  See page_reporting.py.
+    page_reporting: bool | None = None
 
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
@@ -856,6 +860,7 @@ class VMInfo:
             f"NUMA_NODES={self.numa_nodes}\n"
             f"NUMA_DIST={self.numa_dist}\n"
             f"NO_KSM={int(self.no_ksm)}\n"
+            f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
@@ -1062,6 +1067,11 @@ class VMInfo:
             numa_nodes=int(vals.get("NUMA_NODES") or 0),
             numa_dist=vals.get("NUMA_DIST", ""),
             no_ksm=vals.get("NO_KSM") == "1",
+            page_reporting=(
+                vals["PAGE_REPORTING"] == "1"
+                if vals.get("PAGE_REPORTING")
+                else None
+            ),
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
                 vals["SHMRDMA_KMOD"] == "1"
