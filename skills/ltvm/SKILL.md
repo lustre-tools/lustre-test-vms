@@ -845,6 +845,8 @@ OSTs past the disks are files in the root filesystem, sized to fit it,
 and later deploys keep the count until `--ost-count 0`.  Later deploys,
 `--userspace-only` included, keep the `FSTYPE` and the cluster block
 too; `--fstype zfs` with `--userspace-only` pins ZFS on a VM that has it.
+`ltvm suite queue` gives sanity-ec its 8 OSTs by itself: its jobs run
+on a copy of their shape with 8 OST disks (`single-osts8`).
 
 ZFS comes from the target's release (`--zfs`), another release
 (`--zfs-version 2.4.3`, any OpenZFS release tag), or your own OpenZFS
