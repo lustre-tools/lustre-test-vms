@@ -828,9 +828,11 @@ def _compile_only(
             (st / "sbin" / "mount.lustre").write_text("")
         return SimpleNamespace(returncode=rc, cleanup_eof=eof)
 
+    # an x86_64 host, so the script is a native build on any CI runner
     with (
         patch.object(lb, "run_podman_with_cleanup", side_effect=fake_podman),
         patch.object(lb, "_show_configure_log", return_value=False),
+        patch("platform.machine", return_value="x86_64"),
     ):
         captured["result"] = lb._build_in_container(
             lustre_tree,
