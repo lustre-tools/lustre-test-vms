@@ -12,6 +12,7 @@ from ltvm_pkg import p2pmem, shmrdma
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import (  # noqa: F401
+    _force_linux_host,
     _LaunchHarness,
     _make_vm,
     _run_launch,
