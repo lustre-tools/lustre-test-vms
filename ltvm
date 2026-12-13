@@ -329,6 +329,7 @@ try:
         cmd_suite_run,
         cmd_suite_status,
         cmd_suite_timings,
+        cmd_suite_waits,
         cmd_target_archive,
         cmd_target_export,
         cmd_target_restore,
@@ -4043,6 +4044,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --wait, also copy the Lustre debug logs "
         "(*.debug_log.*), which are left behind by default",
     )
+    srp.add_argument(
+        "--wait-census",
+        dest="wait_census",
+        action="store_true",
+        help="Log every sleep the suite's shells run, and each node's "
+        "CPU use once a second, for `ltvm suite waits`",
+    )
     srp.set_defaults(func=cmd_suite_run)
 
     ssp = suite_sub.add_parser(
@@ -4423,6 +4431,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="debug_logs",
         action="store_true",
         help="Also collect the Lustre debug logs",
+    )
+    sqp.add_argument(
+        "--wait-census",
+        dest="wait_census",
+        action="store_true",
+        help="Log every sleep the suite's shells run, and each node's "
+        "CPU use once a second, for `ltvm suite waits`",
     )
     sqp.add_argument(
         "--job-timeout",
@@ -4841,6 +4856,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _stp_import.completer = complete_directories  # type: ignore[attr-defined]
     stp.set_defaults(func=cmd_suite_timings)
+
+    swp = suite_sub.add_parser(
+        "waits",
+        parents=[common],
+        help="Where runs taken with --wait-census spent their time: "
+        "sleeps by call site, idle and busy time by subtest",
+    )
+    _swp_dirs = swp.add_argument(
+        "dirs",
+        nargs="+",
+        metavar="DIR",
+        help="Collected runs, or directories holding them (a queue's)",
+    )
+    _swp_dirs.completer = complete_directories  # type: ignore[attr-defined]
+    _swp_src = swp.add_argument(
+        "--source",
+        default=None,
+        metavar="DIR",
+        help="The Lustre tests directory the runs used, to show and "
+        "classify each call site's line",
+    )
+    _swp_src.completer = complete_directories  # type: ignore[attr-defined]
+    swp.add_argument(
+        "--idle-cpu",
+        dest="idle_cpu",
+        type=float,
+        default=0.1,
+        metavar="CPUS",
+        help="A second is idle when every node used less than this many "
+        "CPUs in it (default 0.1)",
+    )
+    swp.add_argument(
+        "--top",
+        type=int,
+        default=25,
+        metavar="N",
+        help="Rows in each table (default 25)",
+    )
+    swp.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        metavar="FILE",
+        help="Also write the full report as JSON to FILE",
+    )
+    swp.set_defaults(func=cmd_suite_waits)
 
     def _suite_no_action(args: argparse.Namespace) -> int:
         suite_parser.print_help()

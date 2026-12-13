@@ -831,6 +831,7 @@ class Ops:
                 reuse=reuse,
                 random_seed=seed,
                 random_record=order_rec,
+                census=bool(self.cfg.get("wait_census")),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -5053,6 +5054,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "snapshots": bool(getattr(args, "snapshots", False)),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
         **random_order_config(args),
+        "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
@@ -6077,6 +6079,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
             if cfg.get("timewarp"):
                 die(f"shape {shape}: NVMe PI cannot be used with --timewarp")
+    if cfg.get("timewarp") and cfg.get("wait_census"):
+        die("--wait-census cannot be used with --timewarp")
     if cfg.get("timewarp"):
         from .cli.util import arch_for
         from .timewarp import check_platform

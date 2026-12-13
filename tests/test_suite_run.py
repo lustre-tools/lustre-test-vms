@@ -1091,7 +1091,7 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False, dest_checked=False: (
+            lambda t, rid, dest, debug_logs=False, dest_checked=False, final=True: (
                 dests.append(dest)
             ),
         )
@@ -1347,7 +1347,7 @@ class TestCmdCollect:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False, dest_checked=False: (
+            lambda t, rid, dest, debug_logs=False, dest_checked=False, final=True: (
                 dests.append(dest)
             ),
         )
