@@ -688,6 +688,13 @@ class VMInfo:
     # none.
     host_node: int = -1
 
+    # --pin / --no-pin: True or False as the VM asked, None for the
+    # host's default ([host] pin in /etc/ltvm.conf).  See vcpu_pin.py.
+    pin: bool | None = None
+    # The host CPUs this VM's QEMU was pinned to at its last start, a
+    # cpulist.  They are held only while that QEMU runs.
+    pin_cpus: str = ""
+
     # P2PDMA memory (--p2pmem SIZE[:near=NIC]): an ivshmem device whose
     # BAR the guest's ltvm_p2pmem.ko publishes as P2P memory.  Empty is
     # none.  See p2pmem.py.
@@ -852,6 +859,8 @@ class VMInfo:
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
+            f"PIN={'' if self.pin is None else int(self.pin)}\n"
+            f"PIN_CPUS={self.pin_cpus}\n"
             f"P2PMEM={self.p2pmem}\n"
             f"SHM_SOCKETS={'|'.join(self.shm_sockets)}\n"
             f"SHM_DAEMON={self.shm_daemon}\n"
@@ -950,6 +959,10 @@ class VMInfo:
     def update_pid(self, pid: int) -> None:
         self.pid = pid
         self._update_field("PID", pid)
+
+    def update_pin_cpus(self, cpus: str) -> None:
+        self.pin_cpus = cpus
+        self._update_field("PIN_CPUS", cpus)
 
     def update_last_boot(self, epoch: int) -> None:
         self.last_boot = epoch
@@ -1056,6 +1069,8 @@ class VMInfo:
                 else None
             ),
             host_node=int(vals.get("HOST_NODE") or -1),
+            pin=vals["PIN"] == "1" if vals.get("PIN") else None,
+            pin_cpus=vals.get("PIN_CPUS", ""),
             p2pmem=vals.get("P2PMEM", ""),
             shm_sockets=[
                 s for s in vals.get("SHM_SOCKETS", "").split("|") if s

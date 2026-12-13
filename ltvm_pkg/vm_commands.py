@@ -833,6 +833,11 @@ _NO_KSM_MACOS = (
     "note: --no-ksm does nothing on macOS, which has no page merging (KSM)"
 )
 
+
+def _pin_label(pin: bool | None) -> str:
+    return "default" if pin is None else ("on" if pin else "off")
+
+
 # Flags whose typed spelling differs from the stored one only cosmetically.
 _FLAG_NORMALIZERS = {"disk_dir": os.path.normpath}
 
@@ -1096,6 +1101,7 @@ def _allocate_and_persist_vm(
             no_ksm=bool(getattr(args, "no_ksm", False)),
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
+            pin=getattr(args, "pin", None),
             p2pmem=str(p2pmem.parse(args.p2pmem))
             if getattr(args, "p2pmem", "")
             else "",
@@ -1212,6 +1218,7 @@ def _print_create_plan(
         "numa_nodes": getattr(args, "numa_nodes", 0) or 0,
         "numa_dist": getattr(args, "numa_dist", "") or "",
         "no_ksm": bool(getattr(args, "no_ksm", False)),
+        "pin": getattr(args, "pin", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1244,6 +1251,8 @@ def _print_create_plan(
         print(f"  dist:    {args.numa_dist}")
     if plan["no_ksm"]:
         print(f"  ksm:     {_NO_KSM_DESC}")
+    if plan["pin"] is not None:
+        print(f"  pin:     {'on' if plan['pin'] else 'off'}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -2569,6 +2578,9 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "mem": vm.mem,
                 "mem_rss_mb": rss,
                 "no_ksm": vm.no_ksm,
+                "pin": vm.pin,
+                # held only while QEMU runs
+                "pin_cpus": vm.pin_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
                 "nvme_sizes": vm.nvme_sizes,
@@ -2661,6 +2673,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             shown = e.get("paused") or e["status"]
             if e.get("no_ksm"):
                 cluster += " no-ksm"
+            if e.get("pin_cpus"):
+                cluster += f" pinned={e['pin_cpus']}"
             print(
                 f"{e['name']:<20} {e['ip']:<18} {shown:<8} "
                 f"{os_id:<8} {disks:<14} mem={mem:<12} "
@@ -3664,6 +3678,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     host_node = getattr(args, "host_node", None)
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
+    pin = getattr(args, "pin", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3683,12 +3698,13 @@ def cmd_set(args: argparse.Namespace) -> None:
         and host_node is None
         and p2p is None
         and ksm is None
+        and pin is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --eth0-speed and/or --current-kernel"
+            "--p2pmem, --ksm, --pin, --eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3747,6 +3763,11 @@ def cmd_set(args: argparse.Namespace) -> None:
         if p2p != vm.p2pmem:
             changes.append(f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}")
             vm.p2pmem = p2p
+    if pin is not None:
+        want = {"on": True, "off": False, "default": None}[pin]
+        if want != vm.pin:
+            changes.append(f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}")
+            vm.pin = want
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"

@@ -617,6 +617,7 @@ def _create_one_node(
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
+    pin: bool | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -706,6 +707,8 @@ def _create_one_node(
         cmd += [f"--shmrdma={shmrdma}"]
     if host_node >= 0:
         cmd += ["--host-node", str(host_node)]
+    if pin is not None:
+        cmd.append("--pin" if pin else "--no-pin")
     if p2pmem and node.is_client:
         cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
@@ -1357,6 +1360,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
+                    pin=getattr(args, "pin", None),
                     **disk_opts,
                 ): node
                 for node in wave

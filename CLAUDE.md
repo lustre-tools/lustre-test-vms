@@ -1112,6 +1112,28 @@ free.  The memory check still counts each guest at its `-m`, so when
 suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
 at a directory with no KSM.
 
+**vCPU pinning:** `--pin` (`create`, `cluster create`; `vm set --pin
+on|off|default` on a stopped VM) is `PIN` in the `.info` (1, 0, or empty
+for the host's `[host] pin = on|off` in /etc/ltvm.conf, off unless set).
+At each start [ltvm_pkg/vcpu_pin.py](ltvm_pkg/vcpu_pin.py) gives every
+vCPU thread a physical core of its own and QEMU's other threads those
+cores' SMT siblings: thread ids from QMP `query-cpus-fast`, the rest from
+`/proc/<pid>/task`, set with `sched_setaffinity` (`sudo taskset -p` for a
+root QEMU).  QEMU starts under `taskset` on the chosen CPUs, so guest
+memory faults in on their node.  Cores are allocated inside
+`_launch_lock`, which every start already holds until its pid is
+recorded: `PIN_CPUS` in a running VM's `.info` holds its cores,
+`kill_qemu` clears it, and a VM whose QEMU is gone (crash, host reboot)
+holds nothing whatever it says.  Among cores no other pinned VM holds,
+it takes the least busy over half a second of `/proc/stat`, on the one
+NUMA node whose best cores are least busy (`--host-node`'s, if set),
+across nodes only when no node has enough, and with too few free starts
+the VM unpinned with a warning.  Unpinned VMs and other processes are
+not kept off pinned cores.  macOS and WSL2: nothing, with a note when the
+VM asked by name.  `ltvm list` shows `pinned=<cpus>`.  On Sookie
+[docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) measured a 4-vCPU
+sanity subset at 196 s unpinned, 135 s pinned.
+
 **NMI:** an x86 guest boots with the NMI panic knobs set
 (`qemu_run.NMI_PANIC_ARGS`: `unknown_nmi_panic` and `sysctl.kernel.*`
 on the cmdline, which needs 5.8; create and start also write

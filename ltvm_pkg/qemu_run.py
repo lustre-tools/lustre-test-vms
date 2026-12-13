@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import numa_dist, rootless, shmrdma, site_config, vm_state
+from . import numa_dist, rootless, shmrdma, site_config, vcpu_pin, vm_state
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
 from .nic_spec import speed_device_opts
@@ -690,7 +690,8 @@ def _launch_lock() -> Iterator[None]:
     Two launches that each find room in the same free memory would
     otherwise both start and overcommit the host, and memory freed by a
     stopping VM wakes every waiting ``--wait`` at once.  Held until the
-    new QEMU's pid is recorded, which is when ``is_running`` counts it.
+    new QEMU's pid is recorded, which is when ``is_running`` counts it,
+    and its pinned cores (vcpu_pin), which no other start may take.
     """
     path = vm_state.VM_DIR / ".launch.lock"
     ensure_dir(path.parent)
@@ -1859,12 +1860,15 @@ def _start_qemu(vm: VMInfo) -> None:
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
 
+    pin_plan = vcpu_pin.plan_for(vm)
     if vm.host_node >= 0:
         # QEMU's threads inherit the affinity across -daemonize.
         qemu_args = [
             *host_node_prefix(vm.host_node, bind_node >= 0),
             *qemu_args,
         ]
+    else:
+        qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
 
     try:
         _prepare_log(vm)
@@ -1951,6 +1955,8 @@ def _start_qemu(vm: VMInfo) -> None:
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
+    if pin_plan is not None:
+        vcpu_pin.apply(vm, pin_plan)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2040,6 +2046,8 @@ def kill_qemu(vm: VMInfo) -> None:
                 )
     try:
         vm.update_pid(0)
+        if vm.pin_cpus:
+            vm.update_pin_cpus("")
     except VMNotFound:
         # Race with cmd_destroy: the .info file was removed between
         # VMInfo.load and now.  We're tearing the VM down anyway, so

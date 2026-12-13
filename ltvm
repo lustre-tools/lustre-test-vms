@@ -1826,6 +1826,25 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--pin",
+        dest="pin",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Give each vCPU thread a host core of its own, with QEMU's "
+            "other threads on those cores' SMT siblings, choosing the "
+            "least busy cores no other pinned VM holds, on one NUMA "
+            "node (--host-node's, if given) when one has enough.  "
+            "Faster small-RPC Lustre tests (a sanity subset 30%% "
+            "quicker on a 2-socket EPYC).  The cores are held from "
+            "each start to the stop; too few free and the VM starts "
+            "unpinned, with a warning.  Pinned cores are not reserved "
+            "against unpinned VMs or other processes, which may still "
+            "run on them.  --no-pin overrides [host] pin = on in "
+            "/etc/ltvm.conf.  Linux only; `ltvm vm set --pin` changes it."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--shmrdma",
         dest="shmrdma",
         nargs="?",
@@ -2203,6 +2222,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Bind to host NUMA node N (-1 for none)",
+    )
+    vsetp.add_argument(
+        "--pin",
+        dest="pin",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Pin each vCPU to a host core of its own ('default' for "
+        "[host] pin in /etc/ltvm.conf), as `ltvm create --pin`",
     )
     vsetp.add_argument(
         "--shmrdma",
@@ -2902,6 +2929,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Bind every node to host NUMA node N, as "
         "`ltvm create --host-node`",
+    )
+    ccp.add_argument(
+        "--pin",
+        dest="pin",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pin every node's vCPUs to host cores of their own, as "
+        "`ltvm create --pin`",
     )
     ccp.add_argument(
         "--shmrdma",
