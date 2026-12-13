@@ -1237,8 +1237,8 @@ does not; deploy ships the ZFS the Lustre build used. Where the shared
 artifacts are not yours, ZFS builds into `~/.cache/ltvm`.
 
 A ZFS deploy caps the ARC at a quarter of the guest's memory (at least
-256 MiB), since ZFS's own default of most of memory runs a 2-3 GB VM
-out of it. `--zfs-arc-max` on `deploy-lustre` and `cluster deploy`, or
+640 MiB, below which a large Lustre transaction can hang), since ZFS's
+own default of most of memory runs a VM out of it. `--zfs-arc-max` on `deploy-lustre` and `cluster deploy`, or
 `LTVM_ZFS_ARC_MAX` in the environment (which reaches `suite queue`'s
 deploys), takes `auto`, `off` (ZFS's default), a size (`768M`) or a
 share (`30%`).

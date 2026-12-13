@@ -964,10 +964,13 @@ _ZFS_ARC_PARAM = "/sys/module/zfs/parameters/zfs_arc_max"
 ZFS_ARC_ENV = "LTVM_ZFS_ARC_MAX"
 # The default cap: this share of the VM's memory, and never under the
 # floor.  ZFS's own default on Linux is 5/8 of memory or all but 1 GiB,
-# whichever is more, which leaves a 2-3 GB test VM too little for the
-# client and the Lustre servers.
+# whichever is more, which leaves a test VM too little for the client
+# and the Lustre servers.
 ZFS_ARC_SHARE = 4
-ZFS_ARC_FLOOR_MB = 256
+# A transaction whose memory reservation exceeds the ARC target is never
+# assigned, and the MDT thread holding it spins forever: unlinking a
+# 2000-stripe file (sanity 27Cd) reserves 504 MiB.
+ZFS_ARC_FLOOR_MB = 640
 # ZFS ignores a zfs_arc_max under 64 MiB (MIN_ARC_MAX).
 _ZFS_ARC_MIN_MB = 64
 _ARC_SIZE_RE = re.compile(r"^([0-9]+)([KMGT]?)i?B?$", re.IGNORECASE)
@@ -1011,16 +1014,18 @@ def zfs_arc_max_bytes(mem_mb: int, setting: str | None) -> int | None:
     """The zfs_arc_max for a VM of *mem_mb* MiB, or None for ZFS's own.
 
     *setting* is as parse_zfs_arc_max takes it; None means ``auto``: a
-    quarter of the memory with a 256 MiB floor, and never more than half
-    of it.  Raises ValueError for a setting ZFS would ignore.
+    quarter of the memory with a 640 MiB floor, or None where that is
+    not below ZFS's own default.  Raises ValueError for a setting ZFS
+    would ignore.
     """
     s = parse_zfs_arc_max(setting or "auto")
     if s == "off":
         return None
     mem = int(mem_mb) << 20
     if s == "auto":
-        floor = ZFS_ARC_FLOOR_MB << 20
-        return min(max(mem // ZFS_ARC_SHARE, floor), mem // 2)
+        n = max(mem // ZFS_ARC_SHARE, ZFS_ARC_FLOOR_MB << 20)
+        zfs_default = max(mem * 5 // 8, mem - (1 << 30))
+        return n if n < zfs_default else None
     if s.endswith("%"):
         n = mem * int(s[:-1]) // 100
     else:
@@ -1075,6 +1080,13 @@ def configure_zfs_arc(vm: VMInfo, setting: str | None = None) -> None:
         nbytes = zfs_arc_max_bytes(_guest_mem_mb(vm), setting)
     except ValueError as e:
         raise RuntimeError(f"{vm.name}: {e}") from None
+    if nbytes is not None and nbytes < ZFS_ARC_FLOOR_MB << 20:
+        print(
+            f"warning: a ZFS ARC cap of {nbytes >> 20} MiB on {vm.name} is "
+            f"under {ZFS_ARC_FLOOR_MB} MiB; a large Lustre transaction "
+            f"(unlinking a 2000-stripe file) can then wait forever",
+            file=sys.stderr,
+        )
     if nbytes is None:
         script = f"rm -f {ZFS_ARC_CONF}"
     else:

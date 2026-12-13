@@ -2965,7 +2965,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="SIZE",
         help="Cap on the ZFS ARC for a ZFS deploy: auto (default: a "
-        "quarter of the VM's memory, at least 256M), off (ZFS's own "
+        "quarter of the VM's memory, at least 640M), off (ZFS's own "
         "default, most of memory), a size (768M, 1G) or a share of "
         "memory (30%%).  LTVM_ZFS_ARC_MAX sets it when this is not given.",
     )
@@ -3605,7 +3605,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="SIZE",
         help="Cap on the ZFS ARC of each ZFS node: auto (default: a "
-        "quarter of the node's memory, at least 256M), off, a size or "
+        "quarter of the node's memory, at least 640M), off, a size or "
         "a share of memory (30%%), as for deploy-lustre",
     )
     cdpl.add_argument(

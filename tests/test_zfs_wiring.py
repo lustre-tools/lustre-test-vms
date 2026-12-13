@@ -866,16 +866,21 @@ class TestZfsArcCap:
     @pytest.mark.parametrize(
         ("mem", "want"),
         [
-            (2048, 512),  # a quarter
-            (3072, 768),
+            (3072, 768),  # a quarter
             (8192, 2048),
-            (768, 256),  # the floor
-            (384, 192),  # never more than half
+            (2048, 640),  # the floor
+            (1448, 640),
+            (1200, 640),
         ],
     )
     def test_auto_scales_with_the_vm(self, mem: int, want: int) -> None:
         assert dp.zfs_arc_max_bytes(mem, None) == want * self.MiB
         assert dp.zfs_arc_max_bytes(mem, "auto") == want * self.MiB
+
+    @pytest.mark.parametrize("mem", [1024, 768, 698])
+    def test_auto_never_raises_the_zfs_default(self, mem: int) -> None:
+        # ZFS's own cap on these is 5/8 of memory, at or under the floor
+        assert dp.zfs_arc_max_bytes(mem, "auto") is None
 
     @pytest.mark.parametrize(
         ("setting", "want"),
@@ -979,17 +984,19 @@ class TestZfsArcCap:
     def test_sized_from_what_the_guest_kernel_has(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # a 2048 MiB VM keeps 1448 MiB after kdump's 512 MiB reserve
+        # a 4096 MiB VM keeps about 3400 MiB after kdump's reserve
         monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
-        conf, _ = self._run(tmp_path, mem=2048, memtotal=1448)
-        assert conf.read_text() == f"options zfs zfs_arc_max={362 * self.MiB}\n"
+        conf, _ = self._run(tmp_path, mem=4096, memtotal=3400)
+        assert conf.read_text() == f"options zfs zfs_arc_max={850 * self.MiB}\n"
 
     def test_falls_back_to_the_vm_size(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
-        conf, _ = self._run(tmp_path, mem=2048, memtotal=None)
-        assert conf.read_text() == f"options zfs zfs_arc_max={512 * self.MiB}\n"
+        conf, _ = self._run(tmp_path, mem=4096, memtotal=None)
+        assert (
+            conf.read_text() == f"options zfs zfs_arc_max={1024 * self.MiB}\n"
+        )
 
     def test_environment_sets_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1014,6 +1021,26 @@ class TestZfsArcCap:
         conf, param = self._run(tmp_path, setting="off")
         assert not conf.exists()
         assert param.read_text() == "0\n"
+
+    def test_small_vm_keeps_the_zfs_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        conf, param = self._run(tmp_path, mem=1024, memtotal=698)
+        assert not conf.exists()
+        assert param.read_text() == "0\n"
+
+    def test_warns_under_the_floor(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.delenv(dp.ZFS_ARC_ENV, raising=False)
+        self._run(tmp_path, setting="384M")
+        assert "2000-stripe" in capsys.readouterr().err
+        self._run(tmp_path, setting="768M")
+        assert capsys.readouterr().err == ""
 
     def test_bad_setting_fails_the_deploy(
         self, monkeypatch: pytest.MonkeyPatch
