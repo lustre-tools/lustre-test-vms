@@ -3711,6 +3711,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not use the bundled CI timings (suite-data/ci-timings.json)",
     )
+    sqp.add_argument(
+        "--dial",
+        type=int,
+        default=None,
+        metavar="PCT",
+        help="Run the subtests with the most bugs caught per GB-hour of VM "
+        "RAM, by Autotest's last year of review testing "
+        "(suite-data/dial-values.json), up to PCT%% (1 to 100) of the "
+        "run's GB-hours; the rest are left out of this run (Autotest still "
+        "runs them on the pushed patch).  Subtests with no data always run",
+    )
+    sqp.add_argument(
+        "--dial-rotate",
+        dest="dial_rotate",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --dial, also run 1 in N of the subtests it leaves out, "
+        "picked by the Lustre tree's HEAD commit, so each commit runs "
+        "another slice",
+    )
+    sqp.add_argument(
+        "--dial-key",
+        dest="dial_key",
+        default=None,
+        metavar="TEXT",
+        help="Pick --dial-rotate's slice by TEXT instead of the HEAD commit",
+    )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",
         dest="queue_dir",

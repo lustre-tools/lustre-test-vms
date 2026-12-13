@@ -570,3 +570,200 @@ def test_bundled_cluster_subsets_split() -> None:
     data = json.loads((sp.SUITE_DATA / "cluster-subsets.json").read_text())
     assert data["recovery-small"]["single"]
     assert "cluster" in data["recovery-small"]
+
+
+class TestDial:
+    """--dial: subtests kept by catches per GB-hour, up to a budget."""
+
+    def _plan(
+        self,
+        tmp_path: Path,
+        scripts: dict[str, list[str]],
+        durs: dict[str, dict[str, int]],
+        dial: sp.Dial | None,
+        specs: list[sp.SuiteSpec] | None = None,
+    ) -> list[dict[str, Any]]:
+        tree = _tree(
+            tmp_path,
+            {
+                f"{name}.sh": names
+                if isinstance(names, str)
+                else _script(names)
+                for name, names in scripts.items()
+            },
+        )
+        store = sp.TimingStore(tmp_path / "t.json")
+        for suite, d in durs.items():
+            rows = [(n, "PASS", s) for n, s in d.items()]
+            store.record(
+                "ldiskfs",
+                suite_run.parse_results(results_yml(suite, rows, "x")),
+            )
+        return sp.plan(
+            specs or [sp.SuiteSpec(s) for s in scripts],
+            tree,
+            100 * 3600,
+            store=store,
+            ci=None,
+            dial=dial,
+        )
+
+    @staticmethod
+    def _dial(
+        pct: int, values: dict[str, dict[str, float]], **kw: Any
+    ) -> sp.Dial:
+        return sp.Dial(pct, values, kw.pop("gb", {"single": 1.0}), **kw)
+
+    def test_budget_fills_best_first_and_skips_what_does_not_fit(
+        self, tmp_path: Path
+    ) -> None:
+        # GB-hours 1, 3, 1, 1; value per GB-hour 10, 3, 2, 0.1.  Half of
+        # 6 is 3: 1 fits, 2 does not, and 3 and 4 still do.
+        dial = self._dial(
+            50, {"sanity": {"1": 10.0, "2": 9.0, "3": 2.0, "4": 0.1}}
+        )
+        jobs = self._plan(
+            tmp_path,
+            {"sanity": ["1", "2", "3", "4"]},
+            {"sanity": {"1": 3600, "2": 3 * 3600, "3": 3600, "4": 3600}},
+            dial,
+        )
+        assert [j["only"] for j in jobs] == [["1", "3", "4"]]
+        r = dial.record
+        assert r["left_out_by"] == {"sanity": ["2"]}
+        assert (r["subtests"], r["kept"], r["left_out"]) == (4, 3, 1)
+        assert r["gb_hours"] == 6 and r["gb_hours_kept"] == 3
+        assert r["catch_share_kept"] == round(12.1 / 21.1, 4)
+
+    def test_cost_is_the_shapes_memory(self, tmp_path: Path) -> None:
+        # The same subtest at the same speed and value: the cluster's
+        # copy costs 8 GB-h against 3, so half the budget keeps only the
+        # single VM's.
+        specs = [
+            sp.SuiteSpec("sanity", extra=[sp.Selection(["1"])]),
+            sp.SuiteSpec(
+                "sanity", [], "cluster", "cluster", [sp.Selection(["2"])]
+            ),
+        ]
+        dial = self._dial(
+            50,
+            {"sanity": {"1": 1.0, "2": 1.0}},
+            gb={"single": 3.0, "cluster": 8.0},
+        )
+        jobs = self._plan(
+            tmp_path,
+            {"sanity": ["1", "2"]},
+            {"sanity": {"1": 3600, "2": 3600}},
+            dial,
+            specs,
+        )
+        assert [j["id"] for j in jobs] == ["sanity"]
+        assert dial.record["left_out_by"] == {"sanity+cluster": ["2"]}
+        assert dial.record["gb_hours"] == 11
+
+    def test_no_data_always_runs(self, tmp_path: Path) -> None:
+        dial = self._dial(1, {"sanity": {"1": 1.0}})
+        jobs = self._plan(
+            tmp_path,
+            {
+                "sanity": ["1", "2"],
+                "pfl": ["1", "2"],
+                "pjd": "run_test $x y\n",
+            },
+            {"sanity": {"1": 60, "2": 60}},
+            dial,
+        )
+        got = {j["id"]: (j["tests"], j["only"]) for j in jobs}
+        # 2 is newer than the data, pfl has none, pjd runs whole.
+        assert got == {
+            "sanity": (["2"], ["2"]),
+            "pfl": (["1", "2"], None),
+            "pjd": (None, None),
+        }
+        assert dial.record["always_run"] == {
+            "no_value": 1,
+            "no_suite": 2,
+            "whole_suite_jobs": 1,
+        }
+        assert dial.record["left_out_by"] == {"sanity": ["1"]}
+
+    def test_a_spec_left_with_nothing_gets_no_job(self, tmp_path: Path) -> None:
+        dial = self._dial(50, {"sanity": {"1": 9.0}, "pfl": {"1": 0.0}})
+        jobs = self._plan(
+            tmp_path,
+            {"sanity": ["1"], "pfl": ["1"]},
+            {"sanity": {"1": 60}, "pfl": {"1": 60}},
+            dial,
+        )
+        assert [j["id"] for j in jobs] == ["sanity"]
+
+    def test_100_keeps_everything_as_if_off(self, tmp_path: Path) -> None:
+        scripts = {"sanity": ["1", "2", "3"], "pfl": ["1"]}
+        durs = {"sanity": {"1": 60, "2": 6000, "3": 5}}
+        dial = self._dial(100, {"sanity": {"1": 0.0, "2": 1.0, "3": 5.0}})
+        on = self._plan(tmp_path / "a", scripts, durs, dial)
+        off = self._plan(tmp_path / "b", scripts, durs, None)
+        assert on == off
+        assert dial.record["left_out"] == 0
+        assert dial.record["gb_share_kept"] == 1.0
+
+    def test_a_left_out_sibling_is_excepted(self, tmp_path: Path) -> None:
+        names = ["184", "185", "185a", "186"]
+        values = {"184": 1.0, "185": 1.0, "185a": 0.001, "186": 1.0}
+        dial = self._dial(75, {"sanity": values})
+        (job,) = self._plan(
+            tmp_path,
+            {"sanity": names},
+            {"sanity": {n: 60 for n in names}},
+            dial,
+        )
+        # --only 185 would run 185a too.
+        assert job["only"] == ["184", "185", "186"]
+        assert job["except"] == ["185a"]
+
+    def test_a_left_out_bare_number_keeps_its_sibling(
+        self, tmp_path: Path
+    ) -> None:
+        names = ["184", "185", "185a", "186"]
+        values = {"184": 1.0, "185": 0.001, "185a": 1.0, "186": 1.0}
+        dial = self._dial(75, {"sanity": values})
+        (job,) = self._plan(
+            tmp_path,
+            {"sanity": names},
+            {"sanity": {n: 60 for n in names}},
+            dial,
+        )
+        assert job["only"] == ["184", "185a", "186"]
+        assert job["except"] == []
+
+    def test_rotation_is_fixed_by_the_key(self, tmp_path: Path) -> None:
+        names = [str(i) for i in range(200)]
+        values = {"sanity": {n: 1.0 for n in names}}
+        durs = {"sanity": {n: 60 for n in names}}
+
+        runs: list[int] = []
+
+        def left(key: str, rotate: int = 2) -> set[str]:
+            runs.append(len(runs))
+            dial = self._dial(1, values, rotate=rotate, key=key)
+            self._plan(tmp_path / str(len(runs)), {"sanity": names}, durs, dial)
+            return set(dial.record["left_out_by"]["sanity"])
+
+        plain = left("a", 0)
+        assert len(plain) == 198
+        a = left("a")
+        assert a == left("a")
+        assert a != left("b")
+        # Rotated-in subtests come on top of the budget's.
+        assert a < plain
+        assert plain - a == {
+            n for n in plain if sp.rotated_in("a", "sanity", n, 2)
+        }
+
+    def test_bundled_values_load(self) -> None:
+        for fs in ("ldiskfs", "zfs"):
+            values, generated = sp.dial_values(fs)
+            assert values["sanity"]["0a"] > 0
+            assert generated
+        with pytest.raises(sp.PlanError):
+            sp.dial_values("btrfs")
