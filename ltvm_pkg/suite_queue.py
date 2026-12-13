@@ -1384,6 +1384,19 @@ def job_label(
     return str(last)
 
 
+def _default_size(cfg: dict[str, Any], shape: str) -> tuple[int, int, int]:
+    """Nodes, vCPUs and MB of *shape* as the queue's config defines it,
+    for a VM whose own size was not recorded."""
+    spec = (cfg.get("shapes") or {}).get(shape)
+    if not spec:
+        spec = (
+            suite_shape.cluster_default(cfg)
+            if shape == suite_shape.CLUSTER
+            else suite_shape.single_default(cfg)
+        )
+    return suite_shape.size(spec)
+
+
 def placed_skip(job: dict[str, Any], r: dict[str, Any]) -> bool:
     """A skip of a subtest the split file put on this job's shape, for
     a reason other than the run's own exclusions: the shape may be too
@@ -1568,10 +1581,9 @@ def _cost(
         a["machine"] += life
         a["vm"] += life * nodes
         a["setup"] += max(0.0, (rec["up"] or end) - born)
-        a["vcpu"] += life * float(
-            rec["vcpus"] or cfg.get("vcpus") or suite_shape.DEFAULT_VCPUS
-        )
-        a["mb"] += life * float(rec["mem"] or cfg.get("mem") or 2048)
+        _, vcpus, mb = _default_size(cfg, shape)
+        a["vcpu"] += life * float(rec["vcpus"] or vcpus)
+        a["mb"] += life * float(rec["mem"] or mb)
     for shape, b in busy.items():
         acc(shape)["busy"] += b
 

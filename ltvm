@@ -3542,7 +3542,11 @@ def build_parser() -> argparse.ArgumentParser:
         "a shape's vcpus= overrides it)",
     )
     sqp.add_argument(
-        "--mem", type=int, default=3072, help="MB per VM (default 3072)"
+        "--mem",
+        type=int,
+        default=None,
+        help="MB per single VM (default 2560, 3072 with --zfs; a cluster "
+        "node takes its shape's mem=, default 2048)",
     )
     sqp.add_argument(
         "--mdt-disks", dest="mdt_disks", type=int, default=1, help="Default 1"

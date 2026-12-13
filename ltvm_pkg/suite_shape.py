@@ -4,12 +4,13 @@ A shape is a single VM or a cluster, with its layout.  The queue keeps
 its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
-    single                    one VM, from --vcpus (default 4), --mem,
+    single                    one VM, from --vcpus (default 4), --mem
+                              (default 2560 MB, 3072 with --zfs),
                               --mdt-disks ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
-                              --vcpus (default 4) and 2 GB per node, 3 GB
-                              disks
+                              --vcpus (default 4) and 2048 MB per node,
+                              3 GB disks
 
 `--shape NAME=SPEC` defines another, or redefines one of those two.  A
 SPEC is the kind, then settings:
@@ -55,6 +56,12 @@ KINDS = (SINGLE, CLUSTER)
 # vCPUs per VM, single or cluster node, unless --vcpus or the shape
 # says otherwise.  Fewer hide races.
 DEFAULT_VCPUS = 4
+# MB per VM unless --mem or the shape says otherwise.  A ZFS single VM
+# keeps 3072 until sanity 51f holds less memory; no default is below
+# 2048.
+SINGLE_MEM = 2560
+SINGLE_MEM_ZFS = 3072
+CLUSTER_MEM = 2048
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
     "oss": 1,
@@ -62,7 +69,7 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "mdts": 2,
     "osts": 4,
     "vcpus": DEFAULT_VCPUS,
-    "mem": 2048,
+    "mem": CLUSTER_MEM,
     "disk": "3G",
     "mgs": "combined",
     "failover": "",
@@ -126,7 +133,9 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
         "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
-        "mem": int(cfg.get("mem") or 3072),
+        "mem": int(
+            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
+        ),
         "mdts": int(cfg.get("mdt_disks") or 1),
         "osts": int(cfg.get("ost_disks") or 2),
         "mgs": 0,

@@ -1319,6 +1319,42 @@ class TestQueueDefaults:
         assert ss.tag(shapes["cpu8"], cfg) == ""
         assert ss.tag(shapes["cluster"], cfg) == "cluster"
 
+    def test_memory_defaults(self) -> None:
+        assert ss.single_default({})["mem"] == 2560
+        assert ss.single_default({"zfs": False})["mem"] == 2560
+        assert ss.single_default({"zfs": True})["mem"] == 3072
+        assert ss.cluster_default({})["mem"] == 2048
+        assert ss.cluster_default({"zfs": True})["mem"] == 2048
+        for spec in (
+            "cluster:clients=3",
+            "cluster:servers=combined,clients=1",
+            "cluster:servers=combined,clients=2,mgs=separate",
+        ):
+            assert ss.parse(spec, {})["mem"] == 2048
+        # 1536 passed the memory trial, but is not a default.
+        assert ss.parse("cluster:mem=1536", {})["mem"] == 1536
+
+    def test_explicit_memory_wins(self) -> None:
+        args = self._parse("--mem", "4096", "--zfs")
+        cfg = {"mem": args.mem, "zfs": args.zfs}
+        assert ss.single_default(cfg)["mem"] == 4096
+        # --mem is per single VM; a cluster node takes its shape's mem=.
+        assert ss.cluster_default(cfg)["mem"] == 2048
+        assert ss.parse("cluster:mem=1536", cfg)["mem"] == 1536
+        assert ss.parse("single:mem=2048", cfg)["mem"] == 2048
+        assert self._parse().mem is None
+
+    def test_accounting_falls_back_to_the_shape_size(self) -> None:
+        cfg = {"zfs": True}
+        cfg["shapes"] = ss.shapes_from_args(
+            ["c2=cluster:servers=combined,clients=1"], cfg
+        )
+        assert sq._default_size(cfg, "single") == (1, 4, 3072)
+        assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
+        assert sq._default_size(cfg, "c2") == (2, 8, 4096)
+        assert sq._default_size({}, "cluster") == (4, 16, 8192)
+        assert sq._default_size({}, "single") == (1, 4, 2560)
+
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4
         assert ss.cluster_default({})["vcpus"] == 4
