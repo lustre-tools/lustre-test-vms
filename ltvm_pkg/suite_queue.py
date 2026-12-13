@@ -40,10 +40,12 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,6 +113,14 @@ class Ops:
     def __init__(self, cfg: dict[str, Any], qdir: Path) -> None:
         self.cfg = cfg
         self.qdir = qdir
+        # The kind of each machine the queue made, by name, so a name is
+        # never looked up as the other kind.
+        self.kinds: dict[str, str] = {}
+        # Told of each ltvm child as it starts (its process group) and
+        # ends (None), so the state can name it for --resume.
+        self.on_child: Callable[[str, dict[str, Any] | None], None] | None = (
+            None
+        )
 
     @property
     def owner(self) -> str:
@@ -142,23 +152,32 @@ class Ops:
         with open(log, "a") as f:
             f.write(f"\n$ ltvm {' '.join(args)}\n")
             f.flush()
+            p = subprocess.Popen(
+                [*_ltvm(), *args],
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                # Out of the runner's process group: a Ctrl-C there
+                # must not kill a create, deploy or destroy midway.
+                start_new_session=True,
+            )
+            if self.on_child:
+                self.on_child(name, {"pid": p.pid, "start": proc_start(p.pid)})
             try:
-                r = subprocess.run(
-                    [*_ltvm(), *args],
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    timeout=timeout,
-                    # Out of the runner's process group: a Ctrl-C there
-                    # must not kill a create, deploy or destroy midway.
-                    start_new_session=True,
-                )
+                rc = p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
+                # The whole group: a cluster create's per-node creates
+                # outlive their parent otherwise.
+                kill_group(p.pid)
+                p.wait()
                 f.write(f"(timed out after {timeout:.0f}s)\n")
                 return False
-            f.write(f"(rc={r.returncode})\n")
-        return r.returncode == 0
+            finally:
+                if self.on_child:
+                    self.on_child(name, None)
+            f.write(f"(rc={rc})\n")
+        return rc == 0
 
     def _common_create(self) -> list[str]:
         c = self.cfg
@@ -238,12 +257,19 @@ class Ops:
         return argv + list(opts or [])
 
     def create(self, name: str, shape: str = "single") -> bool:
-        wait = self.cfg.get("create_wait", 1800)
         return self._ltvm(
-            name,
-            self.create_argv(name, shape),
-            wait + (1800 if self.is_cluster(shape) else 900),
+            name, self.create_argv(name, shape), self.create_timeout(shape)
         )
+
+    def create_timeout(self, shape: str) -> float:
+        """create's own --wait for memory, and the boot.  A cluster with
+        failover partners makes them after their primaries, two waits."""
+        wait = float(self.cfg.get("create_wait", 1800))
+        if not self.is_cluster(shape):
+            return wait + 900
+        if self.spec(shape).get("failover"):
+            return 2 * wait + 1800
+        return wait + 1800
 
     def deploy(self, name: str, shape: str = "single") -> bool:
         return self._ltvm(name, self.deploy_argv(name, shape), 3600)
@@ -350,11 +376,15 @@ class Ops:
         return got_v, got_m, min(boots) if boots else None, n
 
     # The guest, through suite_run.
-    @staticmethod
-    def _t(name: str) -> SuiteTarget:
+    def _t(self, name: str) -> SuiteTarget:
+        kind = self.kinds.get(name)
+        if kind == suite_shape.SINGLE:
+            return SuiteTarget(name, "vm", name, [name])
         try:
             c = ClusterInfo.load(name)
         except ClusterNotFound:
+            if kind == suite_shape.CLUSTER:
+                raise Unreachable(f"cluster {name} is gone") from None
             return SuiteTarget(name, "vm", name, [name])
         return SuiteTarget(
             name,
@@ -395,7 +425,7 @@ class Ops:
         suite_run.wait_for(self._t(vm), run_id, seconds)
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
-        found = suite_run.query(self._t(vm), run_id)
+        found = suite_run.query(self._t(vm), run_id, report_done=True)
         return found[0] if found else None
 
     def collect(self, vm: str, run_id: str, dest: Path) -> bool:
@@ -476,6 +506,63 @@ class Ops:
                 pass
 
 
+def proc_start(pid: int) -> str | None:
+    """When process *pid* started, as the kernel counts it, so a pid
+    reused by another process is not taken for it."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        pass
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None
+
+
+def kill_group(pgid: int, grace: float = 30.0) -> None:
+    """SIGTERM process group *pgid*, then SIGKILL what is left of it
+    after *grace* seconds."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_child(child: dict[str, Any]) -> bool:
+    """Stop an ltvm child a dead runner left, if it is still that
+    process; True when one was stopped."""
+    pid = int(child.get("pid") or 0)
+    if pid <= 0 or child.get("start") is None:
+        return False
+    if proc_start(pid) != child["start"]:
+        return False
+    try:
+        if os.getpgid(pid) != pid:
+            return False
+    except (ProcessLookupError, PermissionError):
+        return False
+    kill_group(pid)
+    return True
+
+
 def job_shape(job: dict[str, Any]) -> str:
     """The shape a job runs on; a state from before shapes has only
     its kind."""
@@ -511,6 +598,14 @@ class Queue:
         self.lost_seconds = LOST_SECONDS
         # Machines being made, per shape.
         self.creating: dict[str, int] = {}
+        # One cluster create at a time: two that each got some of their
+        # nodes would wait on each other for memory.
+        self.cluster_create = threading.Lock()
+        ops.on_child = self.note_child
+        for rec in state.get("vms") or []:
+            ops.kinds[rec["name"]] = self.kind_of(
+                str(rec.get("shape") or "single")
+            )
         # Set when the runner stops: workers change nothing after it, so
         # the state the runner saved last is what --resume reads.
         self.stopping = False
@@ -630,6 +725,17 @@ class Queue:
             self.save()
             return rec
 
+    def note_child(self, vm: str, child: dict[str, Any] | None) -> None:
+        with self.lock:
+            rec = self.live_record(vm)
+            if rec is None:
+                return
+            if child is None:
+                rec.pop("child", None)
+            else:
+                rec["child"] = child
+            self.save()
+
     def shape_of(self, vm: str) -> str:
         """The shape of the machine of that name, by its last record."""
         for rec in reversed(self.state["vms"]):
@@ -646,9 +752,15 @@ class Queue:
 
     def bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
         rec = self.vm_record(vm, idx, shape)
+        kind = self.kind_of(shape)
+        self.ops.kinds[vm] = kind
         what = "" if shape == "single" else f" ({shape})"
         self.log(f"{vm}: creating{what}")
-        ok = self.ops.create(vm, shape)
+        if kind == suite_shape.CLUSTER:
+            with self.cluster_create:
+                ok = self.ops.create(vm, shape)
+        else:
+            ok = self.ops.create(vm, shape)
         if ok and self.ops.owned(vm, shape) is False:
             # create found a VM of that name, someone else's, and
             # converged on it.  Leave it alone.
@@ -718,7 +830,12 @@ class Queue:
         elif owned is False:
             self.log(f"{vm}: belongs to someone else; left alone")
         else:
-            self.log(f"{vm}: destroy failed; left for: ltvm destroy {vm}")
+            how = (
+                "ltvm cluster destroy"
+                if self.kind_of(shape) == suite_shape.CLUSTER
+                else "ltvm destroy"
+            )
+            self.log(f"{vm}: destroy failed; left for: {how} {vm}")
         return gone
 
     # -- running a job
@@ -787,10 +904,19 @@ class Queue:
                 verdict = "vanished"
                 break
             current = status.current or current
+            if status.rebooted:
+                # On a cluster the run lives on a client: a server that
+                # crashed and came back leaves it going, or ends it.
+                with self.lock:
+                    att["rebooted"] = list(status.rebooted)
+                self.log(
+                    f"{vm}: {', '.join(status.rebooted)} rebooted under "
+                    f"{job['id']}"
+                )
             if status.state == "done":
                 verdict = "done"
                 break
-            if status.state == "died":
+            if status.state == "died" or status.rebooted:
                 verdict = "crash" if status.rebooted else "died"
                 break
             if now() > deadline:
@@ -816,13 +942,21 @@ class Queue:
             if dest.is_dir()
             else {"counts": {}, "failures": [], "unfinished": []}
         )
-        if verdict == "done":
+        crashed = bool(att.get("rebooted"))
+        if verdict == "done" and not crashed:
             suite_run.learn(
                 dest,
                 "zfs" if self.cfg.get("zfs") else None,
-                suite_shape.tag(self.ops.spec(job_shape(job))),
+                suite_shape.tag(self.ops.spec(job_shape(job)), self.cfg),
+                skip=set(job.get("except") or []),
             )
-        ran = sum(summary["counts"].values())
+        ran = sum(
+            1
+            for name, st in result_rows(dest)
+            if st
+            and name not in FRAMEWORK_STEPS
+            and name not in (job.get("except") or [])
+        )
         if verdict == "done" and ran == 0:
             # A suite that skips itself (lnet-selftest without lst)
             # records only its own SKIP; anything else ran nothing.
@@ -830,8 +964,14 @@ class Queue:
                 x.get("status") == "SKIP" for x in summary["suites"]
             )
             verdict = "skip" if skipped else "setup-fail"
-        if verdict in ("crash", "lost", "died", "timeout", "vanished"):
-            if verdict == "crash":
+        if crashed or verdict in (
+            "crash",
+            "lost",
+            "died",
+            "timeout",
+            "vanished",
+        ):
+            if crashed or verdict in ("crash", "timeout"):
                 self.ops.save_crash(vm, dest)
             self.ops.save_console(vm, dest)
         with self.lock:
@@ -858,8 +998,15 @@ class Queue:
                 f"{vm}: {job['id']} done in {took}: "
                 f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
                 f"{summary['counts'].get('SKIP', 0)} skip"
+                + (
+                    "; a node rebooted, so the machine is remade"
+                    if crashed
+                    else ""
+                )
             )
-            return Outcome("done", rebuild=False)
+            # Every subtest has its result; a machine a node crashed in
+            # is not reused.
+            return Outcome("done", rebuild=crashed)
         rest = self.remainder(job, att, summary, current, verdict)
         with self.lock:
             job["vm"] = None
@@ -1111,6 +1258,18 @@ def subname(name: str) -> str:
     return suite_plan.subtest_name(name)
 
 
+def result_rows(dest: Path) -> list[tuple[str, str | None]]:
+    """(subtest, status) for every row of the results under *dest*."""
+    if not dest.is_dir():
+        return []
+    return [
+        (subname(t["name"]), t.get("status"))
+        for p in suite_run._results_files(dest)
+        for s in suite_run.parse_results(p.read_text(errors="replace"))
+        for t in s["subtests"]
+    ]
+
+
 # -- resume --------------------------------------------------------------
 
 
@@ -1120,6 +1279,13 @@ def prepare_resume(q: Queue) -> None:
     the run is there, or the VM does not answer (it may be in kdump, and
     following it saves the crash); else pending again (not counted as an
     attempt); and every other VM of the queue it left destroyed."""
+    for rec in q.state["vms"]:
+        child = rec.pop("child", None)
+        if child and stop_child(child):
+            q.log(
+                f"{rec['name']}: stopped the last runner's ltvm "
+                f"(process group {child['pid']})"
+            )
     keep: set[str] = set()
     for job in q.jobs():
         if job["state"] == "assigned":
@@ -1162,6 +1328,9 @@ def prepare_resume(q: Queue) -> None:
 def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each subtest's last word over the job's attempts."""
     out: dict[str, dict[str, Any]] = {}
+    # Siblings a job excluded (--only 75 --except 75a) are recorded as
+    # skipped; they are another job's.
+    others = set(job.get("except") or []) - set(job.get("tests") or [])
     for att in job["attempts"]:
         dest = qdir / att["dest"]
         if not dest.is_dir():
@@ -1170,6 +1339,8 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
             for s in suite_run.parse_results(p.read_text(errors="replace")):
                 for t in s["subtests"]:
                     name = subname(t["name"])
+                    if name in others:
+                        continue
                     if t.get("status") or name not in out:
                         out[name] = {"suite": s["name"], **t, "job": job["id"]}
     return out
@@ -1566,7 +1737,10 @@ def selections_from_args(
                 raise suite_plan.PlanError(
                     "--subtests-except does not go with --subtests-key split"
                 )
-            splits = suite_plan.load_split_file(path)
+            splits = suite_plan.load_split_file(
+                path,
+                Path(cfg["lustre_tree"]) if cfg.get("lustre_tree") else None,
+            )
         else:
             from_file = suite_plan.load_selection_file(
                 path, args.subtests_key, args.subtests_except
@@ -1593,7 +1767,7 @@ def selections_from_args(
         ] + [
             e.spec
             for e in split_by.values()
-            if e.single or e.cluster or e.unsure or e.whole
+            if e.single or e.cluster or e.unsure or e.whole or e.shapes
         ]
 
     def with_shape(
@@ -1687,7 +1861,7 @@ def unclassified(
     if args.subtests_key != "split" or not args.subtests_file:
         return {}
     splits = suite_plan.load_split_file(
-        Path(os.path.expanduser(args.subtests_file))
+        Path(os.path.expanduser(args.subtests_file)), tree
     )
     by = {e.spec.base_tag: e for e in splits.values()}
     out: dict[str, list[str]] = {}
@@ -1773,7 +1947,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             selections=selections,
             ci=None if args.no_ci else suite_plan.ci_means,
             shape_tags={
-                n: suite_shape.tag(v) for n, v in cfg["shapes"].items()
+                n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
             },
         )
         stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
@@ -1848,13 +2022,26 @@ def _run(q: Queue, held: Any) -> int:
         q.run()
     except KeyboardInterrupt:
         q.stop()
-        live = [r["name"] for r in q.state["vms"] if r["destroyed"] is None]
+        live = [r for r in q.state["vms"] if r["destroyed"] is None]
+        vms = [
+            r["name"]
+            for r in live
+            if q.kind_of(str(r.get("shape") or "single")) != "cluster"
+        ]
+        clusters = [r["name"] for r in live if r["name"] not in vms]
+        children = [str(r["child"]["pid"]) for r in live if r.get("child")]
+        give_up = []
+        if children:
+            give_up.append(f"kill -- -{' -'.join(children)}")
+        if vms:
+            give_up.append(f"ltvm destroy {' '.join(vms)}")
+        if clusters:
+            give_up.append(f"ltvm cluster destroy {' '.join(clusters)}")
         print(
-            f"\nstopped.  Runs in the guests go on; continue with: "
-            f"ltvm suite queue --resume {q.qdir}"
-            + (
-                f"\n  or give up: ltvm destroy {' '.join(live)}" if live else ""
-            ),
+            f"\nstopped.  Runs in the guests go on, and ltvm children "
+            f"making or removing machines; --resume stops those.  "
+            f"Continue with: ltvm suite queue --resume {q.qdir}"
+            + (f"\n  or give up: {'; '.join(give_up)}" if give_up else ""),
             file=sys.stderr,
         )
         return EXIT_ERROR

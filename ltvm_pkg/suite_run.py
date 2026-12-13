@@ -369,6 +369,7 @@ def classify(
     now: int | None,
     uptimes: dict[str, int | None],
     boot_ids: dict[str, str | None] | None = None,
+    report_done: bool = False,
 ) -> RunStatus:
     """running / done / died for one probed run.
 
@@ -376,7 +377,8 @@ def classify(
     start rebooted while the run was going.  A suite reboots a VM only
     through ltvm-power, which logs it, so any other reboot is a crash.
     Not reported for a finished run, which a later restart does not
-    concern.
+    concern, unless *report_done* (the queue, which asks as soon as the
+    run ends, so a reboot then fell inside it).
 
     A run from before boot_ids were recorded falls back to comparing
     each node's uptime with the run's age.  That age is the guest's own
@@ -393,12 +395,13 @@ def classify(
         state, rc = "died", None
     rebooted: list[str] = []
     recorded = run.get("boots") or {}
-    if state != "done" and recorded:
+    going = state != "done" or report_done
+    if going and recorded:
         now_ids = boot_ids or {}
         rebooted = [
             n for n, b in recorded.items() if now_ids.get(n) and now_ids[n] != b
         ]
-    elif state != "done" and age is not None:
+    elif going and age is not None:
         rebooted = [n for n, u in uptimes.items() if u is not None and u < age]
     powered = run.get("powered") or set()
     rebooted = [n for n in rebooted if n not in powered]
@@ -439,8 +442,11 @@ def boot_ids(nodes: list[str]) -> dict[str, str]:
     return out
 
 
-def query(t: SuiteTarget, run_id: str | None = None) -> list[RunStatus]:
-    """The state of one run, or of every run, on the target."""
+def query(
+    t: SuiteTarget, run_id: str | None = None, report_done: bool = False
+) -> list[RunStatus]:
+    """The state of one run, or of every run, on the target.
+    *report_done* checks a finished run's nodes for a reboot too."""
     r = _ssh(t.exec_node, probe_script(run_id), timeout=60)
     if r.returncode != 0:
         raise Unreachable(
@@ -450,11 +456,11 @@ def query(t: SuiteTarget, run_id: str | None = None) -> list[RunStatus]:
     now, up, runs = parse_probe(r.stdout)
     uptimes: dict[str, int | None] = {t.exec_node: up}
     ids: dict[str, str | None] = {t.exec_node: probe_boot_id(r.stdout)}
-    if any(not run["rc"] for run in runs):
+    if report_done or any(not run["rc"] for run in runs):
         for n in t.nodes:
             if n != t.exec_node:
                 uptimes[n], ids[n] = _uptime_and_boot(n)
-    return [classify(run, now, uptimes, ids) for run in runs]
+    return [classify(run, now, uptimes, ids, report_done) for run in runs]
 
 
 # -- results.yml --------------------------------------------------------
@@ -870,12 +876,19 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
         time.sleep(seconds)
 
 
-def learn(dest: Path, fstype: str | None = None, shape_tag: str = "") -> int:
+def learn(
+    dest: Path,
+    fstype: str | None = None,
+    shape_tag: str = "",
+    skip: set[str] | None = None,
+) -> int:
     """Add the durations in a collected run to the timing store.
 
     The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
     the caller knows.  *shape_tag* (suite_shape.tag) files them under
-    the shape the run had, '' being the plain single VM.  Returns the
+    the shape the run had, '' being the plain single VM.  Subtests in
+    *skip* (siblings the run excluded, recorded as 0 s skips) are left
+    out.  Returns the
     subtests recorded; a store that cannot be written is warned about,
     not fatal.
     """
@@ -891,6 +904,18 @@ def learn(dest: Path, fstype: str | None = None, shape_tag: str = "") -> int:
         for path in _results_files(dest)
         for s in parse_results(path.read_text(errors="replace"))
     ]
+    if skip:
+        suites = [
+            {
+                **s,
+                "subtests": [
+                    t
+                    for t in s["subtests"]
+                    if t["name"].removeprefix("test_") not in skip
+                ],
+            }
+            for s in suites
+        ]
     if not suites:
         return 0
     try:

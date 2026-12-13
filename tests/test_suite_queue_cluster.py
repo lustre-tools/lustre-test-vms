@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -72,9 +76,13 @@ class TestShapes:
     def test_a_separate_mgt_on_a_single_vm(self) -> None:
         s = ss.parse("single:mgs=1,mdts=4", CFG)
         assert ss.single_env(s) == ["MDSCOUNT=4", "MGSDEV=/dev/vdf"]
-        assert ss.tag(s) == "single:mgs=1"
+        # Against the queue's own single VM: 4 MDTs is a layout of its
+        # own, not the plain VM's timings.
+        assert ss.tag(s, CFG) == "single:mdts=4,mgs=1"
+        assert ss.tag(ss.parse("single:mdts=1", CFG), CFG) == ""
         assert ss.single_env(_shapes()["single"]) == []
-        assert ss.tag(_shapes()["single"]) == ""
+        assert ss.tag(_shapes()["single"], CFG) == ""
+        assert ss.tag(ss.parse("cluster:nics=2", CFG)) == "cluster:nics=2"
         ops = sq.Ops({**CFG, "shapes": {"mgt": s}}, Path("/q"))
         argv = ops.create_argv("v", "mgt")
         assert argv[argv.index("--mdt-disks") + 1] == "5"
@@ -492,6 +500,7 @@ def _split(tmp_path: Path, suites: list[str], **kw: Any):
         **CFG,
         "shapes": _shapes(*kw.pop("defs", [])),
         "default_shape": kw.pop("default", "single"),
+        "lustre_tree": str(tree),
     }
     args = _args(
         suites=suites, subtests_file=str(f), subtests_key="split", **kw
@@ -830,3 +839,293 @@ class TestCommandWithShapes:
         )
         with pytest.raises(SystemExit):
             sq.cmd_suite_queue(args)
+
+
+class TestReviewFixes2:
+    """The second review's findings."""
+
+    def test_a_server_crash_while_the_run_goes_is_a_crash(
+        self, tmp_path: Path
+    ) -> None:
+        crash = {
+            "verdict": "server-crash",
+            "results": [("1", "PASS", 3)],
+            "unfinished": "2",
+        }
+        jobs = [_cjob("rs+cluster", ["1", "2", "3"], 300)]
+        ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert jobs[0]["state"] == "done"
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == ["crash", "done"]
+        assert jobs[0]["attempts"][0]["rebooted"] == ["tt-q-cl1-oss1"]
+        assert jobs[0]["attempts"][1]["only"] == ["2", "3"]
+        assert ("save_crash", "tt-q-cl1") in ops.calls
+        assert ops.made == [("tt-q-cl1", "cluster")] * 2
+
+    def test_a_reboot_found_when_the_run_ends_remakes_the_cluster(
+        self, tmp_path: Path
+    ) -> None:
+        done_crash = {**_pass(["1"]), "verdict": "done-crash"}
+        jobs = [_cjob("a+cluster", ["1"], 300), _cjob("b+cluster", ["1"], 60)]
+        ops = FakeOps({"a+cluster": [done_crash], "b+cluster": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert len(jobs[0]["attempts"]) == 1
+        assert ("save_crash", "tt-q-cl1") in ops.calls
+        # Not reused for b, and its times kept out of the store.
+        assert ops.made == [("tt-q-cl1", "cluster")] * 2
+        assert sp.TimingStore().durations("ldiskfs@cluster", "sanity") == {
+            "1": [3]
+        }
+
+    def test_a_timeout_saves_crash_dumps(self, tmp_path: Path) -> None:
+        jobs = [_cjob("a+cluster", ["1", "2"], 60)]
+        hang = {"verdict": "hang", "results": [], "current": ""}
+        ops = FakeOps({"a+cluster": [hang, _pass(["1", "2"])]})
+        q = _queue(tmp_path, jobs, ops, max_clusters=1, job_timeout=1e-9)
+        q.run()
+        assert ("save_crash", "tt-q-cl1") in ops.calls
+        assert jobs[0]["attempts"][0]["verdict"] == "timeout"
+
+    def test_overlap_is_between_subtests_not_spellings(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"cs.sh": _script(["1", "56a", "56b", "57"])})
+        f = tmp_path / "s.json"
+
+        def plan(entry: dict[str, Any], defs: list[str] = []) -> Any:
+            f.write_text(json.dumps({"cs": entry}))
+            cfg = {**CFG, "shapes": _shapes(*defs), "lustre_tree": str(tree)}
+            args = _args(
+                suites=["cs"], subtests_file=str(f), subtests_key="split"
+            )
+            specs, sel = sq.selections_from_args(args, cfg)
+            jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
+            return {j["shape"]: j["only"] for j in jobs}, sq.unclassified(
+                args, specs, tree
+            )
+
+        got, left = plan({"single": ["1", "56"], "cluster": ["56a", "57"]})
+        assert got == {"single": ["1", "56b"], "cluster": ["56a", "57"]}
+        assert left == {}
+        got, _ = plan(
+            {"single": ["1", "56a", "57"], "shapes": {"x": ["56"]}},
+            ["x=cluster:clients=3"],
+        )
+        assert got == {"single": ["1", "57"], "x": ["56a", "56b"]}
+        with pytest.raises(sp.PlanError, match="in shapes"):
+            plan(
+                {"shapes": {"x": ["56"], "y": ["56b"]}},
+                ["x=cluster:clients=3", "y=single:mgs=1"],
+            )
+
+    def test_a_shapes_only_entry_is_queued_with_no_suites_named(
+        self, tmp_path: Path
+    ) -> None:
+        tree, _ = _subsets_tree(tmp_path)
+        f = tmp_path / "s.json"
+        f.write_text(json.dumps({"krb": {"shapes": {"c3": ["1"]}}}))
+        cfg = {
+            **CFG,
+            "shapes": _shapes("c3=cluster:clients=3"),
+            "lustre_tree": str(tree),
+        }
+        args = _args(subtests_file=str(f), subtests_key="split")
+        specs, _ = sq.selections_from_args(args, cfg)
+        assert [(s.suite, s.shape) for s in specs] == [
+            ("krb", "c3"),
+            ("krb", "cluster"),
+        ]
+
+    def test_a_single_vm_is_never_looked_up_as_a_cluster(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no(name: str) -> Any:
+            raise AssertionError(f"looked up cluster {name}")
+
+        monkeypatch.setattr(sq.ClusterInfo, "load", staticmethod(no))
+        ops = sq.Ops({}, Path("/q"))
+        ops.kinds["tt-q1"] = "single"
+        assert ops._t("tt-q1").kind == "vm"
+
+    def test_a_cluster_that_will_not_go_names_cluster_destroy(
+        self, tmp_path: Path
+    ) -> None:
+        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
+        jobs = [_cjob("a+cluster", ["1"], 60)]
+        ops = FakeOps({"a+cluster": [dict(crash), _pass(["1"])]})
+        ops.fail_destroy = {"tt-q-cl1"}
+        q = _queue(tmp_path, jobs, ops, max_clusters=1)
+        q.run()
+        assert (
+            "ltvm cluster destroy tt-q-cl1" in (tmp_path / sq.LOG).read_text()
+        )
+
+    def test_setup_and_cleanup_alone_are_a_setup_failure(
+        self, tmp_path: Path
+    ) -> None:
+        steps = {
+            "verdict": "done",
+            "results": [("setup", "PASS", 4), ("cleanup", "PASS", 1)],
+        }
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [dict(steps), _pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "setup-fail",
+            "done",
+        ]
+
+    def test_excluded_siblings_are_neither_counted_nor_timed(
+        self, tmp_path: Path
+    ) -> None:
+        job = _job("sanity", ["75"], 60)
+        job["except"] = ["75a"]
+        rows = [("75", "PASS", 5), ("75a", "SKIP", 0)]
+        ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
+        q = _queue(tmp_path, [job], ops, max_vms=1)
+        q.run()
+        s = sq.summarize(tmp_path, q.state)["suites"][0]
+        assert (s["pass"], s["skip"]) == (1, 0)
+        assert sp.TimingStore().durations("ldiskfs", "sanity") == {"75": [5]}
+
+    def test_ci_is_asked_for_a_shape_whose_own_times_fall_short(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"rs.sh": _script(["1", "2"])})
+        sp.TimingStore().record(
+            "ldiskfs",
+            [
+                {
+                    "name": "rs",
+                    "subtests": [
+                        {"name": f"test_{t}", "status": "PASS", "duration": 5}
+                        for t in ("1", "2")
+                    ],
+                }
+            ],
+        )
+        asked: list[str] = []
+
+        def ci(suite: str) -> dict[str, float]:
+            asked.append(suite)
+            return {"1": 100.0, "2": 100.0}
+
+        specs = [
+            sp.SuiteSpec("rs", shape="single", extra=[sp.Selection(["1"])]),
+            sp.SuiteSpec(
+                "rs",
+                shape="cluster",
+                kind="cluster",
+                extra=[sp.Selection(["2"])],
+            ),
+        ]
+        jobs = sp.plan(
+            specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
+        )
+        assert asked == ["rs"]
+        assert jobs[0]["sources"] == {"local": 1}
+        assert jobs[1]["sources"] == {"ci": 1}
+
+    def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:
+        jobs = [_cjob(f"c{i}+cluster", ["1"], 60) for i in range(3)] + [
+            _job(f"s{i}", ["1"], 60) for i in range(3)
+        ]
+        ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops.create_seconds = 0.05
+        q = _queue(tmp_path, jobs, ops, max_vms=3, max_clusters=3)
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        assert ops.most_in_create["cluster"] == 1
+        assert ops.most_in_create["single"] > 1
+
+
+class TestChildren:
+    def test_a_create_past_its_time_is_killed_with_its_group(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pidfile = tmp_path / "grandchild"
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm",
+            lambda: [
+                "bash",
+                "-c",
+                f"sleep 300 & echo $! > {pidfile}; wait",
+                "x",
+            ],
+        )
+        monkeypatch.setattr(sq, "kill_group", lambda pg: sq.os.killpg(pg, 9))
+        seen: list[Any] = []
+        ops = sq.Ops({}, tmp_path)
+        ops.on_child = lambda name, child: seen.append(child)
+        t0 = time.monotonic()
+        assert not ops._ltvm("tt-q-cl1", [], 1)
+        assert time.monotonic() - t0 < 30
+        assert seen[0]["pid"] > 0 and seen[-1] is None
+        grandchild = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("the per-node create outlived the timeout")
+
+    def test_failover_clusters_get_two_waits(self) -> None:
+        cfg = {**CFG, "create_wait": 100}
+        cfg["shapes"] = ss.shapes_from_args(["fo=cluster:failover=mds"], cfg)
+        ops = sq.Ops(cfg, Path("/q"))
+        assert ops.create_timeout("single") == 1000
+        assert ops.create_timeout("cluster") == 1900
+        assert ops.create_timeout("fo") == 2000
+
+    def test_resume_stops_the_dead_runners_children_first(
+        self, tmp_path: Path
+    ) -> None:
+        p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        try:
+            jobs = [_job("a", ["1"], 60)]
+            ops = FakeOps({})
+            q = _queue(tmp_path, jobs, ops, max_vms=1)
+            t0 = sq.now()
+            child = {"pid": p.pid, "start": sq.proc_start(p.pid)}
+            q.state["vms"] = [
+                {
+                    "name": "tt-q1",
+                    "index": 1,
+                    "shape": "single",
+                    "created": t0,
+                    "up": None,
+                    "destroyed": None,
+                    "result": "creating",
+                    "child": child,
+                },
+            ]
+            ops.existing = {"tt-q1"}
+            # A pid that is no longer that process is left alone.
+            assert not sq.stop_child({**child, "start": "0"})
+            # A dead runner's children are init's, which reaps them; here
+            # the test is their parent and must.
+            reaper = threading.Thread(target=p.wait, daemon=True)
+            reaper.start()
+            sq.prepare_resume(q)
+            reaper.join(10)
+            assert p.returncode is not None and p.returncode != 0
+            assert "child" not in q.state["vms"][0]
+            assert ("destroy", "tt-q1") in ops.calls
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+    def test_the_state_names_a_running_child(self, tmp_path: Path) -> None:
+        q = _queue(tmp_path, [], FakeOps({}))
+        q.vm_record("tt-q1", 1)
+        q.ops.on_child("tt-q1", {"pid": 5, "start": "9"})  # type: ignore[misc]
+        saved = json.loads((tmp_path / sq.STATE).read_text())
+        assert saved["vms"][0]["child"] == {"pid": 5, "start": "9"}
+        q.ops.on_child("tt-q1", None)  # type: ignore[misc]
+        assert "child" not in q.state["vms"][0]

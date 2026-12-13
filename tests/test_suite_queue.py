@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,9 @@ class FakeOps(sq.Ops):
         self.gates: dict[str, threading.Event] = {}
         self.started = threading.Event()
         self.made: list[tuple[str, str]] = []
+        self.in_create: dict[str, int] = {}
+        self.most_in_create: dict[str, int] = {}
+        self.create_seconds = 0.0
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
@@ -64,6 +68,14 @@ class FakeOps(sq.Ops):
     def create(self, vm: str, shape: str = "single") -> bool:
         self._call("create", vm)
         self.made.append((vm, shape))
+        with self.lock:
+            self.in_create[shape] = self.in_create.get(shape, 0) + 1
+            self.most_in_create[shape] = max(
+                self.most_in_create.get(shape, 0), self.in_create[shape]
+            )
+        time.sleep(self.create_seconds)
+        with self.lock:
+            self.in_create[shape] -= 1
         gate = self.gates.get(vm)
         if gate is not None:
             assert gate.wait(10)
@@ -128,6 +140,11 @@ class FakeOps(sq.Ops):
             return RunStatus(run_id, "done", rc=s.get("rc", 0))
         if v == "crash":
             return RunStatus(run_id, "died", rebooted=[vm])
+        if v == "server-crash":
+            # A cluster's server crashed; the run on the client goes on.
+            return RunStatus(run_id, "running", rebooted=[f"{vm}-oss1"])
+        if v == "done-crash":
+            return RunStatus(run_id, "done", rc=0, rebooted=[f"{vm}-oss1"])
         if v == "died":
             return RunStatus(run_id, "died")
         return RunStatus(run_id, "running", current=s.get("current", ""))
@@ -751,12 +768,17 @@ class TestReviewFixes:
     ) -> None:
         seen: dict[str, Any] = {}
 
-        def run(argv: list[str], **kw: Any) -> Any:
-            seen.update(kw)
-            return argparse.Namespace(returncode=0)
+        class Popen:
+            pid = 999999
+
+            def __init__(self, argv: list[str], **kw: Any) -> None:
+                seen.update(kw)
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
 
         monkeypatch.setenv("LTVM_OWNER_ID", "claude:someone")
-        monkeypatch.setattr(sq.subprocess, "run", run)
+        monkeypatch.setattr(sq.subprocess, "Popen", Popen)
         ops = sq.Ops({"owner": "suite-queue:/q"}, tmp_path)
         assert ops.destroy("tt-q1")
         assert seen["env"]["LTVM_OWNER_ID"] == "suite-queue:/q"

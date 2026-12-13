@@ -50,7 +50,16 @@ CLUSTER_DEFAULT: dict[str, Any] = {
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
     SINGLE: ("mdts", "osts", "mgs", "nics"),
-    CLUSTER: ("mds", "oss", "clients", "mdts", "osts", "mgs", "failover"),
+    CLUSTER: (
+        "mds",
+        "oss",
+        "clients",
+        "mdts",
+        "osts",
+        "mgs",
+        "failover",
+        "nics",
+    ),
 }
 _INT = {"vcpus", "mem", "mdts", "osts", "mds", "oss", "clients", "nics"}
 _KEYS = {
@@ -138,16 +147,13 @@ def shapes_from_args(
     return out
 
 
-def tag(shape: dict[str, Any]) -> str:
+def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
     """What keys a shape's timings: the kind, and the layout settings
-    that differ from the kind's own default ('' for a plain single VM,
-    whose timings are the ones every older store holds)."""
+    that differ from the kind's default, which for a single VM is the
+    queue's own (*cfg*): '' for that VM, whose timings are the ones
+    every older store holds."""
     kind = str(shape["kind"])
-    base = (
-        single_default({}) | {"mdts": shape["mdts"], "osts": shape["osts"]}
-        if kind == SINGLE
-        else CLUSTER_DEFAULT
-    )
+    base = single_default(cfg or {}) if kind == SINGLE else CLUSTER_DEFAULT
     diff = [
         f"{k}={shape[k]}"
         for k in _LAYOUT[kind]

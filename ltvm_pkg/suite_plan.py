@@ -233,21 +233,34 @@ class Split:
     shapes: dict[str, list[str]] = field(default_factory=dict)
 
 
-def load_split_file(path: Path) -> dict[str, Split]:
+def load_split_file(path: Path, tree: Path | None = None) -> dict[str, Split]:
     """The cluster subsets file read for a split between shapes:
     {suite: {"single": [...], "cluster": [...], "unsure": [...],
     "whole_suite_on_cluster": bool, "shapes": {NAME: [...]}}}, keyed as
     the file keys them.  A name in a `shapes` list goes to that shape
     whatever else lists it, and may be in only one; a name in the
-    single list and in the cluster or unsure list goes to the cluster."""
+    single list and in the cluster or unsure list goes to the cluster.
+
+    With *tree*, each list is first read against the suite's subtests
+    as a selection is: a group number (56) stands for its subtests (56a,
+    56b) unless the suite has a 56 of its own, and names it lacks are
+    dropped.  So the overlaps are between subtests, not spellings."""
     data = _read_selection_file(path)
     out: dict[str, Split] = {}
     for suite, value in data.items():
         spec = _file_key(path, suite)
         if not isinstance(value, dict):
             raise PlanError(f"{path}: {suite} is not an object of lists")
+        tests = list_subtests(tree, spec.suite) if tree else None
+
+        def names(label: str, raw: Any) -> list[str]:
+            got = _names(path, label, raw)
+            if tests is None:
+                return got
+            return select(tests, got, spec.suite, strict=False)
+
         lists = {
-            k: _names(path, suite, value.get(k, []))
+            k: names(suite, value.get(k, []))
             for k in ("single", "cluster", "unsure")
         }
         named = value.get("shapes") or {}
@@ -255,10 +268,10 @@ def load_split_file(path: Path) -> dict[str, Split]:
             raise PlanError(f"{path}: {suite}: shapes wants {{NAME: [...]}}")
         shapes: dict[str, list[str]] = {}
         placed: dict[str, str] = {}
-        for name, names in named.items():
+        for name, raw in named.items():
             if not _SHAPE_NAME_RE.match(str(name)):
                 raise PlanError(f"{path}: {suite}: bad shape {name!r}")
-            shapes[name] = _names(path, f"{suite} {name}", names)
+            shapes[name] = names(f"{suite} {name}", raw)
             for t in shapes[name]:
                 if t in placed:
                     raise PlanError(
@@ -732,10 +745,12 @@ def plan(
             f"{fstype}@{stag}" if stag else fstype, spec.suite
         )
         single = store.durations(fstype, spec.suite) if stag else {}
-        if spec.suite not in ci_cache:
-            missing = tests is None or any(t not in local for t in tests)
-            ci_cache[spec.suite] = ci(spec.suite) if ci and missing else {}
-        ci_s = ci_cache[spec.suite]
+        # Asked once per suite, by the first of its specs (one per
+        # shape) whose own timings fall short.
+        missing = tests is None or any(t not in local for t in tests)
+        if ci and missing and spec.suite not in ci_cache:
+            ci_cache[spec.suite] = ci(spec.suite)
+        ci_s = ci_cache.get(spec.suite, {})
         if tests is None:
             # Run whole; guess its length from whatever is known.
             secs, src = estimate(

@@ -1737,18 +1737,36 @@ one after another, and when none is left destroys it and makes one of
 another shape of the kind if that has jobs.  A cluster is made with
 `cluster create --wait` (the host memory check covers every node) and
 `cluster deploy`, run from its local node like `suite run`, and on a
-crash or loss every node's crash dump and console tail go to
-`jobs/<job>/<node>/`.  The owner check covers every node: a cluster is
+crash, timeout or loss every node's crash dump and console tail go to
+`jobs/<job>/<node>/`.  The run lives on client 1, so a server that
+crashes leaves it going: the queue asks for every node's boot_id on
+each look (`query(report_done=True)`, which also checks a run that has
+just ended) and a node that rebooted while the run went is a crash
+(saved, machine remade, rest retried); one found as the run ended keeps
+the results but the machine is still remade, and its times stay out of
+the store.  Cluster creates run one at a time
+(`Queue.cluster_create`): two that each got part of their nodes would
+wait on each other for memory.  The owner check covers every node: a cluster is
 the queue's only when its record's owner and every VM of its names,
 the record's or the shape's (a failed create can leave some), are the
 queue's; destroy is `cluster destroy` and then `destroy` of any node of
-its names left that is the queue's.  Cost is per shape and in all:
+its names left that is the queue's.  Each ltvm child runs in its own
+session (a Ctrl-C does not kill a create midway); its process group is
+kept in the machine's record (`child`, with its start time against pid
+reuse) while it runs, a create or deploy past its limit is killed with
+its whole group (a cluster create's per-node creates included; a
+failover shape gets two create waits), and `--resume` stops a dead
+runner's children before it tears anything down, so an old create's
+rollback cannot destroy nodes a new one holds.  Cost is per shape and in all:
 `vm_hours` counts each node, vCPU-h and GB-h sum the nodes, busy share
 is of the machine's own time.
 
-Timings are per shape: a plain single VM's under the fstype, as
+Timings are per shape: the queue's single VM's under the fstype, as
 always, any other's under `<fstype>@<tag>` (`suite_shape.tag`: the kind
-and the layout settings that differ from its default, `ldiskfs@cluster`).
+and the layout settings that differ from the queue's single VM or the
+default cluster, `ldiskfs@cluster`, `ldiskfs@single:mdts=4`).  Siblings
+a job excluded (recorded as 0 s skips), and auster's setup and cleanup
+when they pass, are left out of the store and the counts.
 A cluster shape estimates from its own, then CI's (which come from
 clusters), then the single VM's.  `ltvm suite timings --shape cluster`
 shows them.
@@ -1756,7 +1774,9 @@ shows them.
 `--subtests-key split` reads the cluster subsets file
 (`{suite: {single, cluster, unsure, whole_suite_on_cluster, shapes}}`,
 keys may carry the suite's environment, `sanity-sec:SHARED_KEY=true`)
-and makes a spec per shape: `Selection(only=single)` on `single`,
+and, after reading each list against the suite's subtests (a group
+number stands for its lettered subtests, so overlaps are between
+subtests, not spellings), makes a spec per shape: `Selection(only=single)` on `single`,
 `Selection(only=list)` for each `shapes: {NAME: [...]}` list on that
 queue shape (it must be defined with `--shape`), and
 `Selection(exclude=single + those lists)` on `cluster`.  The last is the
