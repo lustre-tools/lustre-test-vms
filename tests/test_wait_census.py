@@ -420,6 +420,14 @@ class TestParsing:
             "command",
             "bash -c: sleep 5",
         )
+        imp = ev("", "set -f; e=FULL\n\tst() { lctl get_param -n $1; }")
+        assert wait_report.site_of(imp)[2:] == (
+            "wait_import_state_cmd",
+            "wait_import_state_cmd",
+        )
+        assert wait_report.tunable_of(imp, wait_report.Source(None)).startswith(
+            "reconnect"
+        )
 
     def test_tunable(self, tmp_path: Path) -> None:
         (tmp_path / "s.sh").write_text("x\n\tsleep $((TIMEOUT + 5))\n")
@@ -480,6 +488,25 @@ class TestReport:
             "test": 10,
             "command": 5,
         }
+
+    def test_setup_sleeps_count_outside_the_suites_subtests(
+        self, tmp_path: Path
+    ) -> None:
+        run = make_run(tmp_path)
+        with open(run / "waits" / "n1" / "sleeps.log", "a") as f:
+            f.write(
+                _sleep(1002, 1004, "", "clients_up@x:1").replace(
+                    "\tsanity\t", "\tauster\t"
+                )
+                + "\n"
+            )
+        r = wait_report.load_run(run, 0.1)
+        rep = wait_report.analyse([r], wait_report.Source(None))
+        row = next(x for x in rep["sites"] if x["site"] == "x:1")
+        assert row["by_suite"] == {"sanity (outside subtests)": 2}
+        assert row["suites"] == ["sanity"]
+        fw = next(x for x in rep["sites"] if x["kind"] == "framework")
+        assert fw["by_suite"] == {"sanity": 10}
 
     def test_busy_server_keeps_seconds_busy(self, tmp_path: Path) -> None:
         run = make_run(tmp_path)

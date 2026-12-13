@@ -43,6 +43,12 @@ FRAMEWORK_FILE = "test-framework.sh"
 RUNNERS = {"run_one", "run_one_logged", "run_test", "run_test_filtered", "main"}
 OUTSIDE = "(outside subtests)"
 
+# `bash -c` strings the framework builds, by the helper that builds them:
+# their sleeps have no stack, so the string names the helper.
+COMMAND_HELPERS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^set -f; e=\S+\s+st\(\) \{"), "wait_import_state_cmd"),
+]
+
 # A wait whose length scales with a Lustre timeout is marked with it, so
 # a short-timeouts profile can be priced.  First match wins; each entry
 # is (label, functions in the stack, words in the call site's lines).
@@ -419,7 +425,9 @@ def site_of(ev: Sleep) -> tuple[str, str, str, str]:
     outermost of them, the one test code called."""
     fr = ev.frames
     if not fr or (fr[0].func == "main" and fr[0].file in ("-", "")):
-        return "command", "bash -c: " + _norm_command(ev.command), "", ""
+        cmd = _norm_command(ev.command)
+        helper = next((h for r, h in COMMAND_HELPERS if r.search(cmd)), "")
+        return "command", "bash -c: " + cmd, helper, helper
     top = fr[0]
     site = f"{top.file}:{top.line}"
     chain: list[str] = []
@@ -450,7 +458,7 @@ class Source:
 
 def tunable_of(ev: Sleep, src: Source) -> str:
     """Which timeout a sleep's length scales with, or ''."""
-    funcs = [f.func for f in ev.frames]
+    funcs = [f.func for f in ev.frames] + [site_of(ev)[3]]
     text = [src.line(f.file, f.line) for f in ev.frames[:4]]
     text.append(ev.command)
     for label, fn_re, text_re in TUNABLES:
@@ -474,6 +482,8 @@ class Site:
     nodes: set[str] = field(default_factory=set)
     tunable: str = ""
     text: str = ""
+    # Seconds by suite, and by "<suite> (outside subtests)".
+    by_suite: dict[str, float] = field(default_factory=dict)
 
     def row(self) -> dict[str, Any]:
         return {
@@ -491,6 +501,9 @@ class Site:
             else 0,
             "asked": round(self.asked, 1),
             "tunable": self.tunable,
+            "by_suite": {
+                k: round(v, 1) for k, v in sorted(self.by_suite.items())
+            },
             "line": self.text,
         }
 
@@ -571,11 +584,14 @@ def analyse(runs: list[Run], src: Source) -> dict[str, Any]:
             s.secs.append(ev.secs)
             s.asked += _asked(ev.args)
             hit = _subtest_at(run, ev.t0)
-            suite = ev.suite or (hit.suite if hit else "")
+            # auster's own setup runs with TESTSUITE=auster.
+            own = ev.suite if ev.suite not in ("", "auster") else ""
+            suite = hit.suite if hit else (own or suite_name)
             test = ev.test or (hit.name if hit else "")
-            s.subtests.add(f"{suite} {test}" if test else f"{suite} {OUTSIDE}")
-            if suite:
-                s.suites.add(suite)
+            bucket = suite if hit else f"{suite} {OUTSIDE}"
+            s.subtests.add(f"{suite} {test}" if test and hit else bucket)
+            s.suites.add(suite)
+            s.by_suite[bucket] = s.by_suite.get(bucket, 0.0) + ev.secs
             s.nodes.add(ev.node)
     site_rows = sorted(
         (s.row() for s in sites.values()), key=lambda r: -r["seconds"]
