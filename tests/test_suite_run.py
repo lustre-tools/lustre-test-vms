@@ -78,6 +78,49 @@ class TestRunScript:
         argv = shlex.split(line)
         assert argv[-2:] == ["--only", "42a 39r"]
 
+    def test_range_and_except_are_auster_options(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            except_="39r 42a",
+            start_at="56",
+            stop_at="130",
+        )
+        argv = shlex.split(_auster_line(s))
+        i = argv.index("sanity")
+        assert argv[i + 1 :] == [
+            "--except",
+            "39r 42a",
+            "--start-at",
+            "56",
+            "--stop-at",
+            "130",
+        ]
+
+    def test_selection_env_is_taken_out(self) -> None:
+        rest, sel = suite_run.split_selection(
+            [
+                "START_AT=56",
+                "SHARED_KEY=true",
+                "STOP_AT=130",
+                "ONLY=1 2",
+                "EXCEPT=3",
+                "START_AT_X=1",
+            ]
+        )
+        assert rest == ["SHARED_KEY=true", "START_AT_X=1"]
+        assert sel == {
+            "start_at": "56",
+            "stop_at": "130",
+            "only": "1 2",
+            "except_": "3",
+        }
+
+    def test_empty_selection_env_is_dropped(self) -> None:
+        rest, sel = suite_run.split_selection(["ONLY="])
+        assert rest == [] and sel == {}
+
     def test_env_prefixes_auster_quoted(self) -> None:
         s = suite_run.run_script(
             RID,

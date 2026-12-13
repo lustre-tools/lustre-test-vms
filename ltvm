@@ -3346,11 +3346,35 @@ def build_parser() -> argparse.ArgumentParser:
         "ALWAYS_EXCEPT still applies",
     )
     srp.add_argument(
+        "--except",
+        dest="except_",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="Subtests to skip, space-separated (repeatable)",
+    )
+    srp.add_argument(
+        "--start-at",
+        dest="start_at",
+        default=None,
+        metavar="TEST",
+        help="First subtest to run, in script order (auster --start-at)",
+    )
+    srp.add_argument(
+        "--stop-at",
+        dest="stop_at",
+        default=None,
+        metavar="TEST",
+        help="Last subtest to run, in script order (auster --stop-at)",
+    )
+    srp.add_argument(
         "--env",
         action="append",
         default=None,
         metavar="VAR=VAL",
-        help="Environment for auster (repeatable), e.g. SHARED_KEY=true",
+        help="Environment for auster (repeatable), e.g. SHARED_KEY=true. "
+        "ONLY, EXCEPT, START_AT and STOP_AT become the options above: "
+        "auster clears them before each suite",
     )
     srp.add_argument(
         "--slow",

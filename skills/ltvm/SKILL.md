@@ -696,11 +696,17 @@ was a wrong result when left out (the paragraphs below say why):
 ```bash
 id=$(ltvm suite run co1-single sanity)          # returns at once
 ltvm suite run co1-single sanity --only '39r 42a'
+ltvm suite run co1-single sanity --start-at 56 --stop-at 130   # a split
 ltvm suite run co2 sanity-sec --env SHARED_KEY=true --wait  # cluster
 ltvm suite status co1-single [$id]   # running / done rc=N / died
 ltvm suite collect co1-single $id    # logs to ./ltvm-suite/..., summary
 ltvm suite collect co1-single $id --debug-logs   # the debug logs as well
 ```
+
+Split a suite with `--start-at`/`--stop-at` (or `--only`, `--except`),
+never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
+before each suite, so as environment they ran the whole suite on every
+VM.  `run` now turns them into the options, with a note.
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted

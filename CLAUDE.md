@@ -1591,7 +1591,10 @@ rsyncs the run dir back without `*.debug_log.*` and parses results.yml
 line by line (a killed suite leaves invalid YAML).  `--debug-logs` (on
 `collect` and on `run --wait`) copies the debug logs too; without it
 the summary counts the ones left in the guest (`debug_logs_skipped`
-under `--json`).
+under `--json`).  `--start-at`, `--stop-at`, `--except` and `--only`
+become auster's own options: auster's `run_suites()` unsets ONLY,
+EXCEPT, START_AT and STOP_AT before each suite, so `run` takes them out
+of `--env` and passes them as options (`suite_run.split_selection()`).
 
 Collected results go to `./ltvm-suite/<target>/<run-id>/` under the
 working directory (`suite_run.results_root()`), where people look for

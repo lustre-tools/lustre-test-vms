@@ -134,6 +134,34 @@ def env_assignments(env: list[str]) -> list[str]:
     return out
 
 
+# auster's run_suites() unsets these before each suite and takes them
+# only as its own options, so as environment they are silently ignored:
+# a split given as START_AT/STOP_AT ran the whole suite on every VM.
+SELECTION_VARS = {
+    "ONLY": "only",
+    "EXCEPT": "except_",
+    "START_AT": "start_at",
+    "STOP_AT": "stop_at",
+}
+
+
+def split_selection(env: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Take ONLY, EXCEPT, START_AT and STOP_AT out of *env*.
+
+    Returns the rest of *env* and {option dest: value} for those found.
+    """
+    rest: list[str] = []
+    sel: dict[str, str] = {}
+    for item in env:
+        m = _ENV_RE.match(item)
+        if m and m.group(1) in SELECTION_VARS:
+            if m.group(2):
+                sel[SELECTION_VARS[m.group(1)]] = m.group(2)
+        else:
+            rest.append(item)
+    return rest, sel
+
+
 def run_dir(run_id: str) -> str:
     return f"{SUITE_ROOT}/{run_id}"
 
@@ -144,6 +172,9 @@ def run_script(
     suite: str,
     *,
     only: str | None = None,
+    except_: str | None = None,
+    start_at: str | None = None,
+    stop_at: str | None = None,
     env: list[str] | None = None,
     reformat: bool = True,
     slow: bool = False,
@@ -159,6 +190,12 @@ def run_script(
     auster += ["-H", "-d", f"{d}/logs", suite]
     if only:
         auster += ["--only", only]
+    if except_:
+        auster += ["--except", except_]
+    if start_at:
+        auster += ["--start-at", start_at]
+    if stop_at:
+        auster += ["--stop-at", stop_at]
     lines = [
         "#!/bin/bash",
         f"echo $$ > {d}/pid",
@@ -748,9 +785,26 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             "--debug-logs only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
-    only = " ".join(args.only) if args.only else None
+    chosen = {
+        "only": " ".join(args.only) if args.only else None,
+        "except_": " ".join(getattr(args, "except_", None) or []) or None,
+        "start_at": getattr(args, "start_at", None),
+        "stop_at": getattr(args, "stop_at", None),
+    }
     env = list(args.env or [])
     env_assignments(env)
+    env, from_env = split_selection(env)
+    for key, value in from_env.items():
+        var = key.rstrip("_").upper()
+        flag = "--" + key.rstrip("_").replace("_", "-")
+        if chosen[key]:
+            die(f"{flag} and --env {var}= both given")
+        _note(
+            f"--env {var}= passed to auster as {flag}: auster clears "
+            f"{var} before each suite",
+            getattr(args, "json", False),
+        )
+        chosen[key] = value
 
     t = resolve_target(args.target)
     vm_claim.require_all(t.nodes, "run a suite on")
@@ -784,7 +838,10 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
         run_id,
         libdir,
         args.suite,
-        only=only,
+        only=chosen["only"],
+        except_=chosen["except_"],
+        start_at=chosen["start_at"],
+        stop_at=chosen["stop_at"],
         env=env,
         reformat=not args.no_reformat,
         slow=args.slow,
