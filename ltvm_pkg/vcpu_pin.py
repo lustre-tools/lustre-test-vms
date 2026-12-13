@@ -4,8 +4,8 @@ A pinned VM gets one physical core per vCPU.  Each vCPU thread runs on
 the first CPU of its core and QEMU's other threads (main loop, I/O,
 vhost workers) on those cores' SMT siblings, so a woken vCPU finds its
 core's caches warm and is never queued behind QEMU's own work.  On
-Sookie, with the guest's periodic tick, this took a sanity subset from
-196 s to 135 s (docs/VM_EXIT_OVERHEAD.md).
+Sookie it took a 4-vCPU guest's sanity subset from 178 s to 153 s and
+made no difference to a 2-vCPU one (docs/VM_EXIT_OVERHEAD.md).
 
 Cores are allocated under the launch lock that every start already
 takes (``qemu_run._launch_lock``).  A VM holds the CPUs in its

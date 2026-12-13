@@ -80,7 +80,11 @@ An idle tickless guest costs almost nothing (250 exits a second).
   on the SMT siblings): sanity 223 s for 339 CPU-s, 4K x1 1,354 RPC/s.
   With `nohz=off` as well, 135 s for 231 CPU-s and 3,338 RPC/s: the two
   compound.  The largest gain measured, and what a host-node placement
-  option should do.
+  option should do.  `ltvm create --pin` does it now; re-measured
+  2026-12-13 with the performance governor, two rounds each, a pinned
+  and an unpinned rocky9 guest side by side: 153 s pinned against 178 s
+  on 4 vCPUs (251 host CPU-s against 300), and no difference on 2 vCPUs
+  (185 s against 183 s, four rounds each).
 - **`-overcommit cpu-pm=on`** on top: guest HLT and PAUSE no longer
   exit, and with them the reschedule IPIs.  Sanity 125 s, 4K x1 5,740,
   but each vCPU is a fully busy host CPU, idle or not (4.0 per idle

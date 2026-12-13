@@ -1130,9 +1130,12 @@ NUMA node whose best cores are least busy (`--host-node`'s, if set),
 across nodes only when no node has enough, and with too few free starts
 the VM unpinned with a warning.  Unpinned VMs and other processes are
 not kept off pinned cores.  macOS and WSL2: nothing, with a note when the
-VM asked by name.  `ltvm list` shows `pinned=<cpus>`.  On Sookie
-[docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) measured a 4-vCPU
-sanity subset at 196 s unpinned, 135 s pinned.
+VM asked by name.  `ltvm list` shows `pinned=<cpus>`.  On Sookie, with
+the performance governor and a pinned and an unpinned guest side by
+side, the sanity subset of
+[docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) took 153 s pinned
+against 178 s on 4-vCPU guests (251 host CPU-s against 300), and 185 s
+against 183 s on 2-vCPU ones: pin VMs of 4 vCPUs or more.
 
 **NMI:** an x86 guest boots with the NMI panic knobs set
 (`qemu_run.NMI_PANIC_ARGS`: `unknown_nmi_panic` and `sysctl.kernel.*`
