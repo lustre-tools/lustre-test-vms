@@ -595,11 +595,13 @@ def estimate(
     ci: dict[str, float],
     fallback: dict[str, list[int]] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Seconds per subtest and where each figure came from (local, ci,
-    single, default).  CI means are scaled by this suite's own local/CI
-    ratio where five or more subtests have both, else by CI_SCALE.
-    *fallback* is a single VM's times, for a cluster shape that has
-    none of its own: after CI's, which come from clusters."""
+    """Seconds per subtest and where each figure came from (ci, local,
+    single, default).  Autotest's mean comes first, since it rests on
+    many runs where the local store has a few, some of them odd; it is
+    scaled by this suite's own local/CI ratio where five or more
+    subtests have both, else by CI_SCALE.  Local times cover what CI
+    lacks (new subtests, suites Autotest does not run), then *fallback*,
+    a single VM's times for a cluster shape with none of its own."""
     med = {t: float(statistics.median(v)) for t, v in local.items() if v}
     fb = {
         t: float(statistics.median(v)) for t, v in (fallback or {}).items() if v
@@ -613,10 +615,10 @@ def estimate(
     secs: dict[str, float] = {}
     src: dict[str, str] = {}
     for t in tests:
-        if t in med:
-            secs[t], src[t] = med[t], "local"
-        elif t in ci:
+        if t in ci:
             secs[t], src[t] = ci[t] * scale, "ci"
+        elif t in med:
+            secs[t], src[t] = med[t], "local"
         elif t in fb:
             secs[t], src[t] = fb[t], "single"
         else:
@@ -744,10 +746,8 @@ def plan(
             f"{fstype}@{stag}" if stag else fstype, spec.suite
         )
         single = store.durations(fstype, spec.suite) if stag else {}
-        # Asked once per suite, by the first of its specs (one per
-        # shape) whose own timings fall short.
-        missing = tests is None or any(t not in local for t in tests)
-        if ci and missing and spec.suite not in ci_cache:
+        # Asked once per suite, by its first spec.
+        if ci and spec.suite not in ci_cache:
             ci_cache[spec.suite] = ci(spec.suite)
         ci_s = ci_cache.get(spec.suite, {})
         if tests is None:
