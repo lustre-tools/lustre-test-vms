@@ -120,14 +120,14 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "fs2": 0,
         "nics": 1,
         "slow": 0,
-        "disk": str(cfg["disk_size"]) if cfg.get("disk_size") else "",
+        "disk": str(cfg["disk_size"]).upper() if cfg.get("disk_size") else "",
     }
 
 
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
     if cfg.get("disk_size"):
-        d["disk"] = str(cfg["disk_size"])
+        d["disk"] = str(cfg["disk_size"]).upper()
     return d
 
 
@@ -151,7 +151,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             if k in _FLAG and out[k] > 1:
                 raise ShapeError(f"shape {spec!r}: {k} is 0 or 1")
         else:
-            out[k] = v
+            out[k] = v.upper() if k == "disk" else v
     if kind == SINGLE:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")

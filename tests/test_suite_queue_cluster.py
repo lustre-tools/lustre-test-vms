@@ -116,6 +116,12 @@ class TestShapes:
         assert "--nic" not in argv
         assert "fs2 disks" in ss.describe(s)
 
+    def test_a_lowercase_disk_size_is_accepted(self) -> None:
+        cfg = {**CFG, "disk_size": "2g"}
+        assert ss.parse("single:fs2=1", cfg)["disk"] == "2G"
+        assert ss.parse("cluster:clients=1", cfg)["disk"] == "2G"
+        assert ss.parse("single:disk=400m", CFG)["disk"] == "400M"
+
     def test_a_single_shape_sets_its_own_disk_size(self) -> None:
         s = ss.parse("single:disk=400M", CFG)
         ops = sq.Ops({**CFG, "shapes": {"small": s}}, Path("/q"))
