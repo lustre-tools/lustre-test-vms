@@ -728,8 +728,12 @@ ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
-clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
-(`c3=cluster:clients=3`, `mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
+clients, 2 GB a node).  Every VM gets 4 vCPUs by default, because fewer
+hide races; `--vcpus` or a shape's `vcpus=` changes it.  Jobs
+are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines
+more (`c2=cluster:servers=combined,clients=1` for a server node holding
+every target and one client, `c3=cluster:clients=3`,
+`mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
 for conf-sanity's second file system on disks, `nis2=single:nics=2`
 for two LNet interfaces, `fo=cluster:failover=mds+oss`,
 `slow=single:slow=1` for SLOW=yes), and `SUITE@NAME` puts a suite on
@@ -737,8 +741,10 @@ one.  With `--subtests-key split`, each suite in the
 file runs its `single` list on single VMs and everything else of it
 (`cluster`, `unsure`, and subtests in no list, which it notes) on a
 cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape
-`mgt` instead.  A suite the file does not name runs whole on
-`--default-shape`.
+`mgt` instead, and a skip of one of those on its shape is an error in
+the summary (`--no-placed-skips-fail` turns that off): a shape too
+small for a subtest makes it skip, not fail.  A suite the file does not
+name runs whole on `--default-shape`.
 
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary

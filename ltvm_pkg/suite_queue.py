@@ -81,6 +81,10 @@ DEFAULT_MAX_CLUSTERS = 1
 _CURRENT = re.compile(r"^== \S+ test (\S+?):")
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
+# Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
+# whose message replaces the other two): not the shape's doing, so not
+# a placed subtest's error.
+_EXCLUDED_SKIP = re.compile(r"^skipping ((ALWAYS )?excluded|SLOW) test ")
 
 
 def now() -> float:
@@ -1380,10 +1384,23 @@ def job_label(
     return str(last)
 
 
+def placed_skip(job: dict[str, Any], r: dict[str, Any]) -> bool:
+    """A skip of a subtest the split file put on this job's shape, for
+    a reason other than the run's own exclusions: the shape may be too
+    small for it."""
+    return (
+        bool(job.get("placed"))
+        and r.get("status") == "SKIP"
+        and not _EXCLUDED_SKIP.match(str(r.get("error") or ""))
+    )
+
+
 def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     suites: dict[str, dict[str, Any]] = {}
     jobs_out: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
+    placed_skips: list[dict[str, Any]] = []
+    check_placed = bool((state.get("config") or {}).get("placed_skips_fail"))
     busy: dict[str, float] = {}
     for job in state["jobs"]:
         res = job_results(qdir, job)
@@ -1419,9 +1436,31 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 s["pass"] += 1
             elif st == "SKIP":
                 s["skip"] += 1
+                if check_placed and placed_skip(job, r):
+                    placed_skips.append(
+                        {
+                            "suite": job["suite"],
+                            "name": name,
+                            "shape": job_shape(job),
+                            "error": r.get("error", ""),
+                            "job": job["id"],
+                        }
+                    )
             else:
                 s["fail"] += 1
                 failures.append(r)
+        if check_placed and job.get("placed") and label == "skip":
+            # The suite skipped itself before any subtest (too few
+            # clients for it, say): every placed subtest went unrun.
+            placed_skips.append(
+                {
+                    "suite": job["suite"],
+                    "name": " ".join(job.get("tests") or []) or "(suite)",
+                    "shape": job_shape(job),
+                    "error": "the suite skipped itself",
+                    "job": job["id"],
+                }
+            )
         s["not_run"] += len(missing)
         for t in missing:
             failures.append(
@@ -1483,6 +1522,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             }
             for f in failures
         ],
+        "placed_skips": placed_skips,
         "cost": cost,
     }
 
@@ -1528,7 +1568,9 @@ def _cost(
         a["machine"] += life
         a["vm"] += life * nodes
         a["setup"] += max(0.0, (rec["up"] or end) - born)
-        a["vcpu"] += life * float(rec["vcpus"] or cfg.get("vcpus") or 2)
+        a["vcpu"] += life * float(
+            rec["vcpus"] or cfg.get("vcpus") or suite_shape.DEFAULT_VCPUS
+        )
         a["mb"] += life * float(rec["mem"] or cfg.get("mem") or 2048)
     for shape, b in busy.items():
         acc(shape)["busy"] += b
@@ -1611,6 +1653,17 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  {f['status']} {f['suite']} {f['name']} "
             f"({f.get('duration') or '?'}s, {f['job']}): {f['error']}"
         )
+    placed = summary.get("placed_skips") or []
+    if placed:
+        print(
+            f"  {len(placed)} subtests skipped on the shape the subtests "
+            f"file put them on (an error: the shape may be too small)"
+        )
+    for f in placed:
+        print(
+            f"  SKIP@{f['shape']} {f['suite']} {f['name']} ({f['job']}): "
+            f"{f['error']}"
+        )
     c = summary["cost"]
     shapes = c.get("shapes") or {}
     if len(shapes) > 1:
@@ -1657,6 +1710,9 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         die("--max-clusters must be 0 or more")
     if args.chunk_minutes <= 0:
         die("--chunk-minutes must be more than 0")
+    placed = getattr(args, "placed_skips_fail", None)
+    if placed is None:
+        placed = getattr(args, "subtests_key", None) == "split"
     cfg = {
         "lustre_tree": str(tree),
         "target": args.os_target,
@@ -1680,6 +1736,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
+        "placed_skips_fail": bool(placed),
         "cluster_create_opts": list(
             getattr(args, "cluster_create_opt", None) or []
         ),
@@ -1722,6 +1779,8 @@ def selections_from_args(
     cluster shape; `whole_suite_on_cluster` runs that rest, the single
     list included, whole on the cluster.  A suite with no entry, or one
     given a shape (`SUITE@NAME`), runs on that shape or the default.
+    The `shapes` lists' specs are marked placed, for the summary's
+    check of their skips.
     """
     cfg = cfg or {}
     shapes: dict[str, Any] = cfg.get("shapes") or {
@@ -1730,6 +1789,7 @@ def selections_from_args(
     }
     default = str(cfg.get("default_shape") or suite_shape.SINGLE)
     split = args.subtests_key == "split"
+    tree = Path(cfg["lustre_tree"]) if cfg.get("lustre_tree") else None
     from_file: dict[str, suite_plan.Selection] = {}
     splits: dict[str, suite_plan.Split] = {}
     if args.subtests_file:
@@ -1739,10 +1799,7 @@ def selections_from_args(
                 raise suite_plan.PlanError(
                     "--subtests-except does not go with --subtests-key split"
                 )
-            splits = suite_plan.load_split_file(
-                path,
-                Path(cfg["lustre_tree"]) if cfg.get("lustre_tree") else None,
-            )
+            splits = suite_plan.load_split_file(path, tree)
         else:
             from_file = suite_plan.load_selection_file(
                 path, args.subtests_key, args.subtests_except
@@ -1776,6 +1833,7 @@ def selections_from_args(
         spec: suite_plan.SuiteSpec,
         shape: str,
         extra: list[suite_plan.Selection],
+        placed: bool = False,
     ) -> suite_plan.SuiteSpec:
         if shape not in shapes:
             raise suite_plan.PlanError(
@@ -1788,6 +1846,7 @@ def selections_from_args(
             shape,
             str(shapes[shape]["kind"]),
             list(spec.extra) + extra,
+            placed,
         )
 
     specs: list[suite_plan.SuiteSpec] = []
@@ -1814,6 +1873,7 @@ def selections_from_args(
                     spec,
                     name,
                     extra + [suite_plan.Selection(names, [], strict=False)],
+                    placed=True,
                 )
             )
         # The rest: the complement of every other spec's list, so no
@@ -1932,6 +1992,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
             saved["config"]["max_clusters"] = args.max_clusters
+        if getattr(args, "placed_skips_fail", None) is not None:
+            saved["config"]["placed_skips_fail"] = args.placed_skips_fail
         held = _lock(qdir)
         q = Queue(qdir, saved, Ops(saved["config"], qdir), use_json)
         q.log(f"resuming {qdir}")
@@ -2061,7 +2123,7 @@ def _run(q: Queue, held: Any) -> int:
     else:
         print_summary(summary)
     ok = all(j["result"] in ("pass", "skip") for j in summary["jobs"])
-    return EXIT_OK if ok else EXIT_ERROR
+    return EXIT_OK if ok and not summary["placed_skips"] else EXIT_ERROR
 
 
 # -- ltvm suite timings ----------------------------------------------------
