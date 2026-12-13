@@ -283,6 +283,8 @@ class TestBuildLustreMounts:
                 "ltvm_pkg.lustre_build.run_podman_with_cleanup", side_effect=run
             ),
             patch("ltvm_pkg.lustre_build._container_exists", return_value=True),
+            # an x86_64 host: a native build on any CI runner
+            patch("platform.machine", return_value="x86_64"),
         ):
             try:
                 build_lustre(
