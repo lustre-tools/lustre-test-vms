@@ -1722,11 +1722,23 @@ burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
 client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
-`single:mgs=1,mdts=4`, `nics=2` on either); `SUITE@NAME` puts a suite on
-it, `--default-shape` the suites given none.  A single VM's `mgs=1` is
-one more MDT-slot disk that the job names as `MGSDEV` with `MDSCOUNT`
-one lower (`single_env`): deploy writes no MGSDEV, so the environment's
-value stands.
+`single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`, `nics=2`
+and `slow=1` on either); `SUITE@NAME` puts a suite on it,
+`--default-shape` the suites given none.  A single VM's `disk` is its
+disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the
+job names as `MGSDEV` with `MDSCOUNT` one lower (`single_env`): deploy
+writes no MGSDEV, so the environment's value stands.  `fs2=1` is one
+more MDT-slot disk and two more OST-slot disks, named as `fs2mds_DEV`,
+`fs2ost_DEV` and `fs3ost_DEV` with `MDSCOUNT` and `OSTCOUNT` set back:
+conf-sanity's second file system then sits on block devices, which
+its ldiskfs tests 21e, 24a, 24b, 33a, 36, 43b and 77 need (with loop
+images beside a block-device MDT they skip).  `nics=N` is LNet
+interfaces: above 1, every node gets N `--nic tcp:net=tcp0` NICs, all
+on tcp0, and eth0 carries only ssh (setup-lnet-config.sh takes LNet
+off eth0 once a node has an extra NIC, so one extra NIC alone still
+gives LNet one interface).  `slow=1` runs the shape's jobs with
+`SLOW=yes` (auster `-s`), for subtests a suite leaves out without it;
+it and `fs2` key their own timings.
 
 Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
 1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes

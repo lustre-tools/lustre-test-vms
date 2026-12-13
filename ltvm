@@ -3594,10 +3594,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME=SPEC",
         help="Define or redefine a shape (repeatable): single[:k=v,...] "
-        "or cluster[:k=v,...], e.g. c3=cluster:clients=3 or "
-        "mgt=single:mgs=1,mdts=4; cluster defaults to 1 MGS+MDS host "
-        "(2 MDTs), 1 OSS host (4 OSTs), 2 clients, 2 vCPU and 2048 MB "
-        "per node",
+        "or cluster[:k=v,...], e.g. c3=cluster:clients=3, "
+        "mgt=single:mgs=1,mdts=4, fs2=single:fs2=1 (conf-sanity's second "
+        "file system on disks), nis2=single:nics=2 (two LNet NICs), "
+        "fo=cluster:failover=mds+oss or slow=single:slow=1 (SLOW=yes); "
+        "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
+        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node",
     )
     sqp.add_argument(
         "--default-shape",

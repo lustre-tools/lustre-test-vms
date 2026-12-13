@@ -15,14 +15,24 @@ SPEC is the kind, then settings:
     single:mdts=4,mgs=1       4 MDTs and a separate MGT disk
     cluster:clients=3         a third client
     cluster:mgs=separate,failover=mds
+    single:fs2=1              block devices for conf-sanity's second
+                              file system
+    cluster:slow=1            SLOW=yes
 
-Single settings: vcpus, mem, mdts, osts, mgs (1: a separate MGT, on an
-extra disk the job names as MGSDEV), nics (NICs in all; the extra ones
-are `--nic tcp`).  Cluster settings: mds, oss, clients (hosts of each),
-mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per node),
-mgs (combined: on the first MDS host; oss: on the first OSS host, with
-its own disk; separate: a node of its own), failover (mds, oss or
-mds+oss: a partner for the first host of each), nics.
+Single settings: vcpus, mem, disk (per disk; default the queue's
+--disk-size), mdts, osts, mgs (1: a separate MGT, on an
+extra disk the job names as MGSDEV), fs2 (1: three more disks, one
+MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
+fs3ost_DEV), nics, slow.  Cluster settings: mds, oss, clients (hosts of
+each), mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per
+node), mgs (combined: on the first MDS host; oss: on the first OSS host,
+with its own disk; separate: a node of its own), failover (mds, oss or
+mds+oss: a partner for the first host of each), nics, slow.
+
+nics is how many interfaces LNet runs on.  Above 1, each node gets that
+many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
+carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
+shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
 """
 
 from __future__ import annotations
@@ -46,10 +56,11 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "mgs": "combined",
     "failover": "",
     "nics": 1,
+    "slow": 0,
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
-    SINGLE: ("mdts", "osts", "mgs", "nics"),
+    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow"),
     CLUSTER: (
         "mds",
         "oss",
@@ -59,11 +70,35 @@ _LAYOUT = {
         "mgs",
         "failover",
         "nics",
+        "slow",
     ),
 }
-_INT = {"vcpus", "mem", "mdts", "osts", "mds", "oss", "clients", "nics"}
+_INT = {
+    "vcpus",
+    "mem",
+    "mdts",
+    "osts",
+    "mds",
+    "oss",
+    "clients",
+    "nics",
+    "fs2",
+    "slow",
+}
+# Settings that are 0 or 1.
+_FLAG = {"fs2", "slow"}
 _KEYS = {
-    SINGLE: {"vcpus", "mem", "mdts", "osts", "mgs", "nics"},
+    SINGLE: {
+        "vcpus",
+        "mem",
+        "disk",
+        "mdts",
+        "osts",
+        "mgs",
+        "fs2",
+        "nics",
+        "slow",
+    },
     CLUSTER: set(CLUSTER_DEFAULT),
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -82,7 +117,10 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "mdts": int(cfg.get("mdt_disks") or 1),
         "osts": int(cfg.get("ost_disks") or 2),
         "mgs": 0,
+        "fs2": 0,
         "nics": 1,
+        "slow": 0,
+        "disk": str(cfg["disk_size"]) if cfg.get("disk_size") else "",
     }
 
 
@@ -110,12 +148,16 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             if not v.isdigit():
                 raise ShapeError(f"shape {spec!r}: {k} wants a number")
             out[k] = int(v)
+            if k in _FLAG and out[k] > 1:
+                raise ShapeError(f"shape {spec!r}: {k} is 0 or 1")
         else:
             out[k] = v
     if kind == SINGLE:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")
         out["mgs"] = int(out["mgs"])
+        if out["disk"] and not _SIZE_RE.match(str(out["disk"])):
+            raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
         if out["mdts"] < 1 or out["vcpus"] < 1 or out["nics"] < 1:
             raise ShapeError(f"shape {spec!r}: needs an MDT, a vCPU, a NIC")
         return out
@@ -157,7 +199,7 @@ def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
     diff = [
         f"{k}={shape[k]}"
         for k in _LAYOUT[kind]
-        if str(shape.get(k)) != str(base.get(k))
+        if str(shape.get(k, base.get(k))) != str(base.get(k))
     ]
     if kind == SINGLE and not diff:
         return ""
@@ -206,24 +248,66 @@ def size(shape: dict[str, Any]) -> tuple[int, int, int]:
     return n, n * int(shape["vcpus"]), n * int(shape["mem"])
 
 
+def nic_args(shape: dict[str, Any]) -> list[str]:
+    """`--nic` options for each node of *shape*: none for one LNet
+    interface (eth0), else that many tcp NICs on tcp0."""
+    n = int(shape.get("nics") or 1)
+    return ["--nic", "tcp:net=tcp0"] * n if n > 1 else []
+
+
+def single_disks(shape: dict[str, Any]) -> tuple[int, int]:
+    """(MDT-slot, OST-slot) disks a single VM of *shape* is made with:
+    its MDTs and OSTs, and the MGT and fs2 disks after them."""
+    fs2 = int(shape.get("fs2") or 0)
+    mdt = shape["mdts"] + int(shape.get("mgs") or 0) + fs2
+    return mdt, shape["osts"] + 2 * fs2
+
+
 def single_env(shape: dict[str, Any]) -> list[str]:
     """What a job on a single VM of *shape* adds to auster's
-    environment.  A separate MGT is the last MDT-slot disk, which
-    deploy counted as an MDT: the job runs one MDT fewer and names that
-    disk as MGSDEV."""
-    if shape["kind"] != SINGLE or not shape.get("mgs"):
+    environment.  Deploy counts every disk as a target: vda is the
+    root, then the MDT-slot disks, then the OST-slot ones.  A separate
+    MGT is the MDT-slot disk after the MDTs and fs2mds the one after
+    that; fs2ost and fs3ost are the last two OST-slot disks.  The job
+    sets the target counts back to the shape's and names those disks."""
+    if shape["kind"] != SINGLE:
         return []
-    letter = chr(ord("a") + shape["mdts"] + 1)
-    return [f"MDSCOUNT={shape['mdts']}", f"MGSDEV=/dev/vd{letter}"]
+    mgs = int(shape.get("mgs") or 0)
+    fs2 = int(shape.get("fs2") or 0)
+    if not mgs and not fs2:
+        return []
+
+    def dev(n: int) -> str:
+        return f"/dev/vd{chr(ord('a') + n)}"
+
+    mdts, osts = shape["mdts"], shape["osts"]
+    out = [f"MDSCOUNT={mdts}"]
+    if mgs:
+        out.append(f"MGSDEV={dev(mdts + 1)}")
+    if fs2:
+        last_mdt = single_disks(shape)[0]
+        out += [
+            f"OSTCOUNT={osts}",
+            f"fs2mds_DEV={dev(last_mdt)}",
+            f"fs2ost_DEV={dev(last_mdt + osts + 1)}",
+            f"fs3ost_DEV={dev(last_mdt + osts + 2)}",
+        ]
+    return out
 
 
 def describe(shape: dict[str, Any]) -> str:
     n, vcpus, mem = size(shape)
+    extra = ""
+    if int(shape.get("nics") or 1) > 1:
+        extra += f", {shape['nics']} LNet NICs"
+    if shape.get("slow"):
+        extra += ", SLOW=yes"
     if shape["kind"] == SINGLE:
-        extra = " + MGT" if shape.get("mgs") else ""
+        mgt = " + MGT" if shape.get("mgs") else ""
+        fs2 = " + fs2 disks" if shape.get("fs2") else ""
         return (
-            f"1 VM, {vcpus} vCPU, {mem} MB, {shape['mdts']} MDT{extra}, "
-            f"{shape['osts']} OST"
+            f"1 VM, {vcpus} vCPU, {mem} MB, {shape['mdts']} MDT{mgt}, "
+            f"{shape['osts']} OST{fs2}{extra}"
         )
     parts = [
         f"{shape['mds']} MDS x {shape['mdts']} MDT",
@@ -234,4 +318,4 @@ def describe(shape: dict[str, Any]) -> str:
         parts.append(f"MGS {shape['mgs']}")
     if shape.get("failover"):
         parts.append(f"failover {shape['failover']}")
-    return f"{n} VMs ({', '.join(parts)}), {vcpus} vCPU, {mem} MB"
+    return f"{n} VMs ({', '.join(parts)}), {vcpus} vCPU, {mem} MB{extra}"

@@ -194,7 +194,7 @@ class Ops:
     def create_argv(self, name: str, shape: str = "single") -> list[str]:
         c = self.cfg
         s = self.spec(shape)
-        nics = ["--nic", "tcp"] * (int(s.get("nics") or 1) - 1)
+        nics = suite_shape.nic_args(s)
         if s["kind"] == suite_shape.CLUSTER:
             argv = ["cluster", "create", name]
             if c.get("target"):
@@ -219,18 +219,20 @@ class Ops:
         argv = ["create", name]
         if c.get("target"):
             argv.append(c["target"])
+        mdt_disks, ost_disks = suite_shape.single_disks(s)
         argv += [
             "--vcpus",
             str(s["vcpus"]),
             "--mem",
             str(s["mem"]),
             "--mdt-disks",
-            str(s["mdts"] + int(s.get("mgs") or 0)),
+            str(mdt_disks),
             "--ost-disks",
-            str(s["osts"]),
+            str(ost_disks),
         ]
-        if c.get("disk_size") is not None:
-            argv += ["--disk-size", str(c["disk_size"])]
+        disk = s.get("disk") or c.get("disk_size")
+        if disk:
+            argv += ["--disk-size", str(disk)]
         argv += self._common_create() + nics
         if c.get("no_ksm"):
             argv.append("--no-ksm")
@@ -396,9 +398,9 @@ class Ops:
     def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
         # auster unsets ONLY, EXCEPT, START_AT and STOP_AT from the
         # environment, so they go as its options.
+        spec = self.spec(job_shape(job))
         env, sel = suite_run.split_selection(
-            suite_shape.single_env(self.spec(job_shape(job)))
-            + list(job.get("env") or [])
+            suite_shape.single_env(spec) + list(job.get("env") or [])
         )
         only = job.get("only")
         excl = " ".join(
@@ -416,7 +418,7 @@ class Ops:
                 start_at=None if only else sel.get("start_at"),
                 stop_at=None if only else sel.get("stop_at"),
                 env=env,
-                slow=bool(self.cfg.get("slow")),
+                slow=bool(self.cfg.get("slow") or spec.get("slow")),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e

@@ -87,9 +87,74 @@ class TestShapes:
         argv = ops.create_argv("v", "mgt")
         assert argv[argv.index("--mdt-disks") + 1] == "5"
 
+    def test_fs2_disks_on_a_single_vm(self) -> None:
+        s = ss.parse("single:fs2=1", CFG)
+        # vdb the MDT, vdc fs2mds; vdd vde the OSTs, vdf vdg fs2/fs3ost.
+        assert ss.single_disks(s) == (2, 4)
+        assert ss.single_env(s) == [
+            "MDSCOUNT=1",
+            "OSTCOUNT=2",
+            "fs2mds_DEV=/dev/vdc",
+            "fs2ost_DEV=/dev/vdf",
+            "fs3ost_DEV=/dev/vdg",
+        ]
+        s = ss.parse("single:fs2=1,mgs=1,mdts=2", CFG)
+        assert ss.single_disks(s) == (4, 4)
+        assert ss.single_env(s) == [
+            "MDSCOUNT=2",
+            "MGSDEV=/dev/vdd",
+            "OSTCOUNT=2",
+            "fs2mds_DEV=/dev/vde",
+            "fs2ost_DEV=/dev/vdh",
+            "fs3ost_DEV=/dev/vdi",
+        ]
+        assert ss.tag(s, CFG) == "single:mdts=2,mgs=1,fs2=1"
+        ops = sq.Ops({**CFG, "shapes": {"fs2": s}}, Path("/q"))
+        argv = ops.create_argv("v", "fs2")
+        assert argv[argv.index("--mdt-disks") + 1] == "4"
+        assert argv[argv.index("--ost-disks") + 1] == "4"
+        assert "--nic" not in argv
+        assert "fs2 disks" in ss.describe(s)
+
+    def test_a_single_shape_sets_its_own_disk_size(self) -> None:
+        s = ss.parse("single:disk=400M", CFG)
+        ops = sq.Ops({**CFG, "shapes": {"small": s}}, Path("/q"))
+        argv = ops.create_argv("v", "small")
+        assert argv[argv.index("--disk-size") + 1] == "400M"
+        cfg = {**CFG, "disk_size": "3G"}
+        ops = sq.Ops(
+            {**cfg, "shapes": ss.shapes_from_args([], cfg)}, Path("/q")
+        )
+        argv = ops.create_argv("v", "single")
+        assert argv[argv.index("--disk-size") + 1] == "3G"
+        with pytest.raises(ss.ShapeError):
+            ss.parse("single:disk=big", CFG)
+
+    def test_slow_and_nics_key_their_own_timings(self) -> None:
+        s = ss.parse("single:slow=1,nics=2", CFG)
+        assert ss.tag(s, CFG) == "single:nics=2,slow=1"
+        assert ss.nic_args(s) == ["--nic", "tcp:net=tcp0"] * 2
+        assert ss.nic_args(ss.parse("single", CFG)) == []
+        assert ss.single_env(s) == []
+        assert "SLOW=yes" in ss.describe(s)
+        c = ss.parse("cluster:slow=1", CFG)
+        assert ss.tag(c) == "cluster:slow=1"
+        assert "SLOW=yes" in ss.describe(c)
+        # A shape kept in an older queue.json lacks the new keys and
+        # keeps its tag.
+        old = {k: v for k, v in ss.parse("cluster", CFG).items()}
+        del old["slow"]
+        assert ss.tag(old) == "cluster"
+        old = {**ss.parse("single:mdts=4", CFG)}
+        del old["fs2"], old["slow"]
+        assert ss.tag(old, CFG) == "single:mdts=4"
+
     @pytest.mark.parametrize(
         "spec",
         [
+            "single:fs2=2",
+            "single:slow=yes",
+            "cluster:fs2=1",
             "pair",
             "cluster:clients=x",
             "cluster:color=red",
@@ -159,7 +224,9 @@ class TestClusterOps:
         ops = self._ops(defs=["fo=cluster:failover=mds,nics=2"])
         argv = ops.create_argv("q-cl1", "fo")
         assert argv[-2:] == ["--failover", "q-cl1-mds1f=q-cl1-mds1"]
-        assert argv.count("--nic") == 1
+        # Two LNet NICs: two beside eth0, both on tcp0.
+        assert argv.count("--nic") == 2
+        assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
 
     def _fake_state(
         self,
@@ -235,6 +302,21 @@ class TestClusterOps:
         job["env"] = ["A=1"]
         ops.start("tt-q1", job, "x.1")
         assert got[0]["env"] == ["MDSCOUNT=1", "MGSDEV=/dev/vdc", "A=1"]
+        assert got[0]["slow"] is False
+
+    def test_a_slow_shape_runs_its_jobs_with_slow(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+        )
+        ops = self._ops(defs=["slow=single:slow=1", "sc=cluster:slow=1"])
+        ops.start("tt-q1", _cjob("conf-sanity+slow", ["45"], 60, "slow"), "a")
+        ops.start("tt-q1", _cjob("sanityn+sc", ["33a"], 60, "sc"), "b")
+        ops.start("tt-q1", _job("conf-sanity.1of1", ["1"], 60), "c")
+        assert [g["slow"] for g in got] == [True, True, False]
+        assert got[0]["env"] == []
 
 
 class TestMixedQueue:
