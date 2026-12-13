@@ -1437,6 +1437,12 @@ lustre`, then unloading it again), and
 
 ### Clusters
 
+A node spec is `roles:vm[:disks[:osts]]`.  The disk count is the
+node's MDTs or OSTs; a node with both the mds and oss roles takes that
+many of each, or with a fourth field that many OSTs
+(`mgs+mds+oss:co3-srv:2:4`: 2 MDTs, then 4 OSTs, which local.sh names
+after the MDTs).
+
 A cluster may mix targets (`--node-target VM=TARGET`, and
 `--node-kernel VM=KERNEL` for one of that node's own target's kernels).
 Its nodes share one cluster block naming Lustre's directory (LUSTRE,
@@ -1449,6 +1455,7 @@ each node is still deployed with its own family's paths.
 
 ```bash
 sudo ltvm cluster create co2 mgs+mds:co2-mds:1 oss:co2-oss:3
+sudo ltvm cluster create co3 mgs+mds+oss:co3-srv:2:4 client:co3-c1
 ltvm cluster deploy co2 --mount
 ltvm cluster exec co2 oss 'lctl dl'    # runs on EVERY oss node
 ltvm cluster exec co2 co2-oss2 'lctl dl'   # or one node by name

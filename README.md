@@ -351,7 +351,7 @@ Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
 `cluster` sub-actions (each takes `--help`):
 
 ```
-ltvm cluster create <name> [TARGET] <roles:vm[:disks]> ...   (needs root)
+ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ... (needs root)
 ltvm cluster destroy <name>...  Destroy clusters and every node (root)
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node

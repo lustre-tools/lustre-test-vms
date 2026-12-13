@@ -85,6 +85,30 @@ class TestParseNodeSpec:
         assert "abc" in err
         assert "integer" in err.lower() or "disk" in err.lower()
 
+    def test_a_combined_server_takes_its_own_ost_count(self) -> None:
+        """mgs+mds+oss:name:MDTS:OSTS gives the two roles their own
+        disk counts; without the fourth field both take the third."""
+        n = vm_cluster.parse_node_spec("mgs+mds+oss:co1-srv:2:4")
+        assert (n.mdt_disks, n.ost_disks) == (2, 4)
+        n = vm_cluster.parse_node_spec("mds+oss:co1-srv:3")
+        assert (n.mdt_disks, n.ost_disks) == (3, 3)
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "oss:co1-oss:2:4",
+            "mds:co1-mds:1:2",
+            "mds+oss:co1-srv:2:x",
+            "mds+oss:co1-srv:2:4:1",
+            "mds+oss:co1-srv:2:0",
+            "mds+oss:co1-srv:2:\u00b2",
+        ],
+    )
+    def test_an_ost_count_needs_both_server_roles(self, spec: str) -> None:
+        """And a count of 1 or more in ASCII digits."""
+        with pytest.raises(SystemExit):
+            vm_cluster.parse_node_spec(spec)
+
     def test_role_case_insensitive(self) -> None:
         """Roles are lowercased before comparison."""
         n = vm_cluster.parse_node_spec("MDS:co1-mds:2")
@@ -232,6 +256,22 @@ class TestGenerateLocalSh:
         assert "MDSDEV2=/dev/vdc" in text
         assert "OSTDEV1=/dev/vdd" in text
         assert "OSTDEV2=/dev/vde" in text
+
+    def test_combined_server_with_more_osts_than_mdts(self) -> None:
+        """A combined server, 2 MDTs and 4 OSTs on one node, with a
+        client of its own."""
+        node = vm_cluster.parse_node_spec("mgs+mds+oss:co-srv:2:4")
+        c = _cluster(
+            ("co-srv", node.roles, node.mdt_disks, node.ost_disks, "10.0.0.1"),
+            ("co-c1", ["client"], 0, 0, "10.0.0.2"),
+        )
+        text = vm_cluster.generate_local_sh(c)
+        assert "MDSDEV2=/dev/vdc" in text
+        assert "OSTDEV1=/dev/vdd" in text
+        assert "OSTDEV4=/dev/vdg" in text
+        assert "ost4_HOST=co-srv" in text
+        assert "mds2_HOST=co-srv" in text
+        assert "MGSDEV" not in text
 
     def test_clients_listed(self) -> None:
         """Client nodes are available to mounting and test-framework setup."""

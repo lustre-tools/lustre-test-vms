@@ -91,11 +91,13 @@ def _ltvm() -> list[str]:
 def parse_node_spec(spec: str) -> ClusterNode:
     """Parse a node spec like 'mgs+mds:myvm:1' or 'oss:myoss:3'.
 
-    Format: roles:vmname[:diskcount]
+    Format: roles:vmname[:diskcount[:ostcount]].  A node with both the
+    mds and oss roles takes diskcount MDTs and diskcount OSTs, or
+    ostcount OSTs when that is given ('mgs+mds+oss:srv:2:4').
     """
     parts = spec.split(":")
-    if len(parts) < 2:
-        die(f"invalid node spec '{spec}': need roles:name[:disks]")
+    if len(parts) < 2 or len(parts) > 4:
+        die(f"invalid node spec '{spec}': need roles:name[:disks[:osts]]")
 
     roles_str = parts[0]
     name = parts[1]
@@ -111,7 +113,8 @@ def parse_node_spec(spec: str) -> ClusterNode:
         except ValueError:
             die(
                 f"invalid disk count '{parts[2]}' in spec '{spec}': "
-                f"must be a non-negative integer (format: roles:name[:disks])"
+                f"must be a non-negative integer "
+                f"(format: roles:name[:disks[:osts]])"
             )
     else:
         disk_count = 0
@@ -121,12 +124,26 @@ def parse_node_spec(spec: str) -> ClusterNode:
         if r not in ("mgs", "mds", "oss", "client"):
             die(f"unknown role '{r}' in spec '{spec}'")
 
+    ost_count = disk_count
+    if len(parts) > 3:
+        if "mds" not in roles or "oss" not in roles:
+            die(
+                f"node spec '{spec}': a separate OST count is for a node "
+                f"with both the mds and oss roles (mgs+mds+oss:name:2:4)"
+            )
+        if not re.fullmatch(r"[0-9]+", parts[3]) or int(parts[3]) < 1:
+            die(
+                f"invalid OST count '{parts[3]}' in spec '{spec}': must be "
+                f"a positive integer"
+            )
+        ost_count = int(parts[3])
+
     mdt_disks = 0
     ost_disks = 0
     if "mds" in roles:
         mdt_disks = max(disk_count, 1)
     if "oss" in roles:
-        ost_disks = max(disk_count, 1)
+        ost_disks = max(ost_count, 1)
 
     return ClusterNode(
         name=name,
