@@ -1007,6 +1007,7 @@ def _require_cluster_memory(
     from .qemu_run import (
         PODMAN_LABEL,
         REFUSING_PRESSURE,
+        admitted_mb,
         charged_mb,
         guest_memory_budget,
         live_headroom,
@@ -1047,7 +1048,7 @@ def _require_cluster_memory(
         if room is None:
             return
         headroom, live = room
-        total = sum(sizes.values())
+        total = sum(admitted_mb(m, unmerged_ram) for m in sizes.values())
         if live.pressure != REFUSING_PRESSURE and total <= headroom:
             return
         die(
@@ -1056,7 +1057,11 @@ def _require_cluster_memory(
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
             f"{live.available_mb} MiB available"
-            + (f"\n  memory pressure: {live.pressure}" if live.pressure else "")
+            + (
+                f"\n  memory pressure: {live.describe_pressure()}"
+                if live.pressure
+                else ""
+            )
             + "\n  running VMs and other programs hold this memory; close "
             "programs, stop VMs, or --wait SECONDS"
         )
