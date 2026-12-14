@@ -42,6 +42,7 @@ from .vm_state import (
     DEFAULT_TARGET,
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
+    MDT_PLACEMENTS,
     SOCKETS,
     ClusterInfo,
     ClusterNode,
@@ -50,6 +51,7 @@ from .vm_state import (
     VMNotFound,
     cluster_ssh_timeout,
     lustre_libdir,
+    mdt_layout,
 )
 
 # Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
@@ -203,6 +205,11 @@ LNET_PROBE = (
 # The first net of a networks= value: its type ("o2ib" holds a digit,
 # so the index is the digits that end the name), then the interfaces.
 _NET_RE = re.compile(r"\s*([a-z][a-z0-9]*?)(\d*)\s*(?:\(([^)]*)\)|(?=,)|$)")
+
+
+def mdt_placement_name(cluster: ClusterInfo) -> str:
+    """The cluster's MDT placement as `--mdt-placement` spells it."""
+    return cluster.mdt_placement or MDT_PLACEMENTS[0]
 
 
 # The address families a cluster's NIDs can use.  The extra NICs hold
@@ -462,26 +469,19 @@ def generate_local_sh(
         if mds_kb:
             lines.append(f"MDSSIZE={mds_kb}")
 
-        mdt_idx = 1
-        for mds_node in mds_list:
-            # MDS disks always start at /dev/vdb on the MDS node.  If
-            # MGS+MDS share a node (`combined`), no separate MGS disk
-            # exists.  If they don't share, the MGS disk lives on the
-            # MGS node, not on this MDS node, so no offset is needed
-            # here either.
-            disk_offset = 1
-
-            for d in range(mds_node.mdt_disks):
-                letter = chr(ord("a") + disk_offset + d)
-                lines.append(f"MDSDEV{mdt_idx}=/dev/vd{letter}")
-                # Per target even with one MDS node: all_mdts_nodes()
-                # reads these directly, before facet_host() fills them.
-                lines.append(f"mds{mdt_idx}_HOST={mds_node.name}")
-                if mds_node.name in partner_of:
-                    lines.append(
-                        f"mds{mdt_idx}failover_HOST={partner_of[mds_node.name]}"
-                    )
-                mdt_idx += 1
+        # MDS disks always start at /dev/vdb on the MDS node: a
+        # combined MGS uses the first MDT, and a separate one has its
+        # disk on its own node.
+        layout = mdt_layout(mds_list, cluster.mdt_placement)
+        for mdt_idx, (mds_node, d) in enumerate(layout, 1):
+            lines.append(f"MDSDEV{mdt_idx}=/dev/vd{chr(ord('b') + d)}")
+            # Per target even with one MDS node: all_mdts_nodes()
+            # reads these directly, before facet_host() fills them.
+            lines.append(f"mds{mdt_idx}_HOST={mds_node.name}")
+            if mds_node.name in partner_of:
+                lines.append(
+                    f"mds{mdt_idx}failover_HOST={partner_of[mds_node.name]}"
+                )
         lines.append("")
 
     if oss_list:
@@ -2132,6 +2132,13 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    # Kept by later deploys, as --ip-family and --ost-count are.
+    recorded_placement = cluster.mdt_placement
+    placement_arg = getattr(args, "mdt_placement", None)
+    if placement_arg is not None:
+        cluster.mdt_placement = (
+            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
+        )
 
     from .lustre_build import staging_lock
     from .lustre_build import staging_path as _staging_path
@@ -2374,6 +2381,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         cluster.ip_family != ip_family
         or cluster.ost_count != ost_count
         or cluster.fstype != fstype
+        or cluster.mdt_placement != recorded_placement
     ):
         cluster.ip_family = ip_family
         cluster.ost_count = ost_count
@@ -2383,7 +2391,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         except OSError as e:
             print(
                 f"    warning: cannot record ip_family={ip_family} "
-                f"ost_count={ost_count} fstype={fstype}: {e}"
+                f"ost_count={ost_count} fstype={fstype} "
+                f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 
     if args.mount:
@@ -2744,6 +2753,9 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         lustre, recovered = wait_recovery(cluster, wait)
 
     states = [_node_status(node.name) for node in nodes]
+    facets: dict[str, list[str]] = {}
+    for i, (node, _) in enumerate(cluster.mdt_hosts(), 1):
+        facets.setdefault(node.name, []).append(f"mds{i}")
     if use_json:
         print(
             json.dumps(
@@ -2752,6 +2764,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                     "owner_id": cluster.owner_id,
                     "ip_family": cluster.ip_family or "ipv4",
                     "ost_count": cluster.ost_count or None,
+                    "mdt_placement": mdt_placement_name(cluster),
                     "nodes": [
                         {
                             "name": node.name,
@@ -2759,6 +2772,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "state": state,
                             "roles": list(node.roles),
                             "mdt_disks": node.mdt_disks,
+                            "mdt_facets": facets.get(node.name, []),
                             "ost_disks": node.ost_disks,
                             "nvme_sizes": sizes,
                             "mgs_disk": bool(node.is_mgs and not node.is_mds),
@@ -2781,6 +2795,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"family:  {cluster.ip_family or 'ipv4'}")
     if cluster.ost_count:
         print(f"osts:    {cluster.ost_count} (--ost-count)")
+    if len(cluster.mds_nodes()) > 1:
+        print(f"mdts:    {mdt_placement_name(cluster)}")
     print(f"nodes:   {len(nodes)}")
     print()
 
@@ -2789,6 +2805,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
+            if node.name in facets:
+                disks += f" ({','.join(facets[node.name])})"
         if node.ost_disks:
             disks += f" ost={node.ost_disks}"
         if sizes:

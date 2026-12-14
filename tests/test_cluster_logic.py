@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -203,6 +204,95 @@ class TestGenerateLocalSh:
         assert "MDSDEV2=/dev/vdb" in text  # each on its own node
         assert "mds1_HOST=co-mds1" in text
         assert "mds2_HOST=co-mds2" in text
+
+    @staticmethod
+    def _mdts(text: str) -> list[tuple[str, str]]:
+        """(host, device) of mds1, mds2, ... in index order."""
+        hosts = dict(re.findall(r"^mds(\d+)_HOST=(\S+)$", text, re.M))
+        devs = dict(re.findall(r"^MDSDEV(\d+)=(\S+)$", text, re.M))
+        assert hosts.keys() == devs.keys()
+        return [(hosts[i], devs[i]) for i in sorted(hosts, key=int)]
+
+    def test_mdts_alternate_across_mds_hosts(self) -> None:
+        """Autotest's layout: 2 MDS hosts with 2 MDTs each put mds1 and
+        mds3 on the first and mds2 and mds4 on the second, so MDT0 and
+        MDT1 are on different hosts (sanity 48f needs that)."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 2, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 2, 0, "10.0.0.2"),
+            ("co-oss", ["oss"], 0, 1, "10.0.0.3"),
+        )
+        text = vm_cluster.generate_local_sh(c)
+        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT:-4}" in text
+        assert "mds_HOST=co-mds1" in text
+        assert self._mdts(text) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds1", "/dev/vdc"),
+            ("co-mds2", "/dev/vdc"),
+        ]
+
+    def test_uneven_mds_hosts_drop_out_when_full(self) -> None:
+        """A host out of MDT disks is skipped; the others go on in turn."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 1, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 3, 0, "10.0.0.2"),
+            ("co-mds3", ["mds"], 2, 0, "10.0.0.3"),
+        )
+        assert self._mdts(vm_cluster.generate_local_sh(c)) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds3", "/dev/vdb"),
+            ("co-mds2", "/dev/vdc"),
+            ("co-mds3", "/dev/vdc"),
+            ("co-mds2", "/dev/vdd"),
+        ]
+
+    def test_consecutive_placement_fills_each_host(self) -> None:
+        """--mdt-placement consecutive keeps the old layout."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 2, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 2, 0, "10.0.0.2"),
+        )
+        c.mdt_placement = "consecutive"
+        assert self._mdts(vm_cluster.generate_local_sh(c)) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds1", "/dev/vdc"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds2", "/dev/vdc"),
+        ]
+
+    def test_cluster_records_its_placement(self, tmp_path: Path) -> None:
+        with patch("ltvm_pkg.vm_state.SOCKETS", tmp_path):
+            ClusterInfo(name="cc", nodes=[], mdt_placement="consecutive").save()
+            assert ClusterInfo.load("cc").mdt_placement == "consecutive"
+            ClusterInfo(name="rr", nodes=[]).save()
+            assert "mdt_placement" not in (tmp_path / "rr.cluster").read_text()
+            assert ClusterInfo.load("rr").mdt_placement == ""
+
+    def test_one_mds_host_is_the_same_either_way(self) -> None:
+        c = _cluster(("co-mds", ["mgs", "mds"], 3, 0, "10.0.0.1"))
+        rr = vm_cluster.generate_local_sh(c)
+        c.mdt_placement = "consecutive"
+        assert vm_cluster.generate_local_sh(c) == rr
+
+    def test_failover_partner_follows_each_mdt(self) -> None:
+        """Each MDT's failover host is the partner of the host it is on."""
+        c = ClusterInfo(
+            name="fo",
+            nodes=[
+                {"name": "fo-mds1", "roles": ["mgs", "mds"], "mdt_disks": 2},
+                {"name": "fo-mds2", "roles": ["mds"], "mdt_disks": 2},
+                {
+                    "name": "fo-mds1f",
+                    "roles": ["failover"],
+                    "failover_for": "fo-mds1",
+                },
+            ],
+        )
+        text = vm_cluster.generate_local_sh(c)
+        fo = dict(re.findall(r"^mds(\d+)failover_HOST=(\S+)$", text, re.M))
+        assert fo == {"1": "fo-mds1f", "3": "fo-mds1f"}
 
     def test_multi_oss_numbers_hosts(self) -> None:
         """Multiple OSS nodes get per-index OSTDEV + ostN_HOST entries."""
@@ -881,6 +971,32 @@ class TestClusterJsonOutput:
         assert "mgs+mds" in out
         assert "mdt=1" in out
         assert "nvme=1x8G" in out
+
+    def test_status_names_each_hosts_mdts(
+        self, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        c = _cluster(
+            ("testc-mds1", ["mgs", "mds"], 2, 0, "192.168.100.11"),
+            ("testc-mds2", ["mds"], 2, 0, "192.168.100.12"),
+        )
+        monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
+        monkeypatch.setattr(vm_cluster, "_node_status", lambda n: ("up", []))
+
+        vm_cluster.cmd_cluster_status(self._args(json=False))
+        out = capsys.readouterr().out
+        assert "mdts:    round-robin" in out
+        assert "mdt=2 (mds1,mds3)" in out
+        assert "mdt=2 (mds2,mds4)" in out
+
+        vm_cluster.cmd_cluster_status(self._args())
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["mdt_placement"] == "round-robin"
+        assert [n["mdt_facets"] for n in doc["nodes"]] == [
+            ["mds1", "mds3"],
+            ["mds2", "mds4"],
+        ]
 
     def test_list_emits_a_document(
         self, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch

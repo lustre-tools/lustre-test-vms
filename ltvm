@@ -279,6 +279,7 @@ try:
         DEFAULT_TARGET,
         DISK_CACHE_MODES,
         DISK_PREALLOC_MODES,
+        MDT_PLACEMENTS,
     )
 except ModuleNotFoundError as e:  # noqa: E402
     if e.name not in ("yaml", "argcomplete"):
@@ -3147,6 +3148,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run N OSTs; those past the OSS disks are file-backed, "
         "spread over the OSS nodes.  Kept by later deploys; 0 goes back "
         "to one OST per disk.",
+    )
+    cdpl.add_argument(
+        "--mdt-placement",
+        dest="mdt_placement",
+        choices=list(MDT_PLACEMENTS),
+        default=None,
+        help="How MDTs go across MDS hosts: round-robin as Autotest does "
+        "(mds1 and mds3 on the first of two hosts, mds2 and mds4 on the "
+        "second), or consecutive (each host's MDTs in a run).  Kept by "
+        "later deploys; default round-robin.",
     )
     cdpl.set_defaults(func=cmd_cluster_deploy)
 

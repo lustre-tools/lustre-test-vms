@@ -1492,6 +1492,21 @@ on must have a client, or the command fails.  llmount.sh's exit status
 alone proves nothing: master's prints its usage and exits 0 on an
 option it does not know.
 
+**MDT placement.**  With more than one MDS node, `generate_local_sh`
+writes the MDTs round-robin across them (`vm_state.mdt_layout`), as
+Autotest does: its review-dne sessions (2 MDS hosts, 4 MDTs) put mds1
+and mds3 on the first host and mds2 and mds4 on the second.  Each
+node's MDTs still use its own disks from /dev/vdb in order; a node
+with fewer disks drops out of the rotation when they run out.  Until
+2026-12 ltvm filled each node in turn, so MDT0 and MDT1 shared the
+first host and sanity 48f skipped ("needs different host for mdt1
+mdt2").  `cluster deploy --mdt-placement consecutive` gives that
+layout back; it is kept in the cluster record (`mdt_placement`, absent
+for round-robin) like `--ost-count`, and `cluster_failover.node_facets`
+reads the facets from the same block, so a failover moves the right
+MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
+(passed to deploy, and in the timing tag only when set).
+
 `ltvm cluster krb5 <name>` sets up Kerberos for sanity-krb5
 ([ltvm_pkg/cluster_krb5.py](ltvm_pkg/cluster_krb5.py)): a KDC on the
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
@@ -1730,6 +1745,7 @@ burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
 client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
+`cluster:mds=2,mdt_placement=consecutive`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`, `nics=2`
 and `slow=1` on either); `SUITE@NAME` puts a suite on it,
 `--default-shape` the suites given none.  A single VM's `disk` is its
