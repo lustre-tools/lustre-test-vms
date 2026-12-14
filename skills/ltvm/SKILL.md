@@ -469,7 +469,8 @@ either flag for more drives. `cluster status` shows each node's drives.
 target, so one cluster can mix targets.  That node boots its target's
 default kernel and base variant (`--kernel` and `--variant` name things
 in the cluster-wide target); `--node-kernel VM=KERNEL` gives it another
-of its own target's kernels.  `cluster deploy` builds Lustre once per
+of its own target's kernels, and `--node-variant VM=VARIANT` one of its
+variants (`--node-variant co9-c1=selinux` for an SELinux client).  `cluster deploy` builds Lustre once per
 distinct target and kernel.  Targets that install Lustre in different
 places (Debian and Ubuntu under /usr/lib, the rest under /usr/lib64)
 mix too: deploy links each node's directory under the other name.
@@ -733,7 +734,26 @@ clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
 for conf-sanity's second file system on disks, `nis2=single:nics=2`
 for two LNet interfaces, `fo=cluster:failover=mds+oss`,
 `slow=single:slow=1` for SLOW=yes), and `SUITE@NAME` puts a suite on
-one.  With `--subtests-key split`, each suite in the
+one.  `selinux=1` boots the clients SELinux enforcing (a single VM
+whole), `ssk=1` runs the jobs with `SHARED_KEY=true`, and
+`target=rocky8` makes the shape's machines on that target.
+
+Autotest's two SELinux review groups need no `--shape`:
+`dne-selinux-ssk` is their layout (rocky8, 2 MDS hosts with 4 MDTs, an
+OSS with 8 OSTs, 2 SELinux-enforcing clients, servers not, SSK on).
+Build its client image once; the queue refuses to start without it:
+
+```bash
+ltvm build image rocky8 --variant selinux
+ltvm suite queue sanity@dne-selinux-ssk \
+    sanity-sec@dne-selinux-ssk recovery-small@dne-selinux-ssk \
+    sanity-selinux@dne-selinux-ssk --lustre-tree <tree> --max-clusters 2
+```
+
+The image is labelled when it is built, so its VMs boot enforcing
+straight away (one built on macOS relabels at first boot instead, which
+takes minutes).  sanity-selinux test_4 skips there, as in Autotest: the
+stock policy does not allow its role changes.  With `--subtests-key split`, each suite in the
 file runs its `single` list on single VMs and everything else of it
 (`cluster`, `unsure`, and subtests in no list, which it notes) on a
 cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape

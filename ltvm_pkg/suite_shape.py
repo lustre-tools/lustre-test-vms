@@ -18,26 +18,40 @@ SPEC is the kind, then settings:
     single:fs2=1              block devices for conf-sanity's second
                               file system
     cluster:slow=1            SLOW=yes
+    cluster:selinux=1,ssk=1   SELinux-enforcing clients, SHARED_KEY=true
 
 Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
 extra disk the job names as MGSDEV), fs2 (1: three more disks, one
 MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
-fs3ost_DEV), nics, slow.  Cluster settings: mds, oss, clients (hosts of
-each), mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per
-node), mgs (combined: on the first MDS host; oss: on the first OSS host,
-with its own disk; separate: a node of its own), failover (mds, oss or
-mds+oss: a partner for the first host of each), nics, slow.
+fs3ost_DEV), nics, slow, selinux, target.  Cluster settings: mds, oss,
+clients (hosts of each), mdts and osts (disks per MDS or OSS host),
+vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
+on the first OSS host, with its own disk; separate: a node of its own),
+failover (mds, oss or mds+oss: a partner for the first host of each),
+nics, slow, selinux, ssk, target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
 carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
 shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
+
+selinux=1 boots the clients on the target's `selinux` variant (SELinux
+enforcing, targeted policy) and leaves the servers on the base image,
+as Autotest's review-dne-selinux-ssk groups do; a single VM boots on it
+whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
+Lustre gives 0@lo no flavor).  target names the OS target of the
+shape's machines, in place of the queue's --target (and --kernel).
+
+A few shapes are named in PRESETS and need no --shape: dne-selinux-ssk
+is Autotest's review-dne-selinux-ssk layout (RHEL 8.10, 2 MDS hosts
+with 4 MDTs, an OSS with 8 OSTs, 2 SELinux-enforcing clients, SSK).
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 SINGLE = "single"
@@ -57,10 +71,19 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "failover": "",
     "nics": 1,
     "slow": 0,
+    "selinux": 0,
+    "ssk": 0,
+    "target": "",
+}
+# Shapes a suite may name without --shape, as SPECs.
+PRESETS: dict[str, str] = {
+    "dne-selinux-ssk": (
+        "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
+    ),
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
-    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow"),
+    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow", "selinux", "target"),
     CLUSTER: (
         "mds",
         "oss",
@@ -71,6 +94,9 @@ _LAYOUT = {
         "failover",
         "nics",
         "slow",
+        "selinux",
+        "ssk",
+        "target",
     ),
 }
 _INT = {
@@ -84,9 +110,11 @@ _INT = {
     "nics",
     "fs2",
     "slow",
+    "selinux",
+    "ssk",
 }
 # Settings that are 0 or 1.
-_FLAG = {"fs2", "slow"}
+_FLAG = {"fs2", "slow", "selinux", "ssk"}
 _KEYS = {
     SINGLE: {
         "vcpus",
@@ -98,10 +126,13 @@ _KEYS = {
         "fs2",
         "nics",
         "slow",
+        "selinux",
+        "target",
     },
     CLUSTER: set(CLUSTER_DEFAULT),
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
 
 
@@ -120,6 +151,8 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "fs2": 0,
         "nics": 1,
         "slow": 0,
+        "selinux": 0,
+        "target": "",
         "disk": str(cfg["disk_size"]).upper() if cfg.get("disk_size") else "",
     }
 
@@ -152,6 +185,8 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 raise ShapeError(f"shape {spec!r}: {k} is 0 or 1")
         else:
             out[k] = v.upper() if k == "disk" else v
+    if out["target"] and not _TARGET_RE.match(str(out["target"])):
+        raise ShapeError(f"shape {spec!r}: target wants a target name")
     if kind == SINGLE:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")
@@ -175,10 +210,14 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def shapes_from_args(
-    defs: list[str], cfg: dict[str, Any]
+    defs: list[str], cfg: dict[str, Any], wanted: Iterable[str] = ()
 ) -> dict[str, dict[str, Any]]:
-    """The queue's shapes: single and cluster, then --shape NAME=SPEC."""
+    """The queue's shapes: single and cluster, the PRESETS named in
+    *wanted*, then --shape NAME=SPEC."""
     out = {SINGLE: single_default(cfg), CLUSTER: cluster_default(cfg)}
+    for name in sorted(set(wanted)):
+        if name in PRESETS:
+            out[name] = parse(PRESETS[name], cfg)
     for d in defs:
         name, sep, spec = d.partition("=")
         if not sep or not _NAME_RE.match(name):
@@ -255,6 +294,33 @@ def nic_args(shape: dict[str, Any]) -> list[str]:
     return ["--nic", "tcp:net=tcp0"] * n if n > 1 else []
 
 
+SELINUX_VARIANT = "selinux"
+
+
+def variant_args(name: str, shape: dict[str, Any]) -> list[str]:
+    """`--variant`/`--node-variant` options for a machine of *shape*
+    named *name*: with selinux=1, the clients of a cluster (its servers
+    stay on the base image, as in Autotest) or the whole single VM."""
+    if not shape.get("selinux"):
+        return []
+    if shape["kind"] == SINGLE:
+        return ["--variant", SELINUX_VARIANT]
+    out: list[str] = []
+    for spec in node_specs(name, shape):
+        roles, node = spec.split(":")[:2]
+        if roles == "client":
+            out += ["--node-variant", f"{node}={SELINUX_VARIANT}"]
+    return out
+
+
+def env(shape: dict[str, Any]) -> list[str]:
+    """What a job on *shape* adds to auster's environment."""
+    out = single_env(shape)
+    if shape.get("ssk"):
+        out.append("SHARED_KEY=true")
+    return out
+
+
 def single_disks(shape: dict[str, Any]) -> tuple[int, int]:
     """(MDT-slot, OST-slot) disks a single VM of *shape* is made with:
     its MDTs and OSTs, and the MGT and fs2 disks after them."""
@@ -302,6 +368,16 @@ def describe(shape: dict[str, Any]) -> str:
         extra += f", {shape['nics']} LNet NICs"
     if shape.get("slow"):
         extra += ", SLOW=yes"
+    if shape.get("selinux"):
+        extra += (
+            ", SELinux enforcing"
+            if shape["kind"] == SINGLE
+            else ", SELinux-enforcing clients"
+        )
+    if shape.get("ssk"):
+        extra += ", SHARED_KEY=true"
+    if shape.get("target"):
+        extra += f", {shape['target']}"
     if shape["kind"] == SINGLE:
         mgt = " + MGT" if shape.get("mgs") else ""
         fs2 = " + fs2 disks" if shape.get("fs2") else ""

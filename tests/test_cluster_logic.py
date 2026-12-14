@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +14,7 @@ from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
 from tests.host_marks import needs_gnu_sed
+from tests.test_failover_pair import vm_dirs  # noqa: F401
 
 # ── parse_node_spec ──────────────────────────────────────
 
@@ -1144,6 +1146,70 @@ class TestMixedFamilies:
         families = {"co3-mds": "rhel", "co3-c1": "debian", "co3-c2": "suse"}
         assert vm_cluster._cluster_os_family(families) == "debian"
         assert vm_cluster._cluster_os_family({}) == "rhel"
+
+
+class TestNodeVariants:
+    def _nodes(self) -> list[ClusterNode]:
+        return [
+            ClusterNode(name="co9-srv", roles=["mgs", "mds", "oss"]),
+            ClusterNode(name="co9-c", roles=["client"]),
+        ]
+
+    def test_a_variant_of_the_nodes_own_target(self) -> None:
+        got = vm_cluster._node_variants(
+            self._nodes(), [None, "selinux"], {}, "rocky8"
+        )
+        assert got == {"co9-srv": None, "co9-c": "selinux"}
+        assert vm_cluster._node_variants(self._nodes(), None, {}, None) == {
+            "co9-srv": None,
+            "co9-c": None,
+        }
+
+    @pytest.mark.usefixtures("vm_dirs")
+    def test_create_boots_only_the_named_nodes_on_it(self) -> None:
+        import argparse
+
+        from ltvm_pkg.vm_state import VMInfo
+
+        got: dict[str, str] = {}
+
+        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
+            got[node.name] = kw["variant"]
+            VMInfo(name=node.name, ip="192.0.2.30").save()
+            return node.name, 0, ""
+
+        args = argparse.Namespace(
+            name="g",
+            nodes=["mgs+mds:g-mds1:1", "client:g-c1", "client:g-c2"],
+            node_variants=[None, "selinux", "selinux"],
+            vcpus=2,
+            mem=2048,
+            os="rocky8",
+            arch=None,
+            disk_size=None,
+            nic=[],
+            owner_id=None,
+        )
+        with (
+            patch.object(
+                vm_cluster, "_create_one_node", side_effect=fake_create
+            ),
+            patch.object(
+                vm_cluster, "_distribute_cluster_hosts", return_value=[]
+            ),
+        ):
+            vm_cluster.cmd_cluster_create(args)
+        assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
+
+    def test_an_undeclared_variant_is_refused_up_front(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            vm_cluster._node_variants(
+                self._nodes(), [None, "selinux"], {"co9-c": "rocky10"}, "rocky8"
+            )
+        err = capsys.readouterr().err
+        assert "co9-c" in err and "unknown variant 'selinux'" in err
 
 
 class TestNodeKernels:

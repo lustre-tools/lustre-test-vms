@@ -536,6 +536,54 @@ class TestClusterCreateArgs:
         assert ns.node_targets == [None, "opensuse156"]
         assert ns.node_kernels == [None, "6.4-sles15sp6"]
 
+    def test_node_variant_picks_one_nodes_variant(self) -> None:
+        """--node-variant boots one node on a variant of its target, so
+        SELinux clients can run against base-image servers."""
+        cmd_cluster(
+            _ns(
+                "create",
+                "co9",
+                "rocky8",
+                "mgs+mds:co9-mds1:2",
+                "oss:co9-oss1:4",
+                "client:co9-c1",
+                "client:co9-c2",
+                "--node-variant",
+                "co9-c1=selinux",
+                "--node-variant=co9-c2=selinux",
+            )
+        )
+        ns = self._captured_ns()
+        assert ns.variant == "base"
+        assert ns.node_variants == [None, None, "selinux", "selinux"]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--node-variant", "co7-c1"],
+            ["--node-variant", "co7-c9=selinux"],
+            [
+                "--node-variant",
+                "co7-c1=selinux",
+                "--node-variant",
+                "co7-c1=mofed-24",
+            ],
+        ],
+    )
+    def test_bad_node_variant_errors(self, extra: list[str]) -> None:
+        rc = cmd_cluster(
+            _ns(
+                "create",
+                "co7",
+                "rocky9",
+                "mgs+mds:co7-mds:1",
+                "client:co7-c1",
+                *extra,
+            )
+        )
+        assert rc == EXIT_ERROR
+        assert not self.handler.called
+
     @pytest.mark.parametrize(
         "extra",
         [

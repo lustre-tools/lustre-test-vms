@@ -879,6 +879,36 @@ def _node_kernels(
     return result
 
 
+def _node_variants(
+    node_specs: list[ClusterNode],
+    variants: list[str | None] | None,
+    node_targets: dict[str, str | None],
+    os_target: str | None,
+) -> dict[str, str | None]:
+    """Map each node name to its own variant, or None.
+
+    A node variant is one its own target declares, checked here before
+    any node is created.
+    """
+    from .target_config import TargetConfig
+
+    if variants is None:
+        variants = [None] * len(node_specs)
+    if len(variants) != len(node_specs):
+        die("internal error: node_variants does not match node specs")
+    result: dict[str, str | None] = {}
+    for node, v in zip(node_specs, variants):
+        result[node.name] = v
+        if v is None:
+            continue
+        target = node_targets.get(node.name) or os_target or DEFAULT_TARGET
+        try:
+            TargetConfig(target).variant(v)
+        except ValueError as e:
+            die(f"node {node.name!r}: {e}")
+    return result
+
+
 def _node_nvme_sizes(
     nodes: list[ClusterNode], client_flags: list[str], node_flags: list[str]
 ) -> dict[str, list[int]]:
@@ -909,6 +939,7 @@ def _print_cluster_plan(
     node_targets: dict[str, str | None],
     node_kernels: dict[str, str | None],
     node_nvme: dict[str, list[int]],
+    node_variants: dict[str, str | None] | None = None,
     arch: str | None,
     kernel: str | None,
     variant: str,
@@ -943,6 +974,7 @@ def _print_cluster_plan(
             disks.append(f"those of {node.failover_for}")
         own = node_targets.get(node.name)
         own_kernel = node_kernels.get(node.name)
+        own_variant = (node_variants or {}).get(node.name)
         nvme = nvme_summary(node_nvme[node.name])
         print(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
@@ -950,6 +982,7 @@ def _print_cluster_plan(
             + (f"  nvme={nvme}" if nvme else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
+            + (f"  variant={own_variant}" if own_variant else "")
         )
     mem_desc = f"{mem} MB" if mem is not None else "target default"
     arch_desc = f" arch={arch}" if arch else ""
@@ -1200,10 +1233,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         node_targets,
         os_target,
     )
+    node_variants = _node_variants(
+        spec_nodes,
+        getattr(args, "node_variants", None),
+        node_targets,
+        os_target,
+    )
     # A partner boots what its primary boots: it mounts the same targets.
     for p in partners:
         node_targets[p.name] = node_targets[p.failover_for]
         node_kernels[p.name] = node_kernels[p.failover_for]
+        node_variants[p.name] = node_variants[p.failover_for]
     shared = {p.failover_for for p in partners}
     disk_size = getattr(args, "disk_size", None)
     root_size = getattr(args, "root_size", None)
@@ -1292,6 +1332,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             node_targets=node_targets,
             node_kernels=node_kernels,
             node_nvme=node_nvme,
+            node_variants=node_variants,
             arch=arch,
             kernel=kernel,
             variant=variant,
@@ -1328,6 +1369,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for name, k in node_kernels.items():
         if k:
             print(f"    Kernel: {k} for {name}")
+    for name, v in node_variants.items():
+        if v:
+            print(f"    Variant: {v} for {name}")
     print(f"    Creating {len(spec_nodes)} nodes in parallel...")
 
     def create_wave(wave: list[ClusterNode]) -> list[str]:
@@ -1354,7 +1398,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     p2pmem=getattr(args, "p2pmem", "") or "",
                     kernel=node_kernels[node.name]
                     or (None if node_targets[node.name] else kernel),
-                    variant="base" if node_targets[node.name] else variant,
+                    variant=node_variants[node.name]
+                    or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
                     disable_nesting=disable_nesting,
