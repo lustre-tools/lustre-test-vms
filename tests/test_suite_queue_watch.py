@@ -76,6 +76,8 @@ def _watched(
     **cfg: Any,
 ) -> sq.Queue:
     q = _queue(tmp_path, jobs, ops, **cfg)
+    # The owner names the queue's directory, as the runner's does.
+    ops.qdir = q.qdir
     lines = mem_watch.Lines.for_host(packing, 8192)
     q.watch = sq.QueueWatch(
         q, packing, lines, read=lambda t: None, builds=lambda: []
@@ -363,11 +365,97 @@ class TestTick:
         q.watch.read = lambda now: Reading(now, 3000)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
+            mp.setattr(sq.mem_pool, "build_owner", lambda path: q.ops.owner)
             q.watch.tick(sq.now())
         assert (scope / "cgroup.freeze").read_text() == "1"
         assert "build x" in q.watch.paused
         q.watch.release_all()
         assert (scope / "cgroup.freeze").read_text() == "0"
+
+    @pytest.mark.parametrize("owner", [None, "claude:abc", "suite-queue:/x"])
+    def test_another_sessions_build_is_never_touched(
+        self, tmp_path: Path, owner: str | None
+    ) -> None:
+        scope = tmp_path / "libpod-y.scope"
+        scope.mkdir()
+        (scope / "cgroup.freeze").write_text("0")
+        (scope / "cgroup.kill").write_text("0")
+        q = _watched(tmp_path, [], WatchOps({}))
+        assert q.watch is not None
+        from ltvm_pkg.mem_pool import Tenant
+
+        q.watch.builds = lambda: [Tenant("build y", "build", 1, 1, str(scope))]
+        q.watch.read = lambda now: Reading(now, 100)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
+            mp.setattr(sq.mem_pool, "build_owner", lambda path: owner)
+            q.watch.tick(sq.now())
+        assert (scope / "cgroup.freeze").read_text() == "0"
+        assert (scope / "cgroup.kill").read_text() == "0"
+        assert not q.watch.admitting()
+
+    def test_nothing_to_evict_holds_and_says_so(self, tmp_path: Path) -> None:
+        """Short of memory with only a protected job: nothing is paused
+        or killed, creates are held, and the log says why."""
+        jobs = [_job("a", ["1"], 60)]
+        ops = WatchOps({})
+        q = _watched(tmp_path, jobs, ops)
+        t = sq.now()
+        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
+        jobs[0]["attempts"] = [{"started": t - 100, "verdict": None}]
+        jobs[0]["no_evict"] = True
+        assert q.watch is not None
+        q.watch.read = lambda now: Reading(now, 100)
+        for i in range(5):
+            q.watch.tick(t + 3 * i)
+        assert not [c for c in ops.calls if c[0] in ("pause", "kill")]
+        assert not q.watch.admitting()
+        log = (tmp_path / sq.LOG).read_text()
+        assert log.count("nothing of this queue's to pause or evict") == 1
+        ev = q.state["watch_events"]
+        assert [(e["what"], e["kind"]) for e in ev] == [("hold", "host")]
+        # Clear again, then short again: said once more.
+        q.watch.read = lambda now: Reading(now, 50000)
+        q.watch.tick(t + 20)
+        q.watch.read = lambda now: Reading(now, 100)
+        q.watch.tick(t + 40)
+        log = (tmp_path / sq.LOG).read_text()
+        assert log.count("nothing of this queue's to pause or evict") == 2
+
+
+class TestWatching:
+    """The file that makes the queue's guests evictable to admission."""
+
+    def test_written_while_watching_and_removed_after(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
+        q = _watched(tmp_path, jobs, WatchOps({}))
+        assert q.watch is not None
+        for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
+            j["state"], j["vm"] = "running", vm
+            j["attempts"] = [{"started": sq.now(), "verdict": None}]
+        jobs[1]["no_evict"] = True
+        q.watch.read = lambda now: Reading(now, 50000)
+        q.watch.tick(sq.now())
+        owner = q.ops.owner
+        assert mem_watch.queue_dir(owner) == q.qdir
+        assert mem_watch.evictable(owner, "tt-q1")
+        assert not mem_watch.evictable(owner, "tt-q2")
+        assert not mem_watch.evictable("claude:abc", "tt-q1")
+        q.watch.stop()
+        assert not (q.qdir / mem_watch.WATCH_FILE).exists()
+        assert not mem_watch.evictable(owner, "tt-q1")
+
+    def test_written_before_the_first_create(self, tmp_path: Path) -> None:
+        q = _watched(tmp_path, [], WatchOps({}))
+        assert q.watch is not None
+        q.watch.read = lambda now: None
+        q.watch.start()
+        try:
+            assert mem_watch.evictable(q.ops.owner, "tt-q1")
+        finally:
+            q.watch.stop()
 
 
 def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:

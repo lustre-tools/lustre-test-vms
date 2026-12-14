@@ -177,3 +177,12 @@ def test_cgroup_write(tmp_path: Path) -> None:
     assert not mem_watch.cgroup_write(
         str(tmp_path / "gone"), "cgroup.kill", "1"
     )
+
+
+def test_nothing_to_act_on_holds_admission() -> None:
+    """Short with no candidate (the queue never offers another
+    session's guest): no action, and no admitting."""
+    w = _watch()
+    for t, avail in ((0, 3000), (10, 1000), (20, 100)):
+        assert w.step(_r(t, avail), []) == []
+        assert not w.admitting

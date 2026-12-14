@@ -574,18 +574,22 @@ class Slot:
         return runner(self.command(cmd))
 
 
-_SET_ENV = ("JOBS", "OMP_NUM_THREADS")
+_SET_ENV = ("JOBS", "OMP_NUM_THREADS", "LTVM_OWNER_ID")
+# A suite queue's owner id: its watcher may freeze or kill only the
+# build containers that carry it (mem_pool.build_owner).
+_QUEUE_OWNER = "suite-queue:"
 
 
 def container_command(
     cmd: list[str], jobs: int, mem_mb: int | None
 ) -> list[str]:
     """*cmd*, a ``podman run`` argv, with JOBS, OMP_NUM_THREADS, the
-    OOM-reporting entrypoint and, given *mem_mb*, a memory limit with
-    no swap, all put in right after ``podman run``.
+    OOM-reporting entrypoint, given *mem_mb* a memory limit with no
+    swap, and under a suite queue its LTVM_OWNER_ID, all put in right
+    after ``podman run``.
 
-    Any ``--entrypoint`` and ``-e JOBS=``/``-e OMP_NUM_THREADS=`` pair
-    *cmd* carries is dropped, so these win.
+    Any ``--entrypoint`` and ``-e JOBS=``/``-e OMP_NUM_THREADS=``/
+    ``-e LTVM_OWNER_ID=`` pair *cmd* carries is dropped, so these win.
     """
     kept: list[str] = []
     args = cmd[2:]
@@ -604,6 +608,9 @@ def container_command(
     if mem_mb is not None:
         added += ["--memory", f"{mem_mb}m", "--memory-swap", f"{mem_mb}m"]
     added += ["-e", f"JOBS={jobs}", "-e", f"OMP_NUM_THREADS={jobs}"]
+    owner = os.environ.get("LTVM_OWNER_ID", "")
+    if owner.startswith(_QUEUE_OWNER):
+        added += ["-e", f"LTVM_OWNER_ID={owner}"]
     return [*cmd[:2], *added, *kept]
 
 

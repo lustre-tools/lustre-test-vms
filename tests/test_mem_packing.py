@@ -33,9 +33,19 @@ def measured(site: Path) -> Path:
 
 
 class TestSettings:
-    def test_reserved_by_default(self, site: Path) -> None:
-        assert mem_packing.settings() is None
+    def test_pooled_by_default(self, site: Path) -> None:
+        got = mem_packing.settings()
+        assert got is not None and got.pooled
+        site.write_text("[memory]\novercommit = 2\n")
+        got = mem_packing.settings()
+        assert got is not None and got.pooled
         site.write_text("[memory]\npacking = reserved\n")
+        assert mem_packing.settings() is None
+
+    def test_macos_keeps_the_reserved_count(
+        self, site: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
         assert mem_packing.settings() is None
 
     def test_measured_defaults(self, site: Path) -> None:
@@ -183,7 +193,7 @@ class TestAdmission:
         )
 
     def test_reserved_budget_is_unchanged(self, site: Path) -> None:
-        site.write_text("[memory]\novercommit = 2\n")
+        site.write_text("[memory]\npacking = reserved\novercommit = 2\n")
         with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
             budget = qemu_run.memory_budget()
         assert budget is not None

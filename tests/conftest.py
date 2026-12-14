@@ -187,6 +187,8 @@ def _isolate_user_state(
     monkeypatch.setenv("LTVM_VHOST_NET", "off")
     # The developer's own build time limit would change podman argv.
     monkeypatch.delenv("LTVM_BUILD_TIMEOUT", raising=False)
+    # A suite queue's owner goes into its build containers' env.
+    monkeypatch.delenv("LTVM_OWNER_ID", raising=False)
     # Build slots are host-wide; a test's builds take theirs here, and
     # neither ask podman about memory limits nor read the host's RAM.
     from ltvm_pkg import build_budget
@@ -733,3 +735,15 @@ def _neutralize_default_branch_check() -> object:
         ),
     ):
         yield
+
+
+@pytest.fixture
+def reserved_packing(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """``[memory] packing = reserved``, for the tests of that count:
+    pooled is the default."""
+    site = tmp_path_factory.mktemp("site") / "ltvm.conf"
+    site.write_text("[memory]\npacking = reserved\n")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+    return site

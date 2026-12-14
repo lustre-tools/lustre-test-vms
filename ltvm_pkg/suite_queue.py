@@ -1579,9 +1579,13 @@ class QueueWatch:
     """The watcher thread of a queue under ``[memory] packing =
     pooled``: it reads the host every mem_watch.POLL_S seconds, steps
     mem_watch.Watch, and pauses, resumes or kills the queue's machines
-    (and build containers) as that says.  A kill marks the machine
-    evicting; its worker sees that, finishes the attempt as evicted,
-    and destroys the machine."""
+    (and the build containers its own deploys started) as that says.  A
+    kill marks the machine evicting; its worker sees that, finishes the
+    attempt as evicted, and destroys the machine.  It touches nothing
+    else: with no candidate left it holds the queue's creates and logs
+    it.  While it runs it keeps mem_watch.WATCH_FILE in the queue's
+    directory, which is what makes the queue's guests evictable to
+    pooled admission."""
 
     def __init__(
         self,
@@ -1609,6 +1613,9 @@ class QueueWatch:
         self.thread: threading.Thread | None = None
         self._level = mem_watch.OK
         self._errors = 0
+        # Short with nothing of the queue's to pause or evict: logged
+        # once per spell.
+        self._stuck = False
 
     @classmethod
     def for_queue(cls, q: Queue) -> QueueWatch | None:
@@ -1631,7 +1638,33 @@ class QueueWatch:
     def level(self) -> str:
         return f"{self.watch.level}: {self.watch.reason}"
 
+    def protected(self) -> list[str]:
+        """The machines (and their nodes) the watcher will not evict:
+        their jobs have been evicted packing_evictions times."""
+        out: list[str] = []
+        with self.q.lock:
+            held = [
+                str(j["vm"])
+                for j in self.q.jobs()
+                if j.get("vm") and j.get("no_evict")
+            ]
+        for vm in held:
+            out.append(vm)
+            out += self.q.ops.nodes(vm, self._shape(vm))
+        return out
+
+    def _watch_dir(self) -> Path:
+        """Where admission looks for the queue's watcher: the directory
+        its owner id names."""
+        return mem_watch.queue_dir(self.q.ops.owner) or self.q.qdir
+
+    def heartbeat(self) -> None:
+        mem_watch.write_watching(self._watch_dir(), self.protected())
+
     def start(self) -> None:
+        # Before the first create, so the queue's guests are admitted
+        # as evictable.
+        self.heartbeat()
         self.thread = threading.Thread(
             target=self.run, name="memory-watch", daemon=True
         )
@@ -1642,6 +1675,8 @@ class QueueWatch:
         if self.thread is not None:
             self.thread.join(10)
         self.release_all()
+        # The guests left behind are nobody's to evict now.
+        mem_watch.stop_watching(self._watch_dir())
 
     def run(self) -> None:
         while not self.done.wait(mem_watch.POLL_S):
@@ -1674,7 +1709,11 @@ class QueueWatch:
                     )
                 )
         for b in self.builds():
+            # Only a build the queue's own deploy started: another
+            # session's is counted at its limit and never touched.
             if not os.access(Path(b.path) / "cgroup.freeze", os.W_OK):
+                continue
+            if mem_pool.build_owner(b.path) != self.q.ops.owner:
                 continue
             self.scopes[b.name] = b.path
             out.append(
@@ -1688,11 +1727,26 @@ class QueueWatch:
         return out
 
     def tick(self, t: float) -> None:
+        self.heartbeat()
         r = self.read(t)
         if r is None:
             return
-        acts = self.watch.step(r, self.candidates(t))
+        cands = self.candidates(t)
+        acts = self.watch.step(r, cands)
         level = self.watch.level
+        short = level in (mem_watch.HARD, mem_watch.KILL)
+        if short and not cands and not self._stuck:
+            self._stuck = True
+            self.q.log(
+                f"memory watch: {level} ({self.watch.reason}) and nothing "
+                "of this queue's to pause or evict; holding new machines "
+                "(other guests are never touched)"
+            )
+            self.note(
+                mem_watch.Action("hold", "host", "host", self.watch.reason), t
+            )
+        elif not short:
+            self._stuck = False
         if level != self._level:
             self.q.log(
                 f"memory watch: {self._level} -> {level}"

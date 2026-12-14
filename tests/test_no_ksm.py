@@ -115,6 +115,7 @@ class TestBudget:
             got = dict(qemu_run.running_vm_memory(overcommit=2.0))
         assert got == {"k-off": 8192, "k-on": 1024}
 
+    @pytest.mark.usefixtures("reserved_packing")
     def test_live_room_takes_what_is_left_whole(
         self,
         tmp_vmdir: Path,  # noqa: F811

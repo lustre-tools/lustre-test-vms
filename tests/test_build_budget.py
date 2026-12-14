@@ -377,6 +377,17 @@ class TestContainerCommand:
         out = bb.container_command(self.CMD, 6, None)
         assert "--memory" not in out and "JOBS=6" in out
 
+    def test_a_suite_queues_owner_goes_in(self, monkeypatch) -> None:
+        """So the queue's watcher can tell its own builds from others'."""
+        monkeypatch.setenv("LTVM_OWNER_ID", "suite-queue:/q")
+        cmd = [*self.CMD[:2], "-e", "LTVM_OWNER_ID=x", *self.CMD[2:]]
+        out = bb.container_command(cmd, 6, None)
+        assert "LTVM_OWNER_ID=suite-queue:/q" in out
+        assert "LTVM_OWNER_ID=x" not in out
+        monkeypatch.setenv("LTVM_OWNER_ID", "claude:abc")
+        out = bb.container_command(self.CMD, 6, None)
+        assert not any(a.startswith("LTVM_OWNER_ID") for a in out)
+
     def test_oom_wrapper_passes_status_and_args(self, tmp_path: Path) -> None:
         import json
 

@@ -25,8 +25,10 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import (
+    host_ksm,
     mem_packing,
     mem_pool,
+    mem_watch,
     numa_dist,
     page_reporting,
     rootless,
@@ -613,18 +615,26 @@ def _reserved_room(live: LiveMemory, skip: str) -> int:
 
 
 def live_admits(
-    mems: list[int], unmerged: bool, skip: str = "", kind: str = "single"
+    mems: list[int],
+    unmerged: bool,
+    skip: str = "",
+    kind: str = "single",
+    owner: str | None = None,
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
     when the host cannot say.  Measured packing admits whatever the
-    reserved count would, unless memory pressure stops everything."""
+    reserved count would, unless memory pressure stops everything.
+    Under pooled packing *owner* (the new guests' owner id) says
+    whether a suite queue may evict them (mem_watch.evictable)."""
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         live = live_memory()
         if live is None:
             return None
-        pool, live = pooled_room(mems, unmerged, skip, packing, live, kind)
+        pool, live = pooled_room(
+            mems, unmerged, skip, packing, live, kind, owner
+        )
         headroom, need = pool.room, pool.need
     else:
         room = live_headroom(skip=skip)
@@ -671,11 +681,13 @@ def pooled_room(
     packing: mem_packing.Packing,
     live: LiveMemory,
     kind: str = "single",
+    owner: str | None = None,
 ) -> tuple[mem_pool.Room, LiveMemory]:
-    """The pooled count (mem_pool) for new guests of *mems* MiB, with
-    the live numbers; critical pressure when memory PSI is over
-    packing_psi.  A suite queue's guests pool; the rest count at their
-    peak, and other QEMUs and build containers at what they may grow."""
+    """The pooled count (mem_pool) for new guests of *mems* MiB owned by
+    *owner* (*skip* names the new guest), with the live numbers;
+    critical pressure when memory PSI is over packing_psi.  Guests a
+    suite queue may evict pool; the rest count at their worst case, and
+    other QEMUs and build containers at what they may grow."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
@@ -684,6 +696,7 @@ def pooled_room(
     guests = []
     pids = {os.getpid()}
     now = time.time()
+    seen: dict[Path, dict[str, object] | None] = {}
     for o in _running_vms(skip=skip):
         pids.add(o.pid)
         guests.append(
@@ -692,7 +705,7 @@ def pooled_room(
                 o.mem,
                 mem_pool.held_mb(o.pid, counters),
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
-                (o.owner_id or "").startswith("suite-queue:"),
+                mem_watch.evictable(o.owner_id, o.name, now, seen),
                 o.unmerged_ram,
                 now - float(o.last_boot or now),
             )
@@ -700,13 +713,15 @@ def pooled_room(
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
         packing.build_mb
     )
-    ksm = mem_pool.ksm_merging(counters, sum(g.held for g in guests))
+    guests_mb = host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") >> 20
+    ksm = mem_pool.ksm_merging(counters, guests_mb)
+    evict = mem_watch.evictable(owner, skip, now, seen)
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal")),
         guests,
         tenants,
-        [(m, kind, unmerged) for m in mems],
+        [(m, kind, unmerged, evict) for m in mems],
         packing,
         ksm,
     )
@@ -743,7 +758,9 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     reserve is not taken off again: what is already in use is out of
     the available figure.
     """
-    verdict = live_admits([vm.mem], vm.unmerged_ram, skip=vm.name)
+    verdict = live_admits(
+        [vm.mem], vm.unmerged_ram, skip=vm.name, owner=vm.owner_id
+    )
     if verdict is None:
         return None
     fits, need, headroom, live = verdict
@@ -755,7 +772,14 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     lines.append(f"  requested:    {vm.mem} MiB")
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
-        pool, _ = pooled_room([vm.mem], vm.unmerged_ram, vm.name, packing, live)
+        pool, _ = pooled_room(
+            [vm.mem],
+            vm.unmerged_ram,
+            vm.name,
+            packing,
+            live,
+            owner=vm.owner_id,
+        )
         lines += pool.describe()
     elif need != vm.mem:
         lines.append(
@@ -874,9 +898,13 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     )
 
 
-def _cpu_shortfall(vm: VMInfo, busy: float | None = None) -> _Shortfall | None:
+def _cpu_shortfall(
+    vm: VMInfo, busy: float | None = None, evictable: bool | None = None
+) -> _Shortfall | None:
     """Why the host has no CPU for ``vm`` now, under ``[memory] packing
-    = measured``; None in the reserved mode, which leaves CPU alone.
+    = measured`` or ``pooled``; None in the reserved mode, which leaves
+    CPU alone.  *evictable* (None: look it up) says whether a suite
+    queue may evict ``vm``, which pooled's CPU rule needs.
 
     Packed by memory, a host runs more guests than it has cores, so
     their vCPUs are capped at packing_vcpu_ratio times the host's CPUs,
@@ -887,7 +915,9 @@ def _cpu_shortfall(vm: VMInfo, busy: float | None = None) -> _Shortfall | None:
     if packing is None:
         return None
     if packing.pooled:
-        return _pooled_cpu_shortfall(vm, packing, busy)
+        if evictable is None:
+            evictable = mem_watch.evictable(vm.owner_id, vm.name)
+        return _pooled_cpu_shortfall(vm, packing, busy, evictable)
     cpus = mem_packing.host_cpus()
     limit = int(cpus * packing.vcpu_ratio)
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
@@ -912,24 +942,28 @@ def _cpu_shortfall(vm: VMInfo, busy: float | None = None) -> _Shortfall | None:
 
 
 def _pooled_cpu_shortfall(
-    vm: VMInfo, packing: mem_packing.Packing, busy: float | None
+    vm: VMInfo,
+    packing: mem_packing.Packing,
+    busy: float | None,
+    evictable: bool = True,
 ) -> _Shortfall | None:
-    """Under pooled packing, CPU is what the host burns: its busy share
-    (*busy*, read before the launch lock) plus the new guest's expected
-    use must stay within packing_cpu_target of its CPUs, with CPU PSI
-    under packing_cpu_psi.  The running guests' vCPUs are only held
-    under packing_vcpu_ratio times the CPUs, a ceiling far above the
-    others."""
+    """Under pooled packing, CPU is what the host burns: for a guest a
+    suite queue may evict, its busy share (*busy*, read before the
+    launch lock) plus the new guest's expected use must stay within
+    packing_cpu_target of its CPUs, with CPU PSI under packing_cpu_psi.
+    Any other guest is someone's to use now, as under the reserved
+    count, so only the ceiling holds it: the running guests' vCPUs
+    under packing_vcpu_ratio times the CPUs, far above the others."""
     cpus = mem_packing.host_cpus()
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
     expect = mem_pool.CPU_PRIORS[kind]
-    burned = None if busy is None else busy * cpus
+    burned = None if busy is None or not evictable else busy * cpus
     over_busy = (
         burned is not None and burned + expect > packing.cpu_target * cpus
     )
     limit = int(cpus * packing.vcpu_ratio)
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
-    psi = mem_packing.cpu_psi_some_avg10()
+    psi = mem_packing.cpu_psi_some_avg10() if evictable else None
     pressed = psi is not None and psi > packing.cpu_psi
     if not over_busy and not pressed and used + vm.vcpus <= limit:
         return None
@@ -1599,11 +1633,17 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
     deadline = time.monotonic() + wait_seconds
     waited = False
     while True:
-        # Outside the lock: it takes CPU_WINDOW_S of /proc/stat.
+        # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
+        # only a guest a suite queue may evict is held to it.
         packing = mem_packing.settings()
-        busy = mem_packing.cpu_busy() if packing and packing.pooled else None
+        evict = (
+            packing is not None
+            and packing.pooled
+            and mem_watch.evictable(vm.owner_id, vm.name)
+        )
+        busy = mem_packing.cpu_busy() if evict else None
         with _launch_lock():
-            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm, busy)
+            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm, busy, evict)
             if shortfall is None:
                 _start_qemu(vm)
                 return
