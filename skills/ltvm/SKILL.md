@@ -779,6 +779,11 @@ them.  The `*.debug_log.*` files stay in the guest unless `collect` or
 `run --wait` is given `--debug-logs`; the summary says how many were
 left.
 
+For a patch-level run, `--short-timeouts` (on `suite run` and `suite
+queue`) sets `ldlm_enqueue_min=20` on every node and `RECOVERY_TIMEOUT=5`:
+the recovery suites finish 20 to 35% sooner with the same results.
+Leave it off for branch and batch runs, which keep the real timeouts.
+
 For a single subtest by hand:
 
 ```bash
