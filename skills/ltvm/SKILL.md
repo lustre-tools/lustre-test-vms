@@ -154,8 +154,17 @@ unless set; the same goes for it. When overcommit is unset, a refusal
 says whether KSM is on; `ltvm install` and `ltvm doctor --fix` turn it
 on. Pass the suggestion to the user rather than act on it.
 
-On a dedicated test host the admin may have set `[memory] packing =
-measured`: VMs are then admitted by the memory the running guests hold
+On Linux the default admission is `[memory] packing = pooled`: a VM
+you create counts at the most a test guest holds (0.86 of `--mem`,
+0.79 for a cluster node, with KSM merging; all of it without), and
+must fit the host's available memory less the reserve. Only an
+`ltvm suite queue`'s own guests are packed tighter, because the queue
+pauses or evicts them when memory runs short; nothing ever pauses or
+destroys a VM you made. A refusal under pooled prints the pooled
+arithmetic (`pooled:`, `guests:`, `margin:` lines).
+
+On a dedicated test host the admin may instead have set `[memory]
+packing = measured`: VMs are then admitted by the memory the running guests hold
 (their PSS against MemAvailable) rather than by their `--mem`, with a
 hard cap on the total, and nothing starts while the host is under
 memory pressure. It also caps running vCPUs at the host's CPU count

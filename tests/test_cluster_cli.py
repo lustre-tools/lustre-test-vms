@@ -2904,8 +2904,10 @@ class TestNodeCreateProgress:
         )
 
 
+@pytest.mark.usefixtures("reserved_packing")
 class TestClusterMemoryPreflight:
-    """A cluster that cannot fit is refused before any node is made."""
+    """A cluster that cannot fit is refused before any node is made,
+    under the reserved count."""
 
     _BUDGET = None
 

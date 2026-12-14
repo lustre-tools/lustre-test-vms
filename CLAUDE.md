@@ -1001,8 +1001,11 @@ installed state.  It refuses a running VM, whose QEMU would keep the
 old size while `list` showed the new one.  The host memory check runs
 at the next `start`, as for any VM.
 
-**Host memory:** `create` and `start` admit a VM only when the running
-VMs' `-m` plus its own fit MemTotal less a reserve
+**Host memory:** on Linux the default is pooled packing (below;
+`mem_packing.DEFAULT_MODE`); `[memory] packing = reserved` or
+`measured` chooses another, and macOS always uses the reserved count.
+Under the reserved count, `create` and `start` admit a VM only when the
+running VMs' `-m` plus its own fit MemTotal less a reserve
 (`qemu_run._memory_shortfall`): 25%, at least 1 GiB and at most 8 GiB
 (`_memory_reserve`).  It was 1 GiB or 10%, which let a 24 GiB Mac admit
 22 GiB of guests beside its podman machine and desktop apps and swap
@@ -1046,8 +1049,8 @@ a launch: a guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
 **Measured packing:** `[memory] packing = measured` in
-`/etc/ltvm.conf` (`mem_packing.py`; `reserved`, the default, is the
-count above) is for hosts that only run guests.  `settings()` returns
+`/etc/ltvm.conf` (`mem_packing.py`; `reserved` is the count above) is
+for hosts that only run guests.  `settings()` returns
 None (reserved count, with a note) unless host KSM is running, because
 the hold below is what KSM leaves.  `memory_budget()` then takes the
 larger of `packing_cap` (3) and `overcommit` as the overcommit, so the
@@ -1075,36 +1078,60 @@ only.  The defaults come from the design docs'
 running sanity, sanityn and recovery-small with KSM, where tests slowed
 past about one vCPU per host thread.
 
-**Pooled packing:** `[memory] packing = pooled` (`mem_pool.py` for
-admission, `mem_watch.py` for the watcher's state machine,
-`suite_queue.QueueWatch` for its actions).  `live_admits` calls
-`qemu_run.pooled_room`, which builds `mem_pool.Guest`s from
-`_running_vms` (`queue` when the owner is `suite-queue:`, `node` when
-the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
+**Pooled packing:** `[memory] packing = pooled`, the default on Linux
+(`mem_pool.py` for admission, `mem_watch.py` for the watcher's state
+machine and the evictability file, `suite_queue.QueueWatch` for its
+actions).  Guests are counted by whether a queue may evict them
+(`mem_watch.evictable(owner, name)`): the owner is
+`suite-queue:<qdir>` and `<qdir>/memory-watch.json` (WATCH_FILE,
+written by `QueueWatch.heartbeat` at start and every tick, removed by
+`stop`) names a live pid whose start time matches, is under FRESH_S
+(30 s) old, and does not list the VM among `protected` (the machines
+and nodes of `no_evict` jobs).  Anything else, an unreadable file
+included, is not evictable.  `live_admits(..., owner=)` takes the new
+guests' owner (`_live_shortfall` passes `vm.owner_id`,
+`_require_cluster_memory` the cluster's).  `qemu_run.pooled_room`
+builds `mem_pool.Guest`s from `_running_vms` (`evictable` as above,
+`node` when the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
 not in ltvm's VM dir, at their RSS plus `packing_foreign` (0.25) of the
 rest of their `-m`; `builds`: `libpod-*.scope` cgroups whose
 processes include make, cc1, ld or rpmbuild, at `memory.current` plus
-room to `memory.max` or `packing_build_mb`), then `plan()`: each queue
-guest counts at the larger of what it holds now (`held_mb`: RSS less
-its KSM-merged pages times the share of merged pages that are copies,
+room to `memory.max` or `packing_build_mb`), then `plan()`, whose new
+guests are `(mem, kind, unmerged, evictable)`: each evictable guest
+counts at the larger of what it holds now (`held_mb`: RSS less its
+KSM-merged pages times the share of merged pages that are copies,
 within about 10% of PSS and without the 17 ms smaps_rollup read) and
-its kind's share of `-m`; another ltvm guest at the larger of its hold
-and `PEAKS` of its `-m` (or `packing_others` of it when set); an unmerged one at its `-m`.  The share is the
-larger of the `PRIORS` mean and what the queue's settled guests
-(SETTLED_S) hold now; the priors with KSM apply only when
-`ksm_merging()` sees KSM scanning and merging a fair part of the
-guests.  The margin is `packing_k` (3) times the square root of the
-summed variance plus `RISE_MB_S` times `packing_react` (4 s) times the
-square root of the pooled count.  The priors are in mem_pool's
+its kind's share of `-m`, and adds its variance to the margin; every
+other guest counts alone at the larger of its hold and
+`worst_share()` of its `-m` (`PEAKS`, 0.86 single and 0.79 node, with
+KSM merging; 1.0 without), or for a running one `packing_others` of
+it when set; an unmerged one at its `-m`.  A new non-evictable guest
+always counts at `worst_share` (`Room.fixed`).  The share is the
+larger of the `PRIORS` mean and what the settled evictable guests
+(SETTLED_S) hold now.  `ksm_merging()` decides which priors and worst
+case apply: `run` is 1 and either `pages_sharing + ksm_zero_pages` is
+at least KSM_SAVES (15%) of the QEMUs' RSS (`host_ksm.guest_pages`),
+or `host_ksm.scan_estimate` of that memory (of `host_pages()` with no
+guests) is within `host_ksm.SLOW_SCAN_S`, the doctor's line.  The
+margin is `packing_k` (3) times the square root of the evictable
+guests' summed variance plus `RISE_MB_S` times `packing_react` (4 s)
+times the square root of their count.  On 100 GB of room, 78
+evictable 2.5 GB guests fit with KSM merging (52 without); 46
+non-evictable ones (40 without, the reserved count's figure).  Pooled
+holds the reserve back from MemAvailable where the reserved count's
+live check held 1 GiB, so a desktop whose other programs hold memory
+admits up to the reserve less 1 GiB fewer; the tests that pin the
+reserved count use the `reserved_packing` fixture in conftest.  The priors are in mem_pool's
 docstring with their data (the design docs'
 `plans/ltvm-test-time/scripts/ksm_compare.py` and `pack_priors.py`).
 `cap` defaults to 4, KSM is not required, and there is no
 reserved-count fallback, which would admit under the watcher's lines.
 
 CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU
-count: the launch loop reads `mem_packing.cpu_busy()` (the busy share
-of `/proc/stat` over CPU_WINDOW_S, 2 s, taken before the launch lock),
-and busy times the CPUs plus `mem_pool.CPU_PRIORS` for the new guest
+count.  For an evictable guest the launch loop reads
+`mem_packing.cpu_busy()` (the busy share of `/proc/stat` over
+CPU_WINDOW_S, 2 s, taken before the launch lock), and busy times the
+CPUs plus `mem_pool.CPU_PRIORS` for the new guest
 (0.72 single, 0.62 cluster node: mean host CPUs burned by a 4 vCPU
 guest's QEMU while testing on Sookie) must stay within
 `packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10
@@ -1112,14 +1139,24 @@ must be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat
 at 7 to 13 at 70 to 100% busy), and the vCPU sum under
 `packing_vcpu_ratio`, 8 by default in pooled, a ceiling only
 (256 guests of 4 vCPUs on 128 threads, past the CPU target).  An
-unreadable `/proc/stat` leaves the PSI and ceiling checks.
+unreadable `/proc/stat` leaves the PSI and ceiling checks.  Any other
+guest skips the busy sample and the PSI check, as the reserved count
+checks no CPU, and is held only to the ceiling.
 `tests/conftest.py` stubs `cpu_busy` to None.
 
 The watcher (`QueueWatch`, a thread `Queue._run` starts when the mode
 is pooled) reads `mem_watch.read_host` every POLL_S (2 s) and
 `Watch.step` returns actions: pause (QMP `stop` on every node of the
 machine; `cgroup.freeze` for a build), resume (`cont`, `thaw`) and kill
-(SIGKILL each node's QEMU; `cgroup.kill`).  Lines: soft (`packing_soft`,
+(SIGKILL each node's QEMU; `cgroup.kill`).  Candidates are only the
+queue's own running jobs' machines and the build containers its own
+deploys started: `build_budget.container_command` passes a
+`suite-queue:` `LTVM_OWNER_ID` into the container's environment, and
+`mem_pool.build_owner` reads it back from `/proc/<pid>/environ`.  Other
+builds count at their limit and are never frozen or killed.  When the
+host is hard or kill and there is no candidate, `QueueWatch.tick` logs
+it once per spell and records a `hold` event; `admitting()` stays false,
+so creates wait, and nothing else is touched.  Lines: soft (`packing_soft`,
 default the reserve), hard (half), kill (a quarter), resume halfway
 between hard and soft.  Under soft, or swap-out over `packing_swap_soft`
 MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
@@ -2015,9 +2052,10 @@ time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.
-Under `[memory] packing = pooled` the queue also runs the memory
-watcher (Pooled packing, above): it holds creates while the host is
-short and may pause or evict the queue's own machines.  An evicted
+Under `[memory] packing = pooled` (the default) the queue also runs
+the memory watcher (Pooled packing, above): it holds creates while the
+host is short and may pause or evict the queue's own machines, never
+anything else.  An evicted
 job reruns whole and its retry is untouched.
 
 **A patch's run: `--review`.**  It adds the suites Autotest's review

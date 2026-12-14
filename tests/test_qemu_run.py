@@ -1407,7 +1407,16 @@ class TestLiveMemory:
 
 
 class TestMemoryBudgetCheck:
-    """_memory_shortfall says when a launch would exceed the host."""
+    """_memory_shortfall says when a launch would exceed the host, under
+    the reserved count (pooled, the default, is tests/test_mem_pool.py)."""
+
+    @pytest.fixture(autouse=True)
+    def _reserved(
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._site(tmp_path_factory, monkeypatch, "")
 
     @pytest.fixture(autouse=True)
     def _no_cgroup_limit(self) -> Iterator[None]:
@@ -1565,6 +1574,13 @@ class TestMemoryBudgetCheck:
         text: str,
     ) -> None:
         site = tmp_path_factory.mktemp("site") / "ltvm.conf"
+        if "packing" not in text:
+            if "[memory]\n" in text:
+                text = text.replace(
+                    "[memory]\n", "[memory]\npacking = reserved\n"
+                )
+            else:
+                text += "[memory]\npacking = reserved\n"
         site.write_text(text)
         monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         monkeypatch.setattr(qemu_run, "_site_config_warned", set())

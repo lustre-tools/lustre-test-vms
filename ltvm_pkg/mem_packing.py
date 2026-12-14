@@ -1,18 +1,35 @@
-"""``[memory] packing = measured`` or ``pooled``: admit guests by the
-memory they hold.
+"""``[memory] packing``: how ``create`` and ``start`` admit guests.
 
-By default (``packing = reserved``) ``create`` and ``start`` count each
-running guest at its ``-m``, which ``[memory] overcommit`` may stretch,
-and the live check takes what every guest may still fault in, so a
-host holds a guest for every ``-m`` it can see coming.  A developer's
-machine wants that.  A host that does nothing but run test guests (a
-CI host, Sookie) holds far more of them: with KSM a rocky9 guest
-running sanity holds a third to a half of its ``-m``
-(plans/ltvm-test-time/research/free-page-reporting.md in the design
-docs).
+``packing = pooled`` is the default on Linux.  Set ``reserved`` or
+``measured`` in ``[memory]`` to choose one of the others.
 
-The hold is what KSM leaves, so measured mode needs KSM running and
-uses the reserved count without it.  In measured mode:
+``pooled`` (mem_pool, mem_watch) counts each guest by whether a suite
+queue may evict it.  Evictable guests (a running queue's) count at
+their expected hold, not their peak, and share one margin, because
+their peaks do not come together: k standard deviations of their
+summed hold plus what they may grow while the watcher reacts.  Every
+other guest (``ltvm create``, clusters, ``suite run``, other sessions')
+counts alone at its worst case: the most a test guest was seen to hold
+while KSM merges, all of its ``-m`` when KSM does not.  It does not
+need KSM (which priors apply follows what KSM is doing), it counts
+other users' QEMUs and build containers, and the suite queue runs a
+watcher that pauses or evicts only its own guests when the host runs
+short (suite_queue.QueueWatch).  It never falls back to the reserved
+count, which would admit under the watcher's lines.  An evictable
+guest is admitted on CPU by the host's measured busy share plus its
+expected use (qemu_run._pooled_cpu_shortfall); any other guest only
+by a loose ceiling on vCPUs.
+
+``reserved`` counts each running guest at its ``-m``, which
+``[memory] overcommit`` may stretch, and the live check takes what
+every guest may still fault in, so a host holds a guest for every
+``-m`` it can see coming.
+
+``measured`` is for a host that does nothing but run test guests: with
+KSM a rocky9 guest running sanity holds a third to a half of its
+``-m`` (plans/ltvm-test-time/research/free-page-reporting.md in the
+design docs).  The hold is what KSM leaves, so measured mode needs KSM
+running and uses the reserved count without it.  In measured mode:
 
 - The running guests' ``-m`` together, with the new one, may be at most
   ``packing_cap`` times the budget (MemTotal less ``[memory] reserve``).
@@ -36,19 +53,6 @@ uses the reserved count without it.  In measured mode:
   times the host's CPUs, and nothing is admitted while CPU PSI's
   ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
 
-``packing = pooled`` (mem_pool, mem_watch) counts each guest at its
-expected hold, not its peak, and adds one margin for them all, because
-the guests' peaks do not come together: k standard deviations of their
-summed hold plus what they may grow while the watcher reacts.  It does
-not need KSM (the shares come from what KSM is doing), it counts other
-users' QEMUs and build containers, and the suite queue runs a watcher
-that pauses or evicts its own guests when the host runs short
-(suite_queue.QueueWatch).  It never falls back to the reserved count,
-which would admit under the watcher's lines.  CPU is admitted on the
-host's measured busy share plus the new guest's expected use
-(qemu_run._pooled_cpu_shortfall), with the vCPU ratio only a loose
-ceiling.
-
 Linux only: macOS keeps the reserved count.
 """
 
@@ -67,6 +71,7 @@ from . import host_ksm, site_config
 from .host_setup import is_macos
 
 MODES = ("reserved", "measured", "pooled")
+DEFAULT_MODE = "pooled"
 # Defaults from the 2026-12-13 measurements: a guest's PSS while its
 # tests ran was at most about HOLD of its -m in nearly every sample,
 # and tests slowed once vCPUs passed the host's CPUs.
@@ -171,14 +176,15 @@ def _number(
 
 
 def settings() -> Packing | None:
-    """The measured or pooled mode's settings, or None for the reserved
+    """The measured or pooled mode's settings (pooled unless
+    ``[memory] packing`` says otherwise), or None for the reserved
     count."""
     if is_macos():
         return None
     parser = configparser.ConfigParser()
     try:
         parser.read(site_config.path())
-        mode = parser.get("memory", "packing", fallback="reserved").strip()
+        mode = parser.get("memory", "packing", fallback=DEFAULT_MODE).strip()
     except configparser.Error as e:
         _warn(str(e))
         return None

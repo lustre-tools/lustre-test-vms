@@ -1,4 +1,5 @@
-"""The suite queue's escape hatch under ``[memory] packing = pooled``.
+"""The suite queue's escape hatch under ``[memory] packing = pooled``,
+the default on Linux.
 
 Pooled admission (mem_pool) leaves a small chance that the guests'
 holds, a build or another tenant outgrow the host.  A thread in the
@@ -23,6 +24,21 @@ machine, which returns what to do:
   candidate paused STUCK_PAUSES times ``packing_pause`` without that is
   killed: it holds memory and does nothing.
 
+Only the queue's own guests and build containers are candidates, and of
+its guests only those whose job may still be evicted.  When the host is
+short and there is no candidate left, the watcher holds the queue's
+creates and says so; it never touches another session's guest or
+build.
+
+A guest is evictable while the queue that made it is watching
+(``evictable``): the watcher writes ``WATCH_FILE`` in the queue's
+directory every poll, naming the running pid and the machines it will
+not evict (jobs at ``packing_evictions``), and removes it when it
+stops.  Pooled admission (mem_pool) reads it to decide which guests
+share the pooled margin.  A guest whose owner is not a queue, whose
+queue's file is missing, stale or unreadable (another user's), or whose
+machine the file protects, is not evictable.
+
 Lines, by default, from the host's ``[memory] reserve`` R: soft at R,
 hard at R/2, kill at R/4, resume halfway between hard and soft (a
 paused guest's memory is already out of MemAvailable, so resuming it
@@ -37,7 +53,11 @@ MiB, NG or N% of MemTotal.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -272,3 +292,97 @@ def cgroup_write(scope: str, name: str, value: str) -> bool:
     except OSError:
         return False
     return True
+
+
+# -- which guests a queue may evict ---------------------------------------
+
+QUEUE_OWNER = "suite-queue:"
+WATCH_FILE = "memory-watch.json"
+# The watcher writes its file every POLL_S; older than this, the queue
+# is taken as not watching.
+FRESH_S = 30.0
+
+
+def _proc_start(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def queue_dir(owner: str | None) -> Path | None:
+    """The queue directory an owner id ``suite-queue:<dir>`` names."""
+    if not owner or not owner.startswith(QUEUE_OWNER):
+        return None
+    path = owner[len(QUEUE_OWNER) :]
+    return Path(path) if path.startswith("/") else None
+
+
+def write_watching(
+    qdir: Path, protected: Iterable[str], t: float | None = None
+) -> None:
+    """Say the queue in *qdir* is watching, and which of its machines
+    it will not evict."""
+    data = {
+        "pid": os.getpid(),
+        "start": _proc_start(os.getpid()),
+        "t": time.time() if t is None else t,
+        "protected": sorted(set(protected)),
+    }
+    tmp = qdir / f".{WATCH_FILE}.{os.getpid()}"
+    try:
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, qdir / WATCH_FILE)
+    except OSError:
+        pass
+
+
+def stop_watching(qdir: Path) -> None:
+    try:
+        (qdir / WATCH_FILE).unlink()
+    except OSError:
+        pass
+
+
+def _watching(qdir: Path, t: float) -> dict[str, object] | None:
+    try:
+        data = json.loads((qdir / WATCH_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        pid = int(data.get("pid") or 0)
+        fresh = t - float(data.get("t") or 0) <= FRESH_S
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0 or not fresh:
+        return None
+    start = _proc_start(pid)
+    if start is None or start != data.get("start"):
+        return None
+    return data
+
+
+def evictable(
+    owner: str | None,
+    name: str,
+    t: float | None = None,
+    cache: dict[Path, dict[str, object] | None] | None = None,
+) -> bool:
+    """Whether a guest *name* of *owner* belongs to a queue whose
+    watcher may evict it now.  *cache* keeps one read per queue."""
+    qdir = queue_dir(owner)
+    if qdir is None:
+        return False
+    if cache is not None and qdir in cache:
+        data = cache[qdir]
+    else:
+        data = _watching(qdir, time.time() if t is None else t)
+        if cache is not None:
+            cache[qdir] = data
+    if data is None:
+        return False
+    protected = data.get("protected")
+    return not (isinstance(protected, list) and name in protected)
