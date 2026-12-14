@@ -1744,6 +1744,29 @@ and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.
 
+**A patch's run: `--review`.**  It adds the suites Autotest's review
+testing runs on a patch for the backend (`suite_plan.review_suites`,
+the `review` lists in full-suites.json): the full groups' suites less
+the optional review-dne-part-9 group (performance-sanity,
+sanity-benchmark, parallel-scale and its NFS variants, racer,
+obdfilter-survey), which runs on about 12% of review builds.  Use it to
+test one patch as Autotest does; `--full` is the batch run.
+
+**A full run: `--full`.**  It adds every suite Autotest's full groups
+ran to the suites given (`suite_queue.with_full`), the ZFS groups'
+(`full-zfs-part-N`) with `--zfs` and the ldiskfs groups'
+(`full-part-N`) without; a suite already given plainly, or with a
+shape, is not added twice, while one given only with its own
+environment (`sanity-sec:SHARED_KEY=true`) still gets its plain run.
+The list is `ltvm_pkg/suite-data/full-suites.json`
+(`suite_plan.full_suites`), seeded offline from a session export like
+the CI timings: ltvm does not ask CI at run time.  It is the only way
+the queue reaches suites nobody names, such as sanity-lsnapshot, which
+is ZFS only (it skips itself on ldiskfs, counted as done), runs on the
+default single VM, and skips its test 4 there and on any cluster with
+the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
+(`single:mgs=1`), where it fails today (LU-17209).
+
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
 setting (`config.shapes`, kept in queue.json so `--resume` makes the

@@ -724,6 +724,8 @@ ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
 ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
+ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
+ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`

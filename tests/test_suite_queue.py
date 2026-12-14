@@ -604,6 +604,82 @@ class TestSelectionsFromArgs:
             sq.selections_from_args(_args())
 
 
+class TestFull:
+    def _groups(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        f = tmp_path / "full.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "groups": {
+                        "full-part-1": ["sanity-lsnapshot", "sanity-sec"],
+                        "full-part-2": ["sanity", "sanity-sec"],
+                        "full-zfs-part-1": ["sanity-lsnapshot"],
+                        "full-dne-part-1": ["sanity-ec"],
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(sp, "FULL_SUITES", f)
+
+    def test_suites_by_backend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._groups(tmp_path, monkeypatch)
+        assert sp.full_suites() == ["sanity-lsnapshot", "sanity-sec", "sanity"]
+        assert sp.full_suites(zfs=True) == ["sanity-lsnapshot"]
+
+    def test_given_suites_come_first_and_count_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._groups(tmp_path, monkeypatch)
+        given = ["sanity@cluster", "sanity-sec:SHARED_KEY=true"]
+        assert sq.with_full(given, False) == given + [
+            "sanity-lsnapshot",
+            "sanity-sec",
+        ]
+
+    def test_review_list_by_backend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        f = tmp_path / "full.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "review": {
+                        "ldiskfs": ["sanity", "sanityn"],
+                        "zfs": ["sanity"],
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(sp, "FULL_SUITES", f)
+        assert sp.review_suites() == ["sanity", "sanityn"]
+        assert sp.review_suites(zfs=True) == ["sanity"]
+        assert sq.with_full(["sanityn@cluster"], False, review=True) == [
+            "sanityn@cluster",
+            "sanity",
+        ]
+
+    def test_bundled_review_list_leaves_out_part_9(self) -> None:
+        for zfs in (False, True):
+            names = set(sp.review_suites(zfs))
+            assert {"sanity", "conf-sanity", "sanity-ec"} <= names
+            assert not names & {
+                "performance-sanity",
+                "sanity-benchmark",
+                "parallel-scale",
+                "racer",
+                "obdfilter-survey",
+            }
+            assert names <= set(sp.full_suites(zfs)) | {"sanity-selinux"}
+
+    def test_bundled_list_has_both_backends(self) -> None:
+        for zfs in (False, True):
+            names = sp.full_suites(zfs)
+            assert {"sanity", "conf-sanity", "sanity-lsnapshot"} <= set(names)
+            assert "node-provisioning" not in names
+
+
 class TestCommand:
     def test_dry_run_json(
         self,

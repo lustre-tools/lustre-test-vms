@@ -3519,6 +3519,19 @@ def build_parser() -> argparse.ArgumentParser:
         "(sanity-krb5@cluster, sanity-sec:SHARED_KEY=true)",
     )
     sqp.add_argument(
+        "--full",
+        action="store_true",
+        help="Also queue every suite Autotest's full groups run for the "
+        "backend (bundled suite-data/full-suites.json)",
+    )
+    sqp.add_argument(
+        "--review",
+        action="store_true",
+        help="Also queue every suite Autotest's review testing runs on a "
+        "patch for the backend: the full groups less the optional "
+        "performance and scale suites (bundled suite-data/full-suites.json)",
+    )
+    sqp.add_argument(
         "--lustre-tree",
         "--build",
         dest="lustre_tree",
