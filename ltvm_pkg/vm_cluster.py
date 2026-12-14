@@ -571,6 +571,9 @@ def generate_local_sh(
     lines.append("")
 
     lines.append('PDSH="pdsh -S -Rssh -w"')
+    # The stock file has already set this false when the environment did
+    # not set it, so go back to the environment's value first.
+    lines.append("LOAD_MODULES_REMOTE=${_ltvm_env_LOAD_MODULES_REMOTE-}")
     lines.append("LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}")
     lines.append("MOUNT=/mnt/lustre")
     lines.append("MOUNT1=${MOUNT1:-$MOUNT}")
