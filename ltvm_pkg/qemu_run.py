@@ -26,6 +26,7 @@ from typing import Any, NoReturn
 
 from . import (
     mem_packing,
+    mem_pool,
     numa_dist,
     page_reporting,
     rootless,
@@ -42,6 +43,8 @@ from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
     GATEWAY,
+    ClusterInfo,
+    ClusterNotFound,
     VMInfo,
     VMNotFound,
     qemu_binary_for_arch,
@@ -294,7 +297,12 @@ class MemoryBudget:
         text = (
             f"{self.source} {self.total_mb} MiB - {self.reserve_mb} MiB reserve"
         )
-        if self.packing is not None:
+        if self.packing is not None and self.packing.pooled:
+            text += (
+                f", packing pooled (k {self.packing.k:g}, "
+                f"cap {self.packing.cap:g})"
+            )
+        elif self.packing is not None:
             text += (
                 f", packing measured (hold {self.packing.hold:g}, "
                 f"cap {self.packing.cap:g})"
@@ -583,6 +591,9 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     if live is None:
         return None
     packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        found = pooled_room([], False, skip, packing, live)
+        return found[0].room, found[1]
     if packing is not None:
         return _measured_headroom(live, packing, skip)
     return _reserved_room(live, skip), live
@@ -602,23 +613,36 @@ def _reserved_room(live: LiveMemory, skip: str) -> int:
 
 
 def live_admits(
-    mems: list[int], unmerged: bool, skip: str = ""
+    mems: list[int], unmerged: bool, skip: str = "", kind: str = "single"
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
     when the host cannot say.  Measured packing admits whatever the
     reserved count would, unless memory pressure stops everything."""
-    room = live_headroom(skip=skip)
-    if room is None:
-        return None
-    headroom, live = room
-    need = sum(admitted_mb(m, unmerged) for m in mems)
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        live = live_memory()
+        if live is None:
+            return None
+        pool, live = pooled_room(mems, unmerged, skip, packing, live, kind)
+        headroom, need = pool.room, pool.need
+    else:
+        room = live_headroom(skip=skip)
+        if room is None:
+            return None
+        headroom, live = room
+        need = sum(admitted_mb(m, unmerged) for m in mems)
     if live.pressure == REFUSING_PRESSURE:
         return False, need, headroom, live
     if need <= headroom:
         return True, need, headroom, live
-    fits = mem_packing.settings() is not None and sum(mems) <= _reserved_room(
-        live, skip
+    # Not under pooled packing: the reserved count admits down to 1 GiB
+    # available, under the watcher's lines, and the watcher would then
+    # evict what it let in.
+    fits = (
+        packing is not None
+        and not packing.pooled
+        and sum(mems) <= _reserved_room(live, skip)
     )
     return fits, need, headroom, live
 
@@ -638,6 +662,66 @@ def _measured_headroom(
     )
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"))
     return live.available_mb - growth - reserve, live
+
+
+def pooled_room(
+    mems: list[int],
+    unmerged: bool,
+    skip: str,
+    packing: mem_packing.Packing,
+    live: LiveMemory,
+    kind: str = "single",
+) -> tuple[mem_pool.Room, LiveMemory]:
+    """The pooled count (mem_pool) for new guests of *mems* MiB, with
+    the live numbers; critical pressure when memory PSI is over
+    packing_psi.  A suite queue's guests pool; the rest count at their
+    peak, and other QEMUs and build containers at what they may grow."""
+    psi = mem_packing.psi_some_avg10()
+    if psi is not None and psi > packing.psi:
+        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+    counters = mem_pool.ksm_counters()
+    nodes = _cluster_nodes()
+    guests = []
+    pids = {os.getpid()}
+    now = time.time()
+    for o in _running_vms(skip=skip):
+        pids.add(o.pid)
+        guests.append(
+            mem_pool.Guest(
+                o.name,
+                o.mem,
+                mem_pool.held_mb(o.pid, counters),
+                mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
+                (o.owner_id or "").startswith("suite-queue:"),
+                o.unmerged_ram,
+                now - float(o.last_boot or now),
+            )
+        )
+    tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
+        packing.build_mb
+    )
+    ksm = mem_pool.ksm_merging(counters, sum(g.held for g in guests))
+    room = mem_pool.plan(
+        live.available_mb,
+        _memory_reserve(_read_meminfo_mb("MemTotal")),
+        guests,
+        tenants,
+        [(m, kind, unmerged) for m in mems],
+        packing,
+        ksm,
+    )
+    return room, live
+
+
+def _cluster_nodes() -> set[str]:
+    """The names of every cluster's nodes."""
+    names: set[str] = set()
+    for c in ClusterInfo.all_names():
+        try:
+            names.update(n.name for n in ClusterInfo.load(c).get_nodes())
+        except (ClusterNotFound, RuntimeError, ValueError, OSError):
+            continue
+    return names
 
 
 def admitted_mb(mem: int, unmerged: bool) -> int:
@@ -669,7 +753,11 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
     lines.append(f"  requested:    {vm.mem} MiB")
-    if need != vm.mem:
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        pool, _ = pooled_room([vm.mem], vm.unmerged_ram, vm.name, packing, live)
+        lines += pool.describe()
+    elif need != vm.mem:
         lines.append(
             f"  expected:     {need} MiB at its peak ([memory] packing = "
             "measured)"
@@ -740,7 +828,8 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     ]
     if budget.packing is not None:
         lines.append(
-            f"  packing:      measured ({site_config.path()}), so running "
+            f"  packing:      {budget.packing.mode} ({site_config.path()}), "
+            "so running "
             f"VMs may commit {limit_mb} MiB, packing_cap {overcommit:g} "
             f"times the budget"
         )

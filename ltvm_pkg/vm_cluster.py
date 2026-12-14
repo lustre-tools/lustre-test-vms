@@ -1103,7 +1103,7 @@ def _require_cluster_memory(
         verdict = (
             None
             if wait_seconds
-            else live_admits(list(sizes.values()), unmerged_ram)
+            else live_admits(list(sizes.values()), unmerged_ram, kind="node")
         )
         if verdict is None:
             return
