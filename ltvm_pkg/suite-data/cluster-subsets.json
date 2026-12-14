@@ -1,4 +1,19 @@
 {
+ "_shapes": {
+  "big": "single:osts=4,disk=3G",
+  "c2": "cluster:servers=combined,clients=1",
+  "c3": "cluster:servers=combined,clients=2",
+  "clients3": "cluster:clients=3",
+  "failover": "cluster:failover=mds+oss,clients=1",
+  "fs2": "single:fs2=1",
+  "mds3": "cluster:mds=3,mdts=1,clients=1",
+  "mdt4": "single:mgs=1,mdts=4",
+  "mgt": "single:mgs=1",
+  "nis2": "single:nics=2",
+  "nis2-cluster": "cluster:nics=2,clients=1",
+  "slow": "single:slow=1",
+  "slow-cluster": "cluster:slow=1"
+ },
  "recovery-small": {
   "cluster": [
    "10e",
@@ -4901,7 +4916,7 @@
    ],
    "27ac": [
     "cluster",
-    "skips when the MGS, MDS and ost1 share a host (local mode); seen on c2 on Sookie"
+    "skips when the MGS, MDS and ost1 share a host (\"local mode not supported\")"
    ],
    "27ad": [
     "c2",
@@ -6106,7 +6121,7 @@
    ],
    "27ac": [
     "cluster",
-    "skips when the MGS, MDS and ost1 share a host (local mode); seen on c2 on Sookie"
+    "skips when the MGS, MDS and ost1 share a host (\"local mode not supported\")"
    ],
    "27ad": [
     "c2",
@@ -10123,11 +10138,11 @@
    ],
    "73g": [
     "cluster",
-    "skips when ost1 shares a host with the MDS or MGS (\"need OST on a separate node from MDS/MGS\"); seen on c2 on Sookie"
+    "skips when ost1 shares a host with the MDS or MGS (\"need OST on a separate node from MDS/MGS\")"
    ],
    "73h": [
     "cluster",
-    "skips when ost1 shares a host with the MDS or MGS (\"need OST on a separate node from MDS/MGS\"); seen on c2 on Sookie"
+    "skips when ost1 shares a host with the MDS or MGS (\"need OST on a separate node from MDS/MGS\")"
    ],
    "73i": [
     "cluster",

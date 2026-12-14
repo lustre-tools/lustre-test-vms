@@ -4,10 +4,13 @@ A shape is a single VM or a cluster, with its layout.  The queue keeps
 its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
-    single                    one VM, from --vcpus, --mem, --mdt-disks ...
+    single                    one VM, from --vcpus (default 4), --mem
+                              (default 2560 MB, 3072 with --zfs),
+                              --mdt-disks ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
-                              2 vCPU and 2 GB per node, 3 GB disks
+                              --vcpus (default 4) and 2048 MB per node,
+                              3 GB disks
 
 `--shape NAME=SPEC` defines another, or redefines one of those two.  A
 SPEC is the kind, then settings:
@@ -18,6 +21,9 @@ SPEC is the kind, then settings:
     single:fs2=1              block devices for conf-sanity's second
                               file system
     cluster:slow=1            SLOW=yes
+    cluster:servers=combined,clients=1
+                              2 VMs: one server with the MGS, MDTs and
+                              OSTs, and one client
 
 Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
@@ -27,7 +33,10 @@ fs3ost_DEV), nics, slow.  Cluster settings: mds, oss, clients (hosts of
 each), mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per
 node), mgs (combined: on the first MDS host; oss: on the first OSS host,
 with its own disk; separate: a node of its own), failover (mds, oss or
-mds+oss: a partner for the first host of each), nics, slow.
+mds+oss: a partner for the first host of each), servers (separate, or
+combined: the MDS and OSS roles on one host, `<name>-srv`, with its
+mdts and osts; one MDS and one OSS, the MGS combined or separate, no
+failover), nics, slow.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -44,17 +53,27 @@ SINGLE = "single"
 CLUSTER = "cluster"
 KINDS = (SINGLE, CLUSTER)
 
+# vCPUs per VM, single or cluster node, unless --vcpus or the shape
+# says otherwise.  Fewer hide races.
+DEFAULT_VCPUS = 4
+# MB per VM unless --mem or the shape says otherwise.  A ZFS single VM
+# keeps 3072 until sanity 51f holds less memory; no default is below
+# 2048.
+SINGLE_MEM = 2560
+SINGLE_MEM_ZFS = 3072
+CLUSTER_MEM = 2048
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
     "oss": 1,
     "clients": 2,
     "mdts": 2,
     "osts": 4,
-    "vcpus": 2,
-    "mem": 2048,
+    "vcpus": DEFAULT_VCPUS,
+    "mem": CLUSTER_MEM,
     "disk": "3G",
     "mgs": "combined",
     "failover": "",
+    "servers": "separate",
     "nics": 1,
     "slow": 0,
 }
@@ -69,6 +88,7 @@ _LAYOUT = {
         "osts",
         "mgs",
         "failover",
+        "servers",
         "nics",
         "slow",
     ),
@@ -112,22 +132,28 @@ class ShapeError(ValueError):
 def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
-        "vcpus": int(cfg.get("vcpus") or 2),
-        "mem": int(cfg.get("mem") or 3072),
+        "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
+        "mem": int(
+            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
+        ),
         "mdts": int(cfg.get("mdt_disks") or 1),
         "osts": int(cfg.get("ost_disks") or 2),
         "mgs": 0,
         "fs2": 0,
         "nics": 1,
         "slow": 0,
-        "disk": str(cfg["disk_size"]).upper() if cfg.get("disk_size") else "",
+        "disk": str(cfg["disk_size"]).strip().upper()
+        if cfg.get("disk_size")
+        else "",
     }
 
 
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
+    if cfg.get("vcpus"):
+        d["vcpus"] = int(cfg["vcpus"])
     if cfg.get("disk_size"):
-        d["disk"] = str(cfg["disk_size"]).upper()
+        d["disk"] = str(cfg["disk_size"]).strip().upper()
     return d
 
 
@@ -165,6 +191,18 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
     if out["failover"] not in ("", "mds", "oss", "mds+oss"):
         raise ShapeError(f"shape {spec!r}: failover is mds, oss or mds+oss")
+    if out["servers"] not in ("separate", "combined"):
+        raise ShapeError(f"shape {spec!r}: servers is separate or combined")
+    if out["servers"] == "combined" and (
+        out["mds"] != 1
+        or out["oss"] != 1
+        or out["mgs"] == "oss"
+        or out["failover"]
+    ):
+        raise ShapeError(
+            f"shape {spec!r}: servers=combined is one MDS and one OSS on "
+            f"one host, with the MGS combined or separate and no failover"
+        )
     if not _SIZE_RE.match(str(out["disk"])):
         raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
@@ -215,6 +253,11 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     specs = []
     if shape["mgs"] == "separate":
         specs.append(f"mgs:{name}-mgs")
+    if shape.get("servers") == "combined":
+        roles = "mds+oss" if shape["mgs"] == "separate" else "mgs+mds+oss"
+        specs.append(f"{roles}:{name}-srv:{shape['mdts']}:{shape['osts']}")
+        specs += [f"client:{name}-c{i}" for i in range(1, shape["clients"] + 1)]
+        return specs
     for i in range(1, shape["mds"] + 1):
         roles = "mgs+mds" if i == 1 and shape["mgs"] == "combined" else "mds"
         specs.append(f"{roles}:{name}-mds{i}:{shape['mdts']}")
@@ -309,11 +352,17 @@ def describe(shape: dict[str, Any]) -> str:
             f"1 VM, {vcpus} vCPU, {mem} MB, {shape['mdts']} MDT{mgt}, "
             f"{shape['osts']} OST{fs2}{extra}"
         )
-    parts = [
-        f"{shape['mds']} MDS x {shape['mdts']} MDT",
-        f"{shape['oss']} OSS x {shape['osts']} OST",
-        f"{shape['clients']} clients",
-    ]
+    if shape.get("servers") == "combined":
+        parts = [
+            f"1 server x {shape['mdts']} MDT + {shape['osts']} OST",
+            f"{shape['clients']} client{'s' if shape['clients'] > 1 else ''}",
+        ]
+    else:
+        parts = [
+            f"{shape['mds']} MDS x {shape['mdts']} MDT",
+            f"{shape['oss']} OSS x {shape['osts']} OST",
+            f"{shape['clients']} clients",
+        ]
     if shape["mgs"] != "combined":
         parts.append(f"MGS {shape['mgs']}")
     if shape.get("failover"):

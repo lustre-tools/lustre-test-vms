@@ -2804,9 +2804,11 @@ def build_parser() -> argparse.ArgumentParser:
     _ccp_specs = ccp.add_argument(
         "specs",
         nargs="+",
-        metavar="[TARGET] ROLES:VM[:DISKS]",
+        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]]",
         help="Optional OS target, then one or more node specs "
-        "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3)",
+        "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3); a node with "
+        "both mds and oss takes DISKS MDTs and OSTS OSTs "
+        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each",
     )
     _ccp_specs.completer = complete_cluster_specs  # type: ignore[attr-defined]
     _ccp_target = ccp.add_argument(
@@ -3532,9 +3534,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
-    sqp.add_argument("--vcpus", type=int, default=2, help="Per VM (default 2)")
     sqp.add_argument(
-        "--mem", type=int, default=3072, help="MB per VM (default 3072)"
+        "--vcpus",
+        type=int,
+        default=None,
+        help="Per VM, single or cluster node (default 4: fewer hide races; "
+        "a shape's vcpus= overrides it)",
+    )
+    sqp.add_argument(
+        "--mem",
+        type=int,
+        default=None,
+        help="MB per single VM (default 2560, 3072 with --zfs; a cluster "
+        "node takes its shape's mem=, default 2048)",
     )
     sqp.add_argument(
         "--mdt-disks", dest="mdt_disks", type=int, default=1, help="Default 1"
@@ -3599,7 +3611,8 @@ def build_parser() -> argparse.ArgumentParser:
         "file system on disks), nis2=single:nics=2 (two LNet NICs), "
         "fo=cluster:failover=mds+oss or slow=single:slow=1 (SLOW=yes); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node",
+        "(4 OSTs), 2 clients, 4 vCPU and 2048 MB per node.  With "
+        "--subtests-key split the subtests file's _shapes come first",
     )
     sqp.add_argument(
         "--default-shape",
@@ -3628,9 +3641,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-minutes",
         dest="chunk_minutes",
         type=float,
-        default=20.0,
+        default=40.0,
         metavar="M",
-        help="Target length of one job (default 20)",
+        help="Target length of one job (default 40)",
     )
     sqp.add_argument(
         "--prefix",
@@ -3672,6 +3685,15 @@ def build_parser() -> argparse.ArgumentParser:
         "cluster), or split: each suite's single list on single VMs and "
         "the rest of it on clusters.  Without --subtests-file, the "
         "bundled suite-data/cluster-subsets.json",
+    )
+    sqp.add_argument(
+        "--placed-skips-fail",
+        dest="placed_skips_fail",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Count a skip of a subtest the --subtests-file's shapes "
+        "lists put on a shape as an error, listed in the summary "
+        "(default: on with --subtests-key split)",
     )
     sqp.add_argument(
         "--subtests-except",
