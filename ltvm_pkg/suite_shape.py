@@ -122,6 +122,10 @@ _KEYS = {
     CLUSTER: set(CLUSTER_DEFAULT),
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+# The fewest OSTs a suite needs, raised on any shape it runs on (fit).
+# sanity-ec skips nearly every subtest below 3 OSTs and 58 below 8;
+# Autotest's DNE groups run it with 8.
+SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
 _SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
 
 
@@ -224,6 +228,23 @@ def shapes_from_args(
                 f"--shape wants NAME=SPEC (NAME in a-z0-9-), not {d!r}"
             )
         out[name] = parse(spec, cfg)
+    return out
+
+
+def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
+    """The shape *suite* runs on in place of shape *name*: *name* if it
+    has the OSTs SUITE_OSTS asks, else a copy with them (a cluster's
+    spread over its OSS hosts), added to *shapes* as `<name>-osts<N>`."""
+    want = SUITE_OSTS.get(suite, 0)
+    shape = shapes[name]
+    hosts = int(shape.get("oss") or 1) if shape["kind"] == CLUSTER else 1
+    per = -(-want // hosts)
+    if int(shape["osts"]) >= per:
+        return name
+    out = f"{name}-osts{per}"
+    shapes.setdefault(out, {**shape, "osts": per})
+    if shapes[out] != {**shape, "osts": per}:
+        raise ShapeError(f"shape {out} is defined, as something else")
     return out
 
 

@@ -46,7 +46,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -1784,6 +1784,23 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     return cfg
 
 
+def fit_shapes(
+    specs: list[suite_plan.SuiteSpec], cfg: dict[str, Any]
+) -> list[suite_plan.SuiteSpec]:
+    """Each spec on a shape with the OSTs its suite needs
+    (suite_shape.fit), any new shape added to the config's."""
+    out = []
+    for s in specs:
+        try:
+            name = suite_shape.fit(
+                s.suite, s.shape or cfg["default_shape"], cfg["shapes"]
+            )
+        except suite_shape.ShapeError as e:
+            raise suite_plan.PlanError(str(e)) from None
+        out.append(s if name == s.shape else replace(s, shape=name))
+    return out
+
+
 def selections_from_args(
     args: argparse.Namespace, cfg: dict[str, Any] | None = None
 ) -> tuple[list[suite_plan.SuiteSpec], dict[str, list[suite_plan.Selection]]]:
@@ -2032,8 +2049,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     cfg = config_from_args(args)
     try:
         specs, selections = selections_from_args(args, cfg)
+        fitted = fit_shapes(specs, cfg)
         jobs = suite_plan.plan(
-            specs,
+            fitted,
             Path(cfg["lustre_tree"]),
             cfg["chunk_minutes"] * 60,
             fstype="zfs" if cfg["zfs"] else "ldiskfs",
