@@ -273,6 +273,8 @@ for id in {ids}; do
 	alive=0
 	[[ -n $pid ]] && grep -aqF "/$id/run.sh" "/proc/$pid/cmdline" \\
 		2>/dev/null && alive=1
+	# run.sh may have written done and exited since rc was read
+	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
 	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
 		cut -c1-100)
 	printf 'run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{rc#rc=}}" \\
