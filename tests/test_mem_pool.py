@@ -562,3 +562,27 @@ class TestCpuBusy:
     ) -> None:
         monkeypatch.setattr(mem_packing, "STAT", tmp_path / "missing")
         assert _CPU_BUSY(0.0) is None
+
+
+class TestOthers:
+    def test_others_share_replaces_the_peak(self, site: Path) -> None:
+        other = Guest("dev", 4096, 1000, SINGLE, queue=False)
+        site.write_text("[memory]\npacking = pooled\npacking_others = 0\n")
+        p = mem_packing.settings()
+        assert p is not None and p.others == 0.0
+        got = mem_pool.plan(
+            40000, 8192, [other], [], [(2048, SINGLE, False)], p, True
+        )
+        assert got.growth == 0
+        site.write_text("[memory]\npacking = pooled\npacking_others = 0.5\n")
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(
+            40000, 8192, [other], [], [(2048, SINGLE, False)], p, True
+        )
+        assert got.growth == 2048 - 1000
+
+    def test_unset_takes_the_peak(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\n")
+        p = mem_packing.settings()
+        assert p is not None and p.others is None
