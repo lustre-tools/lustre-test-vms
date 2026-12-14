@@ -1110,7 +1110,8 @@ guest's QEMU while testing on Sookie) must stay within
 `packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10
 must be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat
 at 7 to 13 at 70 to 100% busy), and the vCPU sum under
-`packing_vcpu_ratio`, 4 by default in pooled, a ceiling only.  An
+`packing_vcpu_ratio`, 8 by default in pooled, a ceiling only
+(256 guests of 4 vCPUs on 128 threads, past the CPU target).  An
 unreadable `/proc/stat` leaves the PSI and ceiling checks.
 `tests/conftest.py` stubs `cpu_busy` to None.
 

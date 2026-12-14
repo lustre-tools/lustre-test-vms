@@ -448,7 +448,7 @@ class TestPooledCpu:
         got = mem_packing.settings()
         assert got is not None
         assert (got.vcpu_ratio, got.cpu_psi, got.cpu_target) == (
-            4.0,
+            8.0,
             20.0,
             0.85,
         )
@@ -506,12 +506,12 @@ class TestPooledCpu:
         site: Path,
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
-        # 4 x 8 CPUs = 32 vCPUs.
-        assert self._check(site, [4] * 7, 0.1) is None
-        short = self._check(site, [4] * 8, 0.1)
+        # 8 x 8 CPUs = 64 vCPUs.
+        assert self._check(site, [4] * 15, 0.1) is None
+        short = self._check(site, [4] * 16, 0.1)
         assert isinstance(short, qemu_run._Shortfall)
-        assert "32 vCPUs, ceiling 32" in short.message
-        short = self._check(site, [], 0.1, vcpus=40)
+        assert "64 vCPUs, ceiling 64" in short.message
+        short = self._check(site, [], 0.1, vcpus=72)
         assert isinstance(short, qemu_run._Shortfall)
         assert not short.fits_when_idle
 
