@@ -2095,6 +2095,17 @@ while another rewrites the staging.  A deploy holds no lock while its
 child `build lustre` runs -- that child's exclusive request would wait
 on it forever.
 
+What a deploy holds instead is its build turn (`lustre_build.build_turn`,
+`.<kernel>[__<variant>].build.lock`), across the freshness check
+(`cli.deploy.staging_is_fresh`) and the build.  Deploys that start
+together then build a stale staging once: the rest wait and find it
+fresh.  Before, a suite queue's fourteen deploys each found it stale
+and built in turn.  `cluster deploy` makes the same check per build
+group and skips a fresh staging; it used to build every time, and
+without ZFS, which on a tree a ZFS queue shared reconfigured away the
+ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
+ZFS takes a staging built with it (it has ldiskfs too).
+
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
 `ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the

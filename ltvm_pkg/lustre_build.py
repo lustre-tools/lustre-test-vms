@@ -252,6 +252,42 @@ def staging_lock(staging: Path, *, exclusive: bool) -> Iterator[None]:
         os.close(fd)
 
 
+def build_turn_lock_path(staging: Path) -> Path:
+    """The lock file a deploy holds while it decides on and runs a build."""
+    return staging.parent / f".{staging.name}.build.lock"
+
+
+@contextlib.contextmanager
+def build_turn(staging: Path) -> Iterator[None]:
+    """Hold one deploy's turn to check this staging and build it if stale.
+
+    Deploys that start together all found the staging stale and each ran
+    its own build, one after another under the staging lock; held across
+    the check and the build, the deploys after the first find it fresh.
+    A file apart from staging_lock's, which the build child takes.
+    """
+    fd = _open_staging_lock(build_turn_lock_path(staging))
+    if fd is None:
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"  waiting for another deploy's build of {staging}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _hash_file(path: Path) -> str | None:
     """Return hex sha256 of a file, or None if it doesn't exist."""
     if not path.is_file():

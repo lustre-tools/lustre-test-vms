@@ -172,6 +172,146 @@ def _refresh_staged_sources(
     return None
 
 
+def _staging_matches_kernel_and_flags(
+    staging: Path,
+    build_path: Path,
+    *,
+    tc: Any,
+    target: str,
+    kernel: str,
+    want_zfs: bool,
+    zfs_version: str | None,
+    quiet: bool,
+) -> bool:
+    """Was this staging built against the kernel and flags in play now?
+
+    Source-file mtimes -- the only thing this fast path used to
+    consider -- cannot see either.  Rebuilding the kernel from an
+    edited patch series or a changed kernels.config leaves the
+    kernel directory name and kernel.release identical while
+    Module.symvers changes, so `ltvm deploy-lustre` said "Staging
+    up to date" and shipped modules linked against the previous
+    ABI: the VM then fails `modprobe lustre` with "disagrees about
+    version of symbol", or loads modules whose config.h HAVE_*
+    macros were probed against the old kernel.  Changing
+    configure_args in targets.yaml was equally invisible.
+
+    build_lustre records both signals in .ltvm-staging-meta.json;
+    this is the consumer that was missing.  Unknown/absent fields
+    mean staging predates them -- rebuild rather than guess.
+    """
+    meta = _cli_attr("read_staging_meta")(staging)
+    if not isinstance(meta, dict):
+        return False
+
+    build_tree = tc.kernel_output_dir(kernel=kernel) / "build-tree"
+    recorded_symvers = meta.get("module_symvers_sha256")
+    if not isinstance(recorded_symvers, str) or not recorded_symvers:
+        return False
+    current_symvers = _cli_attr("_hash_file")(build_tree / "Module.symvers")
+    if current_symvers != recorded_symvers:
+        if not quiet:
+            print("  Kernel ABI changed since staging was built")
+        return False
+
+    recorded_kconfig = meta.get("kernel_config_sha256")
+    current_kconfig = _cli_attr("_hash_file")(build_tree / ".config")
+    if current_kconfig and recorded_kconfig != current_kconfig:
+        if not quiet:
+            print("  Kernel config changed since staging was built")
+        return False
+    # the modules' BTF is split against it; "" when built without,
+    # which a build now able to mount it (the link is there) fixes
+    recorded_vmlinux = meta.get("kernel_vmlinux_id")
+    current_vmlinux = _cli_attr("vmlinux_id")(build_tree)
+    if recorded_vmlinux != current_vmlinux and (
+        recorded_vmlinux or _cli_attr("module_btf_possible")(build_tree)
+    ):
+        if not quiet:
+            print("  Kernel vmlinux changed since staging was built")
+        return False
+
+    # A staging tree built without ZFS carries the same
+    # configure_sha256 as the tree's stamp (both are the non-ZFS
+    # hash), so the checks below would call it fresh and --zfs
+    # would silently do nothing.  The staged build's own record of
+    # which ZFS it used is the only thing that can answer this.
+    staged_zfs = meta.get("zfs_version")
+    if want_zfs:
+        if not staged_zfs:
+            if not quiet:
+                print("  Staging was built without ZFS")
+            return False
+        if zfs_version and staged_zfs != zfs_version:
+            if not quiet:
+                print(
+                    f"  Staging was built against ZFS {staged_zfs}, "
+                    f"not {zfs_version}"
+                )
+            return False
+
+    recorded_cfg = meta.get("configure_sha256")
+    if not isinstance(recorded_cfg, str) or not recorded_cfg:
+        return False
+    cfg_stamp = (
+        build_path
+        / f".ltvm-configure-{_cli_attr('_stamp_suffix')(target, tc.arch)}"
+    )
+    if not cfg_stamp.is_file():
+        return False
+    if cfg_stamp.read_text().strip() != recorded_cfg:
+        if not quiet:
+            print("  Configure flags changed since staging was built")
+        return False
+    return True
+
+
+def staging_is_fresh(
+    staging: Path,
+    src: Path,
+    *,
+    tc: Any,
+    target: str,
+    kernel: str,
+    want_zfs: bool,
+    zfs_version: str | None,
+    quiet: bool,
+) -> bool:
+    """Check if the staging dir is newer than all source files.
+
+    Uses an explicit `.ltvm-staging-stamp` file written at the end
+    of a successful build_lustre run as the reference mtime, NOT
+    the staging dir's own mtime: directory mtime only changes when
+    entries are added/removed in that exact directory, so an
+    in-place rewrite of an existing .ko file under
+    lib/modules/.../extra/ leaves the top-level staging mtime
+    unchanged and the freshness check would lie.
+    """
+    if not staging.is_dir():
+        return False
+    if not any(staging.rglob("*.ko")):
+        return False
+    stamp = staging / ".ltvm-staging-stamp"
+    if not stamp.is_file():
+        # Pre-stamp builds (or a build that crashed before writing
+        # the stamp): treat as stale so we rebuild rather than
+        # silently skip.
+        return False
+    if not _staging_matches_kernel_and_flags(
+        staging,
+        src,
+        tc=tc,
+        target=target,
+        kernel=kernel,
+        want_zfs=want_zfs,
+        zfs_version=zfs_version,
+        quiet=quiet,
+    ):
+        return False
+    newer = _sources_newer_than(src, stamp, first_only=True)
+    return newer == []
+
+
 def _bundled_snapshot(tc: Any, kernel: str, variant: str | None) -> Path | None:
     """The Lustre that `ltvm fetch` unpacked for this kernel and variant.
 
@@ -405,7 +545,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     # so two kernels' userland (usr/sbin, etc.) coexist without
     # clobbering each other.  A bundled snapshot is already a staging
     # tree for the VM's kernel, and is deployed as it stands.
-    from ltvm_pkg.lustre_build import staging_lock
+    from ltvm_pkg.lustre_build import build_turn, staging_lock
     from ltvm_pkg.lustre_build import staging_path as _staging_path
 
     if bundled_snapshot is not None:
@@ -419,114 +559,17 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             variant=vm.variant,
         )
 
-    def _staging_matches_kernel_and_flags(staging: Path) -> bool:
-        """Was this staging built against the kernel and flags in play now?
-
-        Source-file mtimes -- the only thing this fast path used to
-        consider -- cannot see either.  Rebuilding the kernel from an
-        edited patch series or a changed kernels.config leaves the
-        kernel directory name and kernel.release identical while
-        Module.symvers changes, so `ltvm deploy-lustre` said "Staging
-        up to date" and shipped modules linked against the previous
-        ABI: the VM then fails `modprobe lustre` with "disagrees about
-        version of symbol", or loads modules whose config.h HAVE_*
-        macros were probed against the old kernel.  Changing
-        configure_args in targets.yaml was equally invisible.
-
-        build_lustre records both signals in .ltvm-staging-meta.json;
-        this is the consumer that was missing.  Unknown/absent fields
-        mean staging predates them -- rebuild rather than guess.
-        """
-        meta = _cli_attr("read_staging_meta")(staging)
-        if not isinstance(meta, dict):
-            return False
-
-        build_tree = tc.kernel_output_dir(kernel=deploy_kernel) / "build-tree"
-        recorded_symvers = meta.get("module_symvers_sha256")
-        if not isinstance(recorded_symvers, str) or not recorded_symvers:
-            return False
-        current_symvers = _cli_attr("_hash_file")(build_tree / "Module.symvers")
-        if current_symvers != recorded_symvers:
-            if not use_json:
-                print("  Kernel ABI changed since staging was built")
-            return False
-
-        recorded_kconfig = meta.get("kernel_config_sha256")
-        current_kconfig = _cli_attr("_hash_file")(build_tree / ".config")
-        if current_kconfig and recorded_kconfig != current_kconfig:
-            if not use_json:
-                print("  Kernel config changed since staging was built")
-            return False
-        # the modules' BTF is split against it; "" when built without,
-        # which a build now able to mount it (the link is there) fixes
-        recorded_vmlinux = meta.get("kernel_vmlinux_id")
-        current_vmlinux = _cli_attr("vmlinux_id")(build_tree)
-        if recorded_vmlinux != current_vmlinux and (
-            recorded_vmlinux or _cli_attr("module_btf_possible")(build_tree)
-        ):
-            if not use_json:
-                print("  Kernel vmlinux changed since staging was built")
-            return False
-
-        # A staging tree built without ZFS carries the same
-        # configure_sha256 as the tree's stamp (both are the non-ZFS
-        # hash), so the checks below would call it fresh and --zfs
-        # would silently do nothing.  The staged build's own record of
-        # which ZFS it used is the only thing that can answer this.
-        staged_zfs = meta.get("zfs_version")
-        if want_zfs:
-            if not staged_zfs:
-                if not use_json:
-                    print("  Staging was built without ZFS")
-                return False
-            if zfs_version_arg and staged_zfs != zfs_version_arg:
-                if not use_json:
-                    print(
-                        f"  Staging was built against ZFS {staged_zfs}, "
-                        f"not {zfs_version_arg}"
-                    )
-                return False
-
-        recorded_cfg = meta.get("configure_sha256")
-        if not isinstance(recorded_cfg, str) or not recorded_cfg:
-            return False
-        cfg_stamp = (
-            build_path
-            / f".ltvm-configure-{_cli_attr('_stamp_suffix')(target, tc.arch)}"
-        )
-        if not cfg_stamp.is_file():
-            return False
-        if cfg_stamp.read_text().strip() != recorded_cfg:
-            if not use_json:
-                print("  Configure flags changed since staging was built")
-            return False
-        return True
-
     def _staging_is_fresh(staging: Path, src: Path) -> bool:
-        """Check if the staging dir is newer than all source files.
-
-        Uses an explicit `.ltvm-staging-stamp` file written at the end
-        of a successful build_lustre run as the reference mtime, NOT
-        the staging dir's own mtime: directory mtime only changes when
-        entries are added/removed in that exact directory, so an
-        in-place rewrite of an existing .ko file under
-        lib/modules/.../extra/ leaves the top-level staging mtime
-        unchanged and the freshness check would lie.
-        """
-        if not staging.is_dir():
-            return False
-        if not any(staging.rglob("*.ko")):
-            return False
-        stamp = staging / ".ltvm-staging-stamp"
-        if not stamp.is_file():
-            # Pre-stamp builds (or a build that crashed before writing
-            # the stamp): treat as stale so we rebuild rather than
-            # silently skip.
-            return False
-        if not _staging_matches_kernel_and_flags(staging):
-            return False
-        newer = _sources_newer_than(src, stamp, first_only=True)
-        return newer == []
+        return staging_is_fresh(
+            staging,
+            src,
+            tc=tc,
+            target=target,
+            kernel=deploy_kernel,
+            want_zfs=want_zfs,
+            zfs_version=zfs_version_arg,
+            quiet=use_json,
+        )
 
     if userspace_only:
         # No compat gate here: --userspace-only installs userspace RPMs
@@ -555,105 +598,106 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         # The freshness check compares the staging with the tree's last
         # configure, not with the flags asked for now; only the build
         # can tell whether --configure changes anything.
-        configure = getattr(args, "configure", None)
-        lnds = getattr(args, "lnds", None)
-        staging_fresh = (
-            not configure
-            and not lnds
-            and _staging_is_fresh(staging, build_path)
-        )
-
-        if staging_fresh:
-            if not use_json:
-                print("  Staging up to date, skipping build")
-        else:
-            _cli_attr("_gate_lustre_validation")(
-                tc,
-                build_path,
-                force=args.force_compat,
-                kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
-                / "build-tree",
-                kernel=deploy_kernel,
+        with build_turn(staging):
+            configure = getattr(args, "configure", None)
+            lnds = getattr(args, "lnds", None)
+            staging_fresh = (
+                not configure
+                and not lnds
+                and _staging_is_fresh(staging, build_path)
             )
-            build_cmd = [
-                "ltvm",
-                "build",
-                "lustre",
-                target,
-                "--lustre-tree",
-                str(build_path),
-            ]
-            # Forward the VM's actual kernel to build-lustre.  Without
-            # this, a VM created with a non-default kernel rebuilds
-            # Lustre against the target's *default* kernel tree, producing
-            # modules that the running kernel can't load.  Cluster deploy
-            # already does this; single-node deploy was missing it.
-            if vm.kernel:
-                kernel_name = Path(vm.kernel).parent.name
-                if kernel_name:
-                    build_cmd += ["--kernel", kernel_name]
-            # Forward the VM's arch unconditionally so cross-arch builds
-            # end up in the right staging dir and link against the right
-            # toolchain.  Comparing against the literal "x86_64" was
-            # wrong for a target whose default arch is something else:
-            # an x86_64 VM built against an aarch64-default target would
-            # then NOT forward --arch, and the inner build-lustre would
-            # default to aarch64 and deploy the wrong modules.  Idempotent
-            # for x86_64-default targets too, so just always forward.
-            build_cmd += ["--arch", vm_arch]
-            # Forward the VM's variant for the same reason as --kernel
-            # and --arch above.  staging was computed with the VM's
-            # variant (which nests one level deeper for non-base), so
-            # without this the child builds the base variant, writes to
-            # the base staging dir, and the check below fails with
-            # "no staging with modules" after a full build.
-            if vm_variant and vm_variant != "base":
-                build_cmd += ["--variant", vm_variant]
-            # Forward --force-compat.  The parent has already run the
-            # compat gate with force=True and passed, but the child
-            # `ltvm build lustre` re-runs the same gate with
-            # force=False and SystemExit(1)s -- so the flag the help
-            # text promises applies to "deploy-lustre ... when it
-            # rebuilds from source" could never actually override a
-            # refusal.  cmd_cluster_deploy already forwards it.
-            if args.force_compat:
-                build_cmd += ["--force-compat"]
-            if configure:
-                build_cmd += [f"--configure={configure}"]
-            if lnds:
-                build_cmd += ["--lnds", lnds]
-            if want_zfs:
-                build_cmd += ["--zfs"]
-                if zfs_source:
-                    build_cmd += ["--zfs-source", zfs_source]
-                elif zfs_version_arg:
-                    build_cmd += ["--zfs-version", zfs_version_arg]
-            sudo_user = os.environ.get("SUDO_USER")
-            if sudo_user:
-                build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-            # Under --json the child's human output would land in the
-            # middle of this command's JSON document, so it goes to
-            # stderr instead -- still live, still visible, just not in
-            # the stream a consumer is parsing.  (--json is not
-            # forwarded: the child's own envelope is not this
-            # command's.)
-            sys.stdout.flush()
-            build_proc = subprocess.run(
-                build_cmd,
-                capture_output=False,
-                stdout=sys.stderr if use_json else None,
-            )
-            if build_proc.returncode != 0:
-                return _error(
-                    f"Lustre build failed (rc={build_proc.returncode})",
-                    use_json,
-                )
 
-            if not staging.is_dir() or not any(staging.rglob("*.ko")):
-                return _error(
-                    f"Lustre build succeeded but no staging with modules for {target}",
-                    use_json,
+            if staging_fresh:
+                if not use_json:
+                    print("  Staging up to date, skipping build")
+            else:
+                _cli_attr("_gate_lustre_validation")(
+                    tc,
+                    build_path,
+                    force=args.force_compat,
+                    kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
+                    / "build-tree",
+                    kernel=deploy_kernel,
                 )
+                build_cmd = [
+                    "ltvm",
+                    "build",
+                    "lustre",
+                    target,
+                    "--lustre-tree",
+                    str(build_path),
+                ]
+                # Forward the VM's actual kernel to build-lustre.  Without
+                # this, a VM created with a non-default kernel rebuilds
+                # Lustre against the target's *default* kernel tree, producing
+                # modules that the running kernel can't load.  Cluster deploy
+                # already does this; single-node deploy was missing it.
+                if vm.kernel:
+                    kernel_name = Path(vm.kernel).parent.name
+                    if kernel_name:
+                        build_cmd += ["--kernel", kernel_name]
+                # Forward the VM's arch unconditionally so cross-arch builds
+                # end up in the right staging dir and link against the right
+                # toolchain.  Comparing against the literal "x86_64" was
+                # wrong for a target whose default arch is something else:
+                # an x86_64 VM built against an aarch64-default target would
+                # then NOT forward --arch, and the inner build-lustre would
+                # default to aarch64 and deploy the wrong modules.  Idempotent
+                # for x86_64-default targets too, so just always forward.
+                build_cmd += ["--arch", vm_arch]
+                # Forward the VM's variant for the same reason as --kernel
+                # and --arch above.  staging was computed with the VM's
+                # variant (which nests one level deeper for non-base), so
+                # without this the child builds the base variant, writes to
+                # the base staging dir, and the check below fails with
+                # "no staging with modules" after a full build.
+                if vm_variant and vm_variant != "base":
+                    build_cmd += ["--variant", vm_variant]
+                # Forward --force-compat.  The parent has already run the
+                # compat gate with force=True and passed, but the child
+                # `ltvm build lustre` re-runs the same gate with
+                # force=False and SystemExit(1)s -- so the flag the help
+                # text promises applies to "deploy-lustre ... when it
+                # rebuilds from source" could never actually override a
+                # refusal.  cmd_cluster_deploy already forwards it.
+                if args.force_compat:
+                    build_cmd += ["--force-compat"]
+                if configure:
+                    build_cmd += [f"--configure={configure}"]
+                if lnds:
+                    build_cmd += ["--lnds", lnds]
+                if want_zfs:
+                    build_cmd += ["--zfs"]
+                    if zfs_source:
+                        build_cmd += ["--zfs-source", zfs_source]
+                    elif zfs_version_arg:
+                        build_cmd += ["--zfs-version", zfs_version_arg]
+                sudo_user = os.environ.get("SUDO_USER")
+                if sudo_user:
+                    build_cmd = ["sudo", "-u", sudo_user] + build_cmd
+                # Under --json the child's human output would land in the
+                # middle of this command's JSON document, so it goes to
+                # stderr instead -- still live, still visible, just not in
+                # the stream a consumer is parsing.  (--json is not
+                # forwarded: the child's own envelope is not this
+                # command's.)
+                sys.stdout.flush()
+                build_proc = subprocess.run(
+                    build_cmd,
+                    capture_output=False,
+                    stdout=sys.stderr if use_json else None,
+                )
+                if build_proc.returncode != 0:
+                    return _error(
+                        f"Lustre build failed (rc={build_proc.returncode})",
+                        use_json,
+                    )
+
+                if not staging.is_dir() or not any(staging.rglob("*.ko")):
+                    return _error(
+                        f"Lustre build succeeded but no staging with modules for {target}",
+                        use_json,
+                    )
 
     if bundled_snapshot is None:
         with staging_lock(staging, exclusive=True):

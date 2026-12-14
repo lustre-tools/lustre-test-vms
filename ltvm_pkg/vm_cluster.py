@@ -1949,6 +1949,50 @@ def _validate_lustre_source(path: Path) -> None:
         )
 
 
+def _cluster_staging_fresh(
+    staging: Path,
+    src: Path,
+    *,
+    target: str,
+    kernel_name: str,
+    arch: str,
+    variant: str,
+    want_zfs: bool,
+    zfs_version: str | None,
+    zfs_source: str | None,
+    configure: str | None,
+) -> bool:
+    """Can cluster deploy ship this staging without a build?
+
+    The same test as deploy-lustre's.  Without it every cluster deploy
+    rebuilt, and one without ZFS reconfigured a shared tree that a ZFS
+    deploy had just built, so the next ZFS deploy rebuilt in turn.
+    """
+    if configure or not (staging / ".ltvm-staging-stamp").is_file():
+        return False
+    from .cli.deploy import staging_is_fresh
+    from .target_config import TargetConfig
+
+    if zfs_source:
+        from .zfs_build import ZfsBuildError, source_label
+
+        try:
+            zfs_version = source_label(Path(zfs_source))
+        except ZfsBuildError:
+            return False
+    tc = TargetConfig(target, arch=arch, variant=variant)
+    return staging_is_fresh(
+        staging,
+        src,
+        tc=tc,
+        target=target,
+        kernel=tc.resolve_kernel(kernel_name),
+        want_zfs=want_zfs,
+        zfs_version=zfs_version,
+        quiet=False,
+    )
+
+
 def _staged_zfs(
     build: str,
     target: str,
@@ -2133,7 +2177,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
 
-    from .lustre_build import staging_lock
+    from .lustre_build import build_turn, staging_lock
     from .lustre_build import staging_path as _staging_path
 
     if userspace_only:
@@ -2164,49 +2208,81 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 die(err)
             continue
 
-        build_cmd = [
-            *_ltvm(),
-            "build",
-            "lustre",
-            target,
-            "--lustre-tree",
-            build,
-        ]
-        if kernel_name:
-            build_cmd += ["--kernel", kernel_name]
-        # Forward --arch unconditionally.  Comparing against the literal
-        # "x86_64" is wrong for a target whose default arch is something
-        # else -- see the matching cmd_deploy comment.
-        build_cmd += ["--arch", arch]
-        # Each node deploys from its variant's staging dir, which a base
-        # build does not write.
-        if variant != "base":
-            build_cmd += ["--variant", variant]
-        if getattr(args, "force_compat", False):
-            build_cmd += ["--force-compat"]
-        # Without this a tree last built with `build lustre --configure`
-        # is reconfigured with the defaults by every deploy.
-        configure = getattr(args, "configure", None)
-        if configure:
-            build_cmd += [f"--configure={configure}"]
-        if want_zfs:
-            build_cmd += ["--zfs"]
-            if zfs_source:
-                build_cmd += ["--zfs-source", zfs_source]
-            elif zfs_version_arg:
-                build_cmd += ["--zfs-version", zfs_version_arg]
-        sudo_user = os.environ.get("SUDO_USER")
-        if sudo_user:
-            build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-        # Flush first: with stdout not a terminal, this and the deploy
-        # header above would otherwise land after the build's own output.
-        print(
-            f"--- Building Lustre against {target} kernel tree{which}...",
-            flush=True,
+        # The staging another deploy built since needs no build of its own.
+        built = (
+            _staging_path(
+                build, target, arch=arch, kernel=kernel_name, variant=variant
+            )
+            if kernel_name
+            else None
         )
-        rb = subprocess.run(build_cmd)
-        if rb.returncode != 0:
-            die(f"Lustre build failed (rc={rb.returncode})")
+        with (
+            build_turn(built) if built is not None else contextlib.nullcontext()
+        ):
+            if (
+                built is not None
+                and kernel_name
+                and _cluster_staging_fresh(
+                    built,
+                    src,
+                    target=target,
+                    kernel_name=kernel_name,
+                    arch=arch,
+                    variant=variant,
+                    want_zfs=want_zfs,
+                    zfs_version=zfs_version_arg,
+                    zfs_source=zfs_source,
+                    configure=getattr(args, "configure", None),
+                )
+            ):
+                print(
+                    f"--- Staging up to date{which}, skipping build",
+                    flush=True,
+                )
+                continue
+            build_cmd = [
+                *_ltvm(),
+                "build",
+                "lustre",
+                target,
+                "--lustre-tree",
+                build,
+            ]
+            if kernel_name:
+                build_cmd += ["--kernel", kernel_name]
+            # Forward --arch unconditionally.  Comparing against the literal
+            # "x86_64" is wrong for a target whose default arch is something
+            # else -- see the matching cmd_deploy comment.
+            build_cmd += ["--arch", arch]
+            # Each node deploys from its variant's staging dir, which a base
+            # build does not write.
+            if variant != "base":
+                build_cmd += ["--variant", variant]
+            if getattr(args, "force_compat", False):
+                build_cmd += ["--force-compat"]
+            # Without this a tree last built with `build lustre --configure`
+            # is reconfigured with the defaults by every deploy.
+            configure = getattr(args, "configure", None)
+            if configure:
+                build_cmd += [f"--configure={configure}"]
+            if want_zfs:
+                build_cmd += ["--zfs"]
+                if zfs_source:
+                    build_cmd += ["--zfs-source", zfs_source]
+                elif zfs_version_arg:
+                    build_cmd += ["--zfs-version", zfs_version_arg]
+            sudo_user = os.environ.get("SUDO_USER")
+            if sudo_user:
+                build_cmd = ["sudo", "-u", sudo_user] + build_cmd
+            # Flush first: with stdout not a terminal, this and the deploy
+            # header above would otherwise land after the build's own output.
+            print(
+                f"--- Building Lustre against {target} kernel tree{which}...",
+                flush=True,
+            )
+            rb = subprocess.run(build_cmd)
+            if rb.returncode != 0:
+                die(f"Lustre build failed (rc={rb.returncode})")
 
     # Shared from here to the end of the streams: they may run beside
     # another deploy's, but no other build or refresh may rewrite these

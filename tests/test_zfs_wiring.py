@@ -758,7 +758,7 @@ class TestDeployStalenessOnZfsRequest:
 
     def test_deploy_rebuilds_on_version_mismatch(self) -> None:
         src = Path("ltvm_pkg/cli/deploy.py").read_text()
-        assert "staged_zfs != zfs_version_arg" in src
+        assert "staged_zfs != zfs_version" in src
 
 
 class TestZfsMmp:
