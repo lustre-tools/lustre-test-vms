@@ -766,7 +766,7 @@ plus the 0.72 CPU a single VM is expected to use (0.62 for a cluster
 node), stays within `packing_cpu_target` (85%) of the CPUs, and CPU
 PSI `some avg10` is under `packing_cpu_psi` (20% in this mode). The
 running VMs' vCPUs only have a loose ceiling, `packing_vcpu_ratio`
-times the CPUs (4 in this mode). On a 128-thread host with 100 GB that
+times the CPUs (8 in this mode). On a 128-thread host with 100 GB that
 does nothing else, memory binds first: about 112 single VMs of 2.5 GB
 with KSM merging, where the CPU rule would allow about 150.
 
