@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import os
 import re
 import shlex
@@ -270,6 +271,30 @@ AUSTER_WRAPPER_SCRIPT = (
 )
 
 
+# What the VM's last full deploy installed (staging_token), written when
+# it finished.  Every deploy removes it before it changes anything.
+DEPLOYED_MARKER = "/var/lib/ltvm/deployed"
+_TAKE_MARKER = (
+    f"cat {DEPLOYED_MARKER} 2>/dev/null; rm -f {DEPLOYED_MARKER}; true"
+)
+
+
+def staging_token(staging: Path, zfs_staging: Path | None = None) -> str:
+    """Name what a deploy from *staging* (and *zfs_staging*) installs:
+    each file's path, size and mtime.  The staging is rewritten only by
+    a build or by a refresh of the files that changed."""
+    h = hashlib.sha256()
+    for root in [staging] + ([zfs_staging] if zfs_staging else []):
+        h.update(f"{root}\0".encode())
+        for top, dirs, files in os.walk(root):
+            dirs.sort()
+            for f in sorted(files):
+                st = os.lstat(os.path.join(top, f))
+                rel = os.path.relpath(os.path.join(top, f), root)
+                h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
 def ensure_auster_wrapper(vm: VMInfo) -> None:
     """Write the auster wrapper into an image from before it had one."""
     try:
@@ -298,8 +323,12 @@ def deploy_to_vm(
     ost_count: int | None = None,
     lnet: bool = False,
     lnet_required: bool = False,
-) -> None:
-    """Stream a Lustre staging tree into a VM.
+    if_changed: bool = False,
+) -> bool:
+    """Stream a Lustre staging tree into a VM.  Returns whether it
+    copied the build: with *if_changed*, a VM whose last full deploy
+    installed this staging (DEPLOYED_MARKER), as one made from a copy
+    of a deployed VM's disk has, gets only steps 3 to 7.
 
     1. tar | ssh the ZFS staging dir into / (``zfs_staging``), then the
        Lustre one -- ZFS first so one depmod covers both
@@ -322,7 +351,7 @@ def deploy_to_vm(
         _check_btf_base(vm, staging)
     try:
         with vm_claim.deploy_lock(vm.name):
-            _deploy_to_vm(
+            return _deploy_to_vm(
                 vm,
                 staging,
                 os_family=os_family,
@@ -335,6 +364,7 @@ def deploy_to_vm(
                 ost_count=ost_count,
                 lnet=lnet,
                 lnet_required=lnet_required,
+                if_changed=if_changed,
             )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -383,9 +413,15 @@ def _deploy_to_vm(
     ost_count: int | None,
     lnet: bool,
     lnet_required: bool,
-) -> None:
+    if_changed: bool = False,
+) -> bool:
     if not staging.is_dir():
         raise RuntimeError(f"Staging directory not found: {staging}")
+    if zfs_staging is not None and not userspace_only:
+        if not zfs_staging.is_dir():
+            raise RuntimeError(
+                f"ZFS staging directory not found: {zfs_staging}"
+            )
 
     if userspace_only and fstype == "zfs":
         require_zfs_modules(vm)
@@ -393,38 +429,54 @@ def _deploy_to_vm(
     if not userspace_only:
         unload_lustre(vm)
 
+    token = None if userspace_only else staging_token(staging, zfs_staging)
+    r = run_ssh(vm.ip, _TAKE_MARKER, timeout=step_timeout())
+    held = r.stdout.strip() if r.returncode == 0 else ""
+    copy = not (if_changed and token is not None and held == token)
+
     kept = read_kept_blocks(vm.ip, os_family)
 
-    # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
-    # below only resolves that if both are already on disk.
-    if zfs_staging is not None and not userspace_only:
-        if not zfs_staging.is_dir():
-            raise RuntimeError(
-                f"ZFS staging directory not found: {zfs_staging}"
-            )
-        _stream_tree(vm, zfs_staging, exclude_modules=False)
+    if copy:
+        # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
+        # below only resolves that if both are already on disk.
+        if zfs_staging is not None and not userspace_only:
+            _stream_tree(vm, zfs_staging, exclude_modules=False)
 
-    _stream_tree(vm, staging, exclude_modules=userspace_only)
+        _stream_tree(vm, staging, exclude_modules=userspace_only)
 
-    if not userspace_only:
-        remove_unstaged_modules(vm, staging)
+        if not userspace_only:
+            remove_unstaged_modules(vm, staging)
 
-    # depmod + ldconfig to pick up new modules and libraries.
-    post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
-    r = run_ssh(vm.ip, post_deploy_cmd, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"post-deploy ({post_deploy_cmd}) failed "
-            f"(rc={r.returncode}): {r.stderr}"
+        # depmod + ldconfig to pick up new modules and libraries.
+        post_deploy_cmd = (
+            "ldconfig" if userspace_only else "depmod -a && ldconfig"
         )
+        r = run_ssh(vm.ip, post_deploy_cmd, timeout=step_timeout())
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"post-deploy ({post_deploy_cmd}) failed "
+                f"(rc={r.returncode}): {r.stderr}"
+            )
 
     ensure_auster_wrapper(vm)
 
-    if not userspace_only:
+    if copy and not userspace_only:
         verify_deployed_modules(vm, staging)
 
-    if zfs_staging is not None and not userspace_only:
+    if copy and zfs_staging is not None and not userspace_only:
         retire_stale_zfs(vm)
+
+    if token is not None:
+        mark = (
+            f"mkdir -p {shlex.quote(os.path.dirname(DEPLOYED_MARKER))} && "
+            f"echo {token} > {DEPLOYED_MARKER}"
+        )
+        r = run_ssh(vm.ip, mark, timeout=step_timeout())
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"could not record the deploy in {DEPLOYED_MARKER} "
+                f"(rc={r.returncode}): {r.stderr}"
+            )
 
     if (zfs_staging is not None and not userspace_only) or fstype == "zfs":
         configure_zfs_mmp(vm)
@@ -476,6 +528,7 @@ def _deploy_to_vm(
         configure_single_lnet(
             vm.ip, os_family=os_family, required=lnet_required
         )
+    return copy
 
 
 def require_zfs_modules(vm: VMInfo) -> None:

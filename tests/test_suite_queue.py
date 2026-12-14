@@ -101,6 +101,15 @@ class FakeOps(sq.Ops):
         self._call("deploy", vm)
         return True
 
+    def make_ready(self, vm: str, shape: str) -> str | None:
+        self._call(f"ready {shape}", vm)
+        self.ready[shape] = Path(f"/q/ready-{shape}.qcow2")
+        return None
+
+    def drop_ready(self) -> None:
+        self._call("drop ready", "")
+        self.ready.clear()
+
     def destroy(self, vm: str, shape: str = "single") -> bool:
         self._call("destroy", vm)
         if vm in self.fail_destroy:
@@ -288,6 +297,39 @@ class TestKeepMounted:
             _job("sanity.2of2", ["2"], 500),
         ]
         assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
+
+
+class TestReadyImage:
+    def test_the_first_vm_up_makes_it_once_and_the_end_drops_it(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job(f"sanity.{i}of3", [str(i)], 300) for i in (1, 2, 3)]
+        # The first job crashes its VM, so the slot makes another.
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops.scripts["sanity.1of3"].insert(0, {"verdict": "crash"})
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        made = [w for w, _ in ops.calls if w.startswith("ready")]
+        assert made == ["ready single"]
+        assert [w for w, _ in ops.calls if w == "create"] == ["create"] * 2
+        assert ops.calls[-1] == ("drop ready", "")
+        q_vms = json.loads((tmp_path / sq.STATE).read_text())["vms"]
+        assert [bool(r.get("ready_image")) for r in q_vms] == [False, True]
+
+    def test_later_creates_use_it(self, tmp_path: Path) -> None:
+        ops = sq.Ops({"vcpus": 2, "mem": 2048, "lustre_tree": "/t"}, tmp_path)
+        assert "--image" not in ops.create_argv("v")
+        img = tmp_path / "ready-single.qcow2"
+        img.write_bytes(b"QFI\xfb")
+        # as --resume finds it
+        ops = sq.Ops({"vcpus": 2, "mem": 2048, "lustre_tree": "/t"}, tmp_path)
+        argv = ops.create_argv("v")
+        assert argv[argv.index("--image") + 1] == str(img)
+
+    def test_off(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity.1of1", ["1"], 300)]
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        _queue(tmp_path, jobs, ops, max_vms=1, ready_image=False).run()
+        assert not [w for w, _ in ops.calls if w.startswith("ready")]
 
 
 class TestWorkers:
@@ -854,6 +896,7 @@ class TestCommand:
             "v",
             "--lustre-tree",
             "/t",
+            "--if-changed",
             "--zfs",
         ]
 

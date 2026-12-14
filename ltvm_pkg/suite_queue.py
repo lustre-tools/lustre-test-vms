@@ -40,6 +40,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ from typing import Any
 from . import suite_plan, suite_run, suite_shape
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
+from .vm_net import run_ssh
 from .vm_state import (
     EXIT_ERROR,
     EXIT_OK,
@@ -126,6 +128,11 @@ class Ops:
         self.on_child: Callable[[str, dict[str, Any] | None], None] | None = (
             None
         )
+        # Each single VM shape's ready image (make_ready), once made.
+        self.ready: dict[str, Path] = {
+            p.name[len("ready-") : -len(".qcow2")]: p
+            for p in sorted(qdir.glob("ready-*.qcow2"))
+        }
 
     @property
     def owner(self) -> str:
@@ -256,6 +263,8 @@ class Ops:
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
+        if shape in self.ready:
+            argv += ["--image", str(self.ready[shape])]
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
@@ -274,6 +283,8 @@ class Ops:
             opts = c.get("cluster_deploy_opts")
         else:
             argv = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
+            # A VM made from the ready image has the build already.
+            argv.append("--if-changed")
             opts = c.get("deploy_opts")
         if c.get("zfs"):
             argv.append("--zfs")
@@ -296,6 +307,42 @@ class Ops:
 
     def deploy(self, name: str, shape: str = "single") -> bool:
         return self._ltvm(name, self.deploy_argv(name, shape), 3600)
+
+    def make_ready(self, name: str, shape: str) -> str | None:
+        """Copy the root disk of *name*, a single VM just deployed, as
+        the image later VMs of *shape* are made from, so their deploy
+        has nothing to copy.  QEMU drains and flushes the disk when it
+        pauses the guest, for the second the copy takes.  Returns why
+        not, or None."""
+        from .vm_commands import qmp_execute
+
+        try:
+            vm = VMInfo.load(name)
+        except VMNotFound as e:
+            return str(e)
+        dst = self.qdir / f"ready-{shape}.qcow2"
+        tmp = dst.with_name(dst.name + ".tmp")
+        try:
+            r = run_ssh(vm.ip, "sync", timeout=300)
+            if r.returncode != 0:
+                return f"sync in the guest failed: {r.stderr.strip()}"
+            qmp_execute(vm.socket_path, "stop", timeout=300)
+            try:
+                shutil.copyfile(vm.overlay_path, tmp)
+            finally:
+                qmp_execute(vm.socket_path, "cont", timeout=60)
+            tmp.chmod(0o444)
+            tmp.rename(dst)
+        except (OSError, RuntimeError, ValueError) as e:
+            tmp.unlink(missing_ok=True)
+            return f"{type(e).__name__}: {e}"
+        self.ready[shape] = dst
+        return None
+
+    def drop_ready(self) -> None:
+        for p in self.ready.values():
+            p.unlink(missing_ok=True)
+        self.ready.clear()
 
     def nodes(self, name: str, shape: str) -> list[str]:
         """The VMs the machine is made of: a cluster's record, and the
@@ -644,6 +691,8 @@ class Queue:
         self.lost_seconds = LOST_SECONDS
         # Machines being made, per shape.
         self.creating: dict[str, int] = {}
+        # Shapes whose ready image a worker is making.
+        self.readying: set[str] = set()
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.
         self.cluster_create = threading.Lock()
@@ -811,6 +860,10 @@ class Queue:
         kind = self.kind_of(shape)
         self.ops.kinds[vm] = kind
         what = "" if shape == "single" else f" ({shape})"
+        if kind == suite_shape.SINGLE and shape in self.ops.ready:
+            with self.lock:
+                rec["ready_image"] = True
+            what += " from the ready image"
         self.log(f"{vm}: creating{what}")
         if kind == suite_shape.CLUSTER:
             with self.cluster_create:
@@ -833,6 +886,8 @@ class Queue:
                 self.save()
             self.log(f"{vm}: deploying")
             ok = self.ops.deploy(vm, shape)
+            if ok and kind == suite_shape.SINGLE:
+                self.ready_from(vm, shape)
         if not ok:
             with self.lock:
                 rec["result"] = "setup failed"
@@ -853,6 +908,31 @@ class Queue:
             + (f" ({_fmt(waited)} waiting for memory)" if waited >= 5 else "")
         )
         return True
+
+    def ready_from(self, vm: str, shape: str) -> None:
+        """Make *shape*'s ready image from *vm* if none is made or being
+        made: VMs created after it start with the build installed."""
+        with self.lock:
+            if (
+                not self.cfg.get("ready_image", True)
+                or shape in self.ops.ready
+                or shape in self.readying
+            ):
+                return
+            self.readying.add(shape)
+        try:
+            t0 = time.time()
+            why = self.ops.make_ready(vm, shape)
+            if why:
+                self.log(f"{vm}: no ready image for {shape}: {why}")
+            else:
+                self.log(
+                    f"{vm}: ready image for {shape} made in "
+                    f"{_fmt(time.time() - t0)}; later VMs start from it"
+                )
+        finally:
+            with self.lock:
+                self.readying.discard(shape)
 
     def tear_down(self, vm: str, shape: str | None = None) -> bool:
         """Destroy machine *vm* if it is the queue's.  False when one is
@@ -1316,6 +1396,10 @@ class Queue:
         for t in threads:
             while t.is_alive():
                 t.join(1)
+        if not self.stopping and all(
+            r["destroyed"] is not None for r in self.state["vms"]
+        ):
+            self.ops.drop_ready()
 
     def index_of(self, vm: str) -> int:
         for rec in reversed(self.state["vms"]):
@@ -1827,6 +1911,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "prefix": prefix,
         "slow": args.slow,
         "keep_mounted": not getattr(args, "no_keep_mounted", False),
+        "ready_image": not getattr(args, "no_ready_image", False),
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "job_timeout": args.job_timeout,
