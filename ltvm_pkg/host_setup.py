@@ -4189,8 +4189,6 @@ def run_setup(
             )
         else:
             log.warning("KSM: %s", done)
-    if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
-        log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
 
     if all_steps:
         _record_host_setup()

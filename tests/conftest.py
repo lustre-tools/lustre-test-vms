@@ -341,7 +341,6 @@ def _isolate_ksm(_scratch_base: Path) -> object:
         patch("ltvm_pkg.host_ksm.KSM_DIR", tmp / "ksm"),
         patch("ltvm_pkg.host_ksm.TMPFILES", tmp / "ltvm-ksm.conf"),
         patch("ltvm_pkg.host_ksm.ksmtuned_active", new=_returns(False)),
-        patch("ltvm_pkg.host_ksm.ksmtuned_installed", new=_returns(True)),
     ):
         yield
 

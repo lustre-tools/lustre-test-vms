@@ -10,9 +10,15 @@ AlmaLinux 9 installs anything that turns it on.
 ``ltvm install`` turns it on, now and at boot through a tmpfiles.d line,
 and ``ltvm doctor`` reports it off and ``--fix`` does the same.  ``[host]
 ksm = leave`` in /etc/ltvm.conf keeps a host's own choice and turns the
-report into a note.  A host where ksmtuned runs is left to it: ksmtuned
-starts and stops the scanner with memory pressure, which costs no CPU
-while memory is plentiful, so both suggest installing it.
+report into a note.
+
+ksmtuned cannot run KSM for ltvm.  It counts guest memory only from
+processes whose command line starts with ``qemu-system`` and holds
+``-enable-kvm``, and ltvm starts ``/opt/qemu/bin/qemu-system-x86_64``
+with ``-accel kvm``, so it sees no guests and switches KSM off within a
+minute (sookie, 2026-12-14).  ``ltvm doctor`` reports an active ksmtuned,
+and ``--fix`` and ``ltvm install`` stop and disable it before turning
+KSM on.
 
 The admission check does not see what KSM saves on its own: it counts
 each guest at its ``-m``.  ``[memory] overcommit`` in /etc/ltvm.conf is
@@ -41,10 +47,6 @@ TMPFILES_TEXT = (
     f"w /sys/kernel/mm/ksm/pages_to_scan - - - - {PAGES_TO_SCAN}\n"
 )
 OVERCOMMIT_HINT = "1.2-1.25"
-KSMTUNED_HINT = (
-    "installing ksmtuned (apt/dnf install ksmtuned; systemctl enable "
-    "--now ksmtuned) runs the scanner only under memory pressure"
-)
 
 
 def _read(path: Path) -> str | None:
@@ -69,13 +71,6 @@ def saved_mb() -> int:
     except ValueError:
         return 0
     return pages * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
-
-
-def ksmtuned_installed() -> bool:
-    return shutil.which("ksmtuned") is not None or any(
-        Path(d, "ksmtuned.service").exists()
-        for d in ("/usr/lib/systemd/system", "/lib/systemd/system")
-    )
 
 
 def ksmtuned_active() -> bool:
@@ -105,8 +100,21 @@ def left_alone() -> bool:
 
 
 def wanted() -> bool:
-    """Whether install should turn KSM on here."""
-    return running() is False and not left_alone() and not ksmtuned_active()
+    """Whether install should turn KSM on here (and stop ksmtuned)."""
+    if running() is None or left_alone():
+        return False
+    return running() is False or ksmtuned_active()
+
+
+def _stop_ksmtuned() -> bool:
+    exe = shutil.which("systemctl")
+    if exe is None:
+        return False
+    cmd = [exe, "disable", "--now", "ksmtuned"]
+    if os.geteuid() != 0:
+        cmd = ["sudo", *cmd]
+    r = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    return r.returncode == 0
 
 
 def _write(values: dict[str, str]) -> bool:
@@ -133,6 +141,11 @@ def _write(values: dict[str, str]) -> bool:
 
 def apply() -> tuple[bool, str]:
     """Turn KSM on now and at boot.  Returns (ok, what was done)."""
+    stopped = ""
+    if ksmtuned_active():
+        if not _stop_ksmtuned():
+            return False, "could not stop and disable ksmtuned"
+        stopped = "ksmtuned stopped and disabled; "
     # pages_to_scan first: run=1 starts scanning at the rate in force.
     if not _write({"pages_to_scan": str(PAGES_TO_SCAN), "run": "1"}):
         return False, f"could not turn on KSM in {KSM_DIR}"
@@ -142,34 +155,37 @@ def apply() -> tuple[bool, str]:
         return False, f"could not write {TMPFILES}: {e}"
     return (
         True,
-        f"KSM on, scanning {PAGES_TO_SCAN} pages, and at boot ({TMPFILES})",
+        f"{stopped}KSM on, scanning {PAGES_TO_SCAN} pages, and at boot "
+        f"({TMPFILES})",
     )
-
-
-def _tuned_note() -> list[str]:
-    if ksmtuned_installed():
-        return []
-    return [f"note: KSM: {KSMTUNED_HINT}"]
 
 
 def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
     """(issue lines, note lines, failed repairs) for ``ltvm doctor``."""
     state = running()
-    if state is None or ksmtuned_active():
+    if state is None:
         return [], [], 0
-    if state:
+    if ksmtuned_active():
+        line = (
+            "ksmtuned is running: it cannot see ltvm's guests (it looks for "
+            "qemu-system ... -enable-kvm) and so keeps KSM off"
+        )
+        action = "--fix stops it and turns KSM on"
+    elif state:
         return [], [f"KSM: on, sharing {saved_mb()} MiB of guest memory"], 0
-    line = (
-        "KSM is off: guests booted from one image cannot share their "
-        "identical pages"
-    )
+    else:
+        line = (
+            "KSM is off: guests booted from one image cannot share their "
+            "identical pages"
+        )
+        action = "--fix turns it on"
     if left_alone():
         return [], [f"note: {line}; left as is ([host] ksm = leave)"], 0
     if not fix:
-        return [f"{line}; --fix turns it on"], _tuned_note(), 0
+        return [f"{line}; {action}"], [], 0
     ok, done = apply()
     if ok:
-        return [line], [f"  fixed: {done}", *_tuned_note()], 0
+        return [line], [f"  fixed: {done}"], 0
     return [line], [f"  NOT fixed: {done}"], 1
 
 

@@ -47,12 +47,6 @@ def test_off_is_an_issue(ksm: Path) -> None:
     assert host_ksm.wanted()
 
 
-def test_off_suggests_ksmtuned_when_missing(ksm: Path) -> None:
-    with patch.object(host_ksm, "ksmtuned_installed", return_value=False):
-        _, notes, _ = host_ksm.doctor_report(fix=False)
-    assert len(notes) == 1 and "ksmtuned" in notes[0]
-
-
 def test_on_reports_what_it_shares(ksm: Path) -> None:
     (ksm / "run").write_text("1\n")
     (ksm / "pages_sharing").write_text("262144\n")
@@ -63,11 +57,49 @@ def test_on_reports_what_it_shares(ksm: Path) -> None:
     assert not host_ksm.wanted()
 
 
-def test_ksmtuned_is_left_to_manage_it(ksm: Path) -> None:
+def test_ksmtuned_is_an_issue_even_with_ksm_on(ksm: Path) -> None:
+    """ksmtuned never sees ltvm's QEMU, so it switches KSM off soon."""
+    (ksm / "run").write_text("1\n")
     with patch.object(host_ksm, "ksmtuned_active", return_value=True):
-        assert host_ksm.doctor_report(fix=True) == ([], [], 0)
-        assert not host_ksm.wanted()
+        issues, notes, failures = host_ksm.doctor_report(fix=False)
+        assert host_ksm.wanted()
+    assert len(issues) == 1 and "ksmtuned is running" in issues[0]
+    assert "--fix stops it" in issues[0]
+    assert notes == [] and failures == 0
+
+
+def test_fix_stops_ksmtuned_then_turns_ksm_on(
+    ksm: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host_ksm.os, "geteuid", lambda: 0)
+    with (
+        patch.object(host_ksm, "ksmtuned_active", return_value=True),
+        patch.object(host_ksm, "_stop_ksmtuned", return_value=True) as stop,
+    ):
+        issues, notes, failures = host_ksm.doctor_report(fix=True)
+    stop.assert_called_once()
+    assert len(issues) == 1 and failures == 0
+    assert notes[0].startswith("  fixed: ksmtuned stopped and disabled; KSM on")
+    assert (ksm / "run").read_text() == "1\n"
+
+
+def test_ksmtuned_that_will_not_stop_leaves_ksm_alone(ksm: Path) -> None:
+    with (
+        patch.object(host_ksm, "ksmtuned_active", return_value=True),
+        patch.object(host_ksm, "_stop_ksmtuned", return_value=False),
+    ):
+        issues, notes, failures = host_ksm.doctor_report(fix=True)
+    assert failures == 1 and notes[0].startswith("  NOT fixed")
     assert (ksm / "run").read_text() == "0\n"
+
+
+def test_leave_keeps_ksmtuned(ksm: Path, site: Path) -> None:
+    site.write_text("[host]\nksm = leave\n")
+    with patch.object(host_ksm, "ksmtuned_active", return_value=True):
+        issues, notes, failures = host_ksm.doctor_report(fix=True)
+        assert not host_ksm.wanted()
+    assert issues == [] and failures == 0
+    assert "ksmtuned is running" in notes[0] and "ksm = leave" in notes[0]
 
 
 def test_leave_turns_the_issue_into_a_note(ksm: Path, site: Path) -> None:
