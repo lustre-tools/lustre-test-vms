@@ -1088,6 +1088,12 @@ fixed sanity subset in
 CPU-seconds.  The price is idle: a 4-vCPU guest doing nothing takes
 0.15 of a host CPU instead of 0.01.  `--kernel-args nohz=on` undoes it (the last
 `nohz=` wins).  Not under TCG or HVF, where it was not measured.
+Nor on a host that is itself a VM (`qemu_run.host_is_vm`: the
+`hypervisor` flag in /proc/cpuinfo, so WSL2 and any cloud or nested
+host): there each tick is a nested exit, and an idle guest's tick cost
+grows with the host's load, to a whole host CPU on a busy WSL2 desktop
+(docs/VM_EXIT_OVERHEAD.md).  `[host] tick = periodic|tickless|auto` in
+/etc/ltvm.conf forces either way (`qemu_run.periodic_tick`).
 
 **Host cpufreq:** `ltvm doctor` reports a load-following governor
 (schedutil, ondemand, conservative, powersave) and `--fix` sets

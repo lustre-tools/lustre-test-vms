@@ -1399,6 +1399,58 @@ NMI_PANIC_ARGS = (
 # A tickless guest reprograms its TSC deadline timer, a trapped MSR
 # write, on every idle entry and exit (docs/VM_EXIT_OVERHEAD.md).
 KVM_TICK_ARGS = " nohz=off"
+CPUINFO = Path("/proc/cpuinfo")
+TICK_SETTINGS = ("auto", "periodic", "tickless")
+
+
+def host_is_vm() -> bool:
+    """Whether this host is itself a virtual machine.
+
+    Every x86 hypervisor sets the CPUID hypervisor bit for its guests
+    (Hyper-V under WSL2 among them) and bare metal never has it.
+    """
+    try:
+        with CPUINFO.open() as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return "hypervisor" in line.split()
+    except OSError:
+        pass
+    return False
+
+
+def periodic_tick() -> bool:
+    """Whether an x86_64 KVM guest boots with ``nohz=off``.
+
+    On bare metal it saves exits on every wake-up of a busy guest.
+    Nested, each tick is a nested exit, and on a loaded host an idle
+    guest's tick costs up to a host CPU, so ``auto`` leaves it tickless.
+    ``[host] tick = periodic | tickless`` in /etc/ltvm.conf forces one.
+    """
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(site_config.path())
+        setting = parser.get("host", "tick", fallback="auto").strip()
+    except configparser.Error as e:
+        _warn_tick(str(e))
+        setting = "auto"
+    if setting not in TICK_SETTINGS:
+        _warn_tick(
+            f"tick must be one of {', '.join(TICK_SETTINGS)}, not {setting!r}"
+        )
+        setting = "auto"
+    if setting == "auto":
+        return not host_is_vm()
+    return setting == "periodic"
+
+
+def _warn_tick(problem: str) -> None:
+    if problem not in _site_config_warned:
+        _site_config_warned.add(problem)
+        print(
+            f"warning: ignoring [host] tick in {site_config.path()}: {problem}",
+            file=sys.stderr,
+        )
 
 
 def _start_qemu(vm: VMInfo) -> None:
@@ -1478,7 +1530,7 @@ def _start_qemu(vm: VMInfo) -> None:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if "accel=kvm" in qemu_machine_for_arch("x86_64"):
+        if "accel=kvm" in qemu_machine_for_arch("x86_64") and periodic_tick():
             boot_args += KVM_TICK_ARGS
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of

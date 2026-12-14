@@ -330,6 +330,15 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_cpuinfo(_scratch_base: Path) -> object:
+    """Read every host as bare metal, so a guest's boot arguments do not
+    depend on whether the suite runs on a VM (WSL2) or not."""
+    tmp = _scratch(_scratch_base, "cpuinfo")
+    with patch("ltvm_pkg.qemu_run.CPUINFO", tmp / "cpuinfo"):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_ksm(_scratch_base: Path) -> object:
     """Keep doctor, install and the memory check off the host's real KSM.
 

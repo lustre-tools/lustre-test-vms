@@ -495,6 +495,70 @@ class TestLaunchQemuCommand:
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert (" nohz=off" in append) == ticks
 
+    @pytest.mark.parametrize(
+        "flags,setting,ticks",
+        [
+            ("fpu sse2 lm", None, True),
+            ("fpu sse2 hypervisor lm", None, False),
+            ("fpu sse2 hypervisor lm", "auto", False),
+            ("fpu sse2 lm", "tickless", False),
+            ("fpu sse2 hypervisor lm", "periodic", True),
+            ("fpu sse2 hypervisor lm", "bogus", False),
+            ("fpu sse2 lm", "bogus", True),
+        ],
+    )
+    def test_tick_follows_host_and_site_config(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flags: str,
+        setting: str | None,
+        ticks: bool,
+    ) -> None:
+        """A periodic tick on bare metal, tickless on a host that is
+        itself a VM, and [host] tick in /etc/ltvm.conf forces either;
+        a value it does not know falls back to auto."""
+        cpuinfo = tmp_vmdir / "cpuinfo"
+        cpuinfo.write_text(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\n"
+            f"flags\t\t: {flags}\n\nprocessor\t: 1\n"
+        )
+        monkeypatch.setattr(qemu_run, "CPUINFO", cpuinfo)
+        if setting is not None:
+            conf = tmp_vmdir / "ltvm.conf"
+            conf.write_text(f"[host]\ntick = {setting}\n")
+            monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        with patch.object(
+            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
+        ):
+            _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert (" nohz=off" in append) == ticks
+
+    def test_unreadable_cpuinfo_reads_as_bare_metal(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "CPUINFO", tmp_vmdir / "missing")
+        assert qemu_run.host_is_vm() is False
+
+    def test_bad_tick_setting_warns_once(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        conf = tmp_vmdir / "ltvm.conf"
+        conf.write_text("[host]\ntick = sometimes\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        monkeypatch.setattr(qemu_run, "_site_config_warned", set())
+        assert qemu_run.periodic_tick() is True
+        assert qemu_run.periodic_tick() is True
+        err = capsys.readouterr().err
+        assert err.count("ignoring [host] tick") == 1
+        assert "'sometimes'" in err
+
     def test_users_nohz_comes_after_ltvms(self, tmp_vmdir: Path) -> None:
         """--kernel-args nohz=on wins, since the last nohz= does."""
         vm = _make_vm(tmp_vmdir)
