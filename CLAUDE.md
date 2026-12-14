@@ -1075,6 +1075,63 @@ only.  The defaults come from the design docs'
 running sanity, sanityn and recovery-small with KSM, where tests slowed
 past about one vCPU per host thread.
 
+**Pooled packing:** `[memory] packing = pooled` (`mem_pool.py` for
+admission, `mem_watch.py` for the watcher's state machine,
+`suite_queue.QueueWatch` for its actions).  `live_admits` calls
+`qemu_run.pooled_room`, which builds `mem_pool.Guest`s from
+`_running_vms` (`queue` when the owner is `suite-queue:`, `node` when
+the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
+not in ltvm's VM dir, at their RSS plus `packing_foreign` (0.25) of the
+rest of their `-m`; `builds`: `libpod-*.scope` cgroups whose
+processes include make, cc1, ld or rpmbuild, at `memory.current` plus
+room to `memory.max` or `packing_build_mb`), then `plan()`: each queue
+guest counts at the larger of what it holds now (`held_mb`: RSS less
+its KSM-merged pages times the share of merged pages that are copies,
+within about 10% of PSS and without the 17 ms smaps_rollup read) and
+its kind's share of `-m`; another ltvm guest at the larger of its hold
+and `PEAKS` of its `-m`; an unmerged one at its `-m`.  The share is the
+larger of the `PRIORS` mean and what the queue's settled guests
+(SETTLED_S) hold now; the priors with KSM apply only when
+`ksm_merging()` sees KSM scanning and merging a fair part of the
+guests.  The margin is `packing_k` (3) times the square root of the
+summed variance plus `RISE_MB_S` times `packing_react` (4 s) times the
+square root of the pooled count.  The priors are in mem_pool's
+docstring with their data (the design docs'
+`plans/ltvm-test-time/scripts/pack_priors.py`).  `cap` defaults to 4,
+KSM is not required, and there is no reserved-count fallback, which
+would admit under the watcher's lines.
+
+The watcher (`QueueWatch`, a thread `Queue._run` starts when the mode
+is pooled) reads `mem_watch.read_host` every POLL_S (2 s) and
+`Watch.step` returns actions: pause (QMP `stop` on every node of the
+machine; `cgroup.freeze` for a build), resume (`cont`, `thaw`) and kill
+(SIGKILL each node's QEMU; `cgroup.kill`).  Lines: soft (`packing_soft`,
+default the reserve), hard (half), kill (a quarter), resume halfway
+between hard and soft.  Under soft, or swap-out over `packing_swap_soft`
+MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
+`Queue.gate` holds every create; creates are also spaced
+`packing_stagger` (5 s) apart.  Under hard (or PSI full over
+`packing_psi_hard`) it pauses a build, else the queue job with the
+least work; a further pause needs another FALL_MB fall.  Under kill,
+or a pause held `packing_pause` (60 s) while still hard, it kills the
+paused candidate with the least work.  Jobs at `no_evict`, ending
+(collecting) or with a verdict are not candidates.  QMP stop pauses the
+guest clock too, so a resumed suite sees no lost time; the follow loop
+adds paused time to the deadline and does not count a paused guest as
+unreachable.
+
+An eviction is the `evicted` verdict: `evict_attempt` requeues the
+attempt's whole subtest list (nothing is collected from the killed
+machine), `job["evictions"]` counts it, `tries()` leaves it out of
+MAX_ATTEMPTS, and at `packing_evictions` (2) the job is `no_evict`.
+Attempt dirs are `jobs/<job>`, `.retry`, then `.<n>`.  A setup that
+fails within a build kill the watcher made is not counted against the
+worker.  `summary.json` gains `memory_watch` (evictions, pauses,
+evicted work and its share of test time, actions by kind) and each
+attempt `paused_s` and `lost_s`.  The worker's ssh to a killed guest
+returns only when its keepalives give up (about 45 s), so the requeue
+comes that long after the kill.
+
 **No KSM for one VM:** `--no-ksm` (`create`, `cluster create`; `vm set
 --ksm on|off` on a stopped VM) is `NO_KSM` in the `.info` file, and
 `qemu_run.mem_merge_arg()` adds `mem-merge=off` to `-machine`, so QEMU
@@ -1929,6 +1986,10 @@ time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.
+Under `[memory] packing = pooled` the queue also runs the memory
+watcher (Pooled packing, above): it holds creates while the host is
+short and may pause or evict the queue's own machines.  An evicted
+job reruns whole and its retry is untouched.
 
 **A patch's run: `--review`.**  It adds the suites Autotest's review
 testing runs on a patch for the backend (`suite_plan.review_suites`,
