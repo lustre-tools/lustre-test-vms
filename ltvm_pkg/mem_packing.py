@@ -94,7 +94,7 @@ DEFAULT_SWAP_SOFT = 64.0
 # a ceiling against a runaway count.
 DEFAULT_CPU_TARGET = 0.85
 DEFAULT_POOLED_CPU_PSI = 20.0
-DEFAULT_POOLED_VCPU_RATIO = 4.0
+DEFAULT_POOLED_VCPU_RATIO = 8.0
 CPU_WINDOW_S = 2.0
 
 PSI_PATH = Path("/proc/pressure/memory")
