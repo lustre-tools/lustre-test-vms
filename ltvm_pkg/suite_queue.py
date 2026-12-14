@@ -420,6 +420,7 @@ class Ops:
                 stop_at=None if only else sel.get("stop_at"),
                 env=env,
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                short_timeouts=bool(self.cfg.get("short_timeouts")),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -1691,6 +1692,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "prefix": prefix,
         "slow": args.slow,
         "debug_logs": args.debug_logs,
+        "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,

@@ -1668,6 +1668,21 @@ flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
 
+**Short timeouts: `--short-timeouts`** on `suite run` and `suite queue`
+(the queue keeps it in its config, so `--resume` does too) is the
+profile for patch-level runs; branch and batch runs keep the default.
+`start` writes `options ptlrpc ldlm_enqueue_min=20` to
+`/etc/modprobe.d/ltvm-short-timeouts.conf` on every node, in the ssh
+that reads its boot_id, and llmountcleanup's module reload applies it.
+It adds `RECOVERY_TIMEOUT=5` to auster's environment unless `--env` sets
+one, which `set_recovery_timeout()` makes obd_timeout in the recovery
+suites (10 by default).  A run without it removes the file, so a VM never
+carries the profile into a default run.  Measured side by side:
+recovery-small 10a to 22 took 679 s against 1,047 s, replay-vbr 1a to
+7a 734 s against 915 s, replay-single 0a to 34 588 s against 605 s, with
+the same passes.  Its runs stay out of the timing store (run.sh carries
+`# ltvm short timeouts`), which keeps the default profile's durations.
+
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
 [ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than

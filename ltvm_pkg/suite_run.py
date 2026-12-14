@@ -170,6 +170,47 @@ def run_dir(run_id: str) -> str:
     return f"{SUITE_ROOT}/{run_id}"
 
 
+# --short-timeouts, for patch-level runs: lock callbacks time out after
+# 20 s instead of 100 (ldlm_enqueue_min, set in modprobe.d on every node
+# before llmountcleanup reloads the modules), and recovery suites run at
+# obd_timeout 5 instead of 10 (RECOVERY_TIMEOUT, set_recovery_timeout()).
+# recovery-small 10a..22 ran 35% faster and replay-vbr 1a..7a 20%, all
+# passing.  Every start writes or removes the file, so a VM never keeps
+# the profile into a run that did not ask for it.
+SHORT_TIMEOUTS_CONF = "/etc/modprobe.d/ltvm-short-timeouts.conf"
+SHORT_TIMEOUTS_OPTIONS = "options ptlrpc ldlm_enqueue_min=20"
+SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
+SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
+SHORT_TIMEOUTS_RC = 3
+
+
+def timeouts_command(short: bool) -> str:
+    """Shell that sets the node's module options for the run's profile;
+    it exits SHORT_TIMEOUTS_RC if it cannot."""
+    if not short:
+        return f"rm -f {SHORT_TIMEOUTS_CONF}"
+    return (
+        f"echo {shlex.quote(SHORT_TIMEOUTS_OPTIONS)} > {SHORT_TIMEOUTS_CONF}"
+        f" || exit {SHORT_TIMEOUTS_RC}"
+    )
+
+
+def short_timeouts_env(env: list[str] | None) -> list[str]:
+    """*env* with RECOVERY_TIMEOUT=5 added, unless it sets its own."""
+    env = list(env or [])
+    if not any(e.startswith("RECOVERY_TIMEOUT=") for e in env):
+        env.append(SHORT_TIMEOUTS_ENV)
+    return env
+
+
+def short_timeouts_run(dest: Path) -> bool:
+    """Whether the collected run in *dest* ran with --short-timeouts."""
+    try:
+        return SHORT_TIMEOUTS_MARK in (dest / "run.sh").read_text()
+    except OSError:
+        return False
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -182,6 +223,7 @@ def run_script(
     env: list[str] | None = None,
     reformat: bool = True,
     slow: bool = False,
+    short_timeouts: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest."""
     d = run_dir(run_id)
@@ -202,6 +244,7 @@ def run_script(
         auster += ["--stop-at", stop_at]
     lines = [
         "#!/bin/bash",
+        *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
         f"echo $$ > {d}/pid",
         f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
         f"export LUSTRE={libdir}",
@@ -430,14 +473,26 @@ def _uptime_and_boot(node: str) -> tuple[int | None, str | None]:
     return up, (lines[1] if len(lines) > 1 else None)
 
 
-def boot_ids(nodes: list[str]) -> dict[str, str]:
-    """Each node's boot_id, leaving out any that does not answer."""
+def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
+    """Each node's boot_id, leaving out any that does not answer.
+
+    *before* runs first on each node in the same ssh (timeouts_command);
+    RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
     out = {}
     for n in nodes:
         try:
-            r = _ssh(n, f"cat {BOOT_ID}", timeout=30)
+            r = _ssh(
+                n,
+                f"{before}\ncat {BOOT_ID}" if before else f"cat {BOOT_ID}",
+                timeout=30,
+            )
         except Unreachable:
             continue
+        if r.returncode == SHORT_TIMEOUTS_RC:
+            raise RuntimeError(
+                f"{n}: cannot write {SHORT_TIMEOUTS_CONF}: "
+                f"{(r.stderr or '').strip()}"
+            )
         b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
@@ -798,6 +853,7 @@ def start(
     env: list[str] | None = None,
     reformat: bool = True,
     slow: bool = False,
+    short_timeouts: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -822,13 +878,15 @@ def start(
         except_=except_,
         start_at=start_at,
         stop_at=stop_at,
-        env=env,
+        env=short_timeouts_env(env) if short_timeouts else env,
         reformat=reformat,
         slow=slow,
+        short_timeouts=short_timeouts,
     )
+    boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boot_ids(t.nodes)),
+        launch_command(run_id, boots),
         stdin=script,
         timeout=60,
     )
@@ -896,6 +954,10 @@ def learn(
     """
     from .suite_plan import TimingStore
 
+    if short_timeouts_run(dest):
+        # Short timeouts shorten the recovery suites; the store keeps
+        # the durations of the default profile.
+        return 0
     if fstype is None:
         try:
             fstype = (dest / "fstype").read_text().strip() or None
@@ -996,6 +1058,7 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             env=env,
             reformat=not args.no_reformat,
             slow=args.slow,
+            short_timeouts=getattr(args, "short_timeouts", False),
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
