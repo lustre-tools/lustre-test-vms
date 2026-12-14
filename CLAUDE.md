@@ -1779,9 +1779,14 @@ burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
 client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
-`single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`, `nics=2`
-and `slow=1` on either); `SUITE@NAME` puts a suite on it,
-`--default-shape` the suites given none.  A single VM's `disk` is its
+`single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
+`cluster:ipv6=1`, `nics=2` and `slow=1` on either); `SUITE@NAME` puts
+a suite on it, `--default-shape` the suites given none.  Every queue
+also has the shapes in `suite_shape.PRESETS` without a `--shape`, and a
+`--shape` of the same name replaces one: `ipv6` is Autotest's
+review-dne-ipv6 layout (`cluster:mds=2,mdts=2,osts=8,ipv6=1`: 2 MDS
+hosts with 2 MDTs each, an OSS with 8 OSTs, 2 clients), so `ltvm suite
+queue sanity@ipv6 sanity-lnet@ipv6` runs that group.  A single VM's `disk` is its
 disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the
 job names as `MGSDEV` with `MDSCOUNT` one lower (`single_env`): deploy
 writes no MGSDEV, so the environment's value stands.  `fs2=1` is one
@@ -1795,7 +1800,12 @@ on tcp0, and eth0 carries only ssh (setup-lnet-config.sh takes LNet
 off eth0 once a node has an extra NIC, so one extra NIC alone still
 gives LNet one interface).  `slow=1` runs the shape's jobs with
 `SLOW=yes` (auster `-s`), for subtests a suite leaves out without it;
-it and `fs2` key their own timings.
+it and `fs2` key their own timings.  `ipv6=1` (clusters only) puts the
+NIDs on IPv6: every node gets the `nics=N` tcp NICs, at least one
+(eth0 has no IPv6 address), and `cluster deploy` runs with
+`--ip-family ipv6` (`suite_shape.deploy_args`), which writes
+`FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh
+([docs/IPV6.md](docs/IPV6.md)).
 
 Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
 1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
@@ -2451,7 +2461,8 @@ gh issue list / view <n> / create --title ... --body ...
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) --
   first-time setup walkthrough.
 - [docs/IPV6.md](docs/IPV6.md) -- a cluster's NIDs on IPv6,
-  with `cluster deploy --ip-family`.
+  with `cluster deploy --ip-family`, and the suite queue's `ipv6`
+  shape for Autotest's review-dne-ipv6.
 - [docs/RELEASING.md](docs/RELEASING.md) -- rebuilding the
   pre-built QEMU tarballs.
 - [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md)

@@ -18,6 +18,13 @@ SPEC is the kind, then settings:
     single:fs2=1              block devices for conf-sanity's second
                               file system
     cluster:slow=1            SLOW=yes
+    cluster:ipv6=1            LNet on IPv6 NIDs
+
+Shapes named in PRESETS exist in every queue without a --shape:
+
+    ipv6                      Autotest's review-dne-ipv6: 2 MDS hosts
+                              with 2 MDTs each, an OSS with 8 OSTs,
+                              2 clients, NIDs on IPv6
 
 Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
@@ -27,12 +34,18 @@ fs3ost_DEV), nics, slow.  Cluster settings: mds, oss, clients (hosts of
 each), mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per
 node), mgs (combined: on the first MDS host; oss: on the first OSS host,
 with its own disk; separate: a node of its own), failover (mds, oss or
-mds+oss: a partner for the first host of each), nics, slow.
+mds+oss: a partner for the first host of each), nics, slow, ipv6.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
 carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
 shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
+
+ipv6=1 (clusters only) puts the NIDs on IPv6, as Autotest's
+review-dne-ipv6 does: each node gets the tcp NICs of nics=N, at least
+one, and the cluster is deployed with `--ip-family ipv6`, which writes
+FORCE_LARGE_NID=true and the MGS's IPv6 NID into local.sh.  eth0 has
+no IPv6 address, so LNet needs a NIC beside it.
 """
 
 from __future__ import annotations
@@ -57,6 +70,12 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "failover": "",
     "nics": 1,
     "slow": 0,
+    "ipv6": 0,
+}
+# Shapes every queue has, by name; a --shape of the same name replaces
+# one.  ipv6 is the layout of Autotest's review-dne-ipv6 test group.
+PRESETS: dict[str, str] = {
+    "ipv6": "cluster:mds=2,mdts=2,oss=1,osts=8,clients=2,ipv6=1",
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
@@ -71,6 +90,7 @@ _LAYOUT = {
         "failover",
         "nics",
         "slow",
+        "ipv6",
     ),
 }
 _INT = {
@@ -84,9 +104,10 @@ _INT = {
     "nics",
     "fs2",
     "slow",
+    "ipv6",
 }
 # Settings that are 0 or 1.
-_FLAG = {"fs2", "slow"}
+_FLAG = {"fs2", "slow", "ipv6"}
 _KEYS = {
     SINGLE: {
         "vcpus",
@@ -177,8 +198,10 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
 def shapes_from_args(
     defs: list[str], cfg: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    """The queue's shapes: single and cluster, then --shape NAME=SPEC."""
+    """The queue's shapes: single, cluster and the PRESETS, then
+    --shape NAME=SPEC."""
     out = {SINGLE: single_default(cfg), CLUSTER: cluster_default(cfg)}
+    out.update({n: parse(spec, cfg) for n, spec in PRESETS.items()})
     for d in defs:
         name, sep, spec = d.partition("=")
         if not sep or not _NAME_RE.match(name):
@@ -250,9 +273,17 @@ def size(shape: dict[str, Any]) -> tuple[int, int, int]:
 
 def nic_args(shape: dict[str, Any]) -> list[str]:
     """`--nic` options for each node of *shape*: none for one LNet
-    interface (eth0), else that many tcp NICs on tcp0."""
+    interface (eth0), else that many tcp NICs on tcp0.  An ipv6 shape
+    always has one: eth0 carries no IPv6 address."""
     n = int(shape.get("nics") or 1)
-    return ["--nic", "tcp:net=tcp0"] * n if n > 1 else []
+    if n > 1 or shape.get("ipv6"):
+        return ["--nic", "tcp:net=tcp0"] * n
+    return []
+
+
+def deploy_args(shape: dict[str, Any]) -> list[str]:
+    """What `cluster deploy` of a cluster of *shape* adds."""
+    return ["--ip-family", "ipv6"] if shape.get("ipv6") else []
 
 
 def single_disks(shape: dict[str, Any]) -> tuple[int, int]:
@@ -302,6 +333,8 @@ def describe(shape: dict[str, Any]) -> str:
         extra += f", {shape['nics']} LNet NICs"
     if shape.get("slow"):
         extra += ", SLOW=yes"
+    if shape.get("ipv6"):
+        extra += ", IPv6 NIDs"
     if shape["kind"] == SINGLE:
         mgt = " + MGT" if shape.get("mgs") else ""
         fs2 = " + fs2 disks" if shape.get("fs2") else ""
