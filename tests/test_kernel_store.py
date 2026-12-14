@@ -195,7 +195,7 @@ class TestKernelBuild:
         rel = MagicMock(version="7.0.1", source="s", moniker="stable")
         payloads = iter([b"first kernel", b"second kernel, rebuilt"])
 
-        def fake_podman(cmd: list[str], kernel_out: Path) -> None:
+        def fake_podman(cmd: list[str], kernel_out: Path, **kw: object) -> None:
             _cp(kernel_out, next(payloads))
 
         with (
