@@ -431,11 +431,27 @@ Built as a container via podman, exported to ext4 with
 `mke2fs -d` under fakeroot (rootless).  Installs
 `packages-{base,server,test,debug}.txt` +
 `packages-os.txt`, source-built tools (IOR, mdtest,
-iozone, pjdfstest, FlameGraph, drgn, Lustre-patched
-e2fsprogs), passwordless root SSH, serial console
+iozone, pjdfstest, FlameGraph, drgn), Whamcloud's
+e2fsprogs, passwordless root SSH, serial console
 autologin, kdump pre-configured (vmlinuz + initramfs
 baked in at build time).  No kernel inside the image --
 QEMU passes it via `-kernel`.
+
+e2fsprogs is the Whamcloud ("-wc") release CI runs, at the one tag
+`DEFAULT_E2FS_TAG` in `targets/common/build-e2fsprogs.sh` pins for the
+build containers and images alike.  EL and SUSE images install
+Whamcloud's own packages for it from downloads.whamcloud.com
+(`install-e2fsprogs-wc.sh`), the ones Autotest installs, so `rpm -q
+e2fsprogs` names it and a distro update cannot put the distro's back.
+Whamcloud publishes them for EL 8, 9 and 10 (x86_64, aarch64) and SLES
+15 SP4 to SP7 and 16 (x86_64; Leap 15.N takes SLES 15 SPN's); an image
+with none (Debian, Ubuntu, Leap on aarch64) builds the same tag from
+source.  Build containers still build it from source, for the
+headers Lustre's ldiskfs build compiles against.  Bumping the tag
+moves every container and image hash, not the kernels'.  Its MMP wait matters: 1.47.3-wc3
+and later wait about 2 s on a cleanly unmounted target where earlier
+ones waited about 11 s (LU-19784), which every test that remounts an
+MMP target pays.
 
 The shmrdma guest driver (`shmrdma/kmod/`) is built per kernel in the
 build container (`ltvm_pkg/shmrdma.py`; for a cross-arch image it is

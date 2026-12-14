@@ -474,7 +474,7 @@ class TestPrebuildToolsNative:
     between a partial cross build and a green image."""
 
     def _calls(
-        self, tmp_path: Path, have: str | None = None
+        self, tmp_path: Path, have: str | None = None, e2fsprogs: bool = True
     ) -> list[list[str]]:
         """The podman commands a prebuild runs, its existing native
         container being of arch *have* (the host's by default)."""
@@ -505,11 +505,13 @@ class TestPrebuildToolsNative:
                 image, "run_podman_with_cleanup", side_effect=fake_run
             ),
         ):
-            image._prebuild_tools_native(tc, tmp_path / "out")
+            image._prebuild_tools_native(
+                tc, tmp_path / "out", e2fsprogs=e2fsprogs
+            )
         return calls
 
-    def _script(self, tmp_path: Path) -> str:
-        calls = self._calls(tmp_path)
+    def _script(self, tmp_path: Path, e2fsprogs: bool = True) -> str:
+        calls = self._calls(tmp_path, e2fsprogs=e2fsprogs)
         # The podman run that carries the script is the one with -c.
         for cmd in calls:
             if "-c" in cmd:
@@ -587,6 +589,16 @@ class TestPrebuildToolsNative:
         script = self._script(tmp_path)
         assert "set -o pipefail\n" in script
         assert "| tail -3" in script
+
+    def test_e2fsprogs_is_built_unless_the_image_installs_packages(
+        self, tmp_path: Path
+    ) -> None:
+        """An image that installs Whamcloud's packages has no use for a
+        cross-built e2fsprogs."""
+        assert "bash /input/build-e2fsprogs.sh" in self._script(tmp_path)
+        script = self._script(tmp_path, e2fsprogs=False)
+        assert "bash /input/build-e2fsprogs.sh" not in script
+        assert "bash /input/build-tools.sh" in script
 
 
 class TestLustreInjectLines:
@@ -1190,6 +1202,29 @@ class TestCrossPatchDockerfile:
         out = ib.cross_patch_dockerfile(text, self._prebuilt(tmp_path))
         assert "bash /tmp/build-tools.sh" not in out
         assert "bash /tmp/build-e2fsprogs.sh" not in out
+        assert ib.installs_e2fsprogs_packages(
+            out
+        ) == ib.installs_e2fsprogs_packages(text)
+
+    def test_a_package_install_needs_no_e2fsprogs_build(
+        self, tmp_path: Path
+    ) -> None:
+        """The package install runs under emulation as it is, and none of
+        a prebuild's e2fsprogs directories are copied over it."""
+        text = (
+            "RUN bash /tmp/build-tools.sh\n"
+            "RUN bash /tmp/install-e2fsprogs-wc.sh\n"
+        )
+        out = ib.cross_patch_dockerfile(text, self._prebuilt(tmp_path))
+        assert "RUN bash /tmp/install-e2fsprogs-wc.sh\n" in out
+        assert "COPY _prebuilt/sbin/" not in out
+        assert "COPY _prebuilt/etc/" not in out
+
+    def test_no_e2fsprogs_step_at_all_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(RuntimeError, match="build-e2fsprogs.sh"):
+            ib.cross_patch_dockerfile(
+                "RUN bash /tmp/build-tools.sh\n", self._prebuilt(tmp_path)
+            )
 
     def test_e2fsprogs_lib_and_sbin_are_copied(self, tmp_path: Path) -> None:
         """mke2fs and libext2fs install under /sbin and /lib, not /usr."""
