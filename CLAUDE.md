@@ -1247,12 +1247,27 @@ opts out of both.  intel_pstate
 and amd-pstate-epp (active mode) are not touched.  `tests/conftest.py`
 points the module at an empty sysfs.
 
-**Host KSM:** `ltvm doctor` reports KSM off on a Linux host and `--fix`
-turns it on, now and at boot, scanning 1000 pages a pass
-(`/etc/tmpfiles.d/ltvm-ksm.conf`;
-[ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)); `ltvm install` does too,
-and `[host] ksm = leave` opts out of both.  A host where ksmtuned is
-active is left to it, and both suggest installing ksmtuned where it is
+**Host KSM:** KSM merges only what it has scanned, so ltvm sets it up to
+keep up with dense guests, not just on
+([ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)).  `ltvm install` and
+`ltvm doctor --fix` write, now and at boot
+(`/etc/tmpfiles.d/ltvm-ksm.conf`), `advisor_mode=scan-time` where the
+kernel has it (6.9+, Ubuntu's 6.8) or else a `pages_to_scan` that scans
+the host's memory in 200 s at the current `sleep_millisecs`, then
+`use_zero_pages=1`, then `run=1` last.  The advisor refuses writes to
+`pages_to_scan`, so ltvm writes one or the other.  The boot file holds only
+what no other tmpfiles.d file already sets the same way (two lines for
+one path make systemd-tmpfiles log an error; a file sorting first that
+sets a different value is named in the fix message) and is not rewritten
+when it already says the same, hand-written or not.  `ltvm doctor`
+reports KSM off; on, whoever started it (Ubuntu's qemu-kvm turns it on
+at 100 pages every 200 ms, which on Sookie on 2026-12-14 merged nothing
+for 16 2 GiB guests), it reports a full scan of the QEMU processes'
+resident memory (the host's MemTotal when none runs) taking over 300 s,
+`use_zero_pages=0`, and settings not kept at boot.  `[host] ksm = leave`
+turns all of these into notes.  A host where ksmtuned is active is left
+to it (it writes `run` and `pages_to_scan` itself) with a note of what
+ltvm would set, and both suggest installing ksmtuned where it is
 missing.  ksmtuned finds guests with `pgrep -f '^qemu-system.*-enable-kvm'`,
 so under KVM ltvm execs QEMU with its bare name as argv[0] and passes
 `-enable-kvm` (`qemu_run.ksmtuned_visible`); before that ksmtuned saw no
@@ -1260,7 +1275,7 @@ ltvm guests and kept KSM off (Sookie, 2026-12-14).  With 30+ 3 GB rocky9 guests 
 free.  The memory check still counts each guest at its `-m`, so when
 `[memory] overcommit` is unset a refusal says whether KSM is on and
 suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
-at a directory with no KSM.
+at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
 
 **vCPU pinning:** `--pin` (`create`, `cluster create`; `vm set --pin
 on|off|default` on a stopped VM) is `PIN` in the `.info` (1, 0, or empty
