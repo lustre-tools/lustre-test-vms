@@ -48,6 +48,7 @@ RUN SKIP_ARCH=/tmp/packages-skip-$(uname -m).txt \
 
 # Copy shared setup scripts
 COPY common/build-e2fsprogs.sh /tmp/build-e2fsprogs.sh
+COPY common/install-e2fsprogs-wc.sh /tmp/install-e2fsprogs-wc.sh
 COPY common/build-tools.sh     /tmp/build-tools.sh
 COPY common/setup-ssh.sh       /tmp/setup-ssh.sh
 COPY common/setup-serial.sh    /tmp/setup-serial.sh
@@ -81,8 +82,8 @@ RUN PATH=/usr/lib64/mpi/gcc/openmpi4/bin:$PATH bash /tmp/build-tools.sh
 RUN { python3.11 -m pip install drgn || [ "$(uname -m)" != x86_64 ]; } \
     && rm -rf /root/.cache/pip
 
-# Lustre-patched e2fsprogs (pinned release)
-RUN bash /tmp/build-e2fsprogs.sh
+# Whamcloud's e2fsprogs packages, the ones Autotest installs
+RUN bash /tmp/install-e2fsprogs-wc.sh
 
 # System configuration
 RUN bash /tmp/setup-ssh.sh

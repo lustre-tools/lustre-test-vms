@@ -159,13 +159,16 @@ def _dockerfile_referenced_target_dirs(dockerfile: Path) -> set[str]:
 def _prebuild_tools_native(
     target_config: TargetConfig,
     output_dir: Path,
+    e2fsprogs: bool = True,
 ) -> None:
     """Cross-compile IOR, iozone, pjdfstest, e2fsprogs using the
     host-native build container + cross-compiler.
 
     This avoids compiling under QEMU user-mode emulation by running
     the cross-compiler natively. The output goes to *output_dir* and
-    is injected into the emulated image build via COPY.
+    is injected into the emulated image build via COPY.  ``e2fsprogs``
+    False leaves it out, for an image that installs Whamcloud's
+    packages instead.
     """
     # We deliberately want the NATIVE (host-arch) build container, not
     # the cross-compile one.  Build the tag from the *host* arch, not
@@ -306,7 +309,7 @@ def _prebuild_tools_native(
         '/*) ln -sf "$SYSROOT$t" "$l" ;; esac; done && export SYSROOT\n'
         "fi\n"
         "bash /input/build-tools.sh\n"
-        "bash /input/build-e2fsprogs.sh\n"
+        + ("bash /input/build-e2fsprogs.sh\n" if e2fsprogs else "")
     )
 
     common_dir = TARGETS_DIR / "common"
@@ -380,6 +383,17 @@ def _drop_internal_blkid(prebuilt: Path) -> None:
                     path.unlink()
 
 
+_INSTALL_E2FSPROGS_RE = re.compile(
+    r"^RUN\s.*bash /tmp/install-e2fsprogs-wc\.sh", re.MULTILINE
+)
+
+
+def installs_e2fsprogs_packages(text: str) -> bool:
+    """Whether an image Dockerfile installs Whamcloud's e2fsprogs
+    packages (install-e2fsprogs-wc.sh) rather than building them."""
+    return bool(_INSTALL_E2FSPROGS_RE.search(text))
+
+
 def cross_patch_dockerfile(
     text: str, prebuilt: Path, libdir: str = "/usr/lib/"
 ) -> str:
@@ -395,6 +409,9 @@ def cross_patch_dockerfile(
     ``libdir`` is where the image's own libext2fs lives, which the
     patched one must replace: /usr/lib64 on RHEL and SUSE, where a
     native build installs it and ld.so looks, and nothing else does.
+
+    An image that installs Whamcloud's e2fsprogs packages has no
+    build-e2fsprogs.sh RUN; the package install runs emulated as is.
     """
     copies = {
         "build-tools.sh": ["usr/local", "opt"],
@@ -428,6 +445,8 @@ def cross_patch_dockerfile(
             instr = call.sub("true ", instr)
         out.append(instr)
         i = j + 1
+    if installs_e2fsprogs_packages(text):
+        found["build-e2fsprogs.sh"] = True
     for script, ok in found.items():
         if not ok:
             raise RuntimeError(
@@ -804,10 +823,15 @@ def _build_base_layers(
         # Cross-build: compile tools natively, then inject into the
         # emulated image build (avoids slow compilation under QEMU).
         prebuilt_dir = out_dir / "_prebuilt"
-        _prebuild_tools_native(target_config, prebuilt_dir)
+        text = dockerfile.read_text()
+        _prebuild_tools_native(
+            target_config,
+            prebuilt_dir,
+            e2fsprogs=not installs_e2fsprogs_packages(text),
+        )
 
         patched = cross_patch_dockerfile(
-            dockerfile.read_text(),
+            text,
             prebuilt_dir,
             libdir="/usr/lib64/"
             if target_config.os_family in ("rhel", "suse")

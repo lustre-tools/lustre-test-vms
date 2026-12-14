@@ -19,7 +19,7 @@
 set -euo pipefail
 
 # Single source of truth for the e2fsprogs version across all targets.
-DEFAULT_E2FS_TAG="v1.47.3-wc2"
+DEFAULT_E2FS_TAG="v1.47.4-wc2"
 
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 HOST_ARCH="$(uname -m)"

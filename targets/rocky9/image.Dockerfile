@@ -38,6 +38,7 @@ RUN ARCH=$(uname -m); SKIP=/tmp/packages-skip-$ARCH.txt; \
 
 # Copy shared setup scripts
 COPY common/build-e2fsprogs.sh /tmp/build-e2fsprogs.sh
+COPY common/install-e2fsprogs-wc.sh /tmp/install-e2fsprogs-wc.sh
 COPY common/build-tools.sh     /tmp/build-tools.sh
 COPY common/setup-ssh.sh       /tmp/setup-ssh.sh
 COPY common/setup-serial.sh    /tmp/setup-serial.sh
@@ -65,8 +66,8 @@ RUN cat /etc/profile.d/lustre-tests-path.sh >> /etc/bashrc
 # Source-built tools: IOR, mdtest, iozone, pjdfstest, FlameGraph, drgn
 RUN bash /tmp/build-tools.sh
 
-# Lustre-patched e2fsprogs (pinned release)
-RUN bash /tmp/build-e2fsprogs.sh
+# Whamcloud's e2fsprogs packages, the ones Autotest installs
+RUN bash /tmp/install-e2fsprogs-wc.sh
 
 # System configuration
 RUN bash /tmp/setup-ssh.sh
