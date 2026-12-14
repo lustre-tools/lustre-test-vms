@@ -575,6 +575,11 @@ def generate_local_sh(
     # not set it, so go back to the environment's value first.
     lines.append("LOAD_MODULES_REMOTE=${_ltvm_env_LOAD_MODULES_REMOTE-}")
     lines.append("LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}")
+    if lnet.force_large_nid:
+        # As the stock local.sh does for FORCE_LARGE_NID, which it reads
+        # before this block sets it: a node that loads its modules on
+        # mount configures LNet without --large, on IPv4.
+        lines.append("LOAD_MODULES_REMOTE=true")
     lines.append("MOUNT=/mnt/lustre")
     lines.append("MOUNT1=${MOUNT1:-$MOUNT}")
     lines.append("MOUNT2=/mnt/lustre2")
