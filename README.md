@@ -624,10 +624,13 @@ start: 30+ 3 GB rocky9 guests each used 2-2.5 GB, and KSM shared enough
 of that to leave Sookie about 40 GB free.
 
 The kernel boots with KSM off.  `ltvm install` and `ltvm doctor --fix`
-turn it on, now and at boot (`/etc/tmpfiles.d/ltvm-ksm.conf`), and
-`ltvm doctor` reports it off and shows how much memory it shares when
-on.  `[host] ksm = leave` in `/etc/ltvm.conf` keeps the host's own
-setting.  Installing ksmtuned as well is recommended: it runs the
+turn it on, now and at boot (`/etc/tmpfiles.d/ltvm-ksm.conf`), with a
+scan rate that keeps up with a host full of guests: the kernel's
+scan-time advisor where it has one (6.9+, Ubuntu's 6.8), and zero pages
+merged.  `ltvm doctor` reports it off, or on but too slow to scan the
+guests' memory in a few minutes (as Ubuntu's own settings are), and
+shows how much memory it shares.  `[host] ksm = leave` in
+`/etc/ltvm.conf` keeps the host's own setting.  Installing ksmtuned as well is recommended: it runs the
 scanner only when memory is short, so it costs no CPU otherwise, and
 ltvm leaves a host where it is active to it.
 
