@@ -73,6 +73,25 @@ class TestShapes:
         c = ss.parse("cluster:mgs=oss", CFG)
         assert ss.node_specs("x", c)[1] == "mgs+oss:x-oss1:4"
 
+    def test_mdt_placement_defaults_to_round_robin(self) -> None:
+        """Autotest's placement needs no option and keys no timings;
+        the old one is asked for, passed to deploy and kept apart."""
+        c = ss.parse("cluster:mds=2", CFG)
+        assert c["mdt_placement"] == "round-robin"
+        assert ss.deploy_args(c) == []
+        assert ss.tag(c) == "cluster:mds=2"
+        assert "consecutive" not in ss.describe(c)
+        c = ss.parse("cluster:mds=2,mdt_placement=consecutive", CFG)
+        assert ss.deploy_args(c) == ["--mdt-placement", "consecutive"]
+        assert ss.tag(c) == "cluster:mds=2,mdt_placement=consecutive"
+        assert "MDTs consecutive" in ss.describe(c)
+        with pytest.raises(ss.ShapeError):
+            ss.parse("cluster:mdt_placement=striped", CFG)
+        # A queue.json written before the setting existed.
+        old = {k: v for k, v in c.items() if k != "mdt_placement"}
+        assert ss.deploy_args(old) == []
+        assert ss.tag(old) == "cluster:mds=2"
+
     def test_a_separate_mgt_on_a_single_vm(self) -> None:
         s = ss.parse("single:mgs=1,mdts=4", CFG)
         assert ss.single_env(s) == ["MDSCOUNT=4", "MGSDEV=/dev/vdf"]
@@ -262,6 +281,11 @@ class TestClusterOps:
             "--lustre-tree",
             "/t",
             "--zfs",
+        ]
+        ops = self._ops(defs=["seq=cluster:mds=2,mdt_placement=consecutive"])
+        assert ops.deploy_argv("q-cl1", "seq")[-2:] == [
+            "--mdt-placement",
+            "consecutive",
         ]
         ops = self._ops(defs=["fo=cluster:failover=mds,nics=2"])
         argv = ops.create_argv("q-cl1", "fo")

@@ -30,7 +30,8 @@ clients (hosts of each), mdts and osts (disks per MDS or OSS host),
 vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
 on the first OSS host, with its own disk; separate: a node of its own),
 failover (mds, oss or mds+oss: a partner for the first host of each),
-nics, slow, ipv6, selinux, ssk, target.
+mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
+deploy --mdt-placement`), nics, slow, ipv6, selinux, ssk, target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -66,6 +67,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from .vm_state import MDT_PLACEMENTS
+
 SINGLE = "single"
 CLUSTER = "cluster"
 KINDS = (SINGLE, CLUSTER)
@@ -81,6 +84,7 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "disk": "3G",
     "mgs": "combined",
     "failover": "",
+    "mdt_placement": "round-robin",
     "nics": 1,
     "slow": 0,
     "ipv6": 0,
@@ -107,6 +111,7 @@ _LAYOUT = {
         "osts",
         "mgs",
         "failover",
+        "mdt_placement",
         "nics",
         "slow",
         "ipv6",
@@ -217,6 +222,10 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
     if out["failover"] not in ("", "mds", "oss", "mds+oss"):
         raise ShapeError(f"shape {spec!r}: failover is mds, oss or mds+oss")
+    if out["mdt_placement"] not in MDT_PLACEMENTS:
+        raise ShapeError(
+            f"shape {spec!r}: mdt_placement is {' or '.join(MDT_PLACEMENTS)}"
+        )
     if not _SIZE_RE.match(str(out["disk"])):
         raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
@@ -282,6 +291,17 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     return specs
 
 
+def deploy_args(shape: dict[str, Any]) -> list[str]:
+    """`ltvm cluster deploy` options for a cluster of *shape*."""
+    out: list[str] = []
+    placement = shape.get("mdt_placement") or CLUSTER_DEFAULT["mdt_placement"]
+    if placement != CLUSTER_DEFAULT["mdt_placement"]:
+        out += ["--mdt-placement", str(placement)]
+    if shape.get("ipv6"):
+        out += ["--ip-family", "ipv6"]
+    return out
+
+
 def failover_pairs(name: str, shape: dict[str, Any]) -> list[str]:
     """`--failover PARTNER=PRIMARY` values."""
     out = []
@@ -312,11 +332,6 @@ def nic_args(shape: dict[str, Any]) -> list[str]:
     if n > 1 or shape.get("ipv6"):
         return ["--nic", "tcp:net=tcp0"] * n
     return []
-
-
-def deploy_args(shape: dict[str, Any]) -> list[str]:
-    """What `cluster deploy` of a cluster of *shape* adds."""
-    return ["--ip-family", "ipv6"] if shape.get("ipv6") else []
 
 
 SELINUX_VARIANT = "selinux"
@@ -421,4 +436,6 @@ def describe(shape: dict[str, Any]) -> str:
         parts.append(f"MGS {shape['mgs']}")
     if shape.get("failover"):
         parts.append(f"failover {shape['failover']}")
+    if shape["mds"] > 1 and shape.get("mdt_placement") == "consecutive":
+        parts.append("MDTs consecutive")
     return f"{n} VMs ({', '.join(parts)}), {vcpus} vCPU, {mem} MB{extra}"
