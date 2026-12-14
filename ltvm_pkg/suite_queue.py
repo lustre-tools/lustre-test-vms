@@ -1622,9 +1622,9 @@ class QueueWatch:
         packing = mem_packing.settings()
         if packing is None or not packing.pooled:
             return None
-        from .qemu_run import _memory_reserve, _read_meminfo_mb
+        from .qemu_run import _read_meminfo_mb, watch_reserve
 
-        reserve = _memory_reserve(_read_meminfo_mb("MemTotal"))
+        reserve = watch_reserve(_read_meminfo_mb("MemTotal"))
         lines = mem_watch.Lines.for_host(packing, reserve)
         q.log(
             f"pooled packing: watching host memory (soft {lines.soft} MiB, "

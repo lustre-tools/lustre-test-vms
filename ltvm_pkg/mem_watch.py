@@ -39,10 +39,15 @@ share the pooled margin.  A guest whose owner is not a queue, whose
 queue's file is missing, stale or unreadable (another user's), or whose
 machine the file protects, is not evictable.
 
-Lines, by default, from the host's ``[memory] reserve`` R: soft at R,
+Lines, by default, from the host's ``[memory] reserve`` R, or without
+one the reserved count's default (25%, 1 to 8 GiB,
+qemu_run.watch_reserve), not pooled admission's 4 GiB: soft at R,
 hard at R/2, kill at R/4, resume halfway between hard and soft (a
 paused guest's memory is already out of MemAvailable, so resuming it
-adds only its growth).  Sookie's reserve is 8 GiB: 8, 4, 2 and 6 GiB.
+adds only its growth).  On Sookie R is 8 GiB: 8, 4, 2 and 6 GiB.
+Admission holds back only 4 GiB there, so the guests' expected hold
+plus the k sigma margin sits above the soft line, and only an
+excursion past 3 sigma reaches the hard line.
 The summed hold of its guests rose at most about 400 MB/s over 5 s
 outside a burst of 18 boots, and a kill frees a guest's 0.7 to 2 GB
 within a second or two of the 2 s poll that sees it, so the kill line

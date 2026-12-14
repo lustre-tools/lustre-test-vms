@@ -157,7 +157,8 @@ on. Pass the suggestion to the user rather than act on it.
 On Linux the default admission is `[memory] packing = pooled`: a VM
 you create counts at the most a test guest holds (0.86 of `--mem`,
 0.79 for a cluster node, with KSM merging; all of it without), and
-must fit the host's available memory less the reserve. Only an
+must fit the host's available memory less the reserve (25%, at most
+4 GiB under pooled unless the admin set `reserve`). Only an
 `ltvm suite queue`'s own guests are packed tighter, because the queue
 pauses or evicts them when memory runs short; nothing ever pauses or
 destroys a VM you made. A refusal under pooled prints the pooled

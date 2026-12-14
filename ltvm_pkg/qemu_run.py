@@ -181,6 +181,10 @@ def _cgroup_memory_limit_mb(
 # rest.
 _HOST_MEM_RESERVE_FLOOR_MB = 1024
 _HOST_MEM_RESERVE_CAP_MB = 8192
+# Pooled packing's admission reserve: it is held back from MemAvailable,
+# not MemTotal, so the reserved count's 8 GiB would cost a desktop that
+# much on top of what its other programs already hold.
+_POOLED_RESERVE_CAP_MB = 4096
 _HOST_MEM_RESERVE_PERCENT = 25
 
 # ``[memory] reserve``: MiB, or with a M/G suffix, or a percentage.
@@ -227,9 +231,11 @@ def _warn_site_config(problem: str) -> None:
         )
 
 
-def _memory_reserve(total_mb: int) -> int:
+def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
     """/etc/ltvm.conf's ``[memory] reserve`` for a host of ``total_mb``,
-    or the default: 25%, at least 1 GiB and at most 8 GiB.
+    or the default: 25%, at least 1 GiB and at most 8 GiB, or at most
+    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled).
+    The pooled watcher's lines take the 8 GiB default (watch_reserve).
 
     A desktop host -- a Mac running a podman machine, a browser and the
     agents' apps beside its VMs -- needs a good share for itself;
@@ -237,8 +243,11 @@ def _memory_reserve(total_mb: int) -> int:
     everything else crawl.  The default's 25% covers a 24 GiB Mac; the
     setting is for a host that needs more, or less.
     """
+    if pooled is None:
+        packing = mem_packing.settings()
+        pooled = packing is not None and packing.pooled
     default = min(
-        _HOST_MEM_RESERVE_CAP_MB,
+        _POOLED_RESERVE_CAP_MB if pooled else _HOST_MEM_RESERVE_CAP_MB,
         max(
             _HOST_MEM_RESERVE_FLOOR_MB,
             total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
@@ -272,6 +281,13 @@ def _memory_reserve(total_mb: int) -> int:
         )
         return default
     return reserve_mb
+
+
+def watch_reserve(total_mb: int) -> int:
+    """The reserve the pooled watcher's lines come from: ``[memory]
+    reserve``, or the default without pooled admission's 4 GiB cap, so
+    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines."""
+    return _memory_reserve(total_mb, pooled=False)
 
 
 @dataclass(frozen=True)
@@ -326,7 +342,7 @@ def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
     return MemoryBudget(
         total_mb,
         source,
-        _memory_reserve(total_mb),
+        _memory_reserve(total_mb, packing is not None and packing.pooled),
         max(packing.cap, _memory_overcommit())
         if packing
         else _memory_overcommit(),
@@ -670,7 +686,7 @@ def _measured_headroom(
         mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
         for o in _running_vms(skip=skip)
     )
-    reserve = _memory_reserve(_read_meminfo_mb("MemTotal"))
+    reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
     return live.available_mb - growth - reserve, live
 
 
@@ -718,7 +734,7 @@ def pooled_room(
     evict = mem_watch.evictable(owner, skip, now, seen)
     room = mem_pool.plan(
         live.available_mb,
-        _memory_reserve(_read_meminfo_mb("MemTotal")),
+        _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
         guests,
         tenants,
         [(m, kind, unmerged, evict) for m in mems],
