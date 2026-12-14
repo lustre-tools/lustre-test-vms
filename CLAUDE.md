@@ -1506,8 +1506,12 @@ framework loads the modules on every node with its own options, and
 unloads them and checks for leaks at cleanup.  The stock file has set it
 false by the time the cluster block runs, so the block first goes back
 to the value the environment gave (`ENV_SAVED`); `LOAD_MODULES_REMOTE=false`
-in the environment still turns it off.  Autotest leaves it false outside
-its IPv6 sessions, where the servers load their modules on mount.
+in the environment still turns it off, except on an IPv6 cluster
+(`FORCE_LARGE_NID=true`), where the block sets it true after the
+default, as the stock file does for `FORCE_LARGE_NID`: a node that
+loads its modules on mount configures LNet without `--large` and comes
+up on IPv4.  Autotest leaves it false outside its IPv6 sessions, where
+the servers load their modules on mount.
 
 A servers-only mount (`cluster deploy --server-only --mount`, `cluster
 llmount --server-only`) runs on the MGS node with the servers' own test
