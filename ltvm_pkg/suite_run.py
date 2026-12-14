@@ -241,6 +241,18 @@ exit 0
 """
 
 
+DEBUG_MB_FILE = f"{SUITE_ROOT}/debug_mb"
+# Read the debug buffer's size as soon as auster loads the modules,
+# before any test can change it.
+DEBUG_MB_CAPTURE = (
+    f"rm -f {DEBUG_MB_FILE}; "
+    "{ for ((i = 0; i < 3000; i++)); do "
+    f"v=$(lctl get_param -n debug_mb 2>/dev/null) && "
+    f"{{ echo $v > {DEBUG_MB_FILE}; break; }}; "
+    "sleep 0.2; done & }"
+)
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -293,12 +305,19 @@ def run_script(
     ]
     assigns = env_assignments(env or [])
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
+    if keep_mounted:
+        # Tests leave the debug buffer resized (to 512 MB by one in
+        # sanity 57a..71), and a reload no longer puts it back: a reused
+        # run starts with the size this machine's last fresh one did.
+        cleanup += f"; {DEBUG_MB_CAPTURE}"
     if reuse:
         lines += [
             " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
+            f"[[ $(cat {d}/reused) == yes && -s {DEBUG_MB_FILE} ]] &&",
+            f"\texport DEBUG_SIZE=$(cat {DEBUG_MB_FILE})",
         ]
     else:
         lines.append(cleanup)

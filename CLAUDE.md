@@ -1866,6 +1866,14 @@ is at least half as long as the longest pending job of the shape, so
 long jobs still go first.  Failover shapes always clean up, and
 `--no-keep-mounted` turns it off.  The cleanup a job no longer does at
 its end is done by the next job of another suite, before it starts.
+Module state that tests change and a reload resets comes along too.
+The one found so far is the debug buffer: something in sanity 57a..71
+leaves it at 512 MB, and on a 2 GiB ZFS VM that filled buffer failed
+sanity 101c, 101g and 103b in the next job every time.  So a fresh
+run that keeps its mount records the buffer's size once auster loads
+the modules (`DEBUG_MB_CAPTURE`, `/root/ltvm-suite/debug_mb`), and a
+reused run exports it as `DEBUG_SIZE`, which test-framework applies
+to every node when it finds Lustre mounted.
 
 **Single VMs after the first of a shape start with the build
 installed.**  Once the first single VM of a shape has deployed, the
