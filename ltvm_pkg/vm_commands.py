@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    guest_reclaim,
     kernel_store,
     numa_dist,
     p2pmem,
@@ -1104,6 +1105,7 @@ def _allocate_and_persist_vm(
             host_node=getattr(args, "host_node", -1),
             pin=getattr(args, "pin", None),
             page_reporting=getattr(args, "page_reporting", None),
+            guest_reclaim=getattr(args, "guest_reclaim", None),
             p2pmem=str(p2pmem.parse(args.p2pmem))
             if getattr(args, "p2pmem", "")
             else "",
@@ -1222,6 +1224,7 @@ def _print_create_plan(
         "no_ksm": bool(getattr(args, "no_ksm", False)),
         "pin": getattr(args, "pin", None),
         "page_reporting": getattr(args, "page_reporting", None),
+        "guest_reclaim": getattr(args, "guest_reclaim", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1258,6 +1261,8 @@ def _print_create_plan(
         print(f"  pin:     {'on' if plan['pin'] else 'off'}")
     if plan["page_reporting"] is not None:
         print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
+    if plan["guest_reclaim"] is not None:
+        print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -2585,6 +2590,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "no_ksm": vm.no_ksm,
                 "pin": vm.pin,
                 "page_reporting": vm.page_reporting,
+                "guest_reclaim": vm.guest_reclaim,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
@@ -3686,6 +3692,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
     reporting = getattr(args, "page_reporting", None)
+    reclaim = getattr(args, "guest_reclaim", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3707,13 +3714,14 @@ def cmd_set(args: argparse.Namespace) -> None:
         and ksm is None
         and pin is None
         and reporting is None
+        and reclaim is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --page-reporting, --eth0-speed "
-            "and/or --current-kernel"
+            "--p2pmem, --ksm, --pin, --page-reporting, --guest-reclaim, "
+            "--eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3785,6 +3793,14 @@ def cmd_set(args: argparse.Namespace) -> None:
                 f" -> {page_reporting.label(want)}"
             )
             vm.page_reporting = want
+    if reclaim is not None:
+        want = {"on": True, "off": False, "default": None}[reclaim]
+        if want != vm.guest_reclaim:
+            changes.append(
+                f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
+                f" -> {guest_reclaim.label(want)}"
+            )
+            vm.guest_reclaim = want
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"

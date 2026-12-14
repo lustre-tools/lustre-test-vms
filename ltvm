@@ -1913,6 +1913,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Have the guest give back the memory it has free: free page "
+            "reporting down to 32 KiB blocks, and freed pages zeroed for "
+            "KSM (guest kernel arguments; --kernel-args can override "
+            "each).  On by "
+            "default; --no-guest-reclaim overrides [memory] guest_reclaim "
+            "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
+            "--guest-reclaim` changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--page-reporting",
         dest="page_reporting",
         action=argparse.BooleanOptionalAction,
@@ -2324,6 +2339,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Bind to host NUMA node N (-1 for none)",
+    )
+    vsetp.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Guest memory reclaim ('default' for [memory] guest_reclaim "
+        "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
     )
     vsetp.add_argument(
         "--page-reporting",
@@ -3051,6 +3074,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Bind every node to host NUMA node N, as "
         "`ltvm create --host-node`",
+    )
+    ccp.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Guest memory reclaim on every node, as "
+        "`ltvm create --guest-reclaim`",
     )
     ccp.add_argument(
         "--page-reporting",
