@@ -2364,10 +2364,13 @@ mtime-preserving copy slips past the `find -newer` fast path.
 counts only files git tracks.
 
 Each staging dir has a flock beside it (`.<kernel>[__<variant>].lock`,
-`lustre_build.staging_lock`): `build lustre` and the refresh take it
-exclusive, and streaming into VMs (`deploy-lustre`, `cluster deploy`)
-takes it shared, so deploys of one tree stream side by side but never
-while another rewrites the staging.  A deploy holds no lock while its
+`lustre_build.staging_lock`): `build lustre` and a refresh that copies
+take it exclusive, and streaming into VMs (`deploy-lustre`, `cluster
+deploy`) takes it shared, so deploys of one tree stream side by side but
+never while another rewrites the staging.  A deploy looks for stale
+staged sources (`staging_sources.stale_sources`) under the shared lock
+and takes it exclusive only if it finds some: otherwise each deploy that
+starts while others stream waited for all of them to finish.  A deploy holds no lock while its
 child `build lustre` runs -- that child's exclusive request would wait
 on it forever.
 
