@@ -1840,6 +1840,28 @@ default single VM, and skips its test 4 there and on any cluster with
 the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
 (`single:mgs=1`), where it fails today (LU-17209).
 
+**The next job of a suite runs on the Lustre its last one left
+mounted**, as Autotest runs a whole suite on one setup.  Cleanup,
+format and mount were most of the time outside subtests on Sookie
+(about 35 s of a single VM job's 53, 75 s of a cluster job's 105).  A
+queue run's run.sh (`keep_mounted`) runs a copy of auster whose last
+`cleanup_if_needed` is a no-op, so a suite that passes leaves Lustre
+mounted.  When a machine's last job was the same suite and environment
+and ended with rc 0 and no failure (`run_key`, kept as the machine
+record's `mounted`), the next job of it runs with `reuse`: run.sh skips
+llmountcleanup.sh when `REUSE_CHECK` finds the client mounted and
+`lfs check servers` clean, and sources the exports auster's setup
+would have left (each ldiskfs target's `<facet>_dev` is its dm-flakey
+mapper, `export_dm_dev`), which a suite finding Lustre mounted
+otherwise takes as the raw disk (sanity 39r).  The facet device
+variables a suite sees were checked identical either way.  A check that
+fails cleans up and formats, as every job did before; `reused` in the
+run dir says which.  `take` prefers a pending job of that suite when it
+is at least half as long as the longest pending job of the shape, so
+long jobs still go first.  Failover shapes always clean up, and
+`--no-keep-mounted` turns it off.  The cleanup a job no longer does at
+its end is done by the next job of another suite, before it starts.
+
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
 setting (`config.shapes`, kept in queue.json so `--resume` makes the

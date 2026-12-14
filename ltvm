@@ -3757,6 +3757,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--short-timeouts`); --resume keeps it",
     )
     sqp.add_argument(
+        "--no-keep-mounted",
+        dest="no_keep_mounted",
+        action="store_true",
+        help="Clean up and reformat before every job, rather than run the "
+        "next job of a suite on the Lustre its last one left mounted",
+    )
+    sqp.add_argument(
         "--debug-logs",
         dest="debug_logs",
         action="store_true",

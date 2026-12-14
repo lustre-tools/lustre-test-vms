@@ -5,7 +5,9 @@ and each part of that recipe was learned from a run that went wrong:
 
 - unmounted (llmountcleanup.sh first): a suite that finds the targets
   mounted takes the raw disks as each target's device instead of the
-  dm-flakey mapper, and sanity 39r fails every time;
+  dm-flakey mapper, and sanity 39r fails every time.  The suite queue
+  reuses a mount its last run of the suite left, with the devices
+  auster's setup would have exported (REUSE_CHECK);
 - CLEANUP_DM_DEV=false, the framework's own default: true makes every
   stop() drop the mapper behind the framework's back, and the next
   start mounts a path that is gone (sanity 160h, 278);
@@ -211,6 +213,34 @@ def short_timeouts_run(dest: Path) -> bool:
         return False
 
 
+# Run in the guest before a suite that reuses the Lustre an earlier run of
+# it left mounted.  It fails unless the client is mounted and every
+# target answers, and prints the exports auster's own setup would have
+# left (export_dm_dev): each ldiskfs target's device is the dm-flakey
+# mapper it is mounted through, not the raw disk, which tests that read
+# the device behind Lustre's back need (sanity 39r).
+REUSE_CHECK = r"""
+. ./test-framework.sh
+init_test_env >&2
+is_mounted $MOUNT || { echo "$MOUNT is not mounted" >&2; exit 1; }
+$LFS check servers >&2 || exit 1
+# start() names the raw device as a combined MGS's failover device
+combined_mgs_mds && mgs= || mgs=mgs
+[[ -n $mgs ]] || echo "export mgsfailover_dev=$(facet_device mds1)"
+for facet in $(get_facets MDS OST | tr , ' ') $mgs; do
+	dm=$(dm_facet_devpath $facet)
+	is_dm_dev $facet $dm || continue
+	alias=$(facet_device_alias $facet)
+	raw=$(facet_device $facet)
+	echo "export ${alias}_dev_saved=$raw ${alias}_dev=$dm"
+	failover=${alias}failover_dev
+	[[ -z ${!failover} || ${!failover} == $raw ]] &&
+		echo "export ${failover}_saved=$raw ${failover}=$dm"
+done
+exit 0
+"""
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -224,10 +254,17 @@ def run_script(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    keep_mounted: bool = False,
+    reuse: bool = False,
 ) -> str:
-    """The run.sh a suite run executes in the guest."""
+    """The run.sh a suite run executes in the guest.
+
+    *keep_mounted* leaves Lustre mounted when the suite passes, for the
+    next run of the same suite to *reuse*, as Autotest runs a whole
+    suite on one setup.
+    """
     d = run_dir(run_id)
-    auster = ["./auster", "-k", "-v"]
+    auster = [f"{d}/auster" if keep_mounted else "./auster", "-k", "-v"]
     if slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
@@ -253,10 +290,27 @@ def run_script(
         # For the timing store: ldiskfs and ZFS durations differ.
         "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
         f" cut -d- -f2 > {d}/fstype",
-        f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1",
-        " ".join(env_assignments(env or []) + [shlex.join(auster)]),
-        f"echo rc=$? > {d}/done",
     ]
+    assigns = env_assignments(env or [])
+    cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
+    if reuse:
+        lines += [
+            " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
+            + f" > {d}/mounted.env 2> {d}/reuse.log &&",
+            f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
+            f"\t{{ echo no > {d}/reused; {cleanup}; }}",
+        ]
+    else:
+        lines.append(cleanup)
+    if keep_mounted:
+        # auster without its last cleanupall; an auster that does not
+        # end that way cleans up as before.
+        lines.append(
+            "sed -E 's/^([[:space:]]*)cleanup_if_needed[[:space:]]*$/\\1:/'"
+            f" auster > {d}/auster"
+        )
+    run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
+    lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
@@ -854,6 +908,8 @@ def start(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    keep_mounted: bool = False,
+    reuse: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -882,6 +938,8 @@ def start(
         reformat=reformat,
         slow=slow,
         short_timeouts=short_timeouts,
+        keep_mounted=keep_mounted,
+        reuse=reuse,
     )
     boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(
