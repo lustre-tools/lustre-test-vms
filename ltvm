@@ -3694,9 +3694,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-minutes",
         dest="chunk_minutes",
         type=float,
-        default=40.0,
+        default=None,
         metavar="M",
         help="Target length of one job (default 40)",
+    )
+    sqp.add_argument(
+        "--target-minutes",
+        dest="target_minutes",
+        type=float,
+        default=None,
+        metavar="M",
+        help="Aim to finish in M minutes: jobs as long as that allows on "
+        "--max-vms VMs and --max-clusters clusters, so fewer jobs pay the "
+        "setup (instead of --chunk-minutes)",
     )
     sqp.add_argument(
         "--prefix",

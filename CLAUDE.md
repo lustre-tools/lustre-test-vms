@@ -1758,6 +1758,11 @@ longest-first dealing mostly absorbs.
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
+(or, with `--target-minutes T`, `chunk_for_target`'s length: T less
+`BRING_UP_SECONDS` less each machine's share of the estimated work,
+since longest first ends within that share plus the longest job; it
+cuts again until the length settles, and when T cannot be met it keeps
+the default length and says how many machines T needs)
 without splitting a bare number from its lettered subtests (ONLY=56
 runs every 56*; 32a and 32b with no bare 32 split like any others),
 and estimates each subtest from CI's mean time in

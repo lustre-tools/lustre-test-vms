@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -65,6 +66,7 @@ from .vm_state import (
     VMNotFound,
 )
 
+DEFAULT_CHUNK_MINUTES = 40.0
 STATE = "queue.json"
 LOG = "queue.log"
 LOCK = ".runner.lock"
@@ -1886,6 +1888,13 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     )
     if max_clusters < 0:
         die("--max-clusters must be 0 or more")
+    target = getattr(args, "target_minutes", None)
+    if target is not None and target <= 0:
+        die("--target-minutes must be more than 0")
+    if args.chunk_minutes is None:
+        args.chunk_minutes = DEFAULT_CHUNK_MINUTES
+    elif target is not None:
+        die("give --chunk-minutes or --target-minutes, not both")
     if args.chunk_minutes <= 0:
         die("--chunk-minutes must be more than 0")
     placed = getattr(args, "placed_skips_fail", None)
@@ -1908,6 +1917,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "zfs": args.zfs,
         "max_vms": max_vms,
         "chunk_minutes": args.chunk_minutes,
+        "target_minutes": target,
         "prefix": prefix,
         "slow": args.slow,
         "keep_mounted": not getattr(args, "no_keep_mounted", False),
@@ -2349,6 +2359,53 @@ def dial_lines(d: dict[str, Any]) -> list[str]:
     return out
 
 
+# What a machine takes to be ready for its first job, create and deploy,
+# on a busy host; and the shortest job --target-minutes cuts.
+BRING_UP_SECONDS = 180.0
+MIN_CHUNK_SECONDS = 300.0
+
+
+def slots_of(kind: str, cfg: dict[str, Any]) -> int:
+    if kind == suite_shape.CLUSTER:
+        return int(cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
+    return int(cfg.get("max_vms") or DEFAULT_MAX_VMS)
+
+
+def chunk_for_target(
+    jobs: list[dict[str, Any]], cfg: dict[str, Any], target: float
+) -> tuple[float | None, list[str]]:
+    """The job length that finishes *jobs*' work in *target* seconds on
+    the queue's machines, or None and notes on each kind that cannot.
+
+    Longest first, the last machine finishes within each machine's
+    share of the work plus the longest job, so a job may run as long as
+    the target less the bring-up and that share: few long jobs when
+    there are machines to spare, each paying the setup once.  Shorter
+    jobs than MIN_CHUNK_SECONDS add more setup than they save.
+    """
+    shapes = cfg.get("shapes") or {}
+    work: dict[str, float] = {}
+    for j in jobs:
+        spec = shapes.get(job_shape(j)) or suite_shape.single_default(cfg)
+        work[spec["kind"]] = work.get(spec["kind"], 0.0) + j["est"]
+    notes = []
+    room = target
+    for kind, w in work.items():
+        n = slots_of(kind, cfg)
+        r = target - BRING_UP_SECONDS - w / n
+        if r < MIN_CHUNK_SECONDS:
+            need = math.ceil(
+                w / max(1.0, target - BRING_UP_SECONDS - MIN_CHUNK_SECONDS)
+            )
+            what = "clusters" if kind == suite_shape.CLUSTER else "VMs"
+            notes.append(
+                f"{_fmt(w)} of {kind} jobs on {n} {what} cannot finish in "
+                f"{_fmt(target)}; that needs about {need}"
+            )
+        room = min(room, r)
+    return (None if notes else room), notes
+
+
 def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -2370,11 +2427,7 @@ def print_plan(
     for shape, js in by.items():
         spec = shapes.get(shape) or suite_shape.single_default(cfg)
         kind = spec["kind"]
-        cap = (
-            int(cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
-            if kind == suite_shape.CLUSTER
-            else int(cfg.get("max_vms") or DEFAULT_MAX_VMS)
-        )
+        cap = slots_of(kind, cfg)
         total = sum(j["est"] for j in js)
         n = min(cap, len(js))
         what = ("cluster" if kind == suite_shape.CLUSTER else "VM") + (
@@ -2437,18 +2490,39 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     try:
         specs, selections = selections_from_args(args, cfg)
         fitted = fit_shapes(specs, cfg)
-        jobs = suite_plan.plan(
-            fitted,
-            Path(cfg["lustre_tree"]),
-            cfg["chunk_minutes"] * 60,
-            fstype="zfs" if cfg["zfs"] else "ldiskfs",
-            selections=selections,
-            ci=None if args.no_ci else suite_plan.ci_means,
-            shape_tags={
-                n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
-            },
-            dial=dial,
-        )
+
+        def cut(chunk: float) -> list[dict[str, Any]]:
+            return suite_plan.plan(
+                fitted,
+                Path(cfg["lustre_tree"]),
+                chunk,
+                fstype="zfs" if cfg["zfs"] else "ldiskfs",
+                selections=selections,
+                ci=None if args.no_ci else suite_plan.ci_means,
+                shape_tags={
+                    n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
+                },
+                dial=dial,
+            )
+
+        jobs = cut(cfg["chunk_minutes"] * 60)
+        # Each cut changes the jobs' setup in the estimates, so cut
+        # again until the length settles.
+        chunk = cfg["chunk_minutes"] * 60
+        for _ in range(4 if cfg.get("target_minutes") else 0):
+            fit, notes = chunk_for_target(jobs, cfg, cfg["target_minutes"] * 60)
+            if fit is None:
+                for note in notes:
+                    print(
+                        f"note: {note}; jobs of {_fmt(chunk)}",
+                        file=sys.stderr,
+                    )
+                break
+            if abs(fit - chunk) < 60:
+                break
+            chunk = fit
+            jobs = cut(chunk)
+        cfg["chunk_minutes"] = round(chunk / 60, 1)
         stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
     except suite_plan.PlanError as e:
         die(str(e))

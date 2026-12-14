@@ -739,7 +739,9 @@ VM.  `run` now turns them into the options, with a note.
 
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
-suites into jobs of about `--chunk-minutes` by local timings, makes up
+suites into jobs of about `--chunk-minutes` by local timings (or as
+long as `--target-minutes M` allows on that many VMs, so fewer jobs
+pay the setup; it says when M needs more VMs), makes up
 to `--max-vms` VMs and `--max-clusters` clusters (default 1), runs the
 longest job first on each, and destroys each as soon as no job is left
 for it; a crashed or hung one is remade and the rest of its job retried
