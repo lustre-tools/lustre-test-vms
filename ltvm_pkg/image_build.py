@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -1499,6 +1500,96 @@ def _kmod_images(
     return names
 
 
+# Run in the finished image: every path's SELinux label under the
+# image's own policy, as "path\0label\0" records, or nothing when the
+# image does not turn SELinux on (or cannot look labels up, and so
+# relabels at first boot).  The same lookup restorecon makes.
+_SELINUX_LABELS_SH = """\
+[ -r /etc/selinux/config ] && . /etc/selinux/config
+case "$SELINUX" in enforcing|permissive) ;; *) exit 0 ;; esac
+[ -r "/etc/selinux/$SELINUXTYPE/contexts/files/file_contexts" ] || exit 0
+python3 -c "import selinux" 2>/dev/null || exit 0
+exec python3 -c "$1"
+"""
+_SELINUX_LABELS_PY = """\
+import os, sys
+import selinux
+h = selinux.selabel_open(selinux.SELABEL_CTX_FILE, None, 0)
+out = sys.stdout.buffer
+def emit(p):
+    try:
+        ctx = selinux.selabel_lookup_raw(h, p, os.lstat(p).st_mode)[1]
+    except OSError:
+        return
+    if ctx:
+        out.write(p.encode() + b"\\0" + ctx.encode() + b"\\0")
+emit("/")
+for top in sorted(os.listdir("/")):
+    p = "/" + top
+    emit(p)
+    if p in ("/proc", "/sys", "/dev") or os.path.islink(p):
+        continue
+    for root, dirs, files in os.walk(p):
+        for name in dirs + files:
+            emit(os.path.join(root, name))
+for p in ("/dev/pts", "/dev/shm", "/dev/mqueue"):
+    emit(p)
+"""
+# Run under the extract's fakeroot, which keeps the labels for mke2fs -d
+# to write into the image.  The image is labelled, so its first boot
+# need not relabel it.
+_SELINUX_APPLY_PY = """\
+import os, sys
+root, path = sys.argv[1].encode(), sys.argv[2]
+with open(path, "rb") as f:
+    data = f.read().split(b"\\0")
+for p, ctx in zip(data[0::2], data[1::2]):
+    try:
+        os.setxattr(
+            root + p, "security.selinux", ctx + b"\\0", follow_symlinks=False
+        )
+    except FileNotFoundError:
+        pass
+try:
+    os.unlink(root + b"/.autorelabel")
+except FileNotFoundError:
+    pass
+"""
+
+
+def _selinux_labels(container_tag: str, dest: Path) -> Path | None:
+    """Write *container_tag*'s SELinux label map to *dest*: None when
+    the image leaves SELinux off, as every image but a selinux
+    variant's does."""
+    with dest.open("wb") as fp:
+        r = subprocess.run(
+            [
+                "podman",
+                "run",
+                "--rm",
+                "--network=none",
+                container_tag,
+                "sh",
+                "-c",
+                _SELINUX_LABELS_SH,
+                "sh",
+                _SELINUX_LABELS_PY,
+            ],
+            stdout=fp,
+            stderr=subprocess.PIPE,
+        )
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"could not read the SELinux labels of {container_tag} "
+            f"(rc={r.returncode}): "
+            f"{r.stderr.decode(errors='replace').strip()}"
+        )
+    if dest.stat().st_size == 0:
+        dest.unlink()
+        return None
+    return dest
+
+
 def _export_to_ext4(
     container_tag: str,
     out_dir: Path,
@@ -1627,7 +1718,22 @@ def _export_to_ext4(
                 if r.returncode != 0:
                     raise subprocess.CalledProcessError(r.returncode, worker)
         else:
-            # Linux host: run with fakeroot directly.
+            # Linux host: run with fakeroot directly.  An image with
+            # SELinux on is labelled here, under the same fakeroot, so
+            # mke2fs -d writes the labels (macOS images relabel at first
+            # boot instead).
+            labels = _selinux_labels(
+                container_tag, Path(tmpdir) / "selinux-labels"
+            )
+            label_step = ""
+            if labels is not None:
+                log.info("Labelling the rootfs for SELinux...")
+                label_step = (
+                    f"{shlex.quote(sys.executable)} -c "
+                    f"{shlex.quote(_SELINUX_APPLY_PY)} "
+                    f"{shlex.quote(str(rootfs))} "
+                    f"{shlex.quote(str(labels))}; "
+                )
             host_extract_script = (
                 f"set -e; "
                 f"tar -C {shlex.quote(str(rootfs))} -xpf "
@@ -1636,6 +1742,7 @@ def _export_to_ext4(
                 f"{shlex.quote(str(rootfs))}/dev/shm "
                 f"{shlex.quote(str(rootfs))}/dev/mqueue; "
                 f"chmod -R u+rX {shlex.quote(str(rootfs))}; "
+                f"{label_step}"
                 f"{shlex.quote(_e2fs('mke2fs'))} -t ext4 -b 4096 "
                 f"-L rootfs -E root_owner=0:0 "
                 f"-O ^metadata_csum,^dir_index "

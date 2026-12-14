@@ -180,7 +180,7 @@ class Ops:
             f.write(f"(rc={rc})\n")
         return rc == 0
 
-    def _common_create(self) -> list[str]:
+    def _common_create(self, s: dict[str, Any]) -> list[str]:
         c = self.cfg
         argv: list[str] = []
         for flag, key in (
@@ -188,18 +188,31 @@ class Ops:
             ("--disk-cache", "disk_cache"),
             ("--kernel", "kernel"),
         ):
-            if c.get(key) is not None:
-                argv += [flag, str(c[key])]
+            if c.get(key) is None:
+                continue
+            # The queue's kernel is one of the queue's target's.
+            if key == "kernel" and self._own_target(s):
+                continue
+            argv += [flag, str(c[key])]
         return argv
+
+    def _own_target(self, s: dict[str, Any]) -> bool:
+        return bool(s.get("target")) and s["target"] != self.cfg.get("target")
+
+    def target_of(self, s: dict[str, Any]) -> str | None:
+        """The OS target a machine of shape spec *s* boots: the shape's
+        own, else the queue's (None: ltvm's default)."""
+        return str(s.get("target") or self.cfg.get("target") or "") or None
 
     def create_argv(self, name: str, shape: str = "single") -> list[str]:
         c = self.cfg
         s = self.spec(shape)
         nics = suite_shape.nic_args(s)
+        target = self.target_of(s)
         if s["kind"] == suite_shape.CLUSTER:
             argv = ["cluster", "create", name]
-            if c.get("target"):
-                argv += ["--target", c["target"]]
+            if target:
+                argv += ["--target", target]
             argv += [
                 "--vcpus",
                 str(s["vcpus"]),
@@ -208,7 +221,8 @@ class Ops:
                 "--disk-size",
                 str(s["disk"]),
             ]
-            argv += self._common_create() + nics
+            argv += self._common_create(s) + nics
+            argv += suite_shape.variant_args(name, s)
             if c.get("no_ksm"):
                 argv.append("--no-ksm")
             argv += list(c.get("cluster_create_opts") or [])
@@ -218,8 +232,8 @@ class Ops:
                 argv += ["--failover", pair]
             return argv
         argv = ["create", name]
-        if c.get("target"):
-            argv.append(c["target"])
+        if target:
+            argv.append(target)
         mdt_disks, ost_disks = suite_shape.single_disks(s)
         argv += [
             "--vcpus",
@@ -234,7 +248,8 @@ class Ops:
         disk = s.get("disk") or c.get("disk_size")
         if disk:
             argv += ["--disk-size", str(disk)]
-        argv += self._common_create() + nics
+        argv += self._common_create(s) + nics
+        argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
         argv += list(c.get("create_opts") or [])
@@ -402,7 +417,7 @@ class Ops:
         # environment, so they go as its options.
         spec = self.spec(job_shape(job))
         env, sel = suite_run.split_selection(
-            suite_shape.single_env(spec) + list(job.get("env") or [])
+            suite_shape.env(spec) + list(job.get("env") or [])
         )
         only = job.get("only")
         excl = " ".join(
@@ -1704,17 +1719,65 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
             getattr(args, "cluster_deploy_opt", None) or []
         ),
     }
+    default = getattr(args, "default_shape", None) or suite_shape.SINGLE
     try:
         cfg["shapes"] = suite_shape.shapes_from_args(
-            list(getattr(args, "shape", None) or []), cfg
+            list(getattr(args, "shape", None) or []),
+            cfg,
+            _named_shapes(args) | {default},
         )
     except suite_shape.ShapeError as e:
         die(str(e))
-    default = getattr(args, "default_shape", None) or suite_shape.SINGLE
     if default not in cfg["shapes"]:
         die(f"--default-shape {default}: no such shape")
     cfg["default_shape"] = default
     return cfg
+
+
+def _named_shapes(args: argparse.Namespace) -> set[str]:
+    """The shapes the suites on the command line name (`SUITE@NAME`)."""
+    out = set()
+    for text in getattr(args, "suites", None) or []:
+        try:
+            shape = suite_plan.parse_spec(text).shape
+        except suite_plan.PlanError:
+            continue
+        if shape:
+            out.add(shape)
+    return out
+
+
+def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+    """Refuse, before any machine is made, a queue whose selinux shapes
+    boot on a variant the target lacks or has not built."""
+    from .cli.util import arch_for
+    from .target_config import TargetConfig
+    from .vm_state import DEFAULT_TARGET, resolve_os_artifacts
+
+    ops = Ops(cfg, Path("."))
+    for name in sorted({job_shape(j) for j in jobs}):
+        s = ops.spec(name)
+        if not s.get("selinux"):
+            continue
+        target = ops.target_of(s) or DEFAULT_TARGET
+        variant = suite_shape.SELINUX_VARIANT
+        try:
+            TargetConfig(target).variant(variant)
+        except (ValueError, FileNotFoundError) as e:
+            die(f"shape {name}: {e}")
+        kernel = None if ops._own_target(s) else cfg.get("kernel")
+        try:
+            resolve_os_artifacts(
+                target,
+                arch=arch_for(target, None),
+                kernel=kernel,
+                variant=variant,
+            )
+        except FileNotFoundError:
+            die(
+                f"shape {name}: {target} has no {variant} image; build it "
+                f"with `ltvm build image {target} --variant {variant}`"
+            )
 
 
 def selections_from_args(
@@ -2148,6 +2211,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         else:
             print_plan(jobs, cfg, record)
         return EXIT_OK
+    check_variants(cfg, jobs)
 
     qdir = (
         Path(os.path.abspath(os.path.expanduser(args.queue_dir)))

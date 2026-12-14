@@ -379,6 +379,99 @@ class TestE2fsprogsInSbin:
             assert ran[tool] == str(sbin / tool)
 
 
+class TestSelinuxLabels:
+    """An image with SELinux on is labelled at build: the labels its
+    own policy gives every path are set under the extract's fakeroot,
+    so mke2fs -d writes them and the first boot need not relabel."""
+
+    def _export(
+        self, tmp_path: Path, labels: bytes
+    ) -> tuple[list[list[str]], str]:
+        out = tmp_path / "images"
+        out.mkdir()
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], *a: object, **kw: object) -> object:
+            cmds.append(cmd)
+            if cmd[:2] == ["podman", "run"]:
+                kw["stdout"].write(labels)  # type: ignore[attr-defined]
+            if cmd[0] == "fakeroot":
+                (tmp,) = out.glob("ltvm-image-*.ext4")
+                tmp.write_bytes(b"image")
+            output = "cid\n" if kw.get("text") else b""
+            return subprocess.CompletedProcess(cmd, 0, output, output)
+
+        with (
+            patch.object(ib.subprocess, "run", side_effect=fake_run),
+            patch.object(ib, "_is_macos_build_host", return_value=False),
+        ):
+            ib._export_to_ext4("tag", out)
+        (script,) = [c[-1] for c in cmds if c[0] == "fakeroot"]
+        return cmds, script
+
+    def test_an_image_without_selinux_is_built_as_before(
+        self, tmp_path: Path
+    ) -> None:
+        cmds, script = self._export(tmp_path, b"")
+        (run,) = [c for c in cmds if c[:2] == ["podman", "run"]]
+        assert run[run.index("tag") + 1 :][:2] == ["sh", "-c"]
+        assert "selinux-labels" not in script
+        assert "setxattr" not in script
+
+    def test_an_selinux_image_is_labelled_before_mke2fs(
+        self, tmp_path: Path
+    ) -> None:
+        _, script = self._export(tmp_path, b"/\0system_u:object_r:root_t:s0\0")
+        label = script.index("setxattr")
+        assert script.index("chmod -R u+rX") < label < script.index("mke2fs")
+        assert "selinux-labels" in script
+
+    @pytest.mark.skipif(
+        subprocess.run(["sh", "-c", "command -v fakeroot"]).returncode != 0,
+        reason="needs fakeroot",
+    )
+    def test_the_labels_land_on_the_tree(self, tmp_path: Path) -> None:
+        import sys
+
+        root = tmp_path / "rootfs"
+        (root / "etc").mkdir(parents=True)
+        (root / "etc" / "passwd").write_text("")
+        (root / "bin").symlink_to("usr/bin")
+        (root / ".autorelabel").write_text("")
+        labels = tmp_path / "labels"
+        labels.write_bytes(
+            b"/etc/passwd\0system_u:object_r:passwd_file_t:s0\0"
+            b"/bin\0system_u:object_r:bin_t:s0\0"
+            b"/gone\0system_u:object_r:etc_t:s0\0"
+        )
+        check = (
+            "import os, sys; r = sys.argv[1]; "
+            "print(os.getxattr(r + '/etc/passwd', 'security.selinux')); "
+            "print(os.getxattr(r + '/bin', 'security.selinux', "
+            "follow_symlinks=False))"
+        )
+        r = subprocess.run(
+            [
+                "fakeroot",
+                sys.executable,
+                "-c",
+                f"import subprocess, sys; "
+                f"subprocess.run([sys.executable, '-c', {ib._SELINUX_APPLY_PY!r},"
+                f" {str(root)!r}, {str(labels)!r}], check=True); "
+                f"subprocess.run([sys.executable, '-c', {check!r},"
+                f" {str(root)!r}], check=True)",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.split() == [
+            r"b'system_u:object_r:passwd_file_t:s0\x00'",
+            r"b'system_u:object_r:bin_t:s0\x00'",
+        ]
+        assert not (root / ".autorelabel").exists()
+
+
 class TestKdumpInjectLines:
     """_kdump_inject_lines bakes vmlinuz + initramfs into the image."""
 

@@ -2850,6 +2850,16 @@ def build_parser() -> argparse.ArgumentParser:
         "co8-c=opensuse156. Repeat for more nodes.",
     )
     ccp.add_argument(
+        "--node-variant",
+        dest="node_variant",
+        action="append",
+        default=None,
+        metavar="VM=VARIANT",
+        help="Variant one node boots instead of --variant, one of its own "
+        "target's, e.g. co9-c1=selinux for an SELinux-enforcing client "
+        "with servers on the base image. Repeat for more nodes.",
+    )
+    ccp.add_argument(
         "--kernel",
         default=None,
         help="Kernel every node boots (default: the target's); "
@@ -3608,8 +3618,9 @@ def build_parser() -> argparse.ArgumentParser:
         "fo=cluster:failover=mds+oss, slow=single:slow=1 (SLOW=yes) or "
         "v6=cluster:ipv6=1 (NIDs on IPv6); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node; ipv6 is "
-        "defined already, as Autotest's review-dne-ipv6",
+        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node; ipv6 and "
+        "dne-selinux-ssk are defined already, as Autotest's "
+        "review-dne-ipv6 and review-dne-selinux-ssk",
     )
     sqp.add_argument(
         "--default-shape",

@@ -1463,7 +1463,9 @@ lustre`, then unloading it again), and
 ### Clusters
 
 A cluster may mix targets (`--node-target VM=TARGET`, and
-`--node-kernel VM=KERNEL` for one of that node's own target's kernels).
+`--node-kernel VM=KERNEL` for one of that node's own target's kernels,
+`--node-variant VM=VARIANT` for one of its variants, checked against
+the node's target before any node is made: `_node_variants`).
 Its nodes share one cluster block naming Lustre's directory (LUSTRE,
 RLUSTRE, RPWD), which the framework also uses on the other nodes, and
 Debian-family targets install under /usr/lib/lustre while the rest use
@@ -1780,13 +1782,9 @@ client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
-`cluster:ipv6=1`, `nics=2` and `slow=1` on either); `SUITE@NAME` puts
-a suite on it, `--default-shape` the suites given none.  Every queue
-also has the shapes in `suite_shape.PRESETS` without a `--shape`, and a
-`--shape` of the same name replaces one: `ipv6` is Autotest's
-review-dne-ipv6 layout (`cluster:mds=2,mdts=2,osts=8,ipv6=1`: 2 MDS
-hosts with 2 MDTs each, an OSS with 8 OSTs, 2 clients), so `ltvm suite
-queue sanity@ipv6 sanity-lnet@ipv6` runs that group.  A single VM's `disk` is its
+`cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`,
+`selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
+on it, `--default-shape` the suites given none.  A single VM's `disk` is its
 disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the
 job names as `MGSDEV` with `MDSCOUNT` one lower (`single_env`): deploy
 writes no MGSDEV, so the environment's value stands.  `fs2=1` is one
@@ -1805,7 +1803,28 @@ NIDs on IPv6: every node gets the `nics=N` tcp NICs, at least one
 (eth0 has no IPv6 address), and `cluster deploy` runs with
 `--ip-family ipv6` (`suite_shape.deploy_args`), which writes
 `FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh
-([docs/IPV6.md](docs/IPV6.md)).
+([docs/IPV6.md](docs/IPV6.md)).  `selinux=1` boots a cluster's
+clients with `--node-variant <client>=selinux` and leaves its servers on
+the base image, as Autotest's review-dne-selinux-ssk clients are
+enforcing and its servers have SELinux disabled; on a single VM it is
+`--variant selinux`.  `ssk=1` (cluster only) puts `SHARED_KEY=true`
+ahead of the job's own environment (`suite_shape.env`).  `target=NAME`
+makes the shape's machines on that target instead of the queue's
+`--target`, and then leaves out the queue's `--kernel`, which names a
+kernel of the queue's target.  `ipv6`, `selinux`, `ssk` and `target`
+key their own timings.
+`suite_shape.PRESETS` names shapes a suite may use without `--shape`,
+added to `config.shapes` only when a suite or `--default-shape` names
+them, and a `--shape` of the same name replaces one.  `ipv6` is
+Autotest's review-dne-ipv6 layout (`cluster:mds=2,mdts=2,osts=8,ipv6=1`:
+2 MDS hosts with 2 MDTs each, an OSS with 8 OSTs, 2 clients), so `ltvm
+suite queue sanity@ipv6 sanity-lnet@ipv6` runs that group.
+`dne-selinux-ssk` is
+`cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8`,
+Autotest's review-dne-selinux-ssk-part-1 and -part-2 layout.  Before
+it makes anything, a queue with a selinux shape checks that the
+target declares the variant and that its image is built
+(`check_variants`), naming the `ltvm build image` to run.
 
 Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
 1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
@@ -1981,6 +2000,26 @@ that layer on top of the base container/image, pinned
 to a specific kernel.  See rocky9's `mofed-24` for the
 canonical example: an overlay container/image pair plus
 a kernel pin and `params:` consumed by the Dockerfile.
+
+rocky8's and rocky9's `selinux` variant is image only, one overlay for
+both (`targets/common/selinux.image.Dockerfile`): the targeted policy,
+setools-console and `SELINUX=enforcing`.  An image whose
+`/etc/selinux/config` turns SELinux on is labelled when it is built
+(`image_build._selinux_labels`): a `podman run` of the finished image
+looks up every path's label in its own policy, as restorecon would,
+and a script under the extract's fakeroot sets them (fakeroot keeps
+`security.selinux` for mke2fs -d to write) and removes `/.autorelabel`.
+A relabel at first boot took 8 minutes on a loaded host, on every VM.
+Images without SELinux get an empty map and are built as before.  The
+macOS build runs in a container and is not labelled, so it keeps
+`/.autorelabel` and its first boot relabels and reboots, with a
+drop-in that prints to the console every 20 s so create's ssh wait
+sees it still booting.  The overlay adds no
+policy module: the stock policy does not let unconfined_r change to
+user_r or guest_r, so sanity-selinux test_4 skips, as in Autotest.  An
+image-only variant builds Lustre in the base container and shares its
+staging (`container_variant_for`), so a cluster that mixes it with base
+nodes builds Lustre once.
 
 ## Development
 
