@@ -3421,6 +3421,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
     srp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="Patch-level timeouts: ldlm_enqueue_min=20 on every node and "
+        "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
+    )
+    srp.add_argument(
         "--no-reformat",
         dest="no_reformat",
         action="store_true",
@@ -3681,6 +3688,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sqp.add_argument(
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
+    )
+    sqp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="Patch-level timeouts for every job (see `suite run "
+        "--short-timeouts`); --resume keeps it",
     )
     sqp.add_argument(
         "--debug-logs",
