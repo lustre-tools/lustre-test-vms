@@ -195,7 +195,12 @@ class _LaunchHarness:
         if self.qemu_args is None:
             return None
         args = self.qemu_args
-        return args[1:] if args and args[0] == "sudo" else args
+        args = args[1:] if args and args[0] == "sudo" else args
+        # Under KVM the binary is exec'd with its bare name as argv[0]
+        # (qemu_run.ksmtuned_visible); return the command from there.
+        if args[:2] == ["bash", "-c"]:
+            return args[3:]
+        return args
 
     def run(self, cmd, **kwargs):
         """Stand-in for qemu_run.run used by launch_qemu."""
@@ -265,6 +270,39 @@ class TestLaunchQemuCommand:
         assert "virtio-net-pci" in joined
         assert "virtio-rng-pci" in joined
         assert "virtio-blk-device" not in joined
+
+    def test_kvm_launch_is_visible_to_ksmtuned(self, tmp_vmdir: Path) -> None:
+        """argv[0] is the bare binary name and -enable-kvm is given, so
+        ksmtuned's pgrep -f '^qemu-system.*-enable-kvm' finds the guest."""
+        vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
+        h = _LaunchHarness()
+        with patch(
+            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
+            return_value="q35,accel=kvm",
+        ):
+            _run_launch(vm, h)
+        args = h.qemu_args
+        assert args is not None
+        args = args[1:] if args[0] == "sudo" else args
+        at = args.index("bash")
+        assert args[at : at + 3] == [
+            "bash",
+            "-c",
+            'exec -a "${0##*/}" "$0" "$@"',
+        ]
+        assert args[at + 3].endswith("/qemu-system-x86_64")
+        assert "-enable-kvm" in args
+
+    def test_tcg_launch_runs_the_binary_directly(self, tmp_vmdir: Path) -> None:
+        vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
+        h = _LaunchHarness()
+        with patch(
+            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
+            return_value="q35,accel=tcg",
+        ):
+            _run_launch(vm, h)
+        assert h.qemu_args is not None
+        assert "bash" not in h.qemu_args and "-enable-kvm" not in h.qemu_args
 
     def test_aarch64_virt_with_pci(self, tmp_vmdir: Path) -> None:
         """aarch64 uses virt + virtio-*-pci devices."""

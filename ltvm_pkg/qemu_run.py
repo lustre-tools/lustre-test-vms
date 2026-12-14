@@ -804,6 +804,19 @@ def host_node_cpus(node: int) -> str:
 
 
 @functools.cache
+def ksmtuned_visible(qemu_bin: str, kvm: bool) -> list[str]:
+    """argv that runs *qemu_bin* with its bare name as argv[0] under KVM.
+
+    ksmtuned counts guest memory from ``pgrep -f
+    '^qemu-system.*-enable-kvm'``, which a full path such as
+    /opt/qemu/bin/qemu-system-x86_64 never matches, so it saw no ltvm
+    guests and kept KSM off.  comm and /proc/PID/exe are unchanged.
+    """
+    if not kvm:
+        return [qemu_bin]
+    return ["bash", "-c", 'exec -a "${0##*/}" "$0" "$@"', qemu_bin]
+
+
 def qemu_binds_numa(qemu_bin: str) -> bool:
     """Whether *qemu_bin* can bind memory backends to host nodes.
 
@@ -1687,8 +1700,12 @@ def _start_qemu(vm: VMInfo) -> None:
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not macos and vhost_net_usable(as_user)
 
+    if "accel=kvm" in machine:
+        # ksmtuned starts KSM only for processes whose command line
+        # starts with "qemu-system" and holds -enable-kvm.
+        accel_args = ["-enable-kvm", *accel_args]
     qemu_args = [
-        qemu_bin,
+        *ksmtuned_visible(qemu_bin, "accel=kvm" in machine),
         "-name",
         vm.name,
         *accel_args,

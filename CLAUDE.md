@@ -1106,7 +1106,10 @@ turns it on, now and at boot, scanning 1000 pages a pass
 [ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)); `ltvm install` does too,
 and `[host] ksm = leave` opts out of both.  A host where ksmtuned is
 active is left to it, and both suggest installing ksmtuned where it is
-missing.  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
+missing.  ksmtuned finds guests with `pgrep -f '^qemu-system.*-enable-kvm'`,
+so under KVM ltvm execs QEMU with its bare name as argv[0] and passes
+`-enable-kvm` (`qemu_run.ksmtuned_visible`); before that ksmtuned saw no
+ltvm guests and kept KSM off (Sookie, 2026-12-14).  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
 free.  The memory check still counts each guest at its `-m`, so when
 `[memory] overcommit` is unset a refusal says whether KSM is on and
 suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module

@@ -12,7 +12,9 @@ and ``ltvm doctor`` reports it off and ``--fix`` does the same.  ``[host]
 ksm = leave`` in /etc/ltvm.conf keeps a host's own choice and turns the
 report into a note.  A host where ksmtuned runs is left to it: ksmtuned
 starts and stops the scanner with memory pressure, which costs no CPU
-while memory is plentiful, so both suggest installing it.
+while memory is plentiful, so both suggest installing it.  It finds
+guests by their command line, which launch_qemu shapes for it (see
+``qemu_run.ksmtuned_visible``).
 
 The admission check does not see what KSM saves on its own: it counts
 each guest at its ``-m``.  ``[memory] overcommit`` in /etc/ltvm.conf is
