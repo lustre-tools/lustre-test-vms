@@ -1,4 +1,5 @@
-"""``[memory] packing = measured``: admit guests by the memory they hold.
+"""``[memory] packing = measured`` or ``pooled``: admit guests by the
+memory they hold.
 
 By default (``packing = reserved``) ``create`` and ``start`` count each
 running guest at its ``-m``, which ``[memory] overcommit`` may stretch,
@@ -35,6 +36,16 @@ uses the reserved count without it.  In measured mode:
   times the host's CPUs, and nothing is admitted while CPU PSI's
   ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
 
+``packing = pooled`` (mem_pool, mem_watch) packs tighter.  It counts
+each guest at its expected hold, not its peak, and adds one margin for
+them all, because the guests' peaks do not come together: k standard
+deviations of their summed hold plus what they may grow while the
+watcher reacts.  It does not need KSM (the shares come from what KSM
+is doing), it counts other users' QEMUs and build containers, and the
+suite queue runs a watcher that pauses or evicts its own guests when
+the host runs short (suite_queue.QueueWatch).  It never falls back to
+the reserved count, which would admit under the watcher's lines.
+
 Linux only: macOS keeps the reserved count.
 """
 
@@ -45,13 +56,13 @@ import math
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import host_ksm, site_config
 from .host_setup import is_macos
 
-MODES = ("reserved", "measured")
+MODES = ("reserved", "measured", "pooled")
 # Defaults from the 2026-12-13 measurements: a guest's PSS while its
 # tests ran was at most about HOLD of its -m in nearly every sample,
 # and tests slowed once vCPUs passed the host's CPUs.
@@ -60,8 +71,20 @@ DEFAULT_CAP = 3.0
 DEFAULT_PSI = 5.0
 DEFAULT_VCPU_RATIO = 1.0
 DEFAULT_CPU_PSI = 5.0
+# pooled (mem_pool, mem_watch); the reasons are in those modules.
+DEFAULT_POOLED_CAP = 4.0
+DEFAULT_K = 3.0
+DEFAULT_FOREIGN = 0.25
+DEFAULT_BUILD_MB = 8192
+DEFAULT_REACT = 4.0
+DEFAULT_STAGGER = 5.0
+DEFAULT_PAUSE = 60.0
+DEFAULT_EVICTIONS = 2
+DEFAULT_PSI_HARD = 20.0
+DEFAULT_SWAP_SOFT = 64.0
 
 PSI_PATH = Path("/proc/pressure/memory")
+MEMINFO = Path("/proc/meminfo")
 CPU_PSI_PATH = Path("/proc/pressure/cpu")
 
 _warned: set[str] = set()
@@ -74,6 +97,25 @@ class Packing:
     psi: float
     vcpu_ratio: float = DEFAULT_VCPU_RATIO
     cpu_psi: float = DEFAULT_CPU_PSI
+    mode: str = "measured"
+    # pooled only.  Lines are MiB of MemAvailable; 0 takes them from
+    # the reserve (mem_watch.Lines.for_host).
+    k: float = DEFAULT_K
+    foreign: float = DEFAULT_FOREIGN
+    build_mb: int = DEFAULT_BUILD_MB
+    react: float = DEFAULT_REACT
+    stagger: float = DEFAULT_STAGGER
+    soft_mb: int = 0
+    hard_mb: int = 0
+    kill_mb: int = 0
+    pause: float = DEFAULT_PAUSE
+    evictions: int = DEFAULT_EVICTIONS
+    psi_hard: float = DEFAULT_PSI_HARD
+    swap_soft: float = DEFAULT_SWAP_SOFT
+
+    @property
+    def pooled(self) -> bool:
+        return self.mode == "pooled"
 
 
 def _warn(problem: str) -> None:
@@ -110,7 +152,8 @@ def _number(
 
 
 def settings() -> Packing | None:
-    """The measured mode's settings, or None for the reserved count."""
+    """The measured or pooled mode's settings, or None for the reserved
+    count."""
     if is_macos():
         return None
     parser = configparser.ConfigParser()
@@ -123,23 +166,88 @@ def settings() -> Packing | None:
     if mode not in MODES:
         _warn(f"packing must be one of {', '.join(MODES)}, not {mode!r}")
         return None
-    if mode != "measured":
+    if mode == "reserved":
         return None
-    if host_ksm.running() is not True:
+    if mode == "measured" and host_ksm.running() is not True:
         _note(
             "[memory] packing = measured needs KSM, which is off on this "
             "host; using the reserved count"
         )
         return None
-    return Packing(
+    pooled = mode == "pooled"
+    base = Packing(
         hold=_number(parser, "packing_hold", DEFAULT_HOLD, 0.05, 1.0),
-        cap=_number(parser, "packing_cap", DEFAULT_CAP, 1.0, 20.0),
+        cap=_number(
+            parser,
+            "packing_cap",
+            DEFAULT_POOLED_CAP if pooled else DEFAULT_CAP,
+            1.0,
+            20.0,
+        ),
         psi=_number(parser, "packing_psi", DEFAULT_PSI, 0.0, 100.0),
         vcpu_ratio=_number(
             parser, "packing_vcpu_ratio", DEFAULT_VCPU_RATIO, 0.1, 64.0
         ),
         cpu_psi=_number(parser, "packing_cpu_psi", DEFAULT_CPU_PSI, 0.0, 100.0),
+        mode=mode,
     )
+    if not pooled:
+        return base
+    return replace(
+        base,
+        k=_number(parser, "packing_k", DEFAULT_K, 0.0, 10.0),
+        foreign=_number(parser, "packing_foreign", DEFAULT_FOREIGN, 0.0, 1.0),
+        build_mb=int(
+            _number(parser, "packing_build_mb", DEFAULT_BUILD_MB, 0, 1 << 22)
+        ),
+        react=_number(parser, "packing_react", DEFAULT_REACT, 0.0, 600.0),
+        stagger=_number(parser, "packing_stagger", DEFAULT_STAGGER, 0.0, 600.0),
+        soft_mb=_size(parser, "packing_soft"),
+        hard_mb=_size(parser, "packing_hard"),
+        kill_mb=_size(parser, "packing_kill"),
+        pause=_number(parser, "packing_pause", DEFAULT_PAUSE, 0.0, 86400.0),
+        evictions=int(
+            _number(parser, "packing_evictions", DEFAULT_EVICTIONS, 0, 100)
+        ),
+        psi_hard=_number(parser, "packing_psi_hard", DEFAULT_PSI_HARD, 0, 100),
+        swap_soft=_number(
+            parser, "packing_swap_soft", DEFAULT_SWAP_SOFT, 0.0, 1e6
+        ),
+    )
+
+
+_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mMgG]i?[bB]?|%)?")
+
+
+def _size(parser: configparser.ConfigParser, key: str) -> int:
+    """A line in MiB: MiB, NM, NG or N% of MemTotal; 0 when unset."""
+    try:
+        value = parser.get("memory", key, raw=True, fallback=None)
+    except configparser.Error as e:
+        _warn(str(e))
+        return 0
+    if value is None:
+        return 0
+    m = _SIZE_RE.fullmatch(value.strip())
+    if m is None:
+        _warn(f"{key} must be MiB, NM, NG or N%, not {value.strip()!r}")
+        return 0
+    number, unit = float(m.group(1)), (m.group(2) or "").lower()
+    if unit == "%":
+        return int(_meminfo_mb("MemTotal") * number / 100)
+    if unit.startswith("g"):
+        return int(number * 1024)
+    return int(number)
+
+
+def _meminfo_mb(key: str) -> int:
+    try:
+        for line in MEMINFO.read_text().splitlines():
+            if line.startswith(key + ":"):
+                return int(line.split()[1]) // 1024
+    except (OSError, IndexError, ValueError):
+        pass
+    return 0
 
 
 def pss_mb(pid: int) -> int | None:
