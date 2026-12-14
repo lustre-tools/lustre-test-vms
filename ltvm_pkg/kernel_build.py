@@ -114,7 +114,7 @@ def _kernel_build_jobs() -> int:
     macOS we cap at 4: podman machine defaults to 2 GB RAM and 4
     vCPUs, and a kernel C compile peaks around 250 MB per job, so 8
     parallel gcc invocations OOM-kill the build with exit 137.  Linux
-    builds on the bare host get to use all cores.
+    builds get one job per core, capped by available memory.
     """
     env = os.environ.get("LTVM_KERNEL_JOBS")
     if env:
@@ -124,14 +124,13 @@ def _kernel_build_jobs() -> int:
                 return n
         except ValueError:
             pass
-    from .paths import usable_cpus
-
-    cores = usable_cpus()
     import sys as _sys
 
+    from .paths import build_jobs, usable_cpus
+
     if _sys.platform == "darwin":
-        return min(cores, 4)
-    return cores
+        return min(usable_cpus(), 4)
+    return build_jobs()
 
 
 INNER_SCRIPT = Path(__file__).parent / "kernel-build-inner.sh"

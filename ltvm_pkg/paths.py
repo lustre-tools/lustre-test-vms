@@ -32,6 +32,38 @@ def usable_cpus() -> int:
     return len(affinity(0)) or 1
 
 
+# A Lustre, ZFS or kernel compile job peaks at a few hundred MB.
+BUILD_JOB_MB = 512
+
+
+def _mem_available_mb() -> int | None:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def build_jobs() -> int:
+    """make -j for a build on this host: one job per usable CPU, but no
+    more than MemAvailable holds at BUILD_JOB_MB each.  A -j128 build
+    on a host already short of memory drove it into swap so hard that
+    it stopped answering until power-cycled."""
+    cpus = usable_cpus()
+    avail = _mem_available_mb()
+    if avail is None:
+        return cpus
+    jobs = max(1, min(cpus, avail // BUILD_JOB_MB))
+    if jobs < cpus:
+        log.info(
+            "building with -j%d, not -j%d: %d MB available", jobs, cpus, avail
+        )
+    return jobs
+
+
 def ext4_whole(path: Path) -> bool:
     """Whether an ext4 image holds every block its superblock declares,
     so one cut short by an interrupted copy is not taken as whole."""
