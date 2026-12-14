@@ -93,6 +93,11 @@ PEAKS: dict[tuple[bool, str], float] = {
     (False, SINGLE): 0.85,
     (False, NODE): 0.85,
 }
+# Host CPUs a guest's QEMU burns while its tests run, all vCPUs and
+# QEMU's own threads: Sookie's dense ldiskfs run, 4 vCPU guests, mean
+# over 5 s samples (sd about equal to the mean; in setup 1.46 and
+# 0.98).  Their run-queue wait was 2 to 3% of their run time.
+CPU_PRIORS: dict[str, float] = {SINGLE: 0.72, NODE: 0.62}
 RISE_MB_S = 45.0
 # A queue guest counts toward the observed mean once it has run this
 # long: boot and deploy hold less than tests do.
