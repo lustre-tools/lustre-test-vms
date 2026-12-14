@@ -576,6 +576,30 @@ class TestClassify:
             "c-died"
         ]
 
+    def test_probe_rereads_done_once_run_sh_is_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # run.sh writes done and exits between the probe's two looks: the
+        # first read of done finds nothing, then run.sh is not alive.
+        root = tmp_path / "suite"
+        monkeypatch.setattr(suite_run, "SUITE_ROOT", str(root))
+        (root / "r").mkdir(parents=True)
+        (root / "r" / "done").write_text("rc=0\n")
+        (root / "r" / "pid").write_text("1\n")
+        late = (
+            "cat() { if [[ $1 == */done && ! -e $1.seen ]]; then "
+            ': > "$1.seen"; return 1; fi; command cat "$@"; }\n'
+        )
+        r = subprocess.run(
+            ["bash", "-c", late + suite_run.probe_script("r")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert r.returncode == 0, r.stderr
+        now, _, runs = suite_run.parse_probe(r.stdout)
+        assert suite_run.classify(runs[0], now, {}).label() == "done rc=0"
+
     def test_probe_with_no_runs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
