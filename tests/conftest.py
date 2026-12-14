@@ -187,6 +187,14 @@ def _isolate_user_state(
     monkeypatch.setenv("LTVM_VHOST_NET", "off")
     # The developer's own build time limit would change podman argv.
     monkeypatch.delenv("LTVM_BUILD_TIMEOUT", raising=False)
+    # Build slots are host-wide; a test's builds take theirs here, and
+    # neither ask podman about memory limits nor read the host's RAM.
+    from ltvm_pkg import build_budget
+
+    monkeypatch.setenv(build_budget.SLOTS_ENV, str(root / "build-slots"))
+    monkeypatch.setattr(build_budget, "podman_limits_memory", lambda: False)
+    monkeypatch.setattr(build_budget, "_meminfo", dict)
+    monkeypatch.setattr(build_budget, "SETTLE_SECONDS", 0)
     # On a Mac, build_lustre, clean and doctor would otherwise create,
     # probe and list real podman volumes from tests that mock only the
     # build's own podman run.  Telling build_volumes it is not on a Mac

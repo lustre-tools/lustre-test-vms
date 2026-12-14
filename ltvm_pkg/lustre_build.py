@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
-from . import build_timeout, build_volumes
+from . import build_budget, build_timeout, build_volumes
 from .lustre_version import (
     check_configured,
     configure_is_stale,
@@ -789,7 +789,8 @@ def build_lustre(
                             'ltvm-build-rocky9')
     enable_server:  bool -- pass --enable-server to configure
     extra_configure: list[str] -- additional configure args
-    jobs:           int or None -- parallel jobs (None = nproc)
+    jobs:           int or None -- parallel jobs (None = the host
+                    build budget's share, see build_budget)
     force:          bool -- force full clean + reconfigure
     zfs_src:        Path or None -- a built ZFS source tree (see
                     zfs_build).  When given it is bind-mounted at /zfs
@@ -834,11 +835,6 @@ def build_lustre(
                 "ZFS is a server backend; --with-zfs makes no sense "
                 "for a client-only build"
             )
-
-    if jobs is None:
-        from .paths import build_jobs
-
-        jobs = build_jobs()
 
     kver = _kernel_release(build_tree)
 
@@ -1290,7 +1286,7 @@ def _build_in_container(
     kver: str,
     enable_server: bool,
     extra_configure: list[str] | None,
-    jobs: int,
+    jobs: int | None,
     force: bool,
     arch: str = "x86_64",
     target: str = DEFAULT_TARGET,
@@ -1803,7 +1799,7 @@ fi""")
         "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
     )
     script_parts.append(
-        f"make{make_cross} -j{jobs} $GKCPP{libtool_silent}{noise_filter}"
+        f'make{make_cross} -j"$JOBS" $GKCPP{libtool_silent}{noise_filter}'
     )
     # Install into /staging (bind-mounted from
     # <lustre_tree>/.ltvm-staging/<target>[/<arch>]/) so build artifacts
@@ -1812,7 +1808,7 @@ fi""")
     # host with no extra namespacing.
     script_parts.append("rm -rf /staging/*")
     script_parts.append(
-        f"make{make_cross} install DESTDIR=/staging -j{jobs}"
+        f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
         f"{libtool_silent}{noise_filter}"
     )
     if "kfi" in lnds:
@@ -1969,50 +1965,55 @@ fi""")
     # to host root in rootful podman.  We chown the whole tree back to
     # SUDO_USER after the build so the user can git pull, edit, and
     # rerun the build without sudo if they want.
-    print(f"--- Building in container (j{jobs})...")
-    build_start = time.time()
-    skew_retried = False
-    while True:
-        attempt_start = time.time()
-        r = run_podman_with_cleanup(cmd)
-        if r.returncode == 0:
-            break
-        # installed by this attempt, not left from an earlier build
-        has_ko = (
-            any(
-                ko.stat().st_mtime >= attempt_start
-                for ko in (host_staging / "lib" / "modules").rglob("*.ko")
-            )
-            if (host_staging / "lib" / "modules").is_dir()
-            else False
-        )
-        if getattr(r, "cleanup_eof", False) and has_ko:
-            print(
-                f"--- WARNING: Lustre build finished but podman cleanup "
-                f"exited {r.returncode} with an EOF (macOS podman-machine "
-                f"socket drop).  Artifacts are on disk; treating as success."
-            )
-            break
-        if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
-            skew_retried = True
-            print(
-                "--- configure hit clock skew (newly created file is "
-                "older than distributed files) -- the host clock likely "
-                "stepped backwards mid-run; retrying once"
-            )
-            continue
-        why = build_timeout.explain(timeout, time.time() - attempt_start)
-        if not why and not _show_configure_log(lustre_tree, attempt_start):
-            if r.returncode == 255:
-                why = (
-                    "255 is podman's own status, not the build's: podman "
-                    "failed or the container was stopped from outside "
-                    "(see podman's messages above)"
+    with build_budget.slot(
+        "lustre", what=str(lustre_tree), want=jobs
+    ) as build_slot:
+        print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
+        build_start = time.time()
+        skew_retried = False
+        while True:
+            attempt_start = time.time()
+            r = build_slot.run(cmd, run_podman_with_cleanup)
+            if r.returncode == 0:
+                break
+            # installed by this attempt, not left from an earlier build
+            has_ko = (
+                any(
+                    ko.stat().st_mtime >= attempt_start
+                    for ko in (host_staging / "lib" / "modules").rglob("*.ko")
                 )
-        raise RuntimeError(
-            f"Container build failed (rc={r.returncode})"
-            + (f": {why}" if why else "")
-        )
+                if (host_staging / "lib" / "modules").is_dir()
+                else False
+            )
+            if getattr(r, "cleanup_eof", False) and has_ko:
+                print(
+                    f"--- WARNING: Lustre build finished but podman cleanup "
+                    f"exited {r.returncode} with an EOF (macOS podman-machine "
+                    f"socket drop).  Artifacts are on disk; treating as success."
+                )
+                break
+            if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
+                skew_retried = True
+                print(
+                    "--- configure hit clock skew (newly created file is "
+                    "older than distributed files) -- the host clock likely "
+                    "stepped backwards mid-run; retrying once"
+                )
+                continue
+            why = build_timeout.explain(timeout, time.time() - attempt_start)
+            if not why and not _show_configure_log(lustre_tree, attempt_start):
+                if r.returncode == 255:
+                    why = (
+                        "255 is podman's own status, not the build's: podman "
+                        "failed or the container was stopped from outside "
+                        "(see podman's messages above)"
+                    )
+            if r.returncode == build_budget.OOM_EXIT:
+                why = build_slot.out_of_memory()
+            raise RuntimeError(
+                f"Container build failed (rc={r.returncode})"
+                + (f": {why}" if why else "")
+            )
 
     # Chown the lustre tree back to the real user after the build.
     # The container's root mapped to host root in the bind mount, so
