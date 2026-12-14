@@ -511,6 +511,22 @@ class TestLnetFromProbe:
         # An explicit false, so a true from an earlier deploy cannot stay.
         assert "FORCE_LARGE_NID=false" in vm_cluster.generate_local_sh(c)
 
+    def test_ipv6_loads_every_nodes_modules_from_the_framework(self) -> None:
+        """A server that loads its modules on mount configures LNet
+        without --large and comes up on IPv4.  The stock local.sh turns
+        LOAD_MODULES_REMOTE on for FORCE_LARGE_NID, but reads it before
+        the cluster block sets it, so the block does it again."""
+        c = _cluster(("n-mds", ["mgs", "mds"], 1, 0, "192.168.122.10"))
+        v6 = vm_cluster.lnet_from_probe(_probe("tcp0(eth1)"), "ipv6")
+        lines = vm_cluster.generate_local_sh(c, lnet=v6).splitlines()
+        default = lines.index(
+            "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}"
+        )
+        assert lines[default + 1] == "LOAD_MODULES_REMOTE=true"
+        assert "LOAD_MODULES_REMOTE=true" not in (
+            vm_cluster.generate_local_sh(c).splitlines()
+        )
+
     def test_cluster_records_its_family(self, tmp_path: Path) -> None:
         with patch("ltvm_pkg.vm_state.SOCKETS", tmp_path):
             ClusterInfo(name="c6", nodes=[], ip_family="ipv6").save()
