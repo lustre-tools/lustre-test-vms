@@ -686,8 +686,8 @@ ltvm vm set co1-single --page-reporting off   # on, off or default
 
 The count above keeps a developer's machine safe, and it leaves a
 host that runs nothing but test VMs (a CI host, a shared build box)
-mostly empty: with KSM merging, a guest running sanity holds about a
-third of its `--mem` on average and half at its peak. Such a host can
+mostly empty: with KSM merging, a guest running the review suites
+holds a little under half of its `--mem` on average. Such a host can
 admit guests by what they hold instead:
 
 ```ini
@@ -723,14 +723,15 @@ burned two to three times the CPU. `--wait` waits for all of it, and
 and it is not for a desktop: the guests then hold most of the host's
 memory, and a burst in one can push the host into swap.
 
-`packing = pooled` packs a test host about half as tight again, and
-adds a way out when that goes wrong. Guests do not all reach their
-peak at once, so it counts each at what a guest of its kind holds on
-average while tests run, and keeps one margin for all of them: three
-standard deviations of their summed hold, plus what they may grow in
-the few seconds before anything can react. On 100 GB, that is about
-120 guests of 2.5 GB with KSM merging (80 measured, 40 reserved), and
-52 without KSM, where measured would fall back to 40. It does not
+`packing = pooled` sizes the room from how much the guests' holds
+vary rather than from a fixed share, and adds a way out when that goes
+wrong. Guests do not all reach their peak at once, so it counts each
+at what a guest of its kind holds on average while tests run, and
+keeps one margin for all of them: three standard deviations of their
+summed hold, plus what they may grow in the few seconds before
+anything can react. On 100 GB, that is about 78 guests of 2.5 GB, 98
+of 2 GB or 104 cluster nodes of 2 GB with KSM merging, and 52 of
+2.5 GB without KSM, where measured would fall back to 40. It does not
 need KSM: it reads how much KSM is merging and takes the shares to
 match. Other QEMUs are counted at what they hold plus a quarter of the
 rest of their `-m` (`packing_foreign`), other sessions' ltvm guests
@@ -769,7 +770,7 @@ node), stays within `packing_cpu_target` (85%) of the CPUs, and CPU
 PSI `some avg10` is under `packing_cpu_psi` (20% in this mode). The
 running VMs' vCPUs only have a loose ceiling, `packing_vcpu_ratio`
 times the CPUs (8 in this mode). On a 128-thread host with 100 GB that
-does nothing else, memory binds first: about 112 single VMs of 2.5 GB
+does nothing else, memory binds first: about 71 single VMs of 2.5 GB
 with KSM merging, where the CPU rule would allow about 150.
 
 ### Fast networking between VMs: shmrdma
