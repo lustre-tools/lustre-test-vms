@@ -54,6 +54,99 @@ class TestRunScript:
         assert "CLEANUP_DM_DEV=false" in lines_l[sed]
         assert "cfg/local.sh" in lines_l[sed]
 
+    def test_keep_mounted_drops_only_austers_last_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", keep_mounted=True
+        )
+        d = f"/root/ltvm-suite/{RID}"
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        assert sed.endswith(f"auster > {d}/auster")
+        last = s.splitlines()[-2]
+        assert last.startswith(f"bash {d}/auster -k -v -r -H")
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        out = (tmp_path / "out").read_text()
+        assert "cleanup_if_needed" not in out
+        assert "setup_if_needed" in out
+        subprocess.run(["bash", "-n", str(tmp_path / "out")], check=True)
+
+    def test_reuse_checks_then_falls_back_to_the_cleanup(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            env=["SHARED_KEY=true"],
+            keep_mounted=True,
+            reuse=True,
+        )
+        lines = s.splitlines()
+        check = next(i for i, x in enumerate(lines) if "init_test_env" in x)
+        cleanup = next(
+            i for i, x in enumerate(lines) if "llmountcleanup.sh" in x
+        )
+        auster = next(i for i, x in enumerate(lines) if "auster -k" in x)
+        assert check < cleanup < auster
+        assert lines[cleanup].lstrip().startswith("{ echo no >")
+        # the check sees the suite's environment
+        assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
+
+    def test_reuse_check_exports_the_mapper_devices(
+        self, tmp_path: Path
+    ) -> None:
+        """The exports auster's own setup leaves (export_dm_dev),
+        checked against a stand-in for the framework."""
+        (tmp_path / "test-framework.sh").write_text(
+            "init_test_env() { MOUNT=/mnt/lustre; LFS=true; }\n"
+            "is_mounted() { [[ $1 == /mnt/lustre ]]; }\n"
+            "combined_mgs_mds() { true; }\n"
+            "get_facets() { echo ost1,ost2,mds1; }\n"
+            "dm_facet_devpath() { echo /dev/mapper/${1}_flakey; }\n"
+            "is_dm_dev() { [[ $1 != ost2 ]]; }\n"
+            "facet_device_alias() { echo $1; }\n"
+            "facet_device() { echo /dev/raw-$1; }\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", suite_run.REUSE_CHECK],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "mds1failover_dev": "/dev/raw-mds1"},
+        )
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.splitlines() == [
+            "export mgsfailover_dev=/dev/raw-mds1",
+            "export ost1_dev_saved=/dev/raw-ost1 ost1_dev=/dev/mapper/ost1_flakey",
+            "export ost1failover_dev_saved=/dev/raw-ost1"
+            " ost1failover_dev=/dev/mapper/ost1_flakey",
+            "export mds1_dev_saved=/dev/raw-mds1 mds1_dev=/dev/mapper/mds1_flakey",
+            "export mds1failover_dev_saved=/dev/raw-mds1"
+            " mds1failover_dev=/dev/mapper/mds1_flakey",
+        ]
+
+    def test_reuse_check_fails_when_unmounted(self, tmp_path: Path) -> None:
+        (tmp_path / "test-framework.sh").write_text(
+            "init_test_env() { MOUNT=/mnt/lustre; LFS=true; }\n"
+            "is_mounted() { false; }\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", suite_run.REUSE_CHECK],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 1
+        assert r.stdout == ""
+
     def test_no_reformat_keeps_h(self) -> None:
         s = suite_run.run_script(
             RID, "/usr/lib64/lustre", "sanity", reformat=False

@@ -128,8 +128,12 @@ class FakeOps(sq.Ops):
             return 8, 8192, None, 4
         return 2, 3072, None, 1
 
-    def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+    def start(
+        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+    ) -> None:
         self._call(f"start {job['id']}", vm)
+        if reuse:
+            self._call(f"reuse {job['id']}", vm)
         self.started.set()
         with self.cond:
             self.n_started += 1
@@ -218,6 +222,72 @@ def _pass(tests: list[str]) -> dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+
+
+class TestKeepMounted:
+    """The next job of a suite runs on the Lustre its last one left."""
+
+    def _run(
+        self, tmp_path: Path, jobs: list[dict[str, Any]], **cfg: Any
+    ) -> tuple[list[str], list[str]]:
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        for j in jobs:
+            if j["id"].endswith("fail"):
+                ops.scripts[j["id"]] = [
+                    {"verdict": "done", "results": [("1", "FAIL", 3)]}
+                ]
+        _queue(tmp_path, jobs, ops, max_vms=1, **cfg).run()
+        starts = [w.split()[1] for w, _ in ops.calls if w.startswith("start")]
+        reused = [w.split()[1] for w, _ in ops.calls if w.startswith("reuse")]
+        return starts, reused
+
+    def test_the_suites_next_job_reuses_it(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+            _job("sanityn.1of1", ["1"], 550),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        # sanity.2of2 goes before the longer sanityn: half as long is
+        # enough to keep the mount.
+        assert starts == ["sanity.1of2", "sanity.2of2", "sanityn.1of1"]
+        assert reused == ["sanity.2of2"]
+        att = jobs[1]["attempts"][0]
+        assert att["reuse"] is True
+
+    def test_a_far_shorter_job_waits(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 100),
+            _job("sanityn.1of1", ["1"], 550),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        assert starts == ["sanity.1of2", "sanityn.1of1", "sanity.2of2"]
+        assert reused == []
+
+    def test_not_after_a_failure(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.fail", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        assert starts == ["sanity.fail", "sanity.2of2"]
+        assert reused == []
+
+    def test_not_with_another_environment(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        jobs[1]["env"] = ["SHARED_KEY=true"]
+        assert self._run(tmp_path, jobs)[1] == []
+
+    def test_off(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
 
 
 class TestWorkers:

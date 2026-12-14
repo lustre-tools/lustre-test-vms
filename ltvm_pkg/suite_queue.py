@@ -416,7 +416,13 @@ class Ops:
             [n.name for n in c.get_nodes()],
         )
 
-    def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+    def start(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        run_id: str,
+        reuse: bool = False,
+    ) -> None:
         # auster unsets ONLY, EXCEPT, START_AT and STOP_AT from the
         # environment, so they go as its options.
         spec = self.spec(job_shape(job))
@@ -441,6 +447,8 @@ class Ops:
                 env=env,
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
+                keep_mounted=keeps_mounted(self.cfg, spec),
+                reuse=reuse,
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -587,6 +595,20 @@ def stop_child(child: dict[str, Any]) -> bool:
     return True
 
 
+def keeps_mounted(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
+    """Does a run on this shape leave Lustre mounted for the next run of
+    its suite?  Not with failover partners, whose targets may be on the
+    other node of the pair."""
+    return bool(cfg.get("keep_mounted", True)) and not spec.get("failover")
+
+
+def run_key(job: dict[str, Any]) -> list[Any]:
+    """What two jobs share when one may run on the Lustre the other left
+    mounted: the suite and its environment (the machine fixes the
+    shape)."""
+    return [job["suite"], sorted(job.get("env") or [])]
+
+
 def job_shape(job: dict[str, Any]) -> str:
     """The shape a job runs on; a state from before shapes has only
     its kind."""
@@ -696,7 +718,10 @@ class Queue:
     # -- jobs
 
     def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
-        """Reserve the longest pending job of *shape* for *vm*'s worker."""
+        """Reserve the longest pending job of *shape* for *vm*'s worker,
+        or one of the suite *vm* has mounted from its last run when that
+        is at least half as long: it saves the cleanup, format and
+        mount, and the half keeps the long jobs going first."""
         with self.lock:
             pending = [
                 j
@@ -705,7 +730,14 @@ class Queue:
             ]
             if not pending or self.stopping:
                 return None
-            job = suite_plan.deal_order(pending)[0]
+            order = suite_plan.deal_order(pending)
+            job = order[0]
+            rec = self.live_record(vm)
+            last = rec.get("mounted") if rec else None
+            if last:
+                same = [j for j in order if run_key(j) == last]
+                if same and 2 * same[0]["est"] >= job["est"]:
+                    job = same[0]
             job["state"] = "assigned"
             job["vm"] = vm
             self.save()
@@ -889,10 +921,20 @@ class Queue:
             job["state"] = "running"
             job["vm"] = vm
             self.save()
+        with self.lock:
+            rec = self.live_record(vm)
+            reuse = bool(rec and rec.get("mounted") == run_key(job))
+            if rec is not None:
+                # whatever this run leaves, until it ends clean
+                rec["mounted"] = None
+            if reuse:
+                att["reuse"] = True
+            self.save()
         est = _fmt(job["est"])
-        self.log(f"{vm}: start {job['id']} (est {est}, attempt {n})")
+        again = ", on the mounted Lustre" if reuse else ""
+        self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
         try:
-            self.ops.start(vm, job, run_id)
+            self.ops.start(vm, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, OSError) as e:
             self.log(f"{vm}: {job['id']} did not start: {e}")
             return self.finish_attempt(vm, job, "launch-failed", None, None)
@@ -1017,6 +1059,15 @@ class Queue:
             with self.lock:
                 job["state"] = "done"
                 job["vm"] = None
+                rec = self.live_record(vm)
+                if (
+                    rec is not None
+                    and not crashed
+                    and not fails
+                    and att["rc"] == 0
+                    and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
+                ):
+                    rec["mounted"] = run_key(job)
                 self.save()
             self.log(
                 f"{vm}: {job['id']} done in {took}: "
@@ -1775,6 +1826,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "chunk_minutes": args.chunk_minutes,
         "prefix": prefix,
         "slow": args.slow,
+        "keep_mounted": not getattr(args, "no_keep_mounted", False),
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "job_timeout": args.job_timeout,
