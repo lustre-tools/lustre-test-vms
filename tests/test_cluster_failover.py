@@ -59,6 +59,24 @@ class TestNodeFacets:
         assert f["g-mds1"] == ["mds1", "mds2"]
         assert f["g-oss2"] == ["ost3"]
 
+    def test_mdt_facets_follow_the_recorded_placement(self) -> None:
+        """A failover moves the facets deploy put on the node."""
+        c = _cluster(
+            ("g-mds1", ["mgs", "mds"], 2, 0, "10.0.0.10"),
+            ("g-mds2", ["mds"], 2, 0, "10.0.0.11"),
+        )
+        f = cluster_failover.node_facets(c)
+        assert (f["g-mds1"], f["g-mds2"]) == (
+            ["mds1", "mds3"],
+            ["mds2", "mds4"],
+        )
+        c.mdt_placement = "consecutive"
+        f = cluster_failover.node_facets(c)
+        assert (f["g-mds1"], f["g-mds2"]) == (
+            ["mds1", "mds2"],
+            ["mds3", "mds4"],
+        )
+
 
 class TestPair:
     def _c(self) -> ClusterInfo:

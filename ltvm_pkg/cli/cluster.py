@@ -329,6 +329,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
             fstype=args.fstype,
             ip_family=args.ip_family,
             ost_count=args.ost_count,
+            mdt_placement=args.mdt_placement,
         ),
         use_json,
     )

@@ -376,6 +376,12 @@ deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
 
+With more than one MDS node, `cluster deploy` places the MDTs
+round-robin across them, as Autotest does: with two MDS nodes of two
+MDTs each, mds1 and mds3 are on the first and mds2 and mds4 on the
+second. `--mdt-placement consecutive` puts each node's MDTs in a run
+instead (mds1 and mds2 on the first node); later deploys keep it.
+
 For clusters with at least two clients, `cluster deploy` exports
 `/export/shared` from the MGS, mounts it at `/mnt/shared` on every
 client with a persistent NFS mount, and sets the default

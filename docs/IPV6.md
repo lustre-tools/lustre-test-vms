@@ -132,8 +132,8 @@ Autotest's addresses are compressed (`fd33:3981:3213:f020:0:5254:6c:9d5e`,
 30 characters).  ltvm's are 39 characters, the longest an IPv6 address
 prints, so they also test the UUID fix above.
 
-Autotest places MDT indexes on its two MDS hosts in turn (MDT0 and MDT2
-on the first, MDT1 and MDT3 on the second); ltvm places them in order
-(MDT0 and MDT1 on the first).  A sanity test working across MDT0 and
-MDT1 crosses the network on Autotest and stays on one node in ltvm, and
-sanity 48f, which needs them on different hosts, skips.
+Both place MDT indexes on the two MDS hosts in turn (MDT0 and MDT2 on
+the first, MDT1 and MDT3 on the second), so a sanity test working
+across MDT0 and MDT1 crosses the network in both, and sanity 48f runs.
+`cluster deploy --mdt-placement consecutive` puts MDT0 and MDT1 on the
+first host instead, and 48f then skips.

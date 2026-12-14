@@ -445,6 +445,15 @@ for recovery, add `--wait-recovery SECS`.  The command then exits 1
 if a target still recovers after SECS.  A node that does not answer in
 10 seconds shows as unreachable.
 
+With more than one MDS node, `cluster deploy` places the MDTs
+round-robin across them, as Autotest does: with `mgs+mds:co4-mds1:2
+mds:co4-mds2:2`, mds1 and mds3 (MDT0, MDT2) are on co4-mds1 and mds2
+and mds4 on co4-mds2.  So MDT0 and MDT1 are on different hosts, which
+DNE tests such as sanity 48f need.  `cluster status` shows each node's
+facets.  `cluster deploy --mdt-placement consecutive` gives the old
+layout, each node's MDTs in a run (mds1 and mds2 on the first), and
+later deploys keep it until `--mdt-placement round-robin`.
+
 `cluster create` and `cluster destroy` need `sudo` in front on a host
 that is not set up for unprivileged VMs (see Root).
 
@@ -764,10 +773,13 @@ clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
 (`c3=cluster:clients=3`, `mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
 for conf-sanity's second file system on disks, `nis2=single:nics=2`
 for two LNet interfaces, `fo=cluster:failover=mds+oss`,
-`slow=single:slow=1` for SLOW=yes, `cluster:ipv6=1` for NIDs on IPv6),
-and `SUITE@NAME` puts a suite on one.  `selinux=1` boots the clients SELinux enforcing (a single VM
-whole), `ssk=1` runs the jobs with `SHARED_KEY=true`, and
-`target=rocky8` makes the shape's machines on that target.
+`slow=single:slow=1` for SLOW=yes, `dne=cluster:mds=2` for two MDS
+hosts with their MDTs round-robin, `mdt_placement=consecutive` on a
+cluster for the old layout, `cluster:ipv6=1` for NIDs on IPv6), and
+`SUITE@NAME` puts a suite on one.  `selinux=1` boots the clients
+SELinux enforcing (a single VM whole), `ssk=1` runs the jobs with
+`SHARED_KEY=true`, and `target=rocky8` makes the shape's machines on
+that target.
 
 Two more need no `--shape`.  `ipv6` is Autotest's review-dne-ipv6
 (2 MDS nodes with 4 MDTs, an OSS with 8 OSTs, 2 clients, LNet on IPv6
