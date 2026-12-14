@@ -105,6 +105,46 @@ def _ksm_may_run() -> bool:
     return bool(host_ksm.running()) or host_ksm.ksmtuned_installed()
 
 
+def active(cmdline: str) -> bool:
+    """Whether a kernel command line gives the guest both arguments, at
+    their value or a stronger one; the last of each wins, as in the
+    kernel."""
+    last = {}
+    for word in cmdline.split():
+        key, eq, value = word.partition("=")
+        if eq:
+            last[key] = value
+    try:
+        order = int(last.get(REPORTING_ORDER.partition("=")[0], ""))
+    except ValueError:
+        return False
+    zero = last.get(INIT_ON_FREE.partition("=")[0], "").lower()
+    return order <= 3 and (zero[:1] in ("1", "y", "t") or zero == "on")
+
+
+def expected(vm: VMInfo) -> bool:
+    """Whether *vm* boots with both arguments, and the reporting
+    balloon, at its next start."""
+    return page_reporting.wanted(vm) and active(
+        f"{kernel_args(vm)} {vm.kernel_args or ''}"
+    )
+
+
+def booted_with(pid: int, proc: Path = Path("/proc")) -> bool:
+    """Whether the QEMU *pid* booted its guest with both arguments and
+    the reporting balloon."""
+    try:
+        argv = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    if page_reporting.DEVICE.encode() not in argv:
+        return False
+    for flag, value in zip(argv, argv[1:]):
+        if flag == b"-append":
+            return active(value.decode(errors="replace"))
+    return False
+
+
 def kernel_args(vm: VMInfo) -> str:
     """The arguments *vm* gets, with a leading space, or ""."""
     if not wanted(vm):

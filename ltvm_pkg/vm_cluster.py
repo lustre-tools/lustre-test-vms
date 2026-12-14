@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import guest_reclaim as _reclaim
 from . import numa_dist, shmrdma_req, vm_claim
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
@@ -1058,6 +1059,7 @@ def _require_cluster_memory(
     wait_seconds: int,
     unmerged_ram: bool = False,
     owner_id: str | None = None,
+    reclaim: bool = False,
 ) -> None:
     """Refuse a cluster whose nodes cannot all start, before any does.
 
@@ -1108,7 +1110,11 @@ def _require_cluster_memory(
             None
             if wait_seconds
             else live_admits(
-                list(sizes.values()), unmerged_ram, kind="node", owner=owner_id
+                list(sizes.values()),
+                unmerged_ram,
+                kind="node",
+                owner=owner_id,
+                reclaim=reclaim,
             )
         )
         if verdict is None:
@@ -1397,6 +1403,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         wait_seconds,
         unmerged_ram=shared_ram or no_ksm,
         owner_id=owner_id,
+        reclaim=_reclaim.expected(
+            VMInfo(
+                name=cluster_name,
+                ip="",
+                kernel_args=kernel_args or "",
+                no_ksm=no_ksm or shared_ram,
+                page_reporting=getattr(args, "page_reporting", None),
+                guest_reclaim=getattr(args, "guest_reclaim", None),
+            )
+        ),
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
