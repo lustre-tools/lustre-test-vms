@@ -629,6 +629,25 @@ a ConnectX HCA was seen to take), connects time out, and frames are dropped.
 `--silent` keeps the VM's own carrier up.  docs/SHMRDMA.md has the
 detail.
 
+### IPv6 NIDs
+
+eth0 has no IPv6 address, so a cluster on IPv6 runs LNet on an extra
+tcp NIC, which holds both families.  `--ip-family ipv6` writes
+`FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh, and every
+node then comes up with an IPv6 NID:
+
+```bash
+ltvm cluster create co6 rocky9 mgs+mds:co6-mds:2 oss:co6-oss:4 \
+    client:co6-c1 --nic tcp:net=tcp0
+ltvm cluster deploy co6 --build <tree> --ip-family ipv6 --mount
+for n in co6-mds co6-oss co6-c1; do ssh $n lctl list_nids; done
+```
+
+Mounting needs Lustre 2.17.60 or later (LU-18041); older trees fail
+the mount with "target UUID must be 40 characters or less".  For
+Autotest's review-dne-ipv6 group, use the suite queue's `ipv6` shape
+(below).  docs/IPV6.md in the ltvm checkout has the rest.
+
 ### Failover pairs
 
 To move a target between 2 servers (`fail mds1`, replay and recovery
@@ -732,8 +751,11 @@ clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
 (`c3=cluster:clients=3`, `mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
 for conf-sanity's second file system on disks, `nis2=single:nics=2`
 for two LNet interfaces, `fo=cluster:failover=mds+oss`,
-`slow=single:slow=1` for SLOW=yes), and `SUITE@NAME` puts a suite on
-one.  With `--subtests-key split`, each suite in the
+`slow=single:slow=1` for SLOW=yes, `cluster:ipv6=1` for NIDs on IPv6),
+and `SUITE@NAME` puts a suite on one.  One more needs no `--shape`:
+`ipv6` is Autotest's review-dne-ipv6 (2 MDS nodes with 4 MDTs, an OSS
+with 8 OSTs, 2 clients, LNet on IPv6 NIDs), so `ltvm suite queue
+sanity@ipv6 sanity-lnet@ipv6 --max-clusters 1 ...` runs that group.  With `--subtests-key split`, each suite in the
 file runs its `single` list on single VMs and everything else of it
 (`cluster`, `unsure`, and subtests in no list, which it notes) on a
 cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape

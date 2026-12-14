@@ -155,6 +155,37 @@ class TestShapes:
         del old["fs2"], old["slow"]
         assert ss.tag(old, CFG) == "single:mdts=4"
 
+    def test_an_ipv6_cluster_gets_a_nic_and_deploys_on_ipv6(self) -> None:
+        c = ss.parse("cluster:ipv6=1", CFG)
+        # eth0 has no IPv6 address, so one NIC beside it carries LNet.
+        assert ss.nic_args(c) == ["--nic", "tcp:net=tcp0"]
+        assert ss.deploy_args(c) == ["--ip-family", "ipv6"]
+        assert ss.tag(c) == "cluster:ipv6=1"
+        assert "IPv6 NIDs" in ss.describe(c)
+        c = ss.parse("cluster:ipv6=1,nics=2", CFG)
+        assert ss.nic_args(c) == ["--nic", "tcp:net=tcp0"] * 2
+        plain = ss.parse("cluster", CFG)
+        assert ss.nic_args(plain) == [] and ss.deploy_args(plain) == []
+        # A shape kept in an older queue.json has no ipv6 key.
+        old = dict(plain)
+        del old["ipv6"]
+        assert ss.deploy_args(old) == [] and ss.tag(old) == "cluster"
+
+    def test_the_ipv6_preset_is_review_dne_ipv6(self) -> None:
+        c = _shapes()["ipv6"]
+        # Autotest: 2 MDS nodes with 4 MDTs, 1 OSS with 8 OSTs, 2 clients.
+        assert ss.node_specs("x", c) == [
+            "mgs+mds:x-mds1:2",
+            "mds:x-mds2:2",
+            "oss:x-oss1:8",
+            "client:x-c1",
+            "client:x-c2",
+        ]
+        assert c["ipv6"] == 1
+        assert ss.tag(c) == "cluster:mds=2,osts=8,ipv6=1"
+        # --shape replaces a preset of the same name.
+        assert _shapes("ipv6=cluster:clients=3")["ipv6"]["ipv6"] == 0
+
     @pytest.mark.parametrize(
         "spec",
         [
@@ -169,6 +200,8 @@ class TestShapes:
             "cluster:clients=0",
             "single:mgs=2",
             "single:clients=2",
+            "single:ipv6=1",
+            "cluster:ipv6=2",
         ],
     )
     def test_refused(self, spec: str) -> None:
@@ -233,6 +266,29 @@ class TestClusterOps:
         # Two LNet NICs: two beside eth0, both on tcp0.
         assert argv.count("--nic") == 2
         assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
+
+    def test_an_ipv6_shape_creates_nics_and_deploys_on_ipv6(self) -> None:
+        ops = self._ops()
+        argv = ops.create_argv("q-cl1", "ipv6")
+        assert argv.count("--nic") == 1
+        assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
+        assert argv[-5:] == [
+            "mgs+mds:q-cl1-mds1:2",
+            "mds:q-cl1-mds2:2",
+            "oss:q-cl1-oss1:8",
+            "client:q-cl1-c1",
+            "client:q-cl1-c2",
+        ]
+        assert ops.deploy_argv("q-cl1", "ipv6") == [
+            "cluster",
+            "deploy",
+            "q-cl1",
+            "--lustre-tree",
+            "/t",
+            "--ip-family",
+            "ipv6",
+        ]
+        assert "--ip-family" not in ops.deploy_argv("q-cl1", "cluster")
 
     def _fake_state(
         self,

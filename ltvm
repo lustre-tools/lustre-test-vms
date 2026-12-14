@@ -3597,9 +3597,11 @@ def build_parser() -> argparse.ArgumentParser:
         "or cluster[:k=v,...], e.g. c3=cluster:clients=3, "
         "mgt=single:mgs=1,mdts=4, fs2=single:fs2=1 (conf-sanity's second "
         "file system on disks), nis2=single:nics=2 (two LNet NICs), "
-        "fo=cluster:failover=mds+oss or slow=single:slow=1 (SLOW=yes); "
+        "fo=cluster:failover=mds+oss, slow=single:slow=1 (SLOW=yes) or "
+        "v6=cluster:ipv6=1 (NIDs on IPv6); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node",
+        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node; ipv6 is "
+        "defined already, as Autotest's review-dne-ipv6",
     )
     sqp.add_argument(
         "--default-shape",

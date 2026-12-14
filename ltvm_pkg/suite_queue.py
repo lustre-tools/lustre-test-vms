@@ -250,6 +250,7 @@ class Ops:
                 "--lustre-tree",
                 c["lustre_tree"],
             ]
+            argv += suite_shape.deploy_args(self.spec(shape))
             opts = c.get("cluster_deploy_opts")
         else:
             argv = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
