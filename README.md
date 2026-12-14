@@ -723,6 +723,44 @@ burned two to three times the CPU. `--wait` waits for all of it, and
 and it is not for a desktop: the guests then hold most of the host's
 memory, and a burst in one can push the host into swap.
 
+`packing = pooled` packs a test host about half as tight again, and
+adds a way out when that goes wrong. Guests do not all reach their
+peak at once, so it counts each at what a guest of its kind holds on
+average while tests run, and keeps one margin for all of them: three
+standard deviations of their summed hold, plus what they may grow in
+the few seconds before anything can react. On 100 GB, that is about
+120 guests of 2.5 GB with KSM merging (80 measured, 40 reserved), and
+52 without KSM, where measured would fall back to 40. It does not
+need KSM: it reads how much KSM is merging and takes the shares to
+match. Other QEMUs are counted at what they hold plus a quarter of the
+rest of their `-m` (`packing_foreign`), and build
+containers (`ltvm build`, a deploy that rebuilds) at what they hold
+plus room for a build to grow (`packing_build_mb`, 8 GiB).
+
+What it adds over measured is a watcher in `ltvm suite queue`, which
+reads MemAvailable, memory PSI and swap-out every 2 seconds:
+
+- Under the soft line (the reserve, unless `packing_soft` says), or
+  swapping out faster than `packing_swap_soft` MB/s, the queue starts
+  nothing.
+- Under the hard line (half the reserve), it pauses a build container
+  or the queue's guest with the least work to lose (QMP `stop`; a
+  cluster pauses whole). It resumes it when memory comes back.
+- Under the kill line (a quarter of the reserve), or after a pause of
+  `packing_pause` seconds (60) that did not help, it destroys that
+  guest and runs the job again from the start. That is an eviction: it
+  is not a failure and does not use up the job's retry, and a job
+  evicted `packing_evictions` times (2) is not evicted again. The
+  summary counts evictions and the test time they threw away.
+
+Only the queue's own guests and build containers are paused or
+evicted; a developer's VM is never touched. Each setting is in
+`[memory]` (`packing_k`, `packing_soft`, `packing_hard`, `packing_kill`
+as MiB, `NG` or `N%`, and the rest in `CLAUDE.md`), and
+`LTVM_SITE_CONFIG` points one run at its own file. The vCPU check of
+measured packing applies here too, so set `packing_vcpu_ratio` for
+the host.
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on
