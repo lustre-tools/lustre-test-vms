@@ -277,15 +277,10 @@ def _replace_from(src: Path, dest: Path, tmp_dir: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def refresh(staging: Path, tree: Path) -> list[str]:
-    """Bring staged copies up to date with their sources, by content.
-
-    Returns the source-relative paths copied over their staged copy.  A
-    source that is gone is left alone: it may be a generated file that
-    `make clean` removed.  Raises OSError if a staged file cannot be
-    rewritten, since carrying on would deploy the stale copy.
-    """
-    refreshed: list[str] = []
+def stale_sources(staging: Path, tree: Path) -> list[tuple[Path, Path, str]]:
+    """The staged copies whose source differs: (source, staged copy,
+    source-relative path).  A source that is gone is left alone: it may
+    be a generated file that `make clean` removed."""
     stale = []
     for rel_staged, rel_src in sorted(source_pairs(staging, tree).items()):
         staged = staging / rel_staged
@@ -296,6 +291,18 @@ def refresh(staging: Path, tree: Path) -> list[str]:
             continue
         if not _same_content(staged, src):
             stale.append((src, staged, rel_src))
+    return stale
+
+
+def refresh(staging: Path, tree: Path) -> list[str]:
+    """Bring staged copies up to date with their sources, by content.
+
+    Returns the source-relative paths copied over their staged copy.
+    Raises OSError if a staged file cannot be rewritten, since carrying
+    on would deploy the stale copy.
+    """
+    refreshed: list[str] = []
+    stale = stale_sources(staging, tree)
     if not stale:
         return refreshed
     # Same filesystem as staging, so the rename is atomic, but outside

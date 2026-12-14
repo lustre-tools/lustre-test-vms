@@ -256,6 +256,50 @@ class TestDeploy:
         }
         assert _lock_state(staging) == "free"
 
+    def test_nothing_to_refresh_keeps_the_lock_shared(
+        self, tmp_sockets: Path, tmp_path: Path
+    ) -> None:
+        """A deploy that has nothing to copy into the staging does not
+        wait for the deploys streaming it."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg import staging_sources as ss
+        from tests.test_deploy import _deploy_args
+
+        tree, staging = _tree_and_staging(tmp_path)
+        ss.write_manifest(staging, tree)
+        _mark_staging_fresh(staging, tree, _stub_tc())
+        self._vm()
+        seen: dict = {}
+        real_refresh = ss.refresh
+
+        def refresh(staging_arg, tree_arg):
+            seen["refresh"] = _lock_state(staging_arg)
+            return real_refresh(staging_arg, tree_arg)
+
+        out: list[int] = []
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(ss, "refresh", side_effect=refresh),
+            patch("ltvm_pkg.cli.deploy_to_vm"),
+            lb.staging_lock(staging, exclusive=False),
+        ):
+            # Another deploy streams: this one must not wait for it.
+            t = threading.Thread(
+                target=lambda: out.append(
+                    cli_mod.cmd_deploy(
+                        _deploy_args(vm="co1-lock", lustre_tree=str(tree))
+                    )
+                ),
+                daemon=True,
+            )
+            t.start()
+            t.join(20)
+            finished = not t.is_alive()
+        t.join(20)
+        assert finished, "the deploy waited for the streaming deploy"
+        assert out == [0]
+        assert seen == {"refresh": "shared"}
+
     def test_no_lock_is_held_across_the_build(
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:

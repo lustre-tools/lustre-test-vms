@@ -547,6 +547,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     # tree for the VM's kernel, and is deployed as it stands.
     from ltvm_pkg.lustre_build import build_turn, staging_lock
     from ltvm_pkg.lustre_build import staging_path as _staging_path
+    from ltvm_pkg.staging_sources import stale_sources
 
     if bundled_snapshot is not None:
         staging = bundled_snapshot
@@ -700,7 +701,15 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     )
 
     if bundled_snapshot is None:
-        with staging_lock(staging, exclusive=True):
+        # Only a refresh that copies needs the staging to itself.  Most
+        # find nothing to copy, and need not wait until every deploy
+        # streaming it has finished.
+        with staging_lock(staging, exclusive=False):
+            try:
+                copies = bool(stale_sources(staging, build_path))
+            except OSError:
+                copies = True
+        with staging_lock(staging, exclusive=copies):
             err = _refresh_staged_sources(
                 staging,
                 build_path,
