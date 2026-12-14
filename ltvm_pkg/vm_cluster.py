@@ -644,6 +644,7 @@ def _create_one_node(
     nvme_sizes: list[int] | None = None,
     pin: bool | None = None,
     page_reporting: bool | None = None,
+    guest_reclaim: bool | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -739,6 +740,8 @@ def _create_one_node(
         cmd.append(
             "--page-reporting" if page_reporting else "--no-page-reporting"
         )
+    if guest_reclaim is not None:
+        cmd.append("--guest-reclaim" if guest_reclaim else "--no-guest-reclaim")
     if p2pmem and node.is_client:
         cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
@@ -1447,6 +1450,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     nvme_sizes=node_nvme[node.name],
                     pin=getattr(args, "pin", None),
                     page_reporting=getattr(args, "page_reporting", None),
+                    guest_reclaim=getattr(args, "guest_reclaim", None),
                     **disk_opts,
                 ): node
                 for node in wave

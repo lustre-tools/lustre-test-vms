@@ -1228,6 +1228,28 @@ time either way.  A test guest frees little, because it keeps its
 page cache.  Design docs:
 `plans/ltvm-test-time/research/free-page-reporting.md`.
 
+**Guest reclaim:** `guest_reclaim.kernel_args()` adds, after `quiet` and
+before the user's `--kernel-args` (so they can override it),
+`page_reporting.page_reporting_order=3` when the VM has the reporting
+balloon and the kernel's `modules.builtin.modinfo` names that parameter
+(or the kernel has no such file, as rocky8's 4.18 does not), and
+`init_on_free=1` unless `unmerged_ram` or the host neither runs KSM nor
+has ksmtuned to start it (checked at each start). About half of a test
+guest's free memory sits in blocks under 2 MiB, because Lustre slab
+fragments it, so order 9 reporting never hands it back. A freed page
+also keeps its stale contents, which KSM cannot merge; zeroed, KSM's
+zero page merging takes it. `GUEST_RECLAIM` in the `.info` file works
+like `PAGE_REPORTING` (`--guest-reclaim`/`--no-guest-reclaim`, `vm set
+--guest-reclaim on|off|default`, `[memory] guest_reclaim`, on unless
+set; nothing on macOS). Measured on Sookie with KSM on, 2 GiB guests,
+the review suites (`plans/ltvm-test-time/data/sookie-reclaim-1214`): a
+single VM's PSS fell from 0.47 to 0.27 of `-m` (sd 0.11 to 0.07, p95
+0.67 to 0.38) and a cluster node's from 0.28 to 0.22, with the same test
+time and QEMU CPU. Order 3 alone gave 0.35 and `init_on_free` alone
+0.41. DAMON_RECLAIM (`damon_reclaim.*`, paging out page cache idle for
+30 s) made the hold worse alone and in every combination, so it is not
+used.
+
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
 host, ahead of the per-user one minted into `config.json`, and is never

@@ -203,6 +203,13 @@ be turned off per VM with `--no-page-reporting` (`ltvm vm set <name>
 --page-reporting off` on a stopped VM), or for the host with `[memory]
 page_reporting = off` in `/etc/ltvm.conf`.
 
+Guest reclaim, also on by default, has the guest report smaller free
+blocks and zero the pages it frees (`init_on_free=1`), which cuts what a
+test guest holds on a KSM host by about 40% (a 2 GiB VM held 27% of
+`--mem` against 47%). Turn it off with `--no-guest-reclaim` (`ltvm vm
+set <name> --guest-reclaim off`) or `[memory] guest_reclaim = off`, for
+timing work that must not pay for zeroing freed pages.
+
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing
 Lustre CPTs (`cpu_npartitions`, `cpu_pattern`): the vCPUs, which N must
 divide, and the memory are split evenly, one socket per node. Unlike the

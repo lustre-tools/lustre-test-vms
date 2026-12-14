@@ -676,6 +676,9 @@ class VMInfo:
     # asked, None for the host's default ([memory] page_reporting in
     # /etc/ltvm.conf).  See page_reporting.py.
     page_reporting: bool | None = None
+    # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
+    # guest_reclaim).  See guest_reclaim.py.
+    guest_reclaim: bool | None = None
 
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
@@ -861,6 +864,7 @@ class VMInfo:
             f"NUMA_DIST={self.numa_dist}\n"
             f"NO_KSM={int(self.no_ksm)}\n"
             f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
+            f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
@@ -1070,6 +1074,11 @@ class VMInfo:
             page_reporting=(
                 vals["PAGE_REPORTING"] == "1"
                 if vals.get("PAGE_REPORTING")
+                else None
+            ),
+            guest_reclaim=(
+                vals["GUEST_RECLAIM"] == "1"
+                if vals.get("GUEST_RECLAIM")
                 else None
             ),
             shmrdma=vals.get("SHMRDMA", ""),

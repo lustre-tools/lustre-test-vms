@@ -435,6 +435,7 @@ class TestLaunchQemuCommand:
         vm = _make_vm(tmp_vmdir)
         vm.nics = [NicSpec.parse("tcp")]
         vm.kernel_args = "crashkernel=1G kasan_multi_shot"
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
@@ -446,6 +447,7 @@ class TestLaunchQemuCommand:
         self, tmp_vmdir: Path
     ) -> None:
         vm = _make_vm(tmp_vmdir)
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
@@ -456,6 +458,7 @@ class TestLaunchQemuCommand:
         loglevel= of the user's comes after `quiet`, so it wins."""
         vm = _make_vm(tmp_vmdir)
         vm.kernel_args = "loglevel=8"
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]

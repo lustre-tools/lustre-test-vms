@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import (
+    guest_reclaim,
     host_ksm,
     mem_packing,
     mem_pool,
@@ -1871,6 +1872,7 @@ def _start_qemu(vm: VMInfo) -> None:
     # Lustre console messages during tests are logged as before.
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
+    boot_args += guest_reclaim.kernel_args(vm)
     # Last, so that a parameter whose last occurrence wins
     # (crashkernel=, panic=) takes the user's value.
     if vm.kernel_args:

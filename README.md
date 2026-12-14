@@ -716,6 +716,23 @@ page_reporting = off
 ltvm vm set co1-single --page-reporting off   # on, off or default
 ```
 
+About half of a test guest's free memory is in blocks smaller than 2
+MiB, because Lustre's slab objects are spread across it, so reporting
+alone leaves that half with the host. Guest reclaim, on by default, adds
+two guest kernel arguments: `page_reporting.page_reporting_order=3`,
+which reports free blocks down to 32 KiB, and `init_on_free=1`, which
+zeroes pages as they are freed so KSM can merge what is left. On Sookie,
+with KSM on, a 2 GiB guest running the review suites held 27% of its
+`--mem` with them against 47% without (a cluster node 22% against 28%),
+and the tests took the same time. `--no-guest-reclaim` leaves them out
+for one VM (`create`, `cluster create`), `[memory] guest_reclaim = off`
+for the host, and `--kernel-args` can override either argument
+(`init_on_free=0`):
+
+```bash
+ltvm vm set co1-single --guest-reclaim off    # on, off or default
+```
+
 #### Packing modes
 
 `[memory] packing` is `pooled` by default on Linux; `reserved` is the
