@@ -2062,6 +2062,44 @@ that failed after running for the limit names it and both settings
 instead of dumping config.log.  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
+**Host build budget** ([ltvm_pkg/build_budget.py](ltvm_pkg/build_budget.py)):
+every Lustre, ZFS and kernel build container takes a slot before it
+starts, shared by every ltvm process and every user on the host.  A
+build used to size itself from the whole host (one job per CPU, capped
+by MemAvailable at 512 MB a job), so fifty builds started together each
+took the same large -j and nothing bounded their memory; one -j128
+build hung Sookie for six hours.  A slot is a JSON file in `[build]
+slots` (default `/var/tmp/ltvm-build-slots`, created 1777;
+`LTVM_BUILD_SLOTS` moves it, and `tests/conftest.py` points it at
+scratch), flocked by its holder for the life of the build, so a dead
+holder frees it: a file whose lock can be taken is skipped and removed.
+Admission runs under `.admit` in the same directory.  A directory this
+user cannot use falls back, with a warning, to a per-user one in the
+cache dir.  A build registers as waiting, waits `SETTLE_SECONDS` so
+builds started together see each other, then asks `plan` for jobs: its
+fair share of `[build] max_jobs` (default the usable CPUs) among the
+builds running and waiting, at least `min_jobs` (4), at most
+`max_jobs_per_build` (default all) and the jobs free; and memory, where
+MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
+N%) less the charges of the running builds must hold `base +
+jobs * job_mb` (`job_mb` 512; base 1 GiB, 3 GiB for a kernel).  Running
+builds count at their whole charge although part of it is already out
+of MemAvailable, which errs towards fewer builds, never more.  A build
+alone always runs, at -j1 at worst; otherwise one that cannot get
+`min_jobs` waits, printing who holds what every ten minutes.  `--jobs`
+and `LTVM_KERNEL_JOBS` are granted as given and wait until they fit.
+`container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
+follows it, which keeps Lustre configure's `TEST_JOBS` probes inside
+the grant), `--memory`/`--memory-swap` at the charge (`[build]
+memory_limit = off` drops them; so does a podman without the memory
+cgroup controller), and an `--entrypoint` that runs the build under a
+bash that turns a failure after an OOM kill in its own cgroup into exit
+137: the kernel usually kills one cc1 and make then exits 2.
+`Slot.run` runs a 137 once more at half the jobs under the same limit.
+Not covered: a holder killed with SIGKILL frees its slot while its
+container runs on, and a local user can hold `.admit` or plant slots to
+stall others' builds.
+
 Uncompiled installs -- test scripts, cfg files, man pages,
 headers -- are also kept in step without a rebuild: the build
 records which source each verbatim-installed staged file came
