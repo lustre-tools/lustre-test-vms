@@ -1,0 +1,391 @@
+"""suite_queue under pooled packing: pauses, evictions and their
+bookkeeping, with FakeOps for ltvm and the guest and the watcher driven
+by hand (no thread, no host reads)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import mem_packing, mem_watch
+from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.mem_watch import Action, Reading
+from ltvm_pkg.suite_run import RunStatus
+from tests.test_suite_queue import FakeOps, _job, _pass, _queue
+
+P = mem_packing.Packing(
+    0.5, 4.0, 5.0, mode="pooled", stagger=0.0, evictions=2, pause=60.0
+)
+
+
+class WatchOps(FakeOps):
+    """FakeOps whose guests can be paused and killed.  A script with
+    "evict" has the watcher kill its machine on the first wait; one with
+    "pause" has it paused there and resumed after *pause_spins* looks."""
+
+    def __init__(self, scripts: dict[str, list[dict[str, Any]]]) -> None:
+        super().__init__(scripts)
+        self.watch: sq.QueueWatch | None = None
+        self.paused_now: set[str] = set()
+
+    def pause(self, name: str, shape: str = "single") -> bool:
+        self._call("pause", name)
+        self.paused_now.add(name)
+        return True
+
+    def resume(self, name: str, shape: str = "single") -> bool:
+        self._call("resume", name)
+        self.paused_now.discard(name)
+        return True
+
+    def kill(self, name: str, shape: str = "single") -> bool:
+        self._call("kill", name)
+        return True
+
+    def wait(self, vm: str, run_id: str, seconds: int) -> None:
+        _, s = self.runs[run_id]
+        assert self.watch is not None
+        if s.get("evict") and not s.get("acted"):
+            s["acted"] = True
+            self.watch.act(Action("kill", vm, "vm", "test"), sq.now())
+        if s.get("pause") and not s.get("acted"):
+            s["acted"] = True
+            self.watch.act(Action("pause", vm, "vm", "test"), sq.now())
+
+    def status(self, vm: str, run_id: str) -> RunStatus | None:
+        assert vm not in self.paused_now, "status of a paused guest"
+        _, s = self.runs[run_id]
+        if s.get("evict"):
+            return RunStatus(run_id, "running", current="")
+        return super().status(vm, run_id)
+
+    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+        _, s = self.runs[run_id]
+        assert not s.get("evict"), "collect from an evicted guest"
+        return super().collect(vm, run_id, dest)
+
+
+def _watched(
+    tmp_path: Path,
+    jobs: list[dict[str, Any]],
+    ops: WatchOps,
+    packing: mem_packing.Packing = P,
+    **cfg: Any,
+) -> sq.Queue:
+    q = _queue(tmp_path, jobs, ops, **cfg)
+    lines = mem_watch.Lines.for_host(packing, 8192)
+    q.watch = sq.QueueWatch(
+        q, packing, lines, read=lambda t: None, builds=lambda: []
+    )
+    ops.watch = q.watch
+    return q
+
+
+def _evict() -> dict[str, Any]:
+    return {"verdict": "hang", "evict": True}
+
+
+class TestEviction:
+    def test_requeued_whole_and_not_the_retry(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        crash = {
+            "verdict": "crash",
+            "results": [("1", "PASS", 3)],
+            "unfinished": "2",
+        }
+        ops = WatchOps({"sanity": [_evict(), crash, _pass(["2", "3"])]})
+        q = _watched(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        job = jobs[0]
+        assert job["state"] == "done"
+        assert [a["verdict"] for a in job["attempts"]] == [
+            "evicted",
+            "crash",
+            "done",
+        ]
+        # The eviction requeued every subtest; the crash, as before,
+        # from the one it stopped in, and it still had its retry.
+        assert job["attempts"][1]["only"] == ["1", "2", "3"]
+        assert job["attempts"][2]["only"] == ["2", "3"]
+        assert [a["dest"] for a in job["attempts"]] == [
+            "jobs/sanity",
+            "jobs/sanity.retry",
+            "jobs/sanity.3",
+        ]
+        assert job["evictions"] == 1
+        assert ("kill", "tt-q1") in ops.calls
+        # The killed machine was destroyed and made again.
+        assert [w for w, _ in ops.calls].count("create") == 3
+        assert ("save_crash", "tt-q1") in ops.calls
+        assert q.watch is not None and not q.watch.evicting
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "pass"
+        assert s["jobs"][0]["evictions"] == 1
+        assert s["suites"][0]["pass"] == 3
+        mw = s["memory_watch"]
+        assert mw["evictions"] == 1 and mw["actions"] == {"vm_kill": 1}
+        assert s["jobs"][0]["attempts"][0]["lost_s"] >= 0
+
+    def test_an_evicted_job_is_never_failed(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = WatchOps({"sanity": [_evict(), _evict(), _pass(["1"])]})
+        q = _watched(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert jobs[0]["state"] == "done"
+        assert jobs[0]["evictions"] == 2
+        # At the cap (2) it is protected from further evictions.
+        assert jobs[0]["no_evict"] is True
+
+    def test_capped_jobs_are_not_candidates(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
+        q = _watched(tmp_path, jobs, WatchOps({}))
+        t = sq.now()
+        for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
+            j["state"], j["vm"] = "running", vm
+            j["attempts"] = [{"started": t - 100, "verdict": None}]
+        jobs[1]["no_evict"] = True
+        assert q.watch is not None
+        got = q.watch.candidates(t)
+        assert [(c.name, round(c.work)) for c in got] == [("tt-q1", 100)]
+        # Nor one whose results are being collected.
+        jobs[0]["attempts"][-1]["ending"] = True
+        assert q.watch.candidates(t) == []
+
+    def test_summary_counts_the_waste(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        jobs[0]["state"] = "done"
+        jobs[0]["attempts"] = [
+            {
+                "vm": "v",
+                "started": 0,
+                "ended": 130,
+                "verdict": "evicted",
+                "lost_s": 100,
+                "paused_s": 30,
+                "pauses": 1,
+                "dest": "jobs/sanity",
+            },
+            {
+                "vm": "v",
+                "started": 200,
+                "ended": 1200,
+                "verdict": "done",
+                "dest": "jobs/sanity.retry",
+            },
+        ]
+        state = {"jobs": jobs, "vms": [], "config": {}, "started": 0}
+        state["finished"] = 1300
+        mw = sq.summarize(tmp_path, state)["memory_watch"]
+        assert mw["evictions"] == 1 and mw["pauses"] == 1
+        assert mw["evicted_work_s"] == 100 and mw["paused_s"] == 30
+        assert mw["test_s"] == 1130
+        assert mw["evicted_share"] == round(100 / 1130, 4)
+
+    def test_no_watch_no_summary(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = WatchOps({"sanity": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops)
+        ops.watch = None
+        q.run()
+        assert sq.summarize(tmp_path, q.state)["memory_watch"] is None
+
+
+class TestPause:
+    def test_a_paused_job_resumes_and_finishes(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        script = {**_pass(["1", "2"]), "pause": True}
+        ops = WatchOps({"sanity": [script]})
+        q = _watched(tmp_path, jobs, ops, max_vms=1)
+        spins = []
+
+        def sleep(s: float) -> None:
+            spins.append(s)
+            if len(spins) == 3:
+                assert q.watch is not None
+                time.sleep(0.05)
+                q.watch.act(Action("resume", "tt-q1", "vm", "test"), sq.now())
+
+        q.sleep = sleep
+        q.run()
+        att = jobs[0]["attempts"][0]
+        assert att["verdict"] == "done"
+        assert att["pauses"] == 1
+        assert att["paused_s"] >= 0.05
+        assert "paused_at" not in att
+        assert [c for c in ops.calls if c[0] in ("pause", "resume")] == [
+            ("pause", "tt-q1"),
+            ("resume", "tt-q1"),
+        ]
+        mw = sq.summarize(tmp_path, q.state)["memory_watch"]
+        assert mw["pauses"] == 1 and mw["evictions"] == 0
+
+    def test_paused_time_extends_the_limit(self) -> None:
+        att = {"started": 100.0, "paused_s": 20.0, "paused_at": 150.0}
+        assert sq.paused_seconds(att, 160.0) == 30.0
+        assert sq.paused_seconds({"started": 1}, 5.0) == 0.0
+
+    def test_release_all_resumes(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = WatchOps({})
+        q = _watched(tmp_path, jobs, ops)
+        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
+        jobs[0]["attempts"] = [{"started": sq.now(), "verdict": None}]
+        assert q.watch is not None
+        q.watch.act(Action("pause", "tt-q1", "vm", "t"), sq.now())
+        assert jobs[0]["attempts"][0]["paused_at"]
+        q.watch.release_all()
+        assert ("resume", "tt-q1") in ops.calls
+        assert "paused_at" not in jobs[0]["attempts"][0]
+
+    def test_resume_unpauses_what_a_dead_runner_left(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = WatchOps({"a": [_pass(["1"])]})
+        q = _watched(tmp_path, jobs, ops)
+        ops.vms.add("tt-q1")
+        q.state["vms"].append(
+            {
+                "name": "tt-q1",
+                "index": 1,
+                "shape": "single",
+                "created": 1,
+                "up": 2,
+                "destroyed": None,
+                "result": "up",
+            }
+        )
+        ops.start("tt-q1", jobs[0], "a.r1")
+        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
+        jobs[0]["attempts"] = [
+            {
+                "n": 1,
+                "vm": "tt-q1",
+                "run_id": "a.r1",
+                "started": 1,
+                "paused_at": 5.0,
+                "verdict": None,
+                "dest": "jobs/a",
+            }
+        ]
+        sq.prepare_resume(q)
+        assert ("resume", "tt-q1") in ops.calls
+        assert "paused_at" not in jobs[0]["attempts"][0]
+
+
+class TestGate:
+    def test_creates_wait_while_the_host_is_short(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = WatchOps({"sanity": [_pass(["1"])]})
+        q = _watched(tmp_path, jobs, ops, max_vms=1)
+        assert q.watch is not None
+        answers = [False, False, True]
+        q.watch.admitting = lambda: answers.pop(0)  # type: ignore[method-assign]
+        q.watch.changed.wait = lambda t=None: False  # type: ignore[method-assign]
+        q.run()
+        assert answers == []
+        assert jobs[0]["state"] == "done"
+        log = (tmp_path / sq.LOG).read_text()
+        assert "waiting, host memory" in log
+
+    def test_creates_are_staggered(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
+        ops = WatchOps({"a": [_pass(["1"])], "b": [_pass(["1"])]})
+        stamps: list[float] = []
+        create = ops.create
+
+        def timed(vm: str, shape: str = "single") -> bool:
+            stamps.append(time.monotonic())
+            return create(vm, shape)
+
+        ops.create = timed  # type: ignore[method-assign]
+        packing = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", stagger=0.2)
+        q = _watched(tmp_path, jobs, ops, packing=packing, max_vms=2)
+        q.run()
+        assert len(stamps) == 2
+        assert abs(stamps[1] - stamps[0]) >= 0.18
+
+    def test_a_build_killed_in_setup_is_not_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = WatchOps({"sanity": [_pass(["1"])]})
+        q = _watched(tmp_path, jobs, ops, max_vms=1)
+        deploys = []
+
+        def deploy(vm: str, shape: str = "single") -> bool:
+            deploys.append(vm)
+            if len(deploys) <= 2:
+                assert q.watch is not None
+                q.watch.build_kills.append(sq.now())
+                return False
+            return True
+
+        ops.deploy = deploy  # type: ignore[method-assign]
+        q.run()
+        # Two failed setups would stop the worker; these were the
+        # watcher's doing.
+        assert jobs[0]["state"] == "done"
+        assert len(deploys) == 3
+
+
+class TestTick:
+    def test_kill_line_evicts_the_newest_job(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
+        ops = WatchOps({})
+        q = _watched(tmp_path, jobs, ops)
+        t = sq.now()
+        for j, vm, age in zip(jobs, ("tt-q1", "tt-q2"), (500, 20)):
+            j["state"], j["vm"] = "running", vm
+            j["attempts"] = [{"started": t - age, "verdict": None}]
+        assert q.watch is not None
+        q.watch.read = lambda now: Reading(now, 100)
+        q.watch.tick(t)
+        assert ("kill", "tt-q2") in ops.calls
+        assert q.watch.evicting == {"tt-q2"}
+        ev = q.state["watch_events"]
+        assert [(e["what"], e["name"]) for e in ev] == [("kill", "tt-q2")]
+        log = (tmp_path / sq.LOG).read_text()
+        assert "memory watch: ok -> kill" in log
+
+    def test_builds_freeze_through_their_cgroup(self, tmp_path: Path) -> None:
+        scope = tmp_path / "libpod-x.scope"
+        scope.mkdir()
+        (scope / "cgroup.freeze").write_text("0")
+        q = _watched(tmp_path, [], WatchOps({}))
+        assert q.watch is not None
+        from ltvm_pkg.mem_pool import Tenant
+
+        q.watch.builds = lambda: [Tenant("build x", "build", 1, 1, str(scope))]
+        q.watch.read = lambda now: Reading(now, 3000)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
+            q.watch.tick(sq.now())
+        assert (scope / "cgroup.freeze").read_text() == "1"
+        assert "build x" in q.watch.paused
+        q.watch.release_all()
+        assert (scope / "cgroup.freeze").read_text() == "0"
+
+
+def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
+    jobs = [_job("a", ["1"], 60)]
+    ops = WatchOps({})
+    q = _watched(tmp_path, jobs, ops)
+    jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
+    att: dict[str, Any] = {"started": 1000.0, "verdict": None}
+    jobs[0]["attempts"] = [att]
+    assert q.watch is not None
+    q.watch.act(Action("pause", "tt-q1", "vm", "t"), 1100.0)
+    q.watch.act(Action("kill", "tt-q1", "vm", "t"), 1130.0)
+    assert "tt-q1" not in q.watch.paused
+    # The worker notices the dead guest a while later: neither the
+    # paused time nor the work lost grows meanwhile.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sq, "now", lambda: 1180.0)
+        q.evict_attempt("tt-q1", jobs[0], att)
+    assert att["paused_s"] == 30.0
+    assert att["lost_s"] == 100.0
+    assert att["verdict"] == "evicted"

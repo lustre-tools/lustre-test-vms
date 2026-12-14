@@ -50,7 +50,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import suite_plan, suite_run, suite_shape
+from . import (
+    mem_packing,
+    mem_pool,
+    mem_watch,
+    suite_plan,
+    suite_run,
+    suite_shape,
+)
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
 from .vm_state import (
@@ -377,6 +384,64 @@ class Ops:
             return vcpus, mem, None, n
         return got_v, got_m, min(boots) if boots else None, n
 
+    # The watcher's hands (pooled packing).
+    def _infos(self, name: str, shape: str) -> list[VMInfo]:
+        out = []
+        for n in self.nodes(name, shape):
+            try:
+                out.append(VMInfo.load(n))
+            except VMNotFound:
+                continue
+        return out
+
+    def pause(self, name: str, shape: str = "single") -> bool:
+        """QMP stop on every node, so a cluster stops whole.  QMP stop
+        pauses the guest's clock too, where SIGSTOP would leave it
+        running and the guest would see the gap as a hang."""
+        from .vm_commands import qmp_execute
+
+        done: list[VMInfo] = []
+        for info in self._infos(name, shape):
+            try:
+                qmp_execute(info.socket_path, "stop")
+            except (OSError, RuntimeError, ValueError):
+                for d in done:
+                    self._cont(d)
+                return False
+            done.append(info)
+        return bool(done)
+
+    @staticmethod
+    def _cont(info: VMInfo) -> bool:
+        from .vm_commands import qmp_execute
+
+        try:
+            qmp_execute(info.socket_path, "cont")
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return True
+
+    def resume(self, name: str, shape: str = "single") -> bool:
+        ok = True
+        for info in self._infos(name, shape):
+            ok = self._cont(info) and ok
+        return ok
+
+    def kill(self, name: str, shape: str = "single") -> bool:
+        """SIGKILL every node's QEMU, which frees its memory at once;
+        the worker destroys what is left."""
+        ok = False
+        for info in self._infos(name, shape):
+            if info.pid > 0:
+                try:
+                    os.kill(info.pid, signal.SIGKILL)
+                    ok = True
+                except ProcessLookupError:
+                    ok = True
+                except OSError:
+                    pass
+        return ok
+
     # The guest, through suite_run.
     def _t(self, name: str) -> SuiteTarget:
         kind = self.kinds.get(name)
@@ -565,6 +630,20 @@ def stop_child(child: dict[str, Any]) -> bool:
     return True
 
 
+def tries(job: dict[str, Any]) -> int:
+    """The attempts that count against MAX_ATTEMPTS: an eviction is
+    the host's doing, not the job's."""
+    return sum(1 for a in job["attempts"] if a.get("verdict") != "evicted")
+
+
+def paused_seconds(att: dict[str, Any], t: float) -> float:
+    """How long the watcher has held the attempt's machine paused."""
+    held = float(att.get("paused_s") or 0)
+    if att.get("paused_at"):
+        held += max(0.0, t - float(att["paused_at"]))
+    return held
+
+
 def job_shape(job: dict[str, Any]) -> str:
     """The shape a job runs on; a state from before shapes has only
     its kind."""
@@ -611,6 +690,11 @@ class Queue:
         # Set when the runner stops: workers change nothing after it, so
         # the state the runner saved last is what --resume reads.
         self.stopping = False
+        # [memory] packing = pooled: the watcher (QueueWatch), and when
+        # the next machine may be made (packing_stagger apart).
+        self.watch: QueueWatch | None = None
+        self.stagger = threading.Lock()
+        self.next_create = 0.0
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -757,6 +841,7 @@ class Queue:
         kind = self.kind_of(shape)
         self.ops.kinds[vm] = kind
         what = "" if shape == "single" else f" ({shape})"
+        self.gate(vm)
         self.log(f"{vm}: creating{what}")
         if kind == suite_shape.CLUSTER:
             with self.cluster_create:
@@ -800,6 +885,26 @@ class Queue:
         )
         return True
 
+    def gate(self, vm: str) -> None:
+        """Under pooled packing, hold a machine's create while the
+        watcher says the host is short, and start creates
+        packing_stagger seconds apart, so a batch of guests does not
+        boot, deploy and format at once."""
+        w = self.watch
+        if w is None:
+            return
+        waited = False
+        while not self.stopping and not w.admitting():
+            if not waited:
+                self.log(f"{vm}: waiting, host memory {w.level()}")
+                waited = True
+            w.changed.wait(mem_watch.POLL_S)
+        with self.stagger:
+            pause = self.next_create - now()
+            if pause > 0:
+                time.sleep(pause)
+            self.next_create = now() + w.packing.stagger
+
     def tear_down(self, vm: str, shape: str | None = None) -> bool:
         """Destroy machine *vm* if it is the queue's.  False when one is
         left: not ours, or destroy failed (its record stays live, and its
@@ -827,6 +932,8 @@ class Queue:
                 else:
                     rec["result"] = "destroy failed"
             self.save()
+        if gone and self.watch is not None:
+            self.watch.forget(vm)
         if gone:
             self.log(f"{vm}: destroyed")
         elif owned is False:
@@ -843,7 +950,15 @@ class Queue:
     # -- running a job
 
     def dest(self, job: dict[str, Any], attempt: int) -> Path:
-        name = job["id"] if attempt == 1 else f"{job['id']}.retry"
+        """jobs/<job> for the first attempt, <job>.retry for the
+        second, <job>.<n> past that (an eviction does not use the
+        retry, so a job may run more than twice)."""
+        if attempt == 1:
+            name = str(job["id"])
+        elif attempt == 2:
+            name = f"{job['id']}.retry"
+        else:
+            name = f"{job['id']}.{attempt}"
         return self.qdir / "jobs" / name
 
     def launch(self, vm: str, job: dict[str, Any]) -> Outcome | None:
@@ -877,23 +992,37 @@ class Queue:
         return None
 
     def follow(self, vm: str, job: dict[str, Any]) -> Outcome:
-        """Wait for the running attempt to end, collect it, and decide."""
+        """Wait for the running attempt to end, collect it, and decide.
+        Time the watcher holds the machine paused counts toward neither
+        the job's limit nor the wait for a node that does not answer."""
         att = job["attempts"][-1]
         rid = att["run_id"]
-        deadline = att["started"] + self.job_timeout(job)
+        limit = self.job_timeout(job)
         lost_since: float | None = None
         current = ""
         status: RunStatus | None = None
         verdict = ""
         while True:
+            if self.evicted(vm):
+                verdict = "evicted"
+                break
+            if self.paused(vm):
+                lost_since = None
+                self.sleep(1)
+                continue
+            deadline = att["started"] + limit + paused_seconds(att, now())
             left = max(1, int(deadline - now()))
             try:
                 self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
             except Unreachable:
                 pass
+            if self.evicted(vm) or self.paused(vm):
+                continue
             try:
                 status = self.ops.status(vm, rid)
             except Unreachable as e:
+                if self.evicted(vm) or self.paused(vm):
+                    continue
                 lost_since = lost_since or now()
                 if now() - lost_since > self.lost_seconds:
                     self.log(f"{vm}: lost ({e})")
@@ -921,10 +1050,22 @@ class Queue:
             if status.state == "died" or status.rebooted:
                 verdict = "crash" if status.rebooted else "died"
                 break
-            if now() > deadline:
+            if now() > att["started"] + limit + paused_seconds(att, now()):
                 verdict = "timeout"
                 break
+        with self.lock:
+            # The watcher leaves an attempt that is ending alone: its
+            # results are about to be collected.
+            if verdict != "evicted" and self.evicted(vm):
+                verdict = "evicted"
+            att["ending"] = True
         return self.finish_attempt(vm, job, verdict, status, current)
+
+    def paused(self, vm: str) -> bool:
+        return self.watch is not None and vm in self.watch.paused
+
+    def evicted(self, vm: str) -> bool:
+        return self.watch is not None and vm in self.watch.evicting
 
     def finish_attempt(
         self,
@@ -936,6 +1077,10 @@ class Queue:
     ) -> Outcome:
         att = job["attempts"][-1]
         dest = self.qdir / att["dest"]
+        if self.evicted(vm):
+            verdict = "evicted"
+        if verdict == "evicted":
+            return self.evict_attempt(vm, job, att)
         if verdict not in ("lost", "launch-failed"):
             if not self.ops.collect(vm, att["run_id"], dest):
                 self.log(f"{vm}: could not collect {att['run_id']}")
@@ -1012,7 +1157,7 @@ class Queue:
         rest = self.remainder(job, att, summary, current, verdict)
         with self.lock:
             job["vm"] = None
-            if len(job["attempts"]) < MAX_ATTEMPTS and rest != []:
+            if tries(job) < MAX_ATTEMPTS and rest != []:
                 job["state"] = "pending"
                 job["only"] = rest
                 if rest is not None and job.get("weights"):
@@ -1030,6 +1175,37 @@ class Queue:
             self.save()
         self.log(f"{vm}: {job['id']} {verdict} after {took}; {note}")
         return Outcome(verdict, rebuild=True)
+
+    def evict_attempt(
+        self, vm: str, job: dict[str, Any], att: dict[str, Any]
+    ) -> Outcome:
+        """The watcher killed the machine under the attempt: requeue
+        the attempt's subtests whole (its results died with the guest),
+        neither as a failure nor as the job's one retry."""
+        t = now()
+        with self.lock:
+            killed = float(att.get("killed_at") or t)
+            paused = paused_seconds(att, killed)
+            att.pop("paused_at", None)
+            att["paused_s"] = round(paused, 1)
+            att["ended"] = t
+            att["verdict"] = "evicted"
+            att["lost_s"] = round(max(0.0, killed - att["started"] - paused), 1)
+            att["counts"] = {}
+            job["evictions"] = int(job.get("evictions") or 0) + 1
+            cap = self.watch.packing.evictions if self.watch else 0
+            if job["evictions"] >= cap:
+                job["no_evict"] = True
+            job["vm"] = None
+            job["state"] = "pending"
+            job["only"] = att.get("only")
+            self.save()
+        protect = "; not evicted again" if job.get("no_evict") else ""
+        self.log(
+            f"{vm}: {job['id']} evicted after {_fmt(att['lost_s'])} of "
+            f"work; requeued whole (eviction {job['evictions']}{protect})"
+        )
+        return Outcome("evicted", rebuild=True)
 
     def remainder(
         self,
@@ -1132,11 +1308,18 @@ class Queue:
                     if claimed is None:
                         break
                     shape = claimed
+                    t0 = now()
                     try:
                         up = self.bring_up(vm, idx, shape)
                     finally:
                         with self.lock:
                             self.creating[shape] -= 1
+                    if not up and self.watch and self.watch.killed_build(t0):
+                        self.log(
+                            f"{vm}: the watcher killed a build during its "
+                            "setup; not counted as a failure"
+                        )
+                        continue
                     if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
@@ -1251,6 +1434,238 @@ class Queue:
         raise KeyError(vm)
 
 
+class QueueWatch:
+    """The watcher thread of a queue under ``[memory] packing =
+    pooled``: it reads the host every mem_watch.POLL_S seconds, steps
+    mem_watch.Watch, and pauses, resumes or kills the queue's machines
+    (and build containers) as that says.  A kill marks the machine
+    evicting; its worker sees that, finishes the attempt as evicted,
+    and destroys the machine."""
+
+    def __init__(
+        self,
+        q: Queue,
+        packing: mem_packing.Packing,
+        lines: mem_watch.Lines,
+        read: Callable[[float], mem_watch.Reading | None] = (
+            mem_watch.read_host
+        ),
+        builds: Callable[[], list[mem_pool.Tenant]] | None = None,
+    ) -> None:
+        self.q = q
+        self.packing = packing
+        self.watch = mem_watch.Watch(lines, packing)
+        self.read = read
+        self.builds = builds or (lambda: mem_pool.builds(packing.build_mb))
+        # Machine or build name -> when it was paused.
+        self.paused: dict[str, float] = {}
+        # Frozen builds' cgroups, by name.
+        self.scopes: dict[str, str] = {}
+        self.evicting: set[str] = set()
+        self.build_kills: list[float] = []
+        self.changed = threading.Event()
+        self.done = threading.Event()
+        self.thread: threading.Thread | None = None
+        self._level = mem_watch.OK
+        self._errors = 0
+
+    @classmethod
+    def for_queue(cls, q: Queue) -> QueueWatch | None:
+        packing = mem_packing.settings()
+        if packing is None or not packing.pooled:
+            return None
+        from .qemu_run import _memory_reserve, _read_meminfo_mb
+
+        reserve = _memory_reserve(_read_meminfo_mb("MemTotal"))
+        lines = mem_watch.Lines.for_host(packing, reserve)
+        q.log(
+            f"pooled packing: watching host memory (soft {lines.soft} MiB, "
+            f"hard {lines.hard}, kill {lines.kill}, resume {lines.resume})"
+        )
+        return cls(q, packing, lines)
+
+    def admitting(self) -> bool:
+        return self.watch.admitting
+
+    def level(self) -> str:
+        return f"{self.watch.level}: {self.watch.reason}"
+
+    def start(self) -> None:
+        self.thread = threading.Thread(
+            target=self.run, name="memory-watch", daemon=True
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.done.set()
+        if self.thread is not None:
+            self.thread.join(10)
+        self.release_all()
+
+    def run(self) -> None:
+        while not self.done.wait(mem_watch.POLL_S):
+            try:
+                self.tick(now())
+            except Exception as e:  # noqa: BLE001 -- keep watching
+                self._errors += 1
+                if self._errors <= 3:
+                    self.q.log(f"memory watch: error {e!r}")
+
+    def candidates(self, t: float) -> list[mem_watch.Candidate]:
+        out = []
+        with self.q.lock:
+            for job in self.q.jobs():
+                vm = job.get("vm")
+                if job["state"] != "running" or not vm or not job["attempts"]:
+                    continue
+                att = job["attempts"][-1]
+                if (
+                    job.get("no_evict")
+                    or att.get("ending")
+                    or att.get("verdict")
+                    or vm in self.evicting
+                ):
+                    continue
+                work = t - att["started"] - paused_seconds(att, t)
+                out.append(
+                    mem_watch.Candidate(
+                        vm, mem_watch.VM, work, self.paused.get(vm)
+                    )
+                )
+        for b in self.builds():
+            if not os.access(Path(b.path) / "cgroup.freeze", os.W_OK):
+                continue
+            self.scopes[b.name] = b.path
+            out.append(
+                mem_watch.Candidate(
+                    b.name,
+                    mem_watch.BUILD,
+                    mem_pool.build_age(b.path),
+                    self.paused.get(b.name),
+                )
+            )
+        return out
+
+    def tick(self, t: float) -> None:
+        r = self.read(t)
+        if r is None:
+            return
+        acts = self.watch.step(r, self.candidates(t))
+        level = self.watch.level
+        if level != self._level:
+            self.q.log(
+                f"memory watch: {self._level} -> {level}"
+                + (f" ({self.watch.reason})" if self.watch.reason else "")
+            )
+            self._level = level
+            self.changed.set()
+            self.changed.clear()
+        for a in acts:
+            self.act(a, t)
+
+    def _shape(self, vm: str) -> str:
+        return self.q.shape_of(vm)
+
+    def _attempt(self, vm: str) -> dict[str, Any] | None:
+        for job in self.q.jobs():
+            if job.get("vm") == vm and job["state"] == "running":
+                att: dict[str, Any] = job["attempts"][-1]
+                return att
+        return None
+
+    def act(self, a: mem_watch.Action, t: float) -> None:
+        self.note(a, t)
+        if a.kind == mem_watch.BUILD:
+            self._build(a, t)
+            return
+        vm = a.name
+        if a.what == "pause":
+            if not self.q.ops.pause(vm, self._shape(vm)):
+                self.q.log(f"{vm}: could not pause it")
+                return
+            with self.q.lock:
+                self.paused[vm] = t
+                att = self._attempt(vm)
+                if att is not None:
+                    att["paused_at"] = t
+                    att["pauses"] = int(att.get("pauses") or 0) + 1
+                self.q.save()
+            self.q.log(f"{vm}: paused ({a.reason})")
+        elif a.what == "resume":
+            self._resume(vm, t)
+            self.q.log(f"{vm}: resumed ({a.reason})")
+        elif a.what == "kill":
+            with self.q.lock:
+                att = self._attempt(vm)
+                if att is None or att.get("ending"):
+                    return
+                self.evicting.add(vm)
+                self.paused.pop(vm, None)
+                att["paused_s"] = round(paused_seconds(att, t), 1)
+                att.pop("paused_at", None)
+                att["killed_at"] = t
+                self.q.save()
+            self.q.ops.kill(vm, self._shape(vm))
+            self.q.log(f"{vm}: evicting ({a.reason})")
+
+    def _resume(self, vm: str, t: float) -> None:
+        self.q.ops.resume(vm, self._shape(vm))
+        with self.q.lock:
+            self.paused.pop(vm, None)
+            att = self._attempt(vm)
+            if att is not None and att.get("paused_at"):
+                att["paused_s"] = round(paused_seconds(att, t), 1)
+                att.pop("paused_at", None)
+            self.q.save()
+
+    def _build(self, a: mem_watch.Action, t: float) -> None:
+        scope = self.scopes.get(a.name, "")
+        if a.what == "pause":
+            if mem_watch.cgroup_write(scope, "cgroup.freeze", "1"):
+                self.paused[a.name] = t
+                self.q.log(f"{a.name}: frozen ({a.reason})")
+        elif a.what == "resume":
+            mem_watch.cgroup_write(scope, "cgroup.freeze", "0")
+            self.paused.pop(a.name, None)
+            self.q.log(f"{a.name}: thawed ({a.reason})")
+        elif a.what == "kill":
+            if mem_watch.cgroup_write(scope, "cgroup.kill", "1"):
+                self.build_kills.append(t)
+                self.paused.pop(a.name, None)
+                self.q.log(f"{a.name}: killed ({a.reason})")
+
+    def note(self, a: mem_watch.Action, t: float) -> None:
+        with self.q.lock:
+            self.q.state.setdefault("watch_events", []).append(
+                {
+                    "t": round(t, 1),
+                    "what": a.what,
+                    "name": a.name,
+                    "kind": a.kind,
+                    "reason": a.reason,
+                }
+            )
+
+    def forget(self, vm: str) -> None:
+        """The machine is gone."""
+        self.evicting.discard(vm)
+        self.paused.pop(vm, None)
+
+    def killed_build(self, since: float) -> bool:
+        return any(k >= since for k in self.build_kills)
+
+    def release_all(self) -> None:
+        """Resume every paused machine and thaw every frozen build, as
+        the runner stops: nothing is left paused behind it."""
+        t = now()
+        for name in list(self.paused):
+            if name in self.scopes:
+                mem_watch.cgroup_write(self.scopes[name], "cgroup.freeze", "0")
+                self.paused.pop(name, None)
+            else:
+                self._resume(name, t)
+
+
 class NotOurs(RuntimeError):
     """The VM name belongs to a VM this queue did not make, or one it
     could not destroy."""
@@ -1297,6 +1712,10 @@ def prepare_resume(q: Queue) -> None:
             att = job["attempts"][-1] if job["attempts"] else None
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
+                if att.pop("paused_at", None) is not None:
+                    # The last runner's watcher paused it and died.
+                    q.ops.resume(vm, q.shape_of(vm))
+                    q.log(f"{vm}: resumed after the last runner")
                 try:
                     alive = q.ops.status(vm, att["run_id"]) is not None
                 except Unreachable:
@@ -1448,6 +1867,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 "state": job["state"],
                 "est_s": job["est"],
                 "wall_s": round(wall),
+                "evictions": int(job.get("evictions") or 0),
                 "attempts": [
                     {
                         "vm": a["vm"],
@@ -1457,7 +1877,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             if a.get("ended")
                             else None
                         ),
+                        "paused_s": a.get("paused_s") or 0,
                         "dir": a["dest"],
+                        **(
+                            {"lost_s": a["lost_s"]}
+                            if a.get("verdict") == "evicted"
+                            else {}
+                        ),
                     }
                     for a in job["attempts"]
                 ],
@@ -1466,7 +1892,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     t_end = state.get("finished") or now()
     cost = _cost(state, busy, t_end)
     started = state.get("started")
+    out_watch = _watch_summary(state, busy)
     return {
+        "memory_watch": out_watch,
         "queue_dir": str(qdir),
         "wall_s": round(t_end - started) if started else None,
         "suites": list(suites.values()),
@@ -1484,6 +1912,40 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             for f in failures
         ],
         "cost": cost,
+    }
+
+
+def _watch_summary(
+    state: dict[str, Any], busy: dict[str, float]
+) -> dict[str, Any] | None:
+    """Evictions and pauses, and the test work they cost: an evicted
+    attempt's run, less its time paused, is run again; a pause holds
+    the machine with its job stopped."""
+    atts = [a for j in state["jobs"] for a in j["attempts"]]
+    events = state.get("watch_events") or []
+    if not events and not any(
+        a.get("verdict") == "evicted" or a.get("pauses") for a in atts
+    ):
+        return None
+    test_s = sum(busy.values())
+    lost = sum(
+        float(a.get("lost_s") or 0)
+        for a in atts
+        if a.get("verdict") == "evicted"
+    )
+    paused = sum(float(a.get("paused_s") or 0) for a in atts)
+    kinds: dict[str, int] = {}
+    for e in events:
+        key = f"{e['kind']}_{e['what']}"
+        kinds[key] = kinds.get(key, 0) + 1
+    return {
+        "evictions": sum(1 for a in atts if a.get("verdict") == "evicted"),
+        "pauses": sum(int(a.get("pauses") or 0) for a in atts),
+        "evicted_work_s": round(lost),
+        "paused_s": round(paused),
+        "test_s": round(test_s),
+        "evicted_share": round(lost / test_s, 4) if test_s else None,
+        "actions": kinds,
     }
 
 
@@ -1617,6 +2079,20 @@ def print_summary(summary: dict[str, Any]) -> None:
         for name, sc in shapes.items():
             print(_cost_line(name, sc))
     print(_cost_line("total", c))
+    w = summary.get("memory_watch")
+    if w:
+        share = (
+            f", {w['evicted_share'] * 100:.1f}% of test time"
+            if w["evicted_share"] is not None
+            else ""
+        )
+        builds = w["actions"].get("build_kill", 0)
+        print(
+            f"  memory watch: {w['evictions']} evictions lost "
+            f"{_fmt(w['evicted_work_s'])} of test work{share}; "
+            f"{w['pauses']} pauses held jobs {_fmt(w['paused_s'])}"
+            + (f"; {builds} builds killed" if builds else "")
+        )
     if c["memory_wait_hours"]:
         print(
             f"  create waited {c['memory_wait_hours']:.2f} h for host "
@@ -2022,9 +2498,14 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 
 
 def _run(q: Queue, held: Any) -> int:
+    q.watch = QueueWatch.for_queue(q)
+    if q.watch is not None:
+        q.watch.start()
     try:
         q.run()
     except KeyboardInterrupt:
+        if q.watch is not None:
+            q.watch.stop()
         q.stop()
         live = [r for r in q.state["vms"] if r["destroyed"] is None]
         vms = [
@@ -2050,6 +2531,8 @@ def _run(q: Queue, held: Any) -> int:
         )
         return EXIT_ERROR
     finally:
+        if q.watch is not None:
+            q.watch.stop()
         held.close()
     with q.lock:
         q.state["finished"] = now()
