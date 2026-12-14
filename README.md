@@ -592,19 +592,20 @@ a suite queue can evict it:
   pauses or evicts its own guests if the host runs short.
 
 A VM starts when the host's available memory, less the reserve (25%
-of RAM, at least 1 GiB and at most 8 GiB), holds what the running
-guests may still grow to and the new one. `--wait SECONDS` waits for
+of RAM, at least 1 GiB and at most 4 GiB unless `[memory] reserve`
+says), holds what the running guests may still grow to and the new
+one. `--wait SECONDS` waits for
 room instead. On 100 GB after the reserve that is 46 VMs of 2.5 GB
 with KSM merging and 40 without, where the reserved count admits 40;
 a queue fits 78 and 52 there.
 
 Pooled packing holds the reserve back from the memory available now.
-The reserved count held it back from the host's RAM, and only 1 GiB
-from what is available. So where other programs already use memory
-(a desktop's browser and apps) and available memory is what limits,
-pooled admits up to the reserve less 1 GiB fewer: about 5 GB on a
-24 GB host, two or three VMs of 2 GB. `packing = reserved` in
-`[memory]` brings the old count back.
+The reserved count held it back from the host's RAM (up to 8 GiB),
+and only 1 GiB from what is available. So where other programs
+already use memory (a desktop's browser and apps) and available
+memory is what limits, pooled admits up to the reserve less 1 GiB
+fewer: at most 3 GiB, about one VM of 2 GB on a host of 16 GB or more.
+`packing = reserved` in `[memory]` brings the old count back.
 
 The rest of this section, up to Packing modes, is the reserved count,
 which macOS always uses. `create` and `start` refuse a VM when the
@@ -787,7 +788,11 @@ limit, or `packing_build_mb` (8 GiB) without one.
 What it adds over measured is a watcher in `ltvm suite queue`, which
 reads MemAvailable, memory PSI and swap-out every 2 seconds:
 
-- Under the soft line (the reserve, unless `packing_soft` says), or
+The watcher's lines come from the reserved count's reserve (25%, at
+most 8 GiB), not pooled admission's 4 GiB, so a 100 GB host keeps its
+8, 4 and 2 GiB lines.
+
+- Under the soft line (that reserve, unless `packing_soft` says), or
   swapping out faster than `packing_swap_soft` MB/s, the queue starts
   nothing.
 - Under the hard line (half the reserve), it pauses a build container

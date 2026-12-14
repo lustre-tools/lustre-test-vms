@@ -1118,9 +1118,11 @@ guests' summed variance plus `RISE_MB_S` times `packing_react` (4 s)
 times the square root of their count.  On 100 GB of room, 78
 evictable 2.5 GB guests fit with KSM merging (52 without); 46
 non-evictable ones (40 without, the reserved count's figure).  Pooled
-holds the reserve back from MemAvailable where the reserved count's
-live check held 1 GiB, so a desktop whose other programs hold memory
-admits up to the reserve less 1 GiB fewer; the tests that pin the
+admission's default reserve is 25% capped at 4 GiB
+(`_memory_reserve(total, pooled=True)`, `_POOLED_RESERVE_CAP_MB`; an
+explicit `[memory] reserve` wins), held back from MemAvailable where the
+reserved count's live check held 1 GiB, so a desktop whose other
+programs hold memory admits up to 3 GiB fewer; the tests that pin the
 reserved count use the `reserved_packing` fixture in conftest.  The priors are in mem_pool's
 docstring with their data (the design docs'
 `plans/ltvm-test-time/scripts/ksm_compare.py` and `pack_priors.py`).
@@ -1157,7 +1159,9 @@ builds count at their limit and are never frozen or killed.  When the
 host is hard or kill and there is no candidate, `QueueWatch.tick` logs
 it once per spell and records a `hold` event; `admitting()` stays false,
 so creates wait, and nothing else is touched.  Lines: soft (`packing_soft`,
-default the reserve), hard (half), kill (a quarter), resume halfway
+default `qemu_run.watch_reserve()`, the reserved count's reserve with
+its 8 GiB cap, not pooled admission's 4 GiB, so Sookie keeps 8, 4 and
+2 GiB), hard (half), kill (a quarter), resume halfway
 between hard and soft.  Under soft, or swap-out over `packing_swap_soft`
 MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
 `Queue.gate` holds every create; creates are also spaced

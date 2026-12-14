@@ -49,9 +49,11 @@ whether they can be evicted (mem_watch.evictable):
   freezes or kills only the containers its own deploys started.  What
   every process holds now is already out of MemAvailable.
 
-On a host with only ordinary guests this admits about what the
-reserved count does (each at 0.86 or 0.79 of ``-m`` with KSM merging,
-all of it without), with the reserve held back from MemAvailable.
+On 100 GB of room, a host with only ordinary guests admits 46 of
+2.5 GB with KSM merging and 40 without, where the reserved count admits
+40.  The reserve is held back from MemAvailable:
+25% of MemTotal, at most 4 GiB unless ``[memory] reserve`` says
+(qemu_run._memory_reserve).
 
 KSM merging (ksm_merging) means ``run`` is 1 and either the pages KSM
 saves (``pages_sharing`` plus ``ksm_zero_pages``) are at least

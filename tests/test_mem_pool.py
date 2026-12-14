@@ -691,6 +691,64 @@ class TestAdmission:
         assert "packing pooled (k 3, cap 4)" in budget.describe()
 
 
+class TestReserve:
+    """Pooled admission caps the default reserve at 4 GiB; the watcher's
+    lines keep the reserved count's 8 GiB default."""
+
+    @pytest.mark.parametrize(
+        ("total", "pooled", "watch"),
+        [
+            (8192, 2048, 2048),
+            (16384, 4096, 4096),
+            (24576, 4096, 6144),
+            (102400, 4096, 8192),
+        ],
+    )
+    def test_default(
+        self, site: Path, total: int, pooled: int, watch: int
+    ) -> None:
+        site.write_text("[memory]\npacking = pooled\n")
+        assert qemu_run._memory_reserve(total) == pooled
+        assert qemu_run.watch_reserve(total) == watch
+        site.write_text("[memory]\npacking = reserved\n")
+        assert qemu_run._memory_reserve(total) == watch
+
+    def test_explicit_reserve_wins(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\nreserve = 10G\n")
+        assert qemu_run._memory_reserve(102400) == 10240
+        assert qemu_run.watch_reserve(102400) == 10240
+
+    def test_sookies_lines_do_not_move(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\n")
+        p = mem_packing.settings()
+        assert p is not None
+        lines = mem_watch.Lines.for_host(p, qemu_run.watch_reserve(102400))
+        assert (lines.soft, lines.hard, lines.kill) == (8192, 4096, 2048)
+
+    def test_pooled_admission_uses_the_cap(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        site.write_text("[memory]\npacking = pooled\n")
+        with (
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=102400),
+            patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
+            patch.object(mem_pool, "foreign_qemus", return_value=[]),
+            patch.object(mem_pool, "builds", return_value=[]),
+        ):
+            room, _ = qemu_run.pooled_room(
+                [2048],
+                False,
+                "new",
+                mem_packing.settings(),  # type: ignore[arg-type]
+                qemu_run.LiveMemory(50000),
+            )
+            budget = qemu_run.memory_budget()
+        assert room.reserve == 4096
+        assert budget is not None and budget.reserve_mb == 4096
+
+
 class TestWatching:
     """mem_watch.evictable: which guests a queue's watcher may evict."""
 
