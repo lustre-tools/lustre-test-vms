@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import deploy, vm_cluster
-from ltvm_pkg.deploy import ENV_SAVE_BEGIN
+from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
 from tests.host_marks import needs_gnu_sed
 
@@ -295,16 +295,6 @@ class TestGenerateLocalSh:
         assert "DIR=${DIR:-$MOUNT}" in text
         assert "DIR1=${DIR1:-$MOUNT1}" in text
         assert "DIR2=${DIR2:-$MOUNT2}" in text
-        # Defaults to true, but a LOAD_MODULES_REMOTE in the environment wins.
-        assert "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}" in text
-
-    def test_load_modules_remote_env_overridable(self) -> None:
-        """LOAD_MODULES_REMOTE is a default assignment, so the environment
-        can override it (e.g. a single-node run wanting it off)."""
-        c = _cluster(("n", ["mgs", "mds"], 1, 0, "10.0.0.1"))
-        text = vm_cluster.generate_local_sh(c)
-        # Not a hard assignment that the environment cannot change.
-        assert "LOAD_MODULES_REMOTE=true" not in text
         assert "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}" in text
 
 
@@ -741,6 +731,63 @@ class TestClusterBlockKeepsTheStockLocalSh:
             env={"PATH": "/usr/bin:/bin", "OSTCOUNT": "1"},
         )
         assert out.stdout.split() == ["1"]
+
+    def test_remote_module_loading_defaults_on(self, tmp_path: Path) -> None:
+        """Regression: the stock file sets LOAD_MODULES_REMOTE false before
+        the cluster block runs, so a default the block took from the
+        variable never applied, and the framework loaded no node's modules
+        but its own."""
+        cfg = tmp_path / "cfg" / "local.sh"
+        cfg.parent.mkdir()
+        cfg.write_text(
+            self.STOCK
+            + "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-false}\n"
+            + self.DISK_BLOCK
+        )
+        self._write(cfg, vm_cluster.generate_local_sh(self._cluster()))
+
+        assert self._source(cfg, "LOAD_MODULES_REMOTE") == ["true"]
+        off = {"LOAD_MODULES_REMOTE": "false"}
+        assert self._source(cfg, "LOAD_MODULES_REMOTE", env=off) == ["false"]
+        # The framework exports it and sources the file again.
+        out = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f". {cfg}; export LOAD_MODULES_REMOTE; . {cfg}; "
+                'echo "$LOAD_MODULES_REMOTE"',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert out.stdout.split() == ["true"]
+
+    def test_an_older_environment_block_gains_load_modules_remote(
+        self, tmp_path: Path
+    ) -> None:
+        """A node deployed by an older ltvm saved the environment without
+        LOAD_MODULES_REMOTE; the next deploy saves it too."""
+        cfg = tmp_path / "cfg" / "local.sh"
+        cfg.parent.mkdir()
+        cfg.write_text(
+            f"{ENV_SAVE_BEGIN} ---\n"
+            "_ltvm_env_MDSCOUNT=${MDSCOUNT-}\n"
+            "_ltvm_env_OSTCOUNT=${OSTCOUNT-}\n"
+            "_ltvm_env_FSTYPE=${FSTYPE-}\n"
+            "_ltvm_env_SHARED_DIRECTORY=${SHARED_DIRECTORY-}\n"
+            f"{ENV_SAVE_END} ---\n"
+            + self.STOCK
+            + "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-false}\n"
+        )
+        self._write(cfg, vm_cluster.generate_local_sh(self._cluster()))
+
+        body = cfg.read_text()
+        assert body.count(ENV_SAVE_BEGIN) == 1
+        assert "_ltvm_env_LOAD_MODULES_REMOTE=" in body
+        off = {"LOAD_MODULES_REMOTE": "false"}
+        assert self._source(cfg, "LOAD_MODULES_REMOTE", env=off) == ["false"]
 
     def test_shared_nfs_overrides_the_stock_directory(
         self, tmp_path: Path

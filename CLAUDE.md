@@ -1499,6 +1499,14 @@ clients' management addresses and mounts it at `/mnt/shared` via
 that path only after every client mounts it. This lets sanity-pcc and
 sanity-hsm pass their shared directory check.
 
+The generated local.sh defaults `LOAD_MODULES_REMOTE` to true, so the
+framework loads the modules on every node with its own options, and
+unloads them and checks for leaks at cleanup.  The stock file has set it
+false by the time the cluster block runs, so the block first goes back
+to the value the environment gave (`ENV_SAVED`); `LOAD_MODULES_REMOTE=false`
+in the environment still turns it off.  Autotest leaves it false outside
+its IPv6 sessions, where the servers load their modules on mount.
+
 A servers-only mount (`cluster deploy --server-only --mount`, `cluster
 llmount --server-only`) runs on the MGS node with the servers' own test
 scripts, since the clients may hold another tree or none
