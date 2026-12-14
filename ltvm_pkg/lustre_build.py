@@ -800,9 +800,9 @@ def build_lustre(
             )
 
     if jobs is None:
-        from .paths import usable_cpus
+        from .paths import build_jobs
 
-        jobs = usable_cpus()
+        jobs = build_jobs()
 
     kver = _kernel_release(build_tree)
 

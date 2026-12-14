@@ -921,6 +921,46 @@ def test_usable_cpus_follows_affinity() -> None:
         assert usable_cpus() == 3
 
 
+def test_build_jobs_capped_by_available_memory() -> None:
+    from ltvm_pkg import paths
+
+    with (
+        patch.object(paths, "usable_cpus", return_value=128),
+        patch.object(paths, "_mem_available_mb", return_value=16 * 1024),
+    ):
+        assert paths.build_jobs() == 32
+
+
+def test_build_jobs_one_per_cpu_with_memory_to_spare() -> None:
+    from ltvm_pkg import paths
+
+    with (
+        patch.object(paths, "usable_cpus", return_value=8),
+        patch.object(paths, "_mem_available_mb", return_value=64 * 1024),
+    ):
+        assert paths.build_jobs() == 8
+
+
+def test_build_jobs_at_least_one() -> None:
+    from ltvm_pkg import paths
+
+    with (
+        patch.object(paths, "usable_cpus", return_value=8),
+        patch.object(paths, "_mem_available_mb", return_value=100),
+    ):
+        assert paths.build_jobs() == 1
+
+
+def test_build_jobs_without_meminfo_uses_cpus() -> None:
+    from ltvm_pkg import paths
+
+    with (
+        patch.object(paths, "usable_cpus", return_value=6),
+        patch.object(paths, "_mem_available_mb", return_value=None),
+    ):
+        assert paths.build_jobs() == 6
+
+
 def rb_preflight_calls(summary: dict[str, Any]) -> list[rb.Build]:
     return list(_PREFLIGHT_SEEN)
 
