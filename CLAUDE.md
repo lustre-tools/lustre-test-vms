@@ -1097,9 +1097,9 @@ guests.  The margin is `packing_k` (3) times the square root of the
 summed variance plus `RISE_MB_S` times `packing_react` (4 s) times the
 square root of the pooled count.  The priors are in mem_pool's
 docstring with their data (the design docs'
-`plans/ltvm-test-time/scripts/pack_priors.py`).  `cap` defaults to 4,
-KSM is not required, and there is no reserved-count fallback, which
-would admit under the watcher's lines.
+`plans/ltvm-test-time/scripts/ksm_compare.py` and `pack_priors.py`).
+`cap` defaults to 4, KSM is not required, and there is no
+reserved-count fallback, which would admit under the watcher's lines.
 
 CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU
 count: the launch loop reads `mem_packing.cpu_busy()` (the busy share
