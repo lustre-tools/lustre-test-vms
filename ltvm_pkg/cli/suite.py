@@ -53,3 +53,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     """Show or import the local subtest timings the queue plans by."""
     return _call("cmd_suite_timings", args)
+
+
+def cmd_suite_dial(args: argparse.Namespace) -> int:
+    """Explain how suite queue --dial picks subtests."""
+    return _call("cmd_suite_dial", args)

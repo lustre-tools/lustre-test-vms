@@ -1689,10 +1689,14 @@ longest-first dealing mostly absorbs.
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
-without splitting a subtest number's group (ONLY=56 runs every 56*),
-and estimates each subtest from the store, else CI's mean time
-from `ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI
-ratio (0.5 without one; skipped with `--no-ci`), else 10 s.  That file
+without splitting a bare number from its lettered subtests (ONLY=56
+runs every 56*; 32a and 32b with no bare 32 split like any others),
+and estimates each subtest from CI's mean time in
+`ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI ratio
+(0.5 without one; skipped with `--no-ci`), else from the store (new
+subtests, suites Autotest does not run), else 10 s.  CI comes first
+because it rests on a month of runs, where the store holds a few local
+ones; the store does not record skips.  That file
 is a snapshot that ships with ltvm; ltvm never asks a CI service at
 run time.  `suite-data/cluster-subsets.json` is the subtests file for
 `--subtests-key split` (each suite's `single` and `cluster` lists and
@@ -1892,6 +1896,38 @@ whose suite skips itself before any subtest counts too.  The sibling
 `--except` still applies per job, so `75` on a
 single VM excludes the cluster's `75a`.  A suite given `@NAME`, or with
 no entry, runs on its shape whole.
+
+**The dial** (`--dial PCT`, off unless given).  `suite_plan.plan` works
+in two passes: `_resolve_specs` settles every spec's subtests and
+estimates, then the jobs are cut.  Between them `apply_dial` acts on all
+the specs at once, whatever selections, splits or shapes made them.
+Each subtest the bundled `suite-data/dial-values.json` has a value for
+(estimated bugs caught per run, by backend, from a year of Autotest
+review testing; made in lustre_design_docs
+`plans/test-selection-dials/`) costs its estimated seconds times its
+shape's GB of RAM over all nodes (`suite_shape.size`).  They are taken
+by value over cost until PCT% of their total GB-hours is spent; one
+that does not fit is left out and the next tried.  Subtests the file
+lacks, suites it lacks and suites run whole always run, outside the
+budget.  A left-out subtest leaves its spec limited, so its jobs get
+`--only`, and the bare-number rule above puts a left-out `185a` in the
+job's `--except` when `185` runs.  `--dial-rotate N` runs a left-out
+subtest anyway when sha1 of `key\tsuite\tsubtest` is 0 mod N, the key
+being the tree's HEAD commit or `--dial-key`, so each commit runs a
+fixed slice of the rest.  The record (`Dial.record`: shares of GB-hours
+and of estimated catches kept, the always-run counts, `left_out_by`
+spec tag, and a `curve` of the GB-hour and catch shares `--dial` 10 to
+100 would give the same selection, from the same budget rule) goes in
+queue.json as `dial`, into the `--json` dry run and summary.json, and is
+printed with the plan; `--resume` reads it and the jobs from the state,
+so it neither replans nor takes `--dial`.  One row per subtest of the
+plan (`Dial.rows`, `DIAL_TABLE_COLUMNS`: estimate and its source, cost,
+value, rank, cumulative shares in rank order, decision) goes to
+`dial-table.tsv` and `.json` in the queue dir, not into queue.json,
+which is rewritten on every change; a dry run writes them with
+`--dial-table FILE` or prints them under `--json`.  `ltvm suite dial`
+(`dial_explanation`) explains all of this in plain words, with the
+values file's window, alpha and date.
 
 ## Target Configuration
 

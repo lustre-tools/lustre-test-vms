@@ -1195,3 +1195,9 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_timings as run
 
     return run(args)
+
+
+def cmd_suite_dial(args: argparse.Namespace) -> int:
+    from .suite_queue import cmd_suite_dial as run
+
+    return run(args)

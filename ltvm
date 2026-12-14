@@ -229,6 +229,7 @@ try:
         cmd_snapshot,
         cmd_status,
         cmd_suite_collect,
+        cmd_suite_dial,
         cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
@@ -3746,6 +3747,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not use the bundled CI timings (suite-data/ci-timings.json)",
     )
+    sqp.add_argument(
+        "--dial",
+        type=int,
+        default=None,
+        metavar="PCT",
+        help="Run the subtests with the most bugs caught per GB-hour of VM "
+        "RAM, by Autotest's last year of review testing "
+        "(suite-data/dial-values.json), up to PCT%% (1 to 100) of the "
+        "run's GB-hours; the rest are left out of this run (Autotest still "
+        "runs them on the pushed patch).  Subtests with no data always run",
+    )
+    sqp.add_argument(
+        "--dial-rotate",
+        dest="dial_rotate",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --dial, also run 1 in N of the subtests it leaves out, "
+        "picked by the Lustre tree's HEAD commit, so each commit runs "
+        "another slice",
+    )
+    sqp.add_argument(
+        "--dial-key",
+        dest="dial_key",
+        default=None,
+        metavar="TEXT",
+        help="Pick --dial-rotate's slice by TEXT instead of the HEAD commit",
+    )
+    sqp.add_argument(
+        "--dial-table",
+        dest="dial_table",
+        default=None,
+        metavar="FILE",
+        help="With --dial, also write the per-subtest table (rank, cost, "
+        "value, decision) to FILE as TSV and beside it as JSON; a queue "
+        "always writes it to dial-table.tsv in its directory",
+    )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",
         dest="queue_dir",
@@ -3770,6 +3808,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the jobs and their estimates; make no VM",
     )
     sqp.set_defaults(func=cmd_suite_queue)
+
+    sdp = suite_sub.add_parser(
+        "dial",
+        parents=[common],
+        help="Explain how suite queue --dial picks subtests and where its "
+        "numbers come from",
+    )
+    sdp.add_argument(
+        "--zfs",
+        action="store_true",
+        help="Explain the ZFS values (default ldiskfs)",
+    )
+    sdp.set_defaults(func=cmd_suite_dial)
 
     stp = suite_sub.add_parser(
         "timings",

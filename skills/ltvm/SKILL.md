@@ -728,6 +728,18 @@ ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
 
+`--dial PCT` (try it with `--dry-run` first) runs only the subtests
+with the most bugs caught per GB-hour of VM RAM (by Autotest's last
+year of review testing), up to PCT% of the run's GB-hours; the plan
+says what share of the estimated catches that keeps and which subtests
+it leaves out.  Subtests with no data always run.  `--dial-rotate N`
+also runs 1 in N of the left-out ones, a different slice for each
+commit.  Use it for a quick local check; Autotest still runs everything
+on the pushed patch.  The plan also shows what 10% to 100% would keep,
+and `dial-table.tsv` in the queue dir (`--dial-table FILE` on a dry
+run) has every subtest's cost, value, rank and decision.  `ltvm suite
+dial` explains how it works and where the numbers come from.
+
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
 clients, 2048 MB a node).  Every VM gets 4 vCPUs by default, because

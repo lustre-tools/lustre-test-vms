@@ -1080,7 +1080,7 @@ class TestReviewFixes2:
         assert (s["pass"], s["skip"]) == (1, 0)
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {"75": [5]}
 
-    def test_ci_is_asked_for_a_shape_whose_own_times_fall_short(
+    def test_ci_is_asked_once_for_a_suite_on_two_shapes(
         self, tmp_path: Path
     ) -> None:
         tree = _tree(tmp_path, {"rs.sh": _script(["1", "2"])})
@@ -1115,7 +1115,7 @@ class TestReviewFixes2:
             specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
         )
         assert asked == ["rs"]
-        assert jobs[0]["sources"] == {"local": 1}
+        assert jobs[0]["sources"] == {"ci": 1}
         assert jobs[1]["sources"] == {"ci": 1}
 
     def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:

@@ -17,11 +17,15 @@ Durations come from the local timing store, which every collected run
 feeds; then CI's mean times from suite-data/ci-timings.json, a snapshot
 that ships with ltvm, scaled to local speed (local runs take about half
 CI's time, 0.2x to 0.9x per job); then a flat default.
+
+`--dial` leaves out the subtests with the fewest estimated catches per
+GB-hour, by suite-data/dial-values.json, another bundled snapshot.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -479,14 +483,24 @@ def basetest(name: str) -> str:
 
 
 def groups(tests: list[str]) -> list[list[str]]:
-    """Consecutive subtests sharing a basetest."""
+    """The units a job split never cuts: consecutive subtests sharing a
+    basetest when the bare number is one of them (185 with 185a), since
+    --only 185 runs 185a too; every other subtest alone.  Lettered
+    subtests without a bare number (32a, 32b) are named one by one, so
+    they split like any others."""
     out: list[list[str]] = []
     for t in tests:
         if out and basetest(out[-1][-1]) == basetest(t):
             out[-1].append(t)
         else:
             out.append([t])
-    return out
+    split: list[list[str]] = []
+    for g in out:
+        if any(t == basetest(t) for t in g):
+            split.append(g)
+        else:
+            split.extend([t] for t in g)
+    return split
 
 
 # -- the timing store ----------------------------------------------------
@@ -509,6 +523,9 @@ _STORE_LOCK = threading.Lock()
 _STORE_KEY_RE = re.compile(r"^[a-z0-9]+(@[A-Za-z0-9:=,+._-]+)?$")
 
 
+STORE_VERSION = 2
+
+
 class TimingStore:
     """Recent local durations per fstype, suite and subtest, in one JSON
     file under ltvm's state directory (`LTVM_SUITE_TIMINGS` moves it).
@@ -517,6 +534,11 @@ class TimingStore:
 
     Writes are read-merge-replace under a flock, so queue workers and
     separate `suite collect` runs can all add to it.
+
+    A skipped subtest is not recorded: its 0 s says nothing about what
+    it costs when it runs.  Version 1 files recorded skips as 0 s; they
+    cannot be told from passes that took under a second, so every 0 in
+    a version 1 file is dropped as it is read.
     """
 
     def __init__(self, path: Path | None = None) -> None:
@@ -526,12 +548,22 @@ class TimingStore:
         try:
             data = json.loads(self.path.read_text())
         except (OSError, ValueError):
-            return {"version": 1, "fstypes": {}, "seen": []}
+            return {"version": STORE_VERSION, "fstypes": {}, "seen": []}
         if not isinstance(data, dict) or not isinstance(
             data.get("fstypes"), dict
         ):
-            return {"version": 1, "fstypes": {}, "seen": []}
+            return {"version": STORE_VERSION, "fstypes": {}, "seen": []}
         data.setdefault("seen", [])
+        if data.get("version", 1) < 2:
+            for suites in data["fstypes"].values():
+                for tests in suites.values():
+                    for name in list(tests):
+                        kept = [d for d in tests[name] if d]
+                        if kept:
+                            tests[name] = kept
+                        else:
+                            del tests[name]
+            data["version"] = STORE_VERSION
         return data
 
     def durations(self, fstype: str, suite: str) -> dict[str, list[int]]:
@@ -554,7 +586,9 @@ class TimingStore:
                 rows = [
                     (subtest_name(t["name"]), int(t["duration"]))
                     for t in s.get("subtests", [])
-                    if t.get("status") and str(t.get("duration", "")).isdigit()
+                    if t.get("status")
+                    and t["status"] != "SKIP"
+                    and str(t.get("duration", "")).isdigit()
                 ]
                 if not rows:
                     continue
@@ -609,11 +643,13 @@ def estimate(
     ci: dict[str, float],
     fallback: dict[str, list[int]] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Seconds per subtest and where each figure came from (local, ci,
-    single, default).  CI means are scaled by this suite's own local/CI
-    ratio where five or more subtests have both, else by CI_SCALE.
-    *fallback* is a single VM's times, for a cluster shape that has
-    none of its own: after CI's, which come from clusters."""
+    """Seconds per subtest and where each figure came from (ci, local,
+    single, default).  Autotest's mean comes first, since it rests on
+    many runs where the local store has a few, some of them odd; it is
+    scaled by this suite's own local/CI ratio where five or more
+    subtests have both, else by CI_SCALE.  Local times cover what CI
+    lacks (new subtests, suites Autotest does not run), then *fallback*,
+    a single VM's times for a cluster shape with none of its own."""
     med = {t: float(statistics.median(v)) for t, v in local.items() if v}
     fb = {
         t: float(statistics.median(v)) for t, v in (fallback or {}).items() if v
@@ -627,10 +663,10 @@ def estimate(
     secs: dict[str, float] = {}
     src: dict[str, str] = {}
     for t in tests:
-        if t in med:
-            secs[t], src[t] = med[t], "local"
-        elif t in ci:
+        if t in ci:
             secs[t], src[t] = ci[t] * scale, "ci"
+        elif t in med:
+            secs[t], src[t] = med[t], "local"
         elif t in fb:
             secs[t], src[t] = fb[t], "single"
         else:
@@ -664,6 +700,20 @@ def split(
     return buckets
 
 
+@dataclass
+class _Resolved:
+    """A spec after its selections: the subtests it runs (None: the
+    whole suite) and their estimates."""
+
+    spec: SuiteSpec
+    env: list[str]
+    listed: list[str] | None
+    tests: list[str] | None
+    limited: bool
+    secs: dict[str, float]
+    src: dict[str, str]
+
+
 def plan(
     specs: list[SuiteSpec],
     tree: Path,
@@ -674,6 +724,7 @@ def plan(
     store: TimingStore | None = None,
     ci: Callable[[str], dict[str, float]] | None = ci_means,
     shape_tags: Mapping[str, str] | None = None,
+    dial: Dial | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -696,14 +747,94 @@ def plan(
 
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
-    into auster's options."""
-    selections = selections or {}
-    store = store or TimingStore()
+    into auster's options.
+
+    *dial* then leaves out subtests across all the specs at once (see
+    apply_dial), and its record is left in dial.record."""
+    resolved = _resolve_specs(
+        specs,
+        tree,
+        chunk_seconds,
+        fstype,
+        selections or {},
+        store or TimingStore(),
+        ci,
+        shape_tags or {},
+    )
+    if dial is not None:
+        dial.record = apply_dial(resolved, dial)
+    jobs: list[dict[str, Any]] = []
+    for r in resolved:
+        spec, env, listed, tests = r.spec, r.env, r.listed, r.tests
+        if tests is None:
+            jobs.append(
+                _job(
+                    spec,
+                    env,
+                    spec.kind,
+                    spec.tag,
+                    None,
+                    None,
+                    {},
+                    sum(r.secs.values()) or chunk_seconds,
+                    _count(r.src),
+                )
+            )
+            continue
+        if not tests:
+            continue
+        secs, src = r.secs, r.src
+        pieces = split(groups(tests), secs, chunk_seconds)
+        for i, piece in enumerate(pieces):
+            n = len(pieces)
+            jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
+            only = piece if (n > 1 or r.limited) else None
+            w = {t: round(secs[t], 1) for t in piece}
+            bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
+            extra = (
+                [
+                    t
+                    for t in listed or []
+                    if t != basetest(t)
+                    and basetest(t) in bare
+                    and t not in piece
+                ]
+                if only
+                else []
+            )
+            jobs.append(
+                _job(
+                    spec,
+                    env,
+                    spec.kind,
+                    jid,
+                    piece,
+                    only,
+                    w,
+                    sum(w.values()),
+                    _count({t: src[t] for t in piece}),
+                    extra,
+                )
+            )
+    return jobs
+
+
+def _resolve_specs(
+    specs: list[SuiteSpec],
+    tree: Path,
+    chunk_seconds: float,
+    fstype: str,
+    selections: Mapping[str, Selection | list[Selection]],
+    store: TimingStore,
+    ci: Callable[[str], dict[str, float]] | None,
+    shape_tags: Mapping[str, str],
+) -> list[_Resolved]:
+    """plan's first pass: each spec's subtests and their estimates."""
     tags = [s.tag for s in specs]
     dup = {t for t in tags if tags.count(t) > 1}
     if dup:
         raise PlanError(f"queued twice: {', '.join(sorted(dup))}")
-    jobs: list[dict[str, Any]] = []
+    out: list[_Resolved] = []
     ci_cache: dict[str, dict[str, float]] = {}
     for spec in specs:
         listed = list_subtests(tree, spec.suite)
@@ -716,8 +847,7 @@ def plan(
         sels = [given] if isinstance(given, Selection) else list(given)
         sels += spec.extra
         shape = spec.shape or "single"
-        kind = spec.kind
-        stag = (shape_tags or {}).get(shape, "")
+        stag = shape_tags.get(shape, "")
         if "ONLY" in vars_ or "EXCEPT" in vars_:
             sels.append(
                 Selection(
@@ -758,66 +888,291 @@ def plan(
             f"{fstype}@{stag}" if stag else fstype, spec.suite
         )
         single = store.durations(fstype, spec.suite) if stag else {}
-        # Asked once per suite, by the first of its specs (one per
-        # shape) whose own timings fall short.
-        missing = tests is None or any(t not in local for t in tests)
-        if ci and missing and spec.suite not in ci_cache:
+        # Asked once per suite, by its first spec.
+        if ci and spec.suite not in ci_cache:
             ci_cache[spec.suite] = ci(spec.suite)
         ci_s = ci_cache.get(spec.suite, {})
-        if tests is None:
-            # Run whole; guess its length from whatever is known.
-            secs, src = estimate(
-                list(local) or list(ci_s) or list(single), local, ci_s, single
-            )
-            est = sum(secs.values()) or chunk_seconds
-            jobs.append(
-                _job(
-                    spec,
-                    env,
-                    kind,
-                    spec.tag,
-                    None,
-                    None,
-                    {},
-                    est,
-                    _count(src),
-                )
-            )
+        # Run whole: guess its length from whatever is known.
+        names = (
+            tests
+            if tests is not None
+            else list(local) or list(ci_s) or list(single)
+        )
+        secs, src = estimate(names, local, ci_s, single)
+        out.append(_Resolved(spec, env, listed, tests, limited, secs, src))
+    return out
+
+
+# -- the dial ------------------------------------------------------------
+
+
+DIAL_VALUES = SUITE_DATA / "dial-values.json"
+# Below this a subtest's cost counts as this, so value over cost stays
+# finite.
+_MIN_COST = 1e-9
+
+
+def dial_values(
+    fstype: str, path: Path | None = None
+) -> tuple[dict[str, dict[str, float]], str]:
+    """The bundled estimate of bugs caught per run of each subtest on
+    *fstype* (ldiskfs or zfs), {suite: {subtest: value}}, and the date
+    the file was made."""
+    path = path or DIAL_VALUES
+    try:
+        data = json.loads(path.read_text())
+        values = data["values"][fstype]
+        out = {
+            str(s): {subtest_name(str(t)): float(v) for t, v in subs.items()}
+            for s, subs in values.items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PlanError(
+            f"cannot read {fstype} values from {path}: {e}"
+        ) from None
+    return out, str(data.get("generated") or "")
+
+
+def dial_meta(path: Path | None = None) -> dict[str, Any]:
+    """What the values file says about itself: when it was made, the
+    window of review testing it counts, alpha, and how many suites and
+    subtests it has per backend."""
+    path = path or DIAL_VALUES
+    try:
+        data = json.loads(path.read_text())
+        counts = {
+            fs: {
+                "suites": len(v),
+                "subtests": sum(len(x) for x in v.values()),
+            }
+            for fs, v in data["values"].items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PlanError(f"cannot read {path}: {e}") from None
+    return {
+        "path": str(path),
+        "about": data.get("about"),
+        "generated": data.get("generated"),
+        "bugs_from": data.get("bugs_from"),
+        "bugs_to": data.get("bugs_to"),
+        "alpha": data.get("alpha"),
+        "backends": counts,
+    }
+
+
+@dataclass
+class Dial:
+    """`suite queue --dial`: run the subtests with the most estimated
+    catches per GB-hour of VM RAM, up to *pct* percent of the GB-hours of
+    all the subtests the values cover.
+
+    *values* is dial_values()'s table for the queue's fstype, *shape_gb*
+    the GB of RAM of each queue shape, all its nodes.  With *rotate* N,
+    a subtest the budget leaves out still runs when the SHA-1 of *key*,
+    suite and subtest is 0 mod N, so each commit runs another slice.
+
+    apply_dial leaves its summary in *record* and one row per subtest
+    of the plan in *rows* (DIAL_TABLE_COLUMNS)."""
+
+    pct: int
+    values: Mapping[str, Mapping[str, float]]
+    shape_gb: Mapping[str, float]
+    rotate: int = 0
+    key: str = ""
+    generated: str = ""
+    record: dict[str, Any] = field(default_factory=dict)
+    rows: list[dict[str, Any]] = field(default_factory=list)
+
+
+def rotated_in(key: str, suite: str, subtest: str, n: int) -> bool:
+    digest = hashlib.sha1(f"{key}\t{suite}\t{subtest}".encode()).hexdigest()
+    return int(digest, 16) % n == 0
+
+
+DIAL_TABLE_COLUMNS = (
+    "job_tag",
+    "suite",
+    "subtest",
+    "shape",
+    "est_s",
+    "est_source",
+    "shape_gb",
+    "cost_gb_h",
+    "value",
+    "value_per_10k_runs",
+    "value_per_gb_h",
+    "rank",
+    "cum_gb_share",
+    "cum_catch_share",
+    "decision",
+)
+KEPT = "kept"
+LEFT_OUT = "left out"
+ROTATED_IN = "rotated in"
+NO_VALUE = "always run: no value"
+NO_SUITE = "always run: suite not in data"
+WHOLE_SUITE = "always run: whole suite"
+# The budgets the curve shows, in percent.
+CURVE = tuple(range(10, 101, 10))
+
+
+def _fill(costs: list[float], budget: float, everything: bool) -> list[bool]:
+    """The budget rule over costs in rank order: take each that still
+    fits, skip one that does not and go on."""
+    used = 0.0
+    out = []
+    for c in costs:
+        fits = everything or used + c <= budget
+        if fits:
+            used += c
+        out.append(fits)
+    return out
+
+
+def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
+    """Leave out of *resolved* the subtests the dial does not keep, and
+    return what it did, for the queue's state; dial.rows gets the table.
+
+    A subtest with a value costs its estimated seconds times its shape's
+    GB.  These are taken by value over cost, best first (ties in plan
+    order), each while it still fits the budget; one that does not is
+    left out and the next tried.  Subtests the values do not cover (new
+    ones, a suite they lack) and suites run whole always run.  The
+    record's curve is what each of CURVE's budgets would keep of the
+    same subtests, without rotation."""
+    items: list[tuple[_Resolved, str, float, float]] = []
+    always: list[dict[str, Any]] = []
+
+    def row(
+        r: _Resolved, t: str | None, decision: str, **kw: Any
+    ) -> dict[str, Any]:
+        shape = r.spec.shape or "single"
+        gb = dial.shape_gb.get(shape)
+        secs = r.secs.get(t, 0.0) if t else sum(r.secs.values())
+        out: dict[str, Any] = {c: None for c in DIAL_TABLE_COLUMNS}
+        out.update(
+            job_tag=r.spec.tag,
+            suite=r.spec.suite,
+            subtest=t,
+            shape=shape,
+            est_s=round(secs, 1),
+            est_source=r.src.get(t) if t else "whole",
+            shape_gb=round(gb, 3) if gb is not None else None,
+            cost_gb_h=(round(secs / 3600 * gb, 6) if gb is not None else None),
+            decision=decision,
+        )
+        out.update(kw)
+        return out
+
+    for r in resolved:
+        if r.tests is None:
+            always.append(row(r, None, WHOLE_SUITE))
             continue
-        secs, src = estimate(tests, local, ci_s, single)
-        pieces = split(groups(tests), secs, chunk_seconds)
-        for i, piece in enumerate(pieces):
-            n = len(pieces)
-            jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
-            only = piece if (n > 1 or limited) else None
-            w = {t: round(secs[t], 1) for t in piece}
-            bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
-            extra = (
-                [
-                    t
-                    for t in listed or []
-                    if t != basetest(t)
-                    and basetest(t) in bare
-                    and t not in piece
-                ]
-                if only
-                else []
+        vals = dial.values.get(r.spec.suite)
+        if vals is None:
+            always += [row(r, t, NO_SUITE) for t in r.tests]
+            continue
+        shape = r.spec.shape or "single"
+        if shape not in dial.shape_gb:
+            raise PlanError(f"--dial: no memory size for shape {shape}")
+        gb = dial.shape_gb[shape]
+        for t in r.tests:
+            if t in vals:
+                items.append((r, t, vals[t], r.secs[t] / 3600 * gb))
+            else:
+                always.append(row(r, t, NO_VALUE))
+    total = sum(i[3] for i in items)
+    value = sum(i[2] for i in items)
+    order = sorted(items, key=lambda i: -(i[2] / max(i[3], _MIN_COST)))
+    costs = [i[3] for i in order]
+
+    def shares(fit: list[bool]) -> tuple[float | None, float | None]:
+        c = sum(i[3] for i, f in zip(order, fit) if f)
+        v = sum(i[2] for i, f in zip(order, fit) if f)
+        return (
+            round(c / total, 4) if total else None,
+            round(v / value, 4) if value else None,
+        )
+
+    curve = []
+    for pct in CURVE:
+        gb_share, catch_share = shares(
+            _fill(costs, total * pct / 100, pct >= 100)
+        )
+        curve.append(
+            {"pct": pct, "gb_share": gb_share, "catch_share": catch_share}
+        )
+    fit = _fill(costs, total * dial.pct / 100, dial.pct >= 100)
+    kept_cost = kept_value = cum_cost = cum_value = 0.0
+    rotated = 0
+    out: dict[int, set[str]] = {}
+    ranked: list[dict[str, Any]] = []
+    for rank, ((r, t, v, c), f) in enumerate(zip(order, fit), 1):
+        if f:
+            decision = KEPT
+        elif dial.rotate and rotated_in(dial.key, r.spec.suite, t, dial.rotate):
+            decision = ROTATED_IN
+            rotated += 1
+        else:
+            decision = LEFT_OUT
+            out.setdefault(id(r), set()).add(t)
+        if decision != LEFT_OUT:
+            kept_cost += c
+            kept_value += v
+        cum_cost += c
+        cum_value += v
+        ranked.append(
+            row(
+                r,
+                t,
+                decision,
+                value=v,
+                value_per_10k_runs=round(v * 1e4, 6),
+                value_per_gb_h=(
+                    float(f"{v / c:.6g}") if c >= _MIN_COST else None
+                ),
+                rank=rank,
+                cum_gb_share=round(cum_cost / total, 6) if total else None,
+                cum_catch_share=(
+                    round(cum_value / value, 6) if value else None
+                ),
             )
-            jobs.append(
-                _job(
-                    spec,
-                    env,
-                    kind,
-                    jid,
-                    piece,
-                    only,
-                    w,
-                    sum(w.values()),
-                    _count({t: src[t] for t in piece}),
-                    extra,
-                )
-            )
-    return jobs
+        )
+    dial.rows = ranked + always
+    left_out: dict[str, list[str]] = {}
+    for r in resolved:
+        gone = out.get(id(r))
+        if not gone or r.tests is None:
+            continue
+        left_out[r.spec.tag] = [t for t in r.tests if t in gone]
+        r.tests = [t for t in r.tests if t not in gone]
+        r.limited = True
+    n_out = sum(len(v) for v in left_out.values())
+
+    def count(decision: str) -> int:
+        return sum(1 for x in always if x["decision"] == decision)
+
+    return {
+        "pct": dial.pct,
+        "rotate": dial.rotate or None,
+        "key": dial.key if dial.rotate else None,
+        "values_generated": dial.generated,
+        "subtests": len(items),
+        "kept": len(items) - n_out,
+        "rotated_in": rotated,
+        "left_out": n_out,
+        "gb_hours": round(total, 3),
+        "gb_hours_kept": round(kept_cost, 3),
+        "gb_share_kept": round(kept_cost / total, 4) if total else None,
+        "catch_share_kept": round(kept_value / value, 4) if value else None,
+        "always_run": {
+            "no_value": count(NO_VALUE),
+            "no_suite": count(NO_SUITE),
+            "whole_suite_jobs": count(WHOLE_SUITE),
+        },
+        "curve": curve,
+        "left_out_by": left_out,
+    }
 
 
 def _split_selection(env: list[str]) -> tuple[list[str], dict[str, str]]:

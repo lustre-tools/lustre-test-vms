@@ -970,3 +970,295 @@ class TestReviewFixes:
         assert jobs[0]["state"] == "running"
         assert ops.calls == []
         assert q.state["vms"][1]["result"] == "not ours"
+
+
+class TestDial:
+    """--dial on the command: off unless given, its record in the
+    state, and the same selection on --resume."""
+
+    VALUES = {"sanity": {"1": 10.0, "2": 0.01, "3": 5.0, "4": 0.02}}
+
+    def _setup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[Path, Any]:
+        from tests.test_parser_coverage import ltvm
+        from tests.test_suite_plan import _script, _tree
+
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3", "4"])})
+        monkeypatch.setattr(
+            sp, "dial_values", lambda fs: (self.VALUES, "2026-12-13")
+        )
+        return tree, ltvm
+
+    def _args(self, ltvm: Any, tree: Path, *extra: str) -> argparse.Namespace:
+        return ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "--lustre-tree",
+                str(tree),
+                "--no-ci",
+                *extra,
+            ]
+        )
+
+    def _dry(
+        self,
+        ltvm: Any,
+        tree: Path,
+        capsys: pytest.CaptureFixture[str],
+        *extra: str,
+    ) -> dict[str, Any]:
+        args = self._args(ltvm, tree, "--dry-run", "--json", *extra)
+        assert sq.cmd_suite_queue(args) == 0
+        out: dict[str, Any] = json.loads(capsys.readouterr().out)
+        return out
+
+    def test_off_unless_given(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        off = self._dry(ltvm, tree, capsys)
+        assert "dial" not in off
+        direct = sp.plan(
+            [sp.SuiteSpec("sanity", [], "single", "single")],
+            tree,
+            20 * 60,
+            ci=None,
+            shape_tags={"single": "", "cluster": "cluster"},
+        )
+        assert off["jobs"] == direct
+        full = self._dry(ltvm, tree, capsys, "--dial", "100")
+        assert full["jobs"] == off["jobs"]
+        assert full["dial"]["left_out"] == 0
+
+    def test_dry_run_prints_the_dial(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        got = self._dry(ltvm, tree, capsys, "--dial", "50")
+        assert got["jobs"][0]["only"] == ["1", "3"]
+        assert got["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
+        args = self._args(ltvm, tree, "--dry-run", "--dial", "50")
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert "dial 50%: keeps 50% of the GB-hours" in out
+        assert "2 of 4 subtests left out: sanity 2" in out
+
+    def test_cost_takes_each_shapes_nodes_and_memory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        args = self._args(
+            ltvm,
+            tree,
+            "--dial",
+            "50",
+            "--mem",
+            "3072",
+            "--shape",
+            "c3=cluster:clients=3",
+        )
+        cfg = sq.config_from_args(args)
+        dial = sq.dial_from_args(args, cfg)
+        assert dial is not None
+        # A 3072 MB VM; 4 and 5 nodes of 2048 MB.
+        assert dial.shape_gb == {"single": 3.0, "cluster": 8.0, "c3": 10.0}
+
+    def test_rotation_key_and_refusals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        ran: list[list[str]] = []
+
+        def run(argv: list[str], **kw: Any) -> Any:
+            ran.append(argv)
+            return argparse.Namespace(stdout="abc123\n")
+
+        monkeypatch.setattr(sq.subprocess, "run", run)
+
+        def dial(*extra: str) -> Any:
+            args = self._args(ltvm, tree, *extra)
+            return sq.dial_from_args(args, sq.config_from_args(args))
+
+        d = dial("--dial", "40", "--dial-rotate", "3")
+        assert (d.rotate, d.key) == (3, "abc123")
+        assert ran == [["git", "-C", str(tree), "rev-parse", "HEAD"]]
+        d = dial("--dial", "40", "--dial-rotate", "3", "--dial-key", "x")
+        assert d.key == "x" and len(ran) == 1
+        assert dial("--dial", "40").rotate == 0
+        assert dial() is None
+        for bad in (
+            ["--dial-rotate", "3"],
+            ["--dial-key", "x"],
+            ["--dial", "0"],
+            ["--dial", "101"],
+            ["--dial", "40", "--dial-rotate", "1"],
+            ["--dial", "40", "--dial-key", "x"],
+        ):
+            with pytest.raises(SystemExit):
+                dial(*bad)
+
+    def test_the_record_is_kept_and_survives_resume(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        monkeypatch.setattr(sq, "prepare_resume", lambda q: None)
+        seen: list[sq.Queue] = []
+
+        def run(q: sq.Queue, held: Any) -> int:
+            seen.append(q)
+            held.close()
+            return 0
+
+        monkeypatch.setattr(sq, "_run", run)
+        qdir = tmp_path / "q"
+        args = self._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
+        assert sq.cmd_suite_queue(args) == 0
+        assert "dial 50%" in capsys.readouterr().out
+        saved = json.loads((qdir / sq.STATE).read_text())
+        assert saved["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
+        assert saved["jobs"][0]["only"] == ["1", "3"]
+
+        resume = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(qdir)]
+        )
+        assert sq.cmd_suite_queue(resume) == 0
+        q = seen[-1]
+        assert q.state["dial"] == saved["dial"]
+        assert q.state["jobs"] == saved["jobs"]
+        summary = sq.summarize(qdir, q.state)
+        assert summary["dial"] == saved["dial"]
+        sq.print_summary(summary)
+        assert "dial 50%: 2 subtests left out" in capsys.readouterr().out
+
+        again = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(qdir), "--dial", "20"]
+        )
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(again)
+
+    def test_no_dial_no_summary_line(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
+        q.run()
+        summary = sq.summarize(tmp_path, q.state)
+        assert "dial" not in summary
+
+
+class TestDialOutputs:
+    """The per-subtest table, the curve in the plan, and suite dial."""
+
+    def test_dry_run_table_file_and_json(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        tsv = tmp_path / "out" / "sel.tsv"
+        args = t._args(
+            ltvm, tree, "--dry-run", "--dial", "50", "--dial-table", str(tsv)
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert f"per subtest: {tsv} (and .json)" in out
+        assert "--dial        10   20" in out
+        assert "catches" in out
+        lines = tsv.read_text().splitlines()
+        assert lines[0].split("\t") == list(sp.DIAL_TABLE_COLUMNS)
+        assert [ln.split("\t")[2] for ln in lines[1:]] == ["1", "3", "4", "2"]
+        assert lines[1].split("\t")[-1] == "kept"
+        assert lines[-1].split("\t")[-1] == "left out"
+        data = json.loads(tsv.with_suffix(".json").read_text())
+        assert data["columns"] == list(sp.DIAL_TABLE_COLUMNS)
+        assert [r["subtest"] for r in data["rows"]] == ["1", "3", "4", "2"]
+        got = t._dry(ltvm, tree, capsys, "--dial", "50")
+        assert [r["rank"] for r in got["dial_table"]] == [1, 2, 3, 4]
+        assert len(got["dial"]["curve"]) == 10
+
+    def test_table_options_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        for bad in (
+            ["--dial-table", "x.tsv"],
+            ["--dial", "50", "--dial-table", "x.json"],
+        ):
+            args = t._args(ltvm, tree, *bad)
+            with pytest.raises(SystemExit):
+                sq.dial_from_args(args, sq.config_from_args(args))
+
+    def test_a_queue_writes_its_table_and_points_to_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        seen: list[sq.Queue] = []
+
+        def run(q: sq.Queue, held: Any) -> int:
+            seen.append(q)
+            held.close()
+            return 0
+
+        monkeypatch.setattr(sq, "_run", run)
+        qdir = tmp_path / "q"
+        args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
+        assert sq.cmd_suite_queue(args) == 0
+        table = qdir / sq.DIAL_TABLE
+        assert table.is_file() and table.with_suffix(".json").is_file()
+        assert str(table) in capsys.readouterr().out
+        saved = json.loads((qdir / sq.STATE).read_text())
+        assert saved["dial"]["table"] == str(table)
+        # The rows stay out of queue.json, which is rewritten often.
+        assert "rows" not in saved["dial"]
+        summary = sq.summarize(qdir, seen[0].state)
+        assert summary["dial"]["table"] == str(table)
+        sq.print_summary(summary)
+        assert f"listed in {table}" in capsys.readouterr().out
+
+    def test_explanation(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(["suite", "dial"])
+        assert sq.cmd_suite_dial(args) == 0
+        out = capsys.readouterr().out
+        meta = sp.dial_meta()
+        for want in (
+            "(catches + alpha x suite rate) / (runs + alpha)",
+            f"from {meta['bugs_from']} to {meta['bugs_to']}",
+            "alpha is 10,000 runs",
+            f"made {meta['generated']}",
+            "(local)",
+            "(default)",
+            "--dial-rotate N",
+            "not a guarantee",
+            "Autotest still runs every subtest",
+        ):
+            assert want in " ".join(out.split()), want
+        assert out.isascii()
+        assert " - " not in out and " -- " not in out
+        args = ltvm.build_parser().parse_args(
+            ["suite", "dial", "--zfs", "--json"]
+        )
+        assert sq.cmd_suite_dial(args) == 0
+        got = json.loads(capsys.readouterr().out)
+        assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
+        assert "(zfs)" in " ".join(got["explanation"])
