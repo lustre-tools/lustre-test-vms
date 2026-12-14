@@ -635,6 +635,7 @@ def _create_one_node(
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
     pin: bool | None = None,
+    page_reporting: bool | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -726,6 +727,10 @@ def _create_one_node(
         cmd += ["--host-node", str(host_node)]
     if pin is not None:
         cmd.append("--pin" if pin else "--no-pin")
+    if page_reporting is not None:
+        cmd.append(
+            "--page-reporting" if page_reporting else "--no-page-reporting"
+        )
     if p2pmem and node.is_client:
         cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
@@ -1019,6 +1024,7 @@ def _require_cluster_memory(
     from .qemu_run import (
         PODMAN_LABEL,
         REFUSING_PRESSURE,
+        admitted_mb,
         charged_mb,
         guest_memory_budget,
         live_headroom,
@@ -1059,7 +1065,7 @@ def _require_cluster_memory(
         if room is None:
             return
         headroom, live = room
-        total = sum(sizes.values())
+        total = sum(admitted_mb(m, unmerged_ram) for m in sizes.values())
         if live.pressure != REFUSING_PRESSURE and total <= headroom:
             return
         die(
@@ -1068,7 +1074,11 @@ def _require_cluster_memory(
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
             f"{live.available_mb} MiB available"
-            + (f"\n  memory pressure: {live.pressure}" if live.pressure else "")
+            + (
+                f"\n  memory pressure: {live.describe_pressure()}"
+                if live.pressure
+                else ""
+            )
             + "\n  running VMs and other programs hold this memory; close "
             "programs, stop VMs, or --wait SECONDS"
         )
@@ -1378,6 +1388,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
                     pin=getattr(args, "pin", None),
+                    page_reporting=getattr(args, "page_reporting", None),
                     **disk_opts,
                 ): node
                 for node in wave

@@ -24,7 +24,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import numa_dist, rootless, shmrdma, site_config, vcpu_pin, vm_state
+from . import (
+    mem_packing,
+    numa_dist,
+    page_reporting,
+    rootless,
+    shmrdma,
+    site_config,
+    vcpu_pin,
+    vm_state,
+)
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
 from .nic_spec import speed_device_opts
@@ -268,6 +277,8 @@ class MemoryBudget:
     source: str  # which of the two
     reserve_mb: int
     overcommit: float
+    # [memory] packing = measured; overcommit is then its packing_cap.
+    packing: mem_packing.Packing | None = None
 
     @property
     def budget_mb(self) -> int:
@@ -280,9 +291,15 @@ class MemoryBudget:
         return int(self.budget_mb * self.overcommit)
 
     def describe(self) -> str:
-        return (
+        text = (
             f"{self.source} {self.total_mb} MiB - {self.reserve_mb} MiB reserve"
         )
+        if self.packing is not None:
+            text += (
+                f", packing measured (hold {self.packing.hold:g}, "
+                f"cap {self.packing.cap:g})"
+            )
+        return text
 
 
 def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
@@ -295,8 +312,13 @@ def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
     cgroup_mb = _cgroup_memory_limit_mb(relative=cgroup)
     if 0 < cgroup_mb < total_mb:
         total_mb, source = cgroup_mb, "cgroup memory.max"
+    packing = mem_packing.settings()
     return MemoryBudget(
-        total_mb, source, _memory_reserve(total_mb), _memory_overcommit()
+        total_mb,
+        source,
+        _memory_reserve(total_mb),
+        packing.cap if packing else _memory_overcommit(),
+        packing,
     )
 
 
@@ -502,6 +524,13 @@ class LiveMemory:
     available_mb: int
     # The kernel's own pressure level when it is not normal, else "".
     pressure: str = ""
+    # Memory PSI's some avg10 when it made the pressure critical.
+    psi: float | None = None
+
+    def describe_pressure(self) -> str:
+        if self.psi is None:
+            return self.pressure
+        return f"{self.pressure} (PSI some avg10 {self.psi:g}%)"
 
 
 def live_memory() -> LiveMemory | None:
@@ -551,6 +580,9 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     live = live_memory()
     if live is None:
         return None
+    packing = mem_packing.settings()
+    if packing is not None:
+        return _measured_headroom(live, packing, skip)
     untouched = 0.0
     overcommit = _memory_overcommit()
     for other in _running_vms(skip=skip):
@@ -561,6 +593,33 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
         untouched += left if other.unmerged_ram else left / overcommit
     room = live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
     return room, live
+
+
+def _measured_headroom(
+    live: LiveMemory, packing: mem_packing.Packing, skip: str
+) -> tuple[int, LiveMemory]:
+    """live_headroom under ``[memory] packing = measured``: what is
+    available, less what the running guests may yet grow into and the
+    reserve; critical pressure when memory PSI is over packing_psi."""
+    psi = mem_packing.psi_some_avg10()
+    if psi is not None and psi > packing.psi:
+        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+    growth = sum(
+        mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
+        for o in _running_vms(skip=skip)
+    )
+    reserve = _memory_reserve(_read_meminfo_mb("MemTotal"))
+    return live.available_mb - growth - reserve, live
+
+
+def admitted_mb(mem: int, unmerged: bool) -> int:
+    """What a new guest of *mem* MiB must find room for now: its whole
+    ``-m``, or under ``[memory] packing = measured`` what it is
+    expected to hold."""
+    packing = mem_packing.settings()
+    if packing is None:
+        return mem
+    return mem_packing.expected_mb(mem, unmerged, packing)
 
 
 def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
@@ -576,16 +635,26 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     if room is None:
         return None
     headroom, live = room
-    if live.pressure != REFUSING_PRESSURE and vm.mem <= headroom:
+    need = admitted_mb(vm.mem, vm.unmerged_ram)
+    if live.pressure != REFUSING_PRESSURE and need <= headroom:
         return None
     lines = [f"not enough free host memory to start VM '{vm.name}' now"]
     if live.pressure:
-        lines.append(f"  memory pressure: {live.pressure}")
+        lines.append(f"  memory pressure: {live.describe_pressure()}")
+    lines.append(f"  requested:    {vm.mem} MiB")
+    if need != vm.mem:
+        lines.append(
+            f"  expected:     {need} MiB at its peak ([memory] packing = "
+            "measured)"
+        )
+    less = (
+        "may yet grow into and the reserve"
+        if mem_packing.settings()
+        else f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB"
+    )
     lines += [
-        f"  requested:    {vm.mem} MiB",
         f"  available:    {live.available_mb} MiB",
-        f"  room:         {max(0, headroom)} MiB, less what running VMs "
-        f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB",
+        f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
         "running VMs and other programs hold this memory; close "
         "programs, stop VMs, or --wait SECONDS",
@@ -642,7 +711,13 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
         f"  host budget:  {budget_mb} MiB "
         f"({total_source} {host_total_mb} MiB - {reserve_mb} MiB reserve)",
     ]
-    if overcommit != 1.0:
+    if budget.packing is not None:
+        lines.append(
+            f"  packing:      measured ({site_config.path()}), so running "
+            f"VMs may commit {limit_mb} MiB, packing_cap {overcommit:g} "
+            f"times the budget"
+        )
+    elif overcommit != 1.0:
         lines.append(
             f"  overcommit:   {overcommit:g} ({site_config.path()}), so "
             f"running VMs may commit {limit_mb} MiB, but no single VM "
@@ -681,6 +756,41 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
         "\n".join(lines),
         needed_mb <= budget_mb and podman_mb + charged <= limit_mb,
     )
+
+
+def _cpu_shortfall(vm: VMInfo) -> _Shortfall | None:
+    """Why the host has no CPU for ``vm`` now, under ``[memory] packing
+    = measured``; None in the reserved mode, which leaves CPU alone.
+
+    Packed by memory, a host runs more guests than it has cores, so
+    their vCPUs are capped at packing_vcpu_ratio times the host's CPUs,
+    and nothing starts while CPU PSI's some avg10 is above
+    packing_cpu_psi: runnable threads already wait for a CPU.
+    """
+    packing = mem_packing.settings()
+    if packing is None:
+        return None
+    cpus = mem_packing.host_cpus()
+    limit = int(cpus * packing.vcpu_ratio)
+    used = sum(o.vcpus for o in _running_vms(skip=vm.name))
+    psi = mem_packing.cpu_psi_some_avg10()
+    busy = psi is not None and psi > packing.cpu_psi
+    if used + vm.vcpus <= limit and not busy:
+        return None
+    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    if busy:
+        lines.append(
+            f"  CPU pressure: PSI some avg10 {psi:g}% "
+            f"(packing_cpu_psi {packing.cpu_psi:g}%)"
+        )
+    lines += [
+        f"  requested:    {vm.vcpus} vCPUs",
+        f"  running VMs:  {used} vCPUs of {limit} "
+        f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
+        "",
+        "stop VMs, or --wait SECONDS",
+    ]
+    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
 
 
 @contextmanager
@@ -1316,7 +1426,7 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
     waited = False
     while True:
         with _launch_lock():
-            shortfall = _memory_shortfall(vm)
+            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm)
             if shortfall is None:
                 _start_qemu(vm)
                 return
@@ -1859,6 +1969,7 @@ def _start_qemu(vm: VMInfo) -> None:
 
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
+    qemu_args += page_reporting.qemu_args(vm)
 
     pin_plan = vcpu_pin.plan_for(vm)
     if vm.host_node >= 0:

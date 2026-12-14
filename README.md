@@ -613,6 +613,58 @@ shared-memory VM it counts at overcommit times its size. `ltvm list`
 marks it `no-ksm` (`no_ksm` in `--json`). On macOS, which has no page
 merging, the flag is accepted and does nothing.
 
+Memory a guest frees (page cache it drops, test files it deletes,
+processes that exit) goes back to the host. Each VM has a
+virtio-balloon device with free page reporting: the guest kernel tells
+QEMU which 2 MiB blocks it has free, and QEMU gives them back to the
+host. The balloon is never inflated, so the guest keeps all of
+`--mem`. Without it, a guest that wrote 1 GB to tmpfs and deleted it
+kept that 1 GB on the host; with it, the host had about 750 MB of it
+back within ten seconds. `--no-page-reporting` leaves the device off
+(`create` and `cluster create`), and an admin can turn it off for
+every VM that does not ask for it:
+
+```ini
+# /etc/ltvm.conf
+[memory]
+page_reporting = off
+```
+
+```bash
+ltvm vm set co1-single --page-reporting off   # on, off or default
+```
+
+#### Packing a dedicated test host
+
+The count above keeps a developer's machine safe, and it leaves a
+host that runs nothing but test VMs (a CI host, a shared build box)
+mostly empty: with KSM and free page reporting a guest running sanity
+holds about a third of its `--mem` on average and half at its peak.
+Such a host can admit guests by what they hold instead:
+
+```ini
+# /etc/ltvm.conf -- only on a host that does nothing but run VMs
+[memory]
+packing = measured
+```
+
+Then a VM starts when the host's available memory holds, after the
+reserve, both what the new VM is expected to take at its peak
+(`packing_hold` of its `--mem`, 0.5 unless set) and what the running
+VMs may still grow into (each one's expected peak less what it holds
+now, its PSS). A VM with `--no-ksm` or shared memory is expected to
+take all of its `--mem`. Nothing starts while the kernel reports memory
+pressure (PSI `some avg10` above `packing_psi`, 5% unless set), and the
+running VMs' `--mem` together never passes `packing_cap` times the
+budget (3 unless set), whatever they hold. Packed by memory, a host
+runs more guests than it has cores, so CPU is checked too: the running
+VMs' vCPUs together stay within `packing_vcpu_ratio` times the host's
+CPUs (2 unless set), and nothing starts while CPU PSI `some avg10` is
+above `packing_cpu_psi` (20% unless set). `--wait` waits for all of
+it, and `ltvm list` shows the mode next to the budget. It is off by
+default, and it is not for a desktop: the guests then hold most of the
+host's memory, and a burst in one can push the host into swap.
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on

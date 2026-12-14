@@ -152,6 +152,14 @@ unless set; the same goes for it. When overcommit is unset, a refusal
 says whether KSM is on; `ltvm install` and `ltvm doctor --fix` turn it
 on. Pass the suggestion to the user rather than act on it.
 
+On a dedicated test host the admin may have set `[memory] packing =
+measured`: VMs are then admitted by the memory the running guests hold
+(their PSS against MemAvailable) rather than by their `--mem`, with a
+hard cap on the total, and nothing starts while the host is under
+memory pressure. `ltvm list` shows it next to the budget. It is the
+admin's setting, as overcommit is; do not change it to get past a
+refusal.
+
 `--no-ksm` keeps one VM's memory out of the host's page merging (KSM).
 Use it for timing runs: on a host with KSM on, a guest that writes a
 merged page waits for a host page fault, and a test that fills a lot of
@@ -169,6 +177,13 @@ ltvm create co1-timing --no-ksm
 ltvm cluster create co1 mgs+mds:co1-mds:1 oss:co1-oss:2 client:co1-c --no-ksm
 ltvm stop co1-timing && ltvm vm set co1-timing --ksm on && ltvm start co1-timing
 ```
+
+Every VM has a virtio-balloon with free page reporting, so memory the
+guest frees goes back to the host within seconds instead of staying
+with the VM. The guest keeps all of its `--mem`; nothing to do. It can
+be turned off per VM with `--no-page-reporting` (`ltvm vm set <name>
+--page-reporting off` on a stopped VM), or for the host with `[memory]
+page_reporting = off` in `/etc/ltvm.conf`.
 
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing
 Lustre CPTs (`cpu_npartitions`, `cpu_pattern`): the vCPUs, which N must

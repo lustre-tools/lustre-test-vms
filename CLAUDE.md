@@ -1029,6 +1029,30 @@ podman machine with it.  Linux PSI is not read.  Nothing acts after
 a launch: a guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
+**Measured packing:** `[memory] packing = measured` in
+`/etc/ltvm.conf` (`mem_packing.py`; `reserved`, the default, is the
+count above) is for hosts that only run guests.  `memory_budget()`
+then takes `packing_cap` (3) as the overcommit, so the `-m` sum is a
+hard cap, and `live_headroom` becomes `_measured_headroom`: MemAvailable
+less the reserve (not the 1 GiB floor) less what each running guest may
+still grow into, `packing_hold` (0.5) of its `-m` less its PSS from
+`/proc/<pid>/smaps_rollup` (PSS, not RSS, because KSM's shared pages
+are divided among the guests that map them; an unreadable PSS counts
+as nothing held yet).  The new guest needs room for its expected hold
+(`admitted_mb`), and `cluster create` sums its nodes the same way.  An
+unmerged guest (`unmerged_ram`) is expected to hold all of its `-m`.
+Memory PSI `some avg10` above `packing_psi` (5) makes the pressure
+critical, which refuses every launch until it falls.  CPU too, in
+`_cpu_shortfall`, called after the memory check in the launch loop:
+running vCPUs plus the new guest's at most `packing_vcpu_ratio` (2)
+times the CPUs in this process's affinity, and CPU PSI `some avg10` at
+most `packing_cpu_psi` (20).  The reserved mode checks no CPU.  Linux
+only.  The
+defaults come from the design docs'
+`plans/ltvm-test-time/research/free-page-reporting.md`: rocky9 guests
+running sanity, sanityn and recovery-small with KSM and free page
+reporting.
+
 **No KSM for one VM:** `--no-ksm` (`create`, `cluster create`; `vm set
 --ksm on|off` on a stopped VM) is `NO_KSM` in the `.info` file, and
 `qemu_run.mem_merge_arg()` adds `mem-merge=off` to `-machine`, so QEMU
@@ -1045,6 +1069,25 @@ Nothing is added on macOS, which has no KSM; create and `vm set` say so.
 under `-machine <type>,help`.  Live, `/proc/<pid>/ksm_stat` of a
 `--no-ksm` guest says `ksm_mergeable: no` and its RAM mapping has no
 `mg` in VmFlags.
+
+**Free page reporting:** every VM gets `-device
+virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on`
+(`page_reporting.py`), last of the devices so nothing else changes PCI
+slot.  The guest kernel reports free blocks of pageblock_order (2 MiB on
+x86_64) and QEMU discards them with MADV_DONTNEED, so memory a guest
+frees goes back to the host instead of waiting for KSM to find it as
+zero pages, which it never does for stale data.  The balloon is never
+inflated.  The rocky9 and rocky10 kernels have `PAGE_REPORTING=y` and
+`VIRTIO_BALLOON=m`; udev loads the module from the device's modalias,
+so the image needs nothing.  The driver turns reporting off if the
+guest poisons freed pages with a nonzero value and QEMU cannot be told
+(it can: `page-poison` is on by default); `init_on_free=1` is
+compatible.  `PAGE_REPORTING` in the `.info` file: `1`/`0` as
+`--page-reporting`/`--no-page-reporting` asked (`create`, `cluster
+create`; `vm set --page-reporting on|off|default` on a stopped VM),
+empty for the host's default, `[memory] page_reporting` in
+`/etc/ltvm.conf`, which is on unless set.  macOS gets nothing: it has
+not been measured there.
 
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the

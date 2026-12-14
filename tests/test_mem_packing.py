@@ -1,0 +1,332 @@
+"""[memory] packing = measured: admission by the memory guests hold."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from ltvm_pkg import mem_packing, qemu_run, vm_cluster
+from ltvm_pkg.vm_state import VMInfo
+from tests.test_qemu_run import tmp_vmdir  # noqa: F401
+
+
+@pytest.fixture
+def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    conf = tmp_path / "ltvm.conf"
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+    monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
+    mem_packing._warned.clear()
+    return conf
+
+
+@pytest.fixture
+def measured(site: Path) -> Path:
+    site.write_text(
+        "[memory]\npacking = measured\npacking_hold = 0.5\n"
+        "packing_cap = 3\npacking_psi = 5\nreserve = 1G\n"
+    )
+    return site
+
+
+class TestSettings:
+    def test_reserved_by_default(self, site: Path) -> None:
+        assert mem_packing.settings() is None
+        site.write_text("[memory]\npacking = reserved\n")
+        assert mem_packing.settings() is None
+
+    def test_measured_defaults(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = measured\n")
+        assert mem_packing.settings() == mem_packing.Packing(
+            mem_packing.DEFAULT_HOLD,
+            mem_packing.DEFAULT_CAP,
+            mem_packing.DEFAULT_PSI,
+        )
+
+    def test_measured_values(self, measured: Path) -> None:
+        assert mem_packing.settings() == mem_packing.Packing(0.5, 3.0, 5.0)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "packing_hold = 0",
+            "packing_hold = 2",
+            "packing_cap = 0.5",
+            "packing_psi = lots",
+        ],
+    )
+    def test_bad_number_warns_and_is_the_default(
+        self, site: Path, line: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        site.write_text(f"[memory]\npacking = measured\n{line}\n")
+        got = mem_packing.settings()
+        assert got == mem_packing.Packing(
+            mem_packing.DEFAULT_HOLD,
+            mem_packing.DEFAULT_CAP,
+            mem_packing.DEFAULT_PSI,
+        )
+        assert "warning: ignoring [memory]" in capsys.readouterr().err
+
+    def test_unknown_mode_is_reserved(
+        self, site: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        site.write_text("[memory]\npacking = dense\n")
+        assert mem_packing.settings() is None
+        assert "packing must be one of" in capsys.readouterr().err
+
+    def test_macos_is_reserved(
+        self, measured: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
+        assert mem_packing.settings() is None
+
+
+class TestReaders:
+    def test_pss_of_this_process(self) -> None:
+        got = mem_packing.pss_mb(os.getpid())
+        if not Path(f"/proc/{os.getpid()}/smaps_rollup").exists():
+            assert got is None
+        else:
+            assert got is not None and got > 0
+
+    def test_pss_of_no_process(self) -> None:
+        assert mem_packing.pss_mb(0) is None
+        assert mem_packing.pss_mb(2**22 + 12345) is None
+
+    def test_psi(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        psi = tmp_path / "memory"
+        psi.write_text(
+            "some avg10=12.50 avg60=3.00 avg300=1.00 total=1\n"
+            "full avg10=2.00 avg60=0.00 avg300=0.00 total=1\n"
+        )
+        monkeypatch.setattr(mem_packing, "PSI_PATH", psi)
+        assert mem_packing.psi_some_avg10() == 12.5
+        monkeypatch.setattr(mem_packing, "PSI_PATH", tmp_path / "none")
+        assert mem_packing.psi_some_avg10() is None
+
+
+class TestExpected:
+    P = mem_packing.Packing(0.4, 3.0, 5.0)
+
+    def test_merged_and_not(self) -> None:
+        assert mem_packing.expected_mb(2560, False, self.P) == 1024
+        assert mem_packing.expected_mb(2560, True, self.P) == 2560
+
+    def test_growth(self) -> None:
+        with patch.object(mem_packing, "pss_mb", return_value=600):
+            assert mem_packing.growth_mb(2560, False, 1, self.P) == 424
+        with patch.object(mem_packing, "pss_mb", return_value=1500):
+            assert mem_packing.growth_mb(2560, False, 1, self.P) == 0
+        with patch.object(mem_packing, "pss_mb", return_value=None):
+            assert mem_packing.growth_mb(2560, False, 1, self.P) == 1024
+
+
+def _running(tmp_vmdir: Path, *specs: tuple[str, int, bool]) -> None:  # noqa: F811
+    for i, (name, mem, no_ksm) in enumerate(specs):
+        VMInfo(
+            name=name, ip=f"10.0.0.{i + 2}", pid=100 + i, mem=mem, no_ksm=no_ksm
+        ).save()
+
+
+class TestAdmission:
+    def _live(self, available: int, psi: float | None = 0.0) -> object:
+        return (
+            patch.object(
+                qemu_run,
+                "live_memory",
+                return_value=qemu_run.LiveMemory(available),
+            ),
+            patch.object(mem_packing, "psi_some_avg10", return_value=psi),
+            patch.object(qemu_run, "is_running", return_value=True),
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=16384),
+        )
+
+    def test_budget_takes_the_cap(self, measured: Path) -> None:
+        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
+            budget = qemu_run.memory_budget()
+        assert budget is not None
+        assert budget.packing == mem_packing.Packing(0.5, 3.0, 5.0)
+        assert budget.overcommit == 3.0
+        assert budget.limit_mb == 3 * (16384 - 1024)
+        assert budget.describe().endswith(
+            ", packing measured (hold 0.5, cap 3)"
+        )
+
+    def test_reserved_budget_is_unchanged(self, site: Path) -> None:
+        site.write_text("[memory]\novercommit = 2\n")
+        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
+            budget = qemu_run.memory_budget()
+        assert budget is not None
+        assert budget.packing is None
+        assert budget.overcommit == 2.0
+        assert "packing" not in budget.describe()
+
+    def test_headroom_takes_growth_and_reserve(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        _running(tmp_vmdir, ("a", 2560, False), ("b", 2048, True))
+        a, b, c, d = self._live(10000)
+        with a, b, c, d, patch.object(mem_packing, "pss_mb", return_value=800):
+            room = qemu_run.live_headroom()
+        # a may grow 1280 - 800, b (not merged) 2048 - 800; 1 GiB reserve.
+        assert room is not None
+        assert room[0] == 10000 - 480 - 1248 - 1024
+
+    def test_admits_the_expected_hold(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
+        # Room for 1280 (half its -m) but not for 2560.
+        a, b, c, d = self._live(1024 + 1300)
+        with a, b, c, d:
+            assert qemu_run._live_shortfall(new) is None
+        a, b, c, d = self._live(1024 + 1200)
+        with a, b, c, d:
+            short = qemu_run._live_shortfall(new)
+        assert short is not None and short.fits_when_idle
+        assert "expected:     1280 MiB" in short.message
+
+    def test_psi_refuses(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
+        a, b, c, d = self._live(12000, psi=7.5)
+        with a, b, c, d:
+            short = qemu_run._live_shortfall(new)
+        assert short is not None
+        assert "critical (PSI some avg10 7.5%)" in short.message
+        a, b, c, d = self._live(12000, psi=None)
+        with a, b, c, d:
+            assert qemu_run._live_shortfall(new) is None
+
+    def test_reserved_mode_wants_the_whole_size(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
+        a, b, c, d = self._live(1024 + 2000)
+        with a, b, c, d:
+            assert qemu_run._live_shortfall(new) is not None
+
+    def test_cap_refuses(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # Budget 3072, cap 3: 9216 MiB of -m.  Three 2560 guests run.
+        _running(
+            tmp_vmdir,
+            ("a", 2560, False),
+            ("b", 2560, False),
+            ("c", 2560, False),
+        )
+        new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
+        with (
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=4096),
+            patch.object(qemu_run, "is_running", return_value=True),
+        ):
+            short = qemu_run._memory_shortfall(new)
+        assert short is not None
+        assert "packing:      measured" in short.message
+        assert "packing_cap 3" in short.message
+
+    def test_cluster_counts_expected_holds(self, measured: Path) -> None:
+        nodes = [
+            vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
+            vm_cluster.parse_node_spec("client:k-c"),
+        ]
+        budget = qemu_run.MemoryBudget(
+            16384, "MemTotal", 1024, 3.0, mem_packing.Packing(0.5, 3.0, 5.0)
+        )
+        live = qemu_run.LiveMemory(5000)
+        with (
+            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=[]),
+            patch("ltvm_pkg.qemu_run.live_headroom", return_value=(2100, live)),
+        ):
+            # Two 2048 nodes are expected to hold 2048 together.
+            vm_cluster._require_cluster_memory(nodes, 2048, {}, None, 0)
+            with pytest.raises(SystemExit):
+                vm_cluster._require_cluster_memory(nodes, 2560, {}, None, 0)
+
+
+class TestCpu:
+    def _check(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        running_vcpus: list[int],
+        psi: float | None,
+        vcpus: int = 4,
+    ) -> object:
+        for i, n in enumerate(running_vcpus):
+            VMInfo(
+                name=f"r{i}", ip=f"10.0.0.{i + 2}", pid=100 + i, vcpus=n
+            ).save()
+        new = VMInfo(name="new", ip="10.0.0.99", vcpus=vcpus)
+        with (
+            patch.object(qemu_run, "is_running", return_value=True),
+            patch.object(mem_packing, "host_cpus", return_value=8),
+            patch.object(mem_packing, "cpu_psi_some_avg10", return_value=psi),
+        ):
+            return qemu_run._cpu_shortfall(new)
+
+    def test_reserved_mode_ignores_cpu(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        assert self._check(tmp_vmdir, [4] * 10, 90.0) is None
+
+    def test_within_the_ratio(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # 2 x 8 CPUs: three 4-vCPU guests and a fourth fit.
+        assert self._check(tmp_vmdir, [4, 4, 4], 1.0) is None
+
+    def test_over_the_ratio(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        short = self._check(tmp_vmdir, [4, 4, 4, 4], 0.0)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert short.fits_when_idle
+        assert "16 vCPUs of 16" in short.message
+
+    def test_too_big_for_the_host(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        short = self._check(tmp_vmdir, [], 0.0, vcpus=32)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert not short.fits_when_idle
+
+    def test_cpu_pressure_refuses(
+        self,
+        measured: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        short = self._check(tmp_vmdir, [4], 35.0)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert "PSI some avg10 35%" in short.message
+
+    def test_settings(self, site: Path) -> None:
+        site.write_text(
+            "[memory]\npacking = measured\npacking_vcpu_ratio = 3\n"
+            "packing_cpu_psi = 10\n"
+        )
+        got = mem_packing.settings()
+        assert got is not None
+        assert (got.vcpu_ratio, got.cpu_psi) == (3.0, 10.0)
