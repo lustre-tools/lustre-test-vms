@@ -36,18 +36,18 @@ uses the reserved count without it.  In measured mode:
   times the host's CPUs, and nothing is admitted while CPU PSI's
   ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
 
-``packing = pooled`` (mem_pool, mem_watch) packs tighter.  It counts
-each guest at its expected hold, not its peak, and adds one margin for
-them all, because the guests' peaks do not come together: k standard
-deviations of their summed hold plus what they may grow while the
-watcher reacts.  It does not need KSM (the shares come from what KSM
-is doing), it counts other users' QEMUs and build containers, and the
-suite queue runs a watcher that pauses or evicts its own guests when
-the host runs short (suite_queue.QueueWatch).  It never falls back to
-the reserved count, which would admit under the watcher's lines.
-CPU is admitted on the host's measured busy share plus the new guest's
-expected use (qemu_run._pooled_cpu_shortfall), with the vCPU ratio only
-a loose ceiling.
+``packing = pooled`` (mem_pool, mem_watch) counts each guest at its
+expected hold, not its peak, and adds one margin for them all, because
+the guests' peaks do not come together: k standard deviations of their
+summed hold plus what they may grow while the watcher reacts.  It does
+not need KSM (the shares come from what KSM is doing), it counts other
+users' QEMUs and build containers, and the suite queue runs a watcher
+that pauses or evicts its own guests when the host runs short
+(suite_queue.QueueWatch).  It never falls back to the reserved count,
+which would admit under the watcher's lines.  CPU is admitted on the
+host's measured busy share plus the new guest's expected use
+(qemu_run._pooled_cpu_shortfall), with the vCPU ratio only a loose
+ceiling.
 
 Linux only: macOS keeps the reserved count.
 """

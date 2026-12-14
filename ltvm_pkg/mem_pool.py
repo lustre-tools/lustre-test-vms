@@ -36,20 +36,26 @@ Who counts how:
   may grow to its ``memory.max``, or to ``packing_build_mb`` without
   one.  What every process holds now is already out of MemAvailable.
 
-The priors come from 15 s samples of each guest's PSS while its tests
-ran (lustre_design_docs plans/ltvm-test-time/scripts/pack_priors.py,
-data in research/ksm/ and, for Sookie, data/sookie-dense-1214/),
-rocky9, 2560 MB single VMs and 2048 MB cluster nodes at 4 vCPUs,
-sanity, sanityn and recovery-small:
+The priors come from samples of each guest's memory while its tests
+ran, rocky9 guests at 4 vCPUs running the single-VM review suites on
+Sookie (lustre_design_docs plans/ltvm-test-time/scripts/ksm_compare.py
+and pack_priors.py, data/sookie-ksm-1214/ and data/sookie-dense-1214/):
 
-    KSM merging:  single VM 0.29 of -m (sd 0.11), cluster node 0.23
-                  (sd 0.06; 0.09 is the sd of RSS shares on Sookie's
-                  review mix, taken as the larger)
-    no KSM:       single VM 0.65 to 0.73 (sd 0.06 to 0.08); nodes not
+    KSM merging:  single VM 0.46 of -m (sd 0.13), the 2 GiB guests' PSS
+                  (0.43 at 2.5 GiB); cluster node 0.44 (sd 0.10), not
+                  measured: Sookie's nodes held the same RSS share as
+                  its single VMs without merging (0.61 and 0.62), so a
+                  node is scaled from that by the PSS/RSS ratio KSM
+                  gave the 2 GiB single VMs (0.72), and its sd by
+                  theirs (0.125 with KSM over 0.108 without)
+    no KSM:       single VM 0.65 to 0.75 (sd 0.06 to 0.09); nodes not
                   measured, taken as the same
 
-and the most any guest held: 0.675 and 0.54 with KSM, 0.82 without
-(0.91 for one 4 GB guest on Sookie, taken as 0.85).
+and the most any guest held: 0.86 single (2.5 GiB) and 0.79 for a node
+(its RSS without merging, which KSM can only lower) with KSM, 0.82
+without (0.91 for one 4 GB guest on Sookie, taken as 0.85).  Run
+locally with KSM, sanity, sanityn and recovery-small alone held 0.29
+(single) and 0.23 (node): the review mix holds more.
 
 Sookie's review-mix run (about 40 guests, RSS every 5 s) put the busy
 guests' summed hold up to 2.95 of those (independent) standard
@@ -81,16 +87,16 @@ NODE = "node"
 
 # (KSM merging?, kind) -> (mean, sd) share of -m held while tests run.
 PRIORS: dict[tuple[bool, str], tuple[float, float]] = {
-    (True, SINGLE): (0.29, 0.11),
-    (True, NODE): (0.24, 0.09),
+    (True, SINGLE): (0.46, 0.13),
+    (True, NODE): (0.44, 0.10),
     (False, SINGLE): (0.72, 0.09),
     (False, NODE): (0.72, 0.09),
 }
 # The most of its -m a guest was seen to hold while its tests ran: what
 # a guest that is not the queue's is expected to reach.
 PEAKS: dict[tuple[bool, str], float] = {
-    (True, SINGLE): 0.68,
-    (True, NODE): 0.55,
+    (True, SINGLE): 0.86,
+    (True, NODE): 0.79,
     (False, SINGLE): 0.85,
     (False, NODE): 0.85,
 }

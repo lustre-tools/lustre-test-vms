@@ -143,24 +143,47 @@ class TestPlan:
     def test_without_ksm_the_priors_are_higher(self) -> None:
         on = mem_pool.plan(9e9, 0, [], [], [(2560, SINGLE, False)], P, True)
         off = mem_pool.plan(9e9, 0, [], [], [(2560, SINGLE, False)], P, False)
-        assert off.need > 2 * on.need
+        assert off.need > 1.5 * on.need
 
     def test_nodes_use_their_prior(self) -> None:
         r = mem_pool.plan(9e9, 0, [], [], [(2048, NODE, False)], P, True)
         assert r.need == math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
 
-    def test_hundred_gb_holds_about_120_single_vms(self) -> None:
-        """What the defaults buy: 2.5 GB single VMs on 100 GB of room."""
+    def test_ksm_priors_are_sookies_review_mix(self) -> None:
+        # Sookie, 2026-12-14: the single-VM review suites with KSM's
+        # scan-time advisor on; nodes scaled from single VMs.
+        assert mem_pool.PRIORS[(True, SINGLE)] == (0.46, 0.13)
+        assert mem_pool.PRIORS[(True, NODE)] == (0.44, 0.10)
+        assert mem_pool.PRIORS[(False, SINGLE)] == (0.72, 0.09)
+        assert mem_pool.PEAKS[(True, SINGLE)] == 0.86
+        assert mem_pool.PEAKS[(True, NODE)] == 0.79
+
+    @pytest.mark.parametrize(
+        ("mem", "kind", "ksm", "lo", "hi"),
+        [
+            (2560, SINGLE, True, 75, 82),
+            (2048, SINGLE, True, 95, 101),
+            (2048, NODE, True, 100, 108),
+            (2560, SINGLE, False, 50, 54),
+        ],
+    )
+    def test_what_hundred_gb_holds(
+        self, mem: int, kind: str, ksm: bool, lo: int, hi: int
+    ) -> None:
+        """What the defaults buy on 100 GB of room."""
         n = 0
         while True:
-            guests = [_q(f"g{i}", 0) for i in range(n)]
+            guests = [
+                Guest(f"g{i}", mem, 0, kind, queue=True, age=1e4)
+                for i in range(n)
+            ]
             r = mem_pool.plan(
-                102400, 0, guests, [], [(2560, SINGLE, False)], P, True
+                102400, 0, guests, [], [(mem, kind, False)], P, ksm
             )
             if not r.fits:
                 break
             n += 1
-        assert 110 <= n <= 125
+        assert lo <= n <= hi
 
     def test_describe(self) -> None:
         r = mem_pool.plan(9e9, 0, [], [], [(2560, SINGLE, False)], P, True)
