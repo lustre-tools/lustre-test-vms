@@ -332,6 +332,42 @@ class TestReadyImage:
         assert not [w for w, _ in ops.calls if w.startswith("ready")]
 
 
+class TestChunkForTarget:
+    def _jobs(self, n: int, est: float) -> list[dict[str, Any]]:
+        return [_job(f"s.{i}", ["1"], int(est)) for i in range(n)]
+
+    def test_spare_machines_get_long_jobs(self) -> None:
+        # 2 h of work on 12 VMs is 10 min each: a 60 min target leaves
+        # 47 min for the longest job.
+        jobs = self._jobs(24, 300)
+        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 12}, 3600)
+        assert chunk == 3600 - sq.BRING_UP_SECONDS - 600
+        assert notes == []
+
+    def test_a_tight_target_cuts_short_and_says_what_it_needs(self) -> None:
+        jobs = self._jobs(40, 600)  # 400 min of work
+        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 4}, 2400)
+        assert chunk is None
+        assert len(notes) == 1
+        # 24000 s over (2400 - 180 - 300) s per VM
+        assert notes[0].endswith("that needs about 13")
+
+    def test_clusters_count_against_their_own_slots(self) -> None:
+        jobs = self._jobs(2, 600)
+        c = _job("c.1", ["1"], 3000)
+        c["shape"] = "cl"
+        cfg = {
+            "max_vms": 2,
+            "max_clusters": 1,
+            "shapes": {
+                "single": {"kind": "single"},
+                "cl": {"kind": "cluster"},
+            },
+        }
+        chunk, _ = sq.chunk_for_target(jobs + [c], cfg, 3600)
+        assert chunk == 3600 - sq.BRING_UP_SECONDS - 3000
+
+
 class TestWorkers:
     def test_all_pass_and_every_vm_is_destroyed(self, tmp_path: Path) -> None:
         jobs = [

@@ -1549,7 +1549,9 @@ class TestQueueDefaults:
     def test_four_vcpus_and_forty_minute_chunks(self) -> None:
         args = self._parse()
         assert args.vcpus is None
-        assert args.chunk_minutes == 40.0
+        # unset, so --target-minutes can tell it was not given
+        assert args.chunk_minutes is None
+        assert sq.DEFAULT_CHUNK_MINUTES == 40.0
         assert args.placed_skips_fail is None
         cfg = {**CFG, "vcpus": args.vcpus}
         shapes = ss.shapes_from_args(
