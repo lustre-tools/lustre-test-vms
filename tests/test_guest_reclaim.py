@@ -69,6 +69,68 @@ def _modinfo(vm: VMInfo, *entries: bytes) -> None:
 ORDER_ENTRY = b"page_reporting.parm=page_reporting_order:Set page reporting"
 
 
+class TestActive:
+    @pytest.mark.parametrize(
+        ("cmdline", "want"),
+        [
+            (" ".join(ALL), True),
+            ("page_reporting.page_reporting_order=2 init_on_free=on", True),
+            (" ".join(ALL) + " init_on_free=0", False),
+            (" ".join(ALL) + " page_reporting.page_reporting_order=9", False),
+            (guest_reclaim.INIT_ON_FREE, False),
+            (guest_reclaim.REPORTING_ORDER, False),
+            ("page_reporting.page_reporting_order=x init_on_free=1", False),
+            ("", False),
+        ],
+    )
+    def test_active(self, cmdline: str, want: bool) -> None:
+        assert guest_reclaim.active(cmdline) is want
+
+    def _proc(self, tmp_path: Path, *argv: str) -> Path:
+        (tmp_path / "7").mkdir()
+        (tmp_path / "7" / "cmdline").write_bytes(
+            b"\0".join(a.encode() for a in argv) + b"\0"
+        )
+        return tmp_path
+
+    def test_booted_with(self, tmp_path: Path) -> None:
+        proc = self._proc(
+            tmp_path,
+            "qemu-system-x86_64",
+            "-device",
+            page_reporting.DEVICE,
+            "-append",
+            "console=ttyS0 quiet " + " ".join(ALL),
+        )
+        assert guest_reclaim.booted_with(7, proc)
+
+    def test_booted_without_the_balloon(self, tmp_path: Path) -> None:
+        proc = self._proc(
+            tmp_path, "qemu-system-x86_64", "-append", " ".join(ALL)
+        )
+        assert not guest_reclaim.booted_with(7, proc)
+
+    def test_gone(self, tmp_path: Path) -> None:
+        assert not guest_reclaim.booted_with(7, tmp_path)
+
+    def test_expected(self, tmp_vmdir: Path) -> None:  # noqa: F811
+        vm = _make_vm(tmp_vmdir)
+        _modinfo(vm, ORDER_ENTRY)
+        with (
+            patch.object(guest_reclaim, "is_macos", return_value=False),
+            patch.object(page_reporting, "is_macos", return_value=False),
+        ):
+            assert guest_reclaim.expected(vm)
+            vm.kernel_args = "init_on_free=0"
+            assert not guest_reclaim.expected(vm)
+            vm.kernel_args = ""
+            vm.page_reporting = False
+            assert not guest_reclaim.expected(vm)
+            vm.page_reporting = None
+            vm.guest_reclaim = False
+            assert not guest_reclaim.expected(vm)
+
+
 class TestParser:
     def test_create(self, parser: argparse.ArgumentParser) -> None:
         get = lambda *a: parser.parse_args(["create", "co1-x", *a])  # noqa: E731
@@ -299,6 +361,33 @@ class TestCluster:
         argv = self._argv()
         assert "--guest-reclaim" not in argv
         assert "--no-guest-reclaim" not in argv
+
+    @pytest.mark.parametrize(
+        ("flags", "want"),
+        [([], True), (["--no-guest-reclaim"], False), (["--no-ksm"], False)],
+    )
+    def test_memory_check_knows_it(
+        self, parser: argparse.ArgumentParser, flags: list[str], want: bool
+    ) -> None:
+        """The cluster-wide memory check counts the nodes with reclaim
+        by its priors."""
+        from ltvm_pkg.cli import cluster as cli_cluster
+
+        args = parser.parse_args(
+            ["cluster", "create", "k", "mgs+mds:k-mds:1", *flags]
+        )
+        with (
+            patch.object(cli_cluster, "_cluster_privileges", return_value=None),
+            patch.object(guest_reclaim, "is_macos", return_value=False),
+            patch.object(page_reporting, "is_macos", return_value=False),
+            patch.object(
+                vm_cluster,
+                "_require_cluster_memory",
+                side_effect=SystemExit(0),
+            ) as check,
+        ):
+            args.func(args)
+        assert check.call_args.kwargs["reclaim"] is want
 
 
 @pytest.mark.parametrize(

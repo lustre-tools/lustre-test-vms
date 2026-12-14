@@ -1108,7 +1108,12 @@ KSM merging; 1.0 without), or for a running one `packing_others` of
 it when set; an unmerged one at its `-m`.  A new non-evictable guest
 always counts at `worst_share` (`Room.fixed`).  The share is the
 larger of the `PRIORS` mean and what the settled evictable guests
-(SETTLED_S) hold now.  `ksm_merging()` decides which priors and worst
+(SETTLED_S) hold now.  A guest booted with guest reclaim's arguments
+(`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
+QEMU's `-append`; a new guest's from `guest_reclaim.expected()`, passed
+as `plan(..., reclaim)`) takes `RECLAIM_PRIORS` (0.27 single, 0.22
+node) while KSM merges, and its observed share is kept apart
+("single reclaim"); its worst case stays `PEAKS`.  `ksm_merging()` decides which priors and worst
 case apply: `run` is 1 and either `pages_sharing + ksm_zero_pages` is
 at least KSM_SAVES (15%) of the QEMUs' RSS (`host_ksm.guest_pages`),
 or `host_ksm.scan_estimate` of that memory (of `host_pages()` with no
@@ -1116,8 +1121,9 @@ guests) is within `host_ksm.SLOW_SCAN_S`, the doctor's line.  The
 margin is `packing_k` (3) times the square root of the evictable
 guests' summed variance plus `RISE_MB_S` times `packing_react` (4 s)
 times the square root of their count.  On 100 GB of room, 78
-evictable 2.5 GB guests fit with KSM merging (52 without); 46
-non-evictable ones (40 without, the reserved count's figure).  Pooled
+evictable 2.5 GB guests fit with KSM merging (135 with guest reclaim,
+52 without KSM); 46 non-evictable ones (40 without, the reserved
+count's figure).  Pooled
 admission's default reserve is 25% capped at 4 GiB
 (`_memory_reserve(total, pooled=True)`, `_POOLED_RESERVE_CAP_MB`; an
 explicit `[memory] reserve` wins), held back from MemAvailable where the

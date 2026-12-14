@@ -784,9 +784,11 @@ three standard deviations of their summed hold, plus what they may
 grow in the few seconds before anything can react. On 100 GB, that is
 about 78 queue guests of 2.5 GB, 98 of 2 GB or 104 cluster nodes of
 2 GB with KSM merging, and 52 of 2.5 GB without KSM, where measured
-would fall back to 40. Every other guest counts at its worst case, as
-above: 46 of 2.5 GB, 58 of 2 GB or 63 cluster nodes of 2 GB with KSM
-merging, and 40 of 2.5 GB without.
+would fall back to 40. Guests booted with guest reclaim (see below)
+hold less, so a queue of them fits about 135 of 2.5 GB, 170 of 2 GB or
+209 cluster nodes of 2 GB with KSM merging. Every other guest counts
+at its worst case, as above, reclaim or not: 46 of 2.5 GB, 58 of 2 GB
+or 63 cluster nodes of 2 GB with KSM merging, and 40 of 2.5 GB without.
 
 It does not need KSM: it reads whether KSM is merging and takes the
 shares to match. KSM counts as merging when it is on and either the

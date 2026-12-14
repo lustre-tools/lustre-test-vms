@@ -310,20 +310,115 @@ class TestEvictability:
         assert "2560 MiB of it not evictable, counted at all its -m" in text
 
 
-def _hundred_gb(mem: int, kind: str, ksm: bool, evict: bool) -> int:
+def _hundred_gb(
+    mem: int, kind: str, ksm: bool, evict: bool, reclaim: bool = False
+) -> int:
     """How many guests of one kind 100 GB of room admits."""
     n = 0
     while True:
         guests = [
-            Guest(f"g{i}", mem, 0, kind, evictable=evict, age=1e4)
+            Guest(
+                f"g{i}", mem, 0, kind, evictable=evict, age=1e4, reclaim=reclaim
+            )
             for i in range(n)
         ]
         r = mem_pool.plan(
-            102400, 0, guests, [], [(mem, kind, False, evict)], P, ksm
+            102400, 0, guests, [], [(mem, kind, False, evict)], P, ksm, reclaim
         )
         if not r.fits:
             return n
         n += 1
+
+
+class TestReclaim:
+    """Guests booted with guest reclaim's arguments hold less."""
+
+    def test_new_guests_use_the_reclaim_prior(self) -> None:
+        for kind, mem in ((SINGLE, 2048), (NODE, 2048)):
+            r = mem_pool.plan(
+                9e9, 0, [], [], [(mem, kind, False, True)], P, True, True
+            )
+            mean, sd = mem_pool.RECLAIM_PRIORS[kind]
+            assert r.need == math.ceil(mean * mem)
+            want = 3 * sd * mem + mem_pool.RISE_MB_S * 4
+            assert r.margin == math.ceil(want)
+            assert r.shares[f"{kind} reclaim"] == mean
+
+    def test_without_ksm_reclaim_changes_nothing(self) -> None:
+        new = [(2048, SINGLE, False, True)]
+        on = mem_pool.plan(9e9, 0, [], [], new, P, False, True)
+        off = mem_pool.plan(9e9, 0, [], [], new, P, False, False)
+        assert (on.need, on.margin, on.shares) == (
+            off.need,
+            off.margin,
+            off.shares,
+        )
+
+    def test_running_guests_grow_to_their_own_prior(self) -> None:
+        guests = [
+            Guest("r", 2048, 100, evictable=True, age=1e4, reclaim=True),
+            Guest("b", 2048, 100, evictable=True, age=1e4),
+        ]
+        r = mem_pool.plan(9e9, 0, guests, [], [], P, True)
+        reclaim = math.ceil(mem_pool.RECLAIM_PRIORS[SINGLE][0] * 2048)
+        base = math.ceil(mem_pool.PRIORS[(True, SINGLE)][0] * 2048)
+        assert r.growth == (reclaim - 100) + (base - 100)
+        sds = (
+            mem_pool.RECLAIM_PRIORS[SINGLE][1],
+            mem_pool.PRIORS[(True, SINGLE)][1],
+        )
+        var = sum((sd * 2048) ** 2 for sd in sds)
+        want = 3 * math.sqrt(var) + mem_pool.RISE_MB_S * 4 * math.sqrt(2)
+        assert r.margin == math.ceil(want)
+
+    def test_observed_shares_stay_with_their_kind(self) -> None:
+        # Three settled guests without reclaim at 0.6 do not raise what
+        # a guest with it is expected to hold, and the reverse.
+        base = [_q(f"b{i}", 1229, mem=2048) for i in range(3)]
+        r = mem_pool.plan(
+            9e9, 0, base, [], [(2048, SINGLE, False, True)], P, True, True
+        )
+        assert r.shares[SINGLE] == pytest.approx(0.6, abs=0.001)
+        assert r.shares["single reclaim"] == mem_pool.RECLAIM_PRIORS[SINGLE][0]
+        hot = [
+            Guest(f"r{i}", 2048, 820, evictable=True, age=1e4, reclaim=True)
+            for i in range(3)
+        ]
+        r = mem_pool.plan(
+            9e9, 0, hot, [], [(2048, SINGLE, False, True)], P, True, True
+        )
+        assert r.shares["single reclaim"] == pytest.approx(0.4, abs=0.001)
+        assert r.shares[SINGLE] == mem_pool.PRIORS[(True, SINGLE)][0]
+
+    def test_guests_nobody_evicts_keep_their_peak(self) -> None:
+        dev = Guest("dev", 2048, 100, evictable=False, reclaim=True)
+        r = mem_pool.plan(
+            9e9, 0, [dev], [], [(2048, SINGLE, False, False)], P, True, True
+        )
+        worst = math.ceil(mem_pool.PEAKS[SINGLE] * 2048)
+        assert r.growth == worst - 100
+        assert r.need == worst
+
+    def test_reclaim_priors_are_sookies_review_mix(self) -> None:
+        # Sookie, 2026-12-14: 2 GiB guests with init_on_free=1 and
+        # page_reporting_order=3, the review suites, KSM merging.
+        assert mem_pool.RECLAIM_PRIORS[SINGLE] == (0.27, 0.07)
+        assert mem_pool.RECLAIM_PRIORS[NODE] == (0.22, 0.06)
+
+    @pytest.mark.parametrize(
+        ("mem", "kind", "evict", "n"),
+        [
+            (2048, SINGLE, True, 170),
+            (2560, SINGLE, True, 135),
+            (2048, NODE, True, 209),
+            (2048, SINGLE, False, 58),
+            (2048, NODE, False, 63),
+        ],
+    )
+    def test_what_hundred_gb_holds(
+        self, mem: int, kind: str, evict: bool, n: int
+    ) -> None:
+        assert _hundred_gb(mem, kind, True, evict, reclaim=True) == n
 
 
 class TestReaders:
@@ -670,6 +765,41 @@ class TestAdmission:
             )
         assert need == 2 * math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
         assert worst == 2 * math.ceil(mem_pool.PEAKS[NODE] * 2048)
+
+    def test_reclaim_guests_use_their_prior(
+        self,
+        pooled: Path,
+        queue: str,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        """Running guests by how their QEMU booted them, new ones by
+        what they will get."""
+        _running(tmp_vmdir, ("r1", 2048, queue), ("b1", 2048, queue))
+        booted = {100: True, 101: False}
+        with (
+            self._host(60000),
+            patch.object(
+                qemu_run.guest_reclaim,
+                "booted_with",
+                side_effect=lambda pid: booted[pid],
+            ),
+        ):
+            _, need, room, _ = qemu_run.live_admits(
+                [2048], False, owner=queue, reclaim=True
+            )
+            _, base_need, _, _ = qemu_run.live_admits(
+                [2048], False, owner=queue
+            )
+        rmean, rsd = mem_pool.RECLAIM_PRIORS[SINGLE]
+        bmean, bsd = mem_pool.PRIORS[(True, SINGLE)]
+        assert need == math.ceil(rmean * 2048)
+        assert base_need == math.ceil(bmean * 2048)
+        grow = math.ceil(rmean * 2048) - 500 + math.ceil(bmean * 2048) - 500
+        var = 2 * (rsd * 2048) ** 2 + (bsd * 2048) ** 2
+        margin = math.ceil(
+            3 * math.sqrt(var) + mem_pool.RISE_MB_S * 4 * math.sqrt(3)
+        )
+        assert room == 60000 - 1024 - grow - margin
 
     def test_without_ksm_an_ordinary_guest_counts_whole(
         self,

@@ -637,6 +637,7 @@ def live_admits(
     skip: str = "",
     kind: str = "single",
     owner: str | None = None,
+    reclaim: bool = False,
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
@@ -650,7 +651,7 @@ def live_admits(
         if live is None:
             return None
         pool, live = pooled_room(
-            mems, unmerged, skip, packing, live, kind, owner
+            mems, unmerged, skip, packing, live, kind, owner, reclaim
         )
         headroom, need = pool.room, pool.need
     else:
@@ -699,9 +700,11 @@ def pooled_room(
     live: LiveMemory,
     kind: str = "single",
     owner: str | None = None,
+    reclaim: bool = False,
 ) -> tuple[mem_pool.Room, LiveMemory]:
     """The pooled count (mem_pool) for new guests of *mems* MiB owned by
-    *owner* (*skip* names the new guest), with the live numbers;
+    *owner* (*skip* names the new guest), booted with guest reclaim when
+    *reclaim*, with the live numbers;
     critical pressure when memory PSI is over packing_psi.  Guests a
     suite queue may evict pool; the rest count at their worst case, and
     other QEMUs and build containers at what they may grow."""
@@ -725,6 +728,7 @@ def pooled_room(
                 mem_watch.evictable(o.owner_id, o.name, now, seen),
                 o.unmerged_ram,
                 now - float(o.last_boot or now),
+                reclaim=guest_reclaim.booted_with(o.pid),
             )
         )
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
@@ -741,6 +745,7 @@ def pooled_room(
         [(m, kind, unmerged, evict) for m in mems],
         packing,
         ksm,
+        reclaim,
     )
     return room, live
 
@@ -775,8 +780,13 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     reserve is not taken off again: what is already in use is out of
     the available figure.
     """
+    reclaim = guest_reclaim.expected(vm)
     verdict = live_admits(
-        [vm.mem], vm.unmerged_ram, skip=vm.name, owner=vm.owner_id
+        [vm.mem],
+        vm.unmerged_ram,
+        skip=vm.name,
+        owner=vm.owner_id,
+        reclaim=reclaim,
     )
     if verdict is None:
         return None
@@ -796,6 +806,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
             packing,
             live,
             owner=vm.owner_id,
+            reclaim=reclaim,
         )
         lines += pool.describe()
     elif need != vm.mem:

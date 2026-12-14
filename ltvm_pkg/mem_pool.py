@@ -77,7 +77,17 @@ and pack_priors.py, data/sookie-ksm-1214/ and data/sookie-dense-1214/):
     no KSM:       single VM 0.65 to 0.75 (sd 0.06 to 0.09); nodes not
                   measured, taken as the same
 
-and the most any guest held with KSM: 0.86 single (2.5 GiB) and 0.79
+A guest booted with guest reclaim's arguments (init_on_free=1 and
+page_reporting_order=3, guest_reclaim.py) gives back most of its free
+memory, and with KSM merging takes RECLAIM_PRIORS: 2 GiB guests on
+Sookie held 0.27 of -m (sd 0.07) as single VMs and 0.22 (sd 0.06) as
+cluster nodes (data/sookie-reclaim-1214/, reclaim_compare.py).  Its
+worst case stays at PEAKS: over their whole lives those guests peaked
+at 0.77 single and 0.79 node, both while booting, and a crashing one
+reached 0.98 while kdump wrote out its memory, so nothing supports a
+lower figure.
+
+The most any guest held with KSM: 0.86 single (2.5 GiB) and 0.79
 for a node (its RSS without merging, which KSM can only lower).
 Without KSM a guest held up to 0.82 (0.91 for one 4 GB guest on
 Sookie), so a guest nobody may evict counts at all of its ``-m``.  Run
@@ -119,6 +129,12 @@ PRIORS: dict[tuple[bool, str], tuple[float, float]] = {
     (False, SINGLE): (0.72, 0.09),
     (False, NODE): (0.72, 0.09),
 }
+# The same, with KSM merging, for a guest booted with guest reclaim's
+# arguments (guest_reclaim.active): it gives back most of its free memory.
+RECLAIM_PRIORS: dict[str, tuple[float, float]] = {
+    SINGLE: (0.27, 0.07),
+    NODE: (0.22, 0.06),
+}
 # The most of its -m a guest was seen to hold while its tests ran with
 # KSM merging: what a guest nobody may evict is counted at.  Without
 # KSM merging such a guest is counted at all of its -m (worst_share).
@@ -159,6 +175,8 @@ class Guest:
     evictable: bool = False
     unmerged: bool = False
     age: float = 0.0  # seconds since QEMU started
+    # Booted with guest reclaim's arguments (guest_reclaim.booted_with).
+    reclaim: bool = False
 
 
 @dataclass(frozen=True)
@@ -219,8 +237,15 @@ class Room:
         ]
 
 
-def prior(kind: str, ksm: bool) -> tuple[float, float]:
-    return PRIORS[(ksm, kind if kind in (SINGLE, NODE) else SINGLE)]
+def prior(kind: str, ksm: bool, reclaim: bool = False) -> tuple[float, float]:
+    kind = kind if kind in (SINGLE, NODE) else SINGLE
+    if ksm and reclaim:
+        return RECLAIM_PRIORS[kind]
+    return PRIORS[(ksm, kind)]
+
+
+def _label(kind: str, reclaim: bool) -> str:
+    return f"{kind} reclaim" if reclaim else kind
 
 
 def worst_share(kind: str, ksm: bool) -> float:
@@ -231,12 +256,13 @@ def worst_share(kind: str, ksm: bool) -> float:
 
 
 def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
-    """The mean share of -m the settled evictable guests hold, per
-    kind, where at least three have settled."""
+    """The mean share of -m the settled evictable guests hold, per kind
+    (and "<kind> reclaim" for guests booted with guest reclaim), where
+    at least three have settled."""
     by: dict[str, list[float]] = {}
     for g in guests:
         if g.evictable and not g.unmerged and g.age >= SETTLED_S and g.mem:
-            by.setdefault(g.kind, []).append(g.held / g.mem)
+            by.setdefault(_label(g.kind, g.reclaim), []).append(g.held / g.mem)
     return {k: statistics.mean(v) for k, v in by.items() if len(v) >= 3}
 
 
@@ -248,10 +274,11 @@ def plan(
     new: list[tuple[int, str, bool, bool]],
     packing: Packing,
     ksm: bool,
+    reclaim: bool = False,
 ) -> Room:
     """The pooled count for guests *new* ((MiB, kind, unmerged,
-    evictable) each) on a host with *available* MiB, *guests* and
-    *tenants* running.
+    evictable) each, booted with guest reclaim when *reclaim*) on a
+    host with *available* MiB, *guests* and *tenants* running.
 
     Only evictable guests pool: each counts at its kind's mean share
     and adds its variance to the shared margin.  Every other guest
@@ -260,15 +287,23 @@ def plan(
     evict it if the host runs short."""
     seen = observed_shares(guests)
     shares = {}
+    used = {False, reclaim} | {g.reclaim for g in guests}
     for kind in (SINGLE, NODE):
-        mean, _ = prior(kind, ksm)
-        shares[kind] = max(mean, seen.get(kind, 0.0))
+        for r in used if ksm else {False}:
+            mean, _ = prior(kind, ksm, r)
+            label = _label(kind, r)
+            shares[label] = max(mean, seen.get(label, 0.0))
+
+    def share_of(kind: str, r: bool) -> float:
+        kind = kind if kind in (SINGLE, NODE) else SINGLE
+        return shares[_label(kind, r and ksm)]
+
     var = 0.0
     growth = 0
     pooled = 0
     for g in guests:
-        mean, sd = prior(g.kind, ksm)
-        share = shares[g.kind]
+        mean, sd = prior(g.kind, ksm, g.reclaim)
+        share = share_of(g.kind, g.reclaim)
         if g.unmerged:
             expect = g.mem
         elif g.evictable:
@@ -286,7 +321,7 @@ def plan(
     need = 0
     fixed = 0
     for mem, kind, unmerged, evict in new:
-        _, sd = prior(kind, ksm)
+        _, sd = prior(kind, ksm, reclaim)
         if unmerged:
             need += mem
             fixed += 0 if evict else mem
@@ -296,7 +331,7 @@ def plan(
             need += worst
             fixed += worst
             continue
-        need += math.ceil(shares.get(kind, shares[SINGLE]) * mem)
+        need += math.ceil(share_of(kind, reclaim) * mem)
         var += (sd * mem) ** 2
         pooled += 1
     margin = packing.k * math.sqrt(var) + RISE_MB_S * packing.react * (
