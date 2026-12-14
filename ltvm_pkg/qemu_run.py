@@ -874,7 +874,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     )
 
 
-def _cpu_shortfall(vm: VMInfo) -> _Shortfall | None:
+def _cpu_shortfall(vm: VMInfo, busy: float | None = None) -> _Shortfall | None:
     """Why the host has no CPU for ``vm`` now, under ``[memory] packing
     = measured``; None in the reserved mode, which leaves CPU alone.
 
@@ -886,6 +886,8 @@ def _cpu_shortfall(vm: VMInfo) -> _Shortfall | None:
     packing = mem_packing.settings()
     if packing is None:
         return None
+    if packing.pooled:
+        return _pooled_cpu_shortfall(vm, packing, busy)
     cpus = mem_packing.host_cpus()
     limit = int(cpus * packing.vcpu_ratio)
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
@@ -902,6 +904,49 @@ def _cpu_shortfall(vm: VMInfo) -> _Shortfall | None:
     lines += [
         f"  requested:    {vm.vcpus} vCPUs",
         f"  running VMs:  {used} vCPUs of {limit} "
+        f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
+        "",
+        "stop VMs, or --wait SECONDS",
+    ]
+    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+
+
+def _pooled_cpu_shortfall(
+    vm: VMInfo, packing: mem_packing.Packing, busy: float | None
+) -> _Shortfall | None:
+    """Under pooled packing, CPU is what the host burns: its busy share
+    (*busy*, read before the launch lock) plus the new guest's expected
+    use must stay within packing_cpu_target of its CPUs, with CPU PSI
+    under packing_cpu_psi.  The running guests' vCPUs are only held
+    under packing_vcpu_ratio times the CPUs, a ceiling far above the
+    others."""
+    cpus = mem_packing.host_cpus()
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    expect = mem_pool.CPU_PRIORS[kind]
+    burned = None if busy is None else busy * cpus
+    over_busy = (
+        burned is not None and burned + expect > packing.cpu_target * cpus
+    )
+    limit = int(cpus * packing.vcpu_ratio)
+    used = sum(o.vcpus for o in _running_vms(skip=vm.name))
+    psi = mem_packing.cpu_psi_some_avg10()
+    pressed = psi is not None and psi > packing.cpu_psi
+    if not over_busy and not pressed and used + vm.vcpus <= limit:
+        return None
+    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    if burned is not None:
+        lines.append(
+            f"  host busy:    {burned:.1f} of {cpus} CPUs, and the new "
+            f"guest is expected to burn {expect:g} "
+            f"(packing_cpu_target {packing.cpu_target:g})"
+        )
+    if pressed:
+        lines.append(
+            f"  CPU pressure: PSI some avg10 {psi:g}% "
+            f"(packing_cpu_psi {packing.cpu_psi:g}%)"
+        )
+    lines += [
+        f"  running VMs:  {used} vCPUs, ceiling {limit} "
         f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
         "",
         "stop VMs, or --wait SECONDS",
@@ -1554,8 +1599,11 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
     deadline = time.monotonic() + wait_seconds
     waited = False
     while True:
+        # Outside the lock: it takes CPU_WINDOW_S of /proc/stat.
+        packing = mem_packing.settings()
+        busy = mem_packing.cpu_busy() if packing and packing.pooled else None
         with _launch_lock():
-            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm)
+            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm, busy)
             if shortfall is None:
                 _start_qemu(vm)
                 return

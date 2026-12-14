@@ -612,13 +612,14 @@ def _neutralize_guest_memory_budget() -> object:
 
 @pytest.fixture(autouse=True)
 def _neutralize_live_host_memory() -> object:
-    """Keep the host's podman machine and live memory out of every
-    launch check.  TestPodmanMachineMemory and TestLiveShortfall patch
+    """Keep the host's podman machine, live memory and CPU busy share
+    out of every launch check.  TestPodmanMachineMemory and TestLiveShortfall patch
     them back.
     """
     with (
         patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
         patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
+        patch("ltvm_pkg.mem_packing.cpu_busy", new=_returns(None)),
     ):
         yield
 

@@ -1085,6 +1085,19 @@ docstring with their data (the design docs'
 KSM is not required, and there is no reserved-count fallback, which
 would admit under the watcher's lines.
 
+CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU
+count: the launch loop reads `mem_packing.cpu_busy()` (the busy share
+of `/proc/stat` over CPU_WINDOW_S, 2 s, taken before the launch lock),
+and busy times the CPUs plus `mem_pool.CPU_PRIORS` for the new guest
+(0.72 single, 0.62 cluster node: mean host CPUs burned by a 4 vCPU
+guest's QEMU while testing on Sookie) must stay within
+`packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10
+must be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat
+at 7 to 13 at 70 to 100% busy), and the vCPU sum under
+`packing_vcpu_ratio`, 4 by default in pooled, a ceiling only.  An
+unreadable `/proc/stat` leaves the PSI and ceiling checks.
+`tests/conftest.py` stubs `cpu_busy` to None.
+
 The watcher (`QueueWatch`, a thread `Queue._run` starts when the mode
 is pooled) reads `mem_watch.read_host` every POLL_S (2 s) and
 `Watch.step` returns actions: pause (QMP `stop` on every node of the

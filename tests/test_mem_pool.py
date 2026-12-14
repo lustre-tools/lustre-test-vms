@@ -14,6 +14,9 @@ from ltvm_pkg.mem_pool import NODE, SINGLE, Guest, Tenant
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
 
+# conftest stubs the live reader; its own test needs the real one.
+_CPU_BUSY = mem_packing.cpu_busy
+
 P = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", k=3.0, react=4.0)
 
 
@@ -409,3 +412,153 @@ class TestNoReservedFallback:
         ):
             got = qemu_run.live_admits([2560], False)
         assert got is not None and got[0] is False
+
+
+class TestPooledCpu:
+    """Pooled packing admits on the CPU the host burns."""
+
+    def _check(
+        self,
+        site: Path,
+        running_vcpus: list[int],
+        busy: float | None,
+        psi: float | None = 1.0,
+        vcpus: int = 4,
+        nodes: set[str] | None = None,
+        conf: str = "",
+    ) -> object:
+        site.write_text("[memory]\npacking = pooled\n" + conf)
+        for i, n in enumerate(running_vcpus):
+            VMInfo(
+                name=f"r{i}", ip=f"10.0.0.{i + 2}", pid=100 + i, vcpus=n
+            ).save()
+        new = VMInfo(name="new", ip="10.0.0.99", vcpus=vcpus)
+        with (
+            patch.object(qemu_run, "is_running", return_value=True),
+            patch.object(mem_packing, "host_cpus", return_value=8),
+            patch.object(mem_packing, "cpu_psi_some_avg10", return_value=psi),
+            patch.object(
+                qemu_run, "_cluster_nodes", return_value=nodes or set()
+            ),
+        ):
+            return qemu_run._cpu_shortfall(new, busy)
+
+    def test_defaults(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\n")
+        got = mem_packing.settings()
+        assert got is not None
+        assert (got.vcpu_ratio, got.cpu_psi, got.cpu_target) == (
+            4.0,
+            20.0,
+            0.85,
+        )
+
+    def test_vcpus_past_the_cpus_are_not_a_cost(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # 12 vCPUs running on 8 CPUs, which measured would refuse; the
+        # host burns 4 of them, and a guest adds 0.72.
+        assert self._check(site, [4, 4, 4], 0.5) is None
+
+    def test_a_busy_host_refuses(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # 6.4 of 8 busy + 0.72 > 0.85 x 8 = 6.8.
+        short = self._check(site, [4], 0.8)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert short.fits_when_idle
+        assert "host busy:    6.4 of 8 CPUs" in short.message
+
+    def test_a_node_expects_less(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # 6.15 busy: a single VM's 0.72 passes 6.8, a node's 0.62 not.
+        busy = 6.15 / 8
+        assert self._check(site, [], busy) is not None
+        assert self._check(site, [], busy, nodes={"new"}) is None
+
+    def test_target_is_a_setting(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        conf = "packing_cpu_target = 0.95\n"
+        assert self._check(site, [], 0.8, conf=conf) is None
+
+    def test_cpu_pressure_refuses(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        assert self._check(site, [], 0.2, psi=15.0) is None
+        short = self._check(site, [], 0.2, psi=25.0)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert "PSI some avg10 25%" in short.message
+
+    def test_the_vcpu_ceiling(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        # 4 x 8 CPUs = 32 vCPUs.
+        assert self._check(site, [4] * 7, 0.1) is None
+        short = self._check(site, [4] * 8, 0.1)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert "32 vCPUs, ceiling 32" in short.message
+        short = self._check(site, [], 0.1, vcpus=40)
+        assert isinstance(short, qemu_run._Shortfall)
+        assert not short.fits_when_idle
+
+    def test_unreadable_busy_admits_on_the_rest(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        assert self._check(site, [4], None) is None
+
+    def test_measured_keeps_its_vcpu_rule(
+        self,
+        site: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        site.write_text("[memory]\npacking = measured\n")
+        VMInfo(name="r0", ip="10.0.0.2", pid=100, vcpus=8).save()
+        new = VMInfo(name="new", ip="10.0.0.99", vcpus=4)
+        with (
+            patch.object(mem_packing.host_ksm, "running", return_value=True),
+            patch.object(qemu_run, "is_running", return_value=True),
+            patch.object(mem_packing, "host_cpus", return_value=8),
+            patch.object(mem_packing, "cpu_psi_some_avg10", return_value=0.0),
+        ):
+            # Idle by /proc/stat, but 12 vCPUs pass 1 x 8.
+            assert qemu_run._cpu_shortfall(new, 0.0) is not None
+
+
+class TestCpuBusy:
+    def test_busy_share_over_the_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stat = tmp_path / "stat"
+        # user nice system idle iowait irq softirq steal guest guest_nice
+        stat.write_text("cpu  100 0 100 700 100 0 0 0 50 0\ncpu0 1 2 3\n")
+        monkeypatch.setattr(mem_packing, "STAT", stat)
+
+        def tick(_s: float) -> None:
+            # 300 busy (guest time inside user), 100 idle, 0 iowait.
+            stat.write_text("cpu  300 0 200 800 100 0 0 0 250 0\n")
+
+        monkeypatch.setattr(mem_packing.time, "sleep", tick)
+        assert mem_packing.cpu_ticks() == (200, 1000)
+        assert _CPU_BUSY(2.0) == pytest.approx(300 / 400)
+
+    def test_unreadable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mem_packing, "STAT", tmp_path / "missing")
+        assert _CPU_BUSY(0.0) is None
