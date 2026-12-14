@@ -757,9 +757,18 @@ Only the queue's own guests and build containers are paused or
 evicted; a developer's VM is never touched. Each setting is in
 `[memory]` (`packing_k`, `packing_soft`, `packing_hard`, `packing_kill`
 as MiB, `NG` or `N%`, and the rest in `CLAUDE.md`), and
-`LTVM_SITE_CONFIG` points one run at its own file. The vCPU check of
-measured packing applies here too, so set `packing_vcpu_ratio` for
-the host.
+`LTVM_SITE_CONFIG` points one run at its own file.
+
+CPU is admitted on what the host burns, not on the vCPUs handed out:
+a guest running tests burns about 0.7 of a host CPU whatever its vCPU
+count. A VM starts when the host's busy share over the last 2 seconds,
+plus the 0.72 CPU a single VM is expected to use (0.62 for a cluster
+node), stays within `packing_cpu_target` (85%) of the CPUs, and CPU
+PSI `some avg10` is under `packing_cpu_psi` (20% in this mode). The
+running VMs' vCPUs only have a loose ceiling, `packing_vcpu_ratio`
+times the CPUs (4 in this mode). On a 128-thread host with 100 GB that
+does nothing else, memory binds first: about 112 single VMs of 2.5 GB
+with KSM merging, where the CPU rule would allow about 150.
 
 ### Fast networking between VMs: shmrdma
 

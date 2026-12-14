@@ -45,6 +45,9 @@ is doing), it counts other users' QEMUs and build containers, and the
 suite queue runs a watcher that pauses or evicts its own guests when
 the host runs short (suite_queue.QueueWatch).  It never falls back to
 the reserved count, which would admit under the watcher's lines.
+CPU is admitted on the host's measured busy share plus the new guest's
+expected use (qemu_run._pooled_cpu_shortfall), with the vCPU ratio only
+a loose ceiling.
 
 Linux only: macOS keeps the reserved count.
 """
@@ -56,6 +59,7 @@ import math
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -82,10 +86,21 @@ DEFAULT_PAUSE = 60.0
 DEFAULT_EVICTIONS = 2
 DEFAULT_PSI_HARD = 20.0
 DEFAULT_SWAP_SOFT = 64.0
+# pooled admits on the CPU the host burns, not the vCPUs it hands out
+# (qemu_run._pooled_cpu_shortfall, mem_pool.CPU_PRIORS): busy share
+# plus the new guest's expected use at most CPU_TARGET of the CPUs.
+# On Sookie, CPU PSI some avg10 sat at 7 to 13 with the host 70 to 100%
+# busy, so the pooled PSI line is above that, and the vCPU ratio is only
+# a ceiling against a runaway count.
+DEFAULT_CPU_TARGET = 0.85
+DEFAULT_POOLED_CPU_PSI = 20.0
+DEFAULT_POOLED_VCPU_RATIO = 4.0
+CPU_WINDOW_S = 2.0
 
 PSI_PATH = Path("/proc/pressure/memory")
 MEMINFO = Path("/proc/meminfo")
 CPU_PSI_PATH = Path("/proc/pressure/cpu")
+STAT = Path("/proc/stat")
 
 _warned: set[str] = set()
 
@@ -112,6 +127,7 @@ class Packing:
     evictions: int = DEFAULT_EVICTIONS
     psi_hard: float = DEFAULT_PSI_HARD
     swap_soft: float = DEFAULT_SWAP_SOFT
+    cpu_target: float = DEFAULT_CPU_TARGET
 
     @property
     def pooled(self) -> bool:
@@ -186,9 +202,19 @@ def settings() -> Packing | None:
         ),
         psi=_number(parser, "packing_psi", DEFAULT_PSI, 0.0, 100.0),
         vcpu_ratio=_number(
-            parser, "packing_vcpu_ratio", DEFAULT_VCPU_RATIO, 0.1, 64.0
+            parser,
+            "packing_vcpu_ratio",
+            DEFAULT_POOLED_VCPU_RATIO if pooled else DEFAULT_VCPU_RATIO,
+            0.1,
+            64.0,
         ),
-        cpu_psi=_number(parser, "packing_cpu_psi", DEFAULT_CPU_PSI, 0.0, 100.0),
+        cpu_psi=_number(
+            parser,
+            "packing_cpu_psi",
+            DEFAULT_POOLED_CPU_PSI if pooled else DEFAULT_CPU_PSI,
+            0.0,
+            100.0,
+        ),
         mode=mode,
     )
     if not pooled:
@@ -212,6 +238,9 @@ def settings() -> Packing | None:
         psi_hard=_number(parser, "packing_psi_hard", DEFAULT_PSI_HARD, 0, 100),
         swap_soft=_number(
             parser, "packing_swap_soft", DEFAULT_SWAP_SOFT, 0.0, 1e6
+        ),
+        cpu_target=_number(
+            parser, "packing_cpu_target", DEFAULT_CPU_TARGET, 0.05, 1.0
         ),
     )
 
@@ -286,6 +315,36 @@ def psi_some_avg10(path: Path | None = None) -> float | None:
 def cpu_psi_some_avg10() -> float | None:
     """CPU PSI's ``some avg10``, a percentage, or None."""
     return psi_some_avg10(CPU_PSI_PATH)
+
+
+def cpu_ticks() -> tuple[int, int] | None:
+    """The host's (busy, total) CPU ticks from /proc/stat, or None."""
+    try:
+        first = STAT.read_text().split("\n", 1)[0].split()
+    except OSError:
+        return None
+    if not first or first[0] != "cpu":
+        return None
+    # user nice system idle iowait irq softirq steal; guest and
+    # guest_nice are already counted in user and nice.
+    ticks = [int(x) for x in first[1:9]]
+    if len(ticks) < 5:
+        return None
+    total = sum(ticks)
+    return total - ticks[3] - ticks[4], total
+
+
+def cpu_busy(window: float = CPU_WINDOW_S) -> float | None:
+    """The share of the host's CPU time spent busy over *window*
+    seconds from now, or None when /proc/stat cannot say."""
+    a = cpu_ticks()
+    if a is None:
+        return None
+    time.sleep(window)
+    b = cpu_ticks()
+    if b is None or b[1] <= a[1]:
+        return None
+    return (b[0] - a[0]) / (b[1] - a[1])
 
 
 def host_cpus() -> int:
