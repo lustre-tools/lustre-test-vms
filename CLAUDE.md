@@ -1073,7 +1073,7 @@ guest counts at the larger of what it holds now (`held_mb`: RSS less
 its KSM-merged pages times the share of merged pages that are copies,
 within about 10% of PSS and without the 17 ms smaps_rollup read) and
 its kind's share of `-m`; another ltvm guest at the larger of its hold
-and `PEAKS` of its `-m`; an unmerged one at its `-m`.  The share is the
+and `PEAKS` of its `-m` (or `packing_others` of it when set); an unmerged one at its `-m`.  The share is the
 larger of the `PRIORS` mean and what the queue's settled guests
 (SETTLED_S) hold now; the priors with KSM apply only when
 `ksm_merging()` sees KSM scanning and merging a fair part of the

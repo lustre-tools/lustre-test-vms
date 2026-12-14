@@ -690,7 +690,9 @@ the few seconds before anything can react. On 100 GB, that is about
 52 without KSM, where measured would fall back to 40. It does not
 need KSM: it reads how much KSM is merging and takes the shares to
 match. Other QEMUs are counted at what they hold plus a quarter of the
-rest of their `-m` (`packing_foreign`), and build
+rest of their `-m` (`packing_foreign`), other sessions' ltvm guests
+at the most a test guest was seen to hold (`packing_others` sets a
+share of `-m` instead, 0 for what they hold now), and build
 containers (`ltvm build`, a deploy that rebuilds) at what they hold
 plus room for a build to grow (`packing_build_mb`, 8 GiB).
 

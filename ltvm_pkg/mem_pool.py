@@ -26,7 +26,8 @@ Who counts how:
   tighter.
 - Any other ltvm guest may be a developer's and nobody evicts it, so it
   is expected to reach the most a test guest was seen to hold (PEAKS),
-  with no pooling.  A guest whose RAM KSM cannot merge
+  with no pooling, or ``packing_others`` of its ``-m`` when that is set
+  (0 counts it at what it holds now).  A guest whose RAM KSM cannot merge
   (--no-ksm, shared memory) is expected to hold all of it.
 - A QEMU ltvm did not start (libvirt) may still grow into
   ``packing_foreign`` of the ``-m`` it has not touched: on Sookie two
@@ -218,7 +219,9 @@ def plan(
             var += (sd * g.mem) ** 2
             pooled += 1
         else:
-            peak = max(share, PEAKS[(ksm, g.kind)])
+            peak = packing.others
+            if peak is None:
+                peak = max(share, PEAKS[(ksm, g.kind)])
             expect = max(g.held, math.ceil(peak * g.mem))
         growth += max(0, expect - g.held)
     others = sum(t.growth for t in tenants)

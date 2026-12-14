@@ -117,6 +117,9 @@ class Packing:
     # the reserve (mem_watch.Lines.for_host).
     k: float = DEFAULT_K
     foreign: float = DEFAULT_FOREIGN
+    # The share of -m another session's ltvm guest is expected to reach;
+    # None takes the most a test guest was seen to hold (mem_pool.PEAKS).
+    others: float | None = None
     build_mb: int = DEFAULT_BUILD_MB
     react: float = DEFAULT_REACT
     stagger: float = DEFAULT_STAGGER
@@ -223,6 +226,11 @@ def settings() -> Packing | None:
         base,
         k=_number(parser, "packing_k", DEFAULT_K, 0.0, 10.0),
         foreign=_number(parser, "packing_foreign", DEFAULT_FOREIGN, 0.0, 1.0),
+        others=(
+            _number(parser, "packing_others", 0.0, 0.0, 1.0)
+            if parser.has_option("memory", "packing_others")
+            else None
+        ),
         build_mb=int(
             _number(parser, "packing_build_mb", DEFAULT_BUILD_MB, 0, 1 << 22)
         ),
