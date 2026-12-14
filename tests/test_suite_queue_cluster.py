@@ -38,8 +38,8 @@ def _cjob(jid: str, tests: list[str], est: int, shape: str = "cluster"):
     return j
 
 
-def _shapes(*defs: str) -> dict[str, Any]:
-    return ss.shapes_from_args(list(defs), CFG)
+def _shapes(*defs: str, wanted: tuple[str, ...] = ()) -> dict[str, Any]:
+    return ss.shapes_from_args(list(defs), CFG, wanted)
 
 
 class TestShapes:
@@ -172,7 +172,7 @@ class TestShapes:
         assert ss.deploy_args(old) == [] and ss.tag(old) == "cluster"
 
     def test_the_ipv6_preset_is_review_dne_ipv6(self) -> None:
-        c = _shapes()["ipv6"]
+        c = _shapes(wanted=("ipv6",))["ipv6"]
         # Autotest: 2 MDS nodes with 4 MDTs, 1 OSS with 8 OSTs, 2 clients.
         assert ss.node_specs("x", c) == [
             "mgs+mds:x-mds1:2",
@@ -184,7 +184,8 @@ class TestShapes:
         assert c["ipv6"] == 1
         assert ss.tag(c) == "cluster:mds=2,osts=8,ipv6=1"
         # --shape replaces a preset of the same name.
-        assert _shapes("ipv6=cluster:clients=3")["ipv6"]["ipv6"] == 0
+        shapes = _shapes("ipv6=cluster:clients=3", wanted=("ipv6",))
+        assert shapes["ipv6"]["ipv6"] == 0
 
     @pytest.mark.parametrize(
         "spec",
@@ -227,7 +228,9 @@ class TestClusterOps:
             "zfs": False,
         }
         base.update(cfg)
-        base["shapes"] = ss.shapes_from_args(list(cfg.get("defs", [])), base)
+        base["shapes"] = ss.shapes_from_args(
+            list(cfg.get("defs", [])), base, cfg.get("wanted", ())
+        )
         return sq.Ops(base, Path("/q"))
 
     def test_create_and_deploy_argv(self) -> None:
@@ -268,7 +271,7 @@ class TestClusterOps:
         assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
 
     def test_an_ipv6_shape_creates_nics_and_deploys_on_ipv6(self) -> None:
-        ops = self._ops()
+        ops = self._ops(wanted=["ipv6"])
         argv = ops.create_argv("q-cl1", "ipv6")
         assert argv.count("--nic") == 1
         assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
@@ -379,6 +382,182 @@ class TestClusterOps:
         ops.start("tt-q1", _job("conf-sanity.1of1", ["1"], 60), "c")
         assert [g["slow"] for g in got] == [True, True, False]
         assert got[0]["env"] == []
+
+
+class TestSelinuxShapes:
+    """selinux=1 boots a cluster's clients (a single VM whole) on the
+    target's selinux variant, ssk=1 runs the jobs with SHARED_KEY=true,
+    and target= gives the shape its own OS target; dne-selinux-ssk is
+    Autotest's review-dne-selinux-ssk layout under one name."""
+
+    def _ops(self, *defs: str, wanted: tuple[str, ...] = (), **cfg: Any):
+        base = {
+            **CFG,
+            "owner": "suite-queue:/q",
+            "target": "rocky9",
+            "kernel": "5.14-rhel9.7",
+            "lustre_tree": "/t",
+            "create_wait": 60,
+            "zfs": False,
+            **cfg,
+        }
+        base["shapes"] = ss.shapes_from_args(list(defs), base, wanted)
+        return sq.Ops(base, Path("/q"))
+
+    def test_the_preset_is_autotests_layout(self) -> None:
+        s = ss.shapes_from_args([], CFG, ["dne-selinux-ssk"])["dne-selinux-ssk"]
+        assert ss.node_specs("x", s) == [
+            "mgs+mds:x-mds1:2",
+            "mds:x-mds2:2",
+            "oss:x-oss1:8",
+            "client:x-c1",
+            "client:x-c2",
+        ]
+        assert s["target"] == "rocky8"
+        assert ss.env(s) == ["SHARED_KEY=true"]
+        assert ss.tag(s) == (
+            "cluster:mds=2,osts=8,selinux=1,ssk=1,target=rocky8"
+        )
+        d = ss.describe(s)
+        assert "SELinux-enforcing clients" in d
+        assert "SHARED_KEY=true" in d and "rocky8" in d
+
+    def test_a_preset_is_made_only_when_named(self) -> None:
+        assert set(ss.shapes_from_args([], CFG)) == {"single", "cluster"}
+        shapes = ss.shapes_from_args(
+            ["dne-selinux-ssk=cluster:selinux=1"], CFG, ["dne-selinux-ssk"]
+        )
+        # --shape redefines a preset.
+        assert shapes["dne-selinux-ssk"]["mds"] == 1
+        assert shapes["dne-selinux-ssk"]["ssk"] == 0
+
+    def test_config_adds_the_presets_its_suites_name(self) -> None:
+        args = argparse.Namespace(
+            lustre_tree="/t",
+            prefix=None,
+            max_vms=None,
+            max_clusters=None,
+            chunk_minutes=20,
+            os_target=None,
+            kernel=None,
+            vcpus=2,
+            mem=3072,
+            mdt_disks=1,
+            ost_disks=2,
+            disk_size=None,
+            root_size=None,
+            disk_cache=None,
+            no_ksm=False,
+            create_opt=[],
+            deploy_opt=[],
+            zfs=False,
+            slow=False,
+            debug_logs=False,
+            job_timeout=None,
+            create_wait=1800,
+            shape=[],
+            default_shape=None,
+            suites=["sanity-selinux@dne-selinux-ssk", "sanity"],
+        )
+        cfg = sq.config_from_args(args)
+        assert set(cfg["shapes"]) == {"single", "cluster", "dne-selinux-ssk"}
+        args.suites = ["sanity"]
+        assert set(sq.config_from_args(args)["shapes"]) == {
+            "single",
+            "cluster",
+        }
+        args.default_shape = "dne-selinux-ssk"
+        assert "dne-selinux-ssk" in sq.config_from_args(args)["shapes"]
+
+    def test_clients_boot_selinux_on_the_shapes_target(self) -> None:
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        argv = ops.create_argv("q-cl1", "dne-selinux-ssk")
+        assert argv[argv.index("--target") + 1] == "rocky8"
+        # The queue's kernel is a rocky9 one: not for rocky8 nodes.
+        assert "--kernel" not in argv
+        pairs = [
+            argv[i + 1] for i, a in enumerate(argv) if a == "--node-variant"
+        ]
+        assert pairs == ["q-cl1-c1=selinux", "q-cl1-c2=selinux"]
+        assert "--variant" not in argv
+        # The queue's own shapes are as before.
+        argv = ops.create_argv("q-cl1", "cluster")
+        assert "--node-variant" not in argv
+        assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.7"
+
+    def test_a_single_vm_boots_selinux_whole(self) -> None:
+        ops = self._ops("se=single:selinux=1")
+        argv = ops.create_argv("q1", "se")
+        assert argv[argv.index("--variant") + 1] == "selinux"
+        assert argv[2] == "rocky9"
+        assert ss.tag(ops.spec("se"), CFG) == "single:selinux=1"
+        assert ss.env(ops.spec("se")) == []
+        assert ss.variant_args("q1", ops.spec("single")) == []
+
+    def test_a_shape_on_the_queues_own_target_keeps_its_kernel(self) -> None:
+        ops = self._ops("se=cluster:selinux=1,target=rocky9")
+        argv = ops.create_argv("q-cl1", "se")
+        assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.7"
+
+    def test_ssk_jobs_run_with_shared_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+        )
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        job = _cjob("sanity-sec+dne", ["0"], 60, shape="dne-selinux-ssk")
+        job["env"] = ["SK_FLAVOR=ski"]
+        ops.start("q-cl1", job, "a")
+        assert got[0]["env"] == ["SHARED_KEY=true", "SK_FLAVOR=ski"]
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "single:ssk=1",
+            "cluster:selinux=2",
+            "cluster:ssk=yes",
+            "cluster:target=rocky 8",
+        ],
+    )
+    def test_refused(self, spec: str) -> None:
+        with pytest.raises(ss.ShapeError):
+            ss.parse(spec, CFG)
+
+    def test_a_missing_variant_image_stops_the_queue_early(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import vm_state
+
+        seen: list[tuple[str, Any, str]] = []
+
+        def resolve(
+            target: str,
+            arch: str = "",
+            kernel: Any = None,
+            variant: str = "base",
+        ) -> Any:
+            seen.append((target, kernel, variant))
+            raise FileNotFoundError("no image")
+
+        monkeypatch.setattr(vm_state, "resolve_os_artifacts", resolve)
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        jobs = [
+            _cjob("a", ["1"], 60, shape="dne-selinux-ssk"),
+            _cjob("b", ["2"], 60),
+        ]
+        with pytest.raises(SystemExit):
+            sq.check_variants(ops.cfg, jobs)
+        assert seen == [("rocky8", None, "selinux")]
+        err = capsys.readouterr().err
+        assert "ltvm build image rocky8 --variant selinux" in err
+        # Nothing to check without a selinux shape.
+        seen.clear()
+        sq.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
+        assert seen == []
 
 
 class TestMixedQueue:
