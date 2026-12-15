@@ -484,5 +484,6 @@ class TestOomRetry:
             )
         assert len(seen) == 2
         assert "JOBS=4" in seen[0] and "JOBS=2" in seen[1]
-        assert 'make -j"$JOBS"' in seen[0][-1]
+        # `make` carries cross-compile variables on a non-x86 host.
+        assert '-j"$JOBS"' in seen[0][-1]
         assert seen[0][-3:-1] == ["ltvm-build-rocky9", "-c"]
