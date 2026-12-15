@@ -377,3 +377,250 @@ class TestUserspaceOnlyWarning:
         assert "lustre/utils/lfs.c" in err
         assert "scratch.log" not in err
         assert "1 source file(s)" in err
+
+
+_MAKEFILE_AM = """\
+noinst_SCRIPTS = sanity.sh
+nobase_noinst_SCRIPTS = cfg/local.sh
+nobase_noinst_SCRIPTS += racer/*.sh
+nobase_noinst_DATA = acl/*.test \\
+\texcept/*.ex
+nobase_noinst_DATA += *.d/*.ltsh
+noinst_DATA += README-ltsh.md
+noinst_DATA += odd/*.flat
+"""
+
+
+def _with_ltsh(root: Path) -> tuple[Path, Path]:
+    """A tree whose Makefile.am installs sanity.d/*.ltsh by wildcard,
+    with staging as `make install` left it."""
+    tree, staging = _tree_and_staging(root)
+    (tree / "lustre/tests/Makefile.am").write_text(_MAKEFILE_AM)
+    (tree / "lustre/tests/sanity.d").mkdir()
+    (tree / "lustre/tests/sanity.d/test_398w.ltsh").write_text("t() { :; }\n")
+    (staging / _TESTS / "sanity.d").mkdir()
+    staged = staging / _TESTS / "sanity.d/test_398w.ltsh"
+    staged.write_text("t() { :; }\n")
+    staged.chmod(0o644)
+    ss.write_manifest(staging, tree)
+    return tree, staging
+
+
+def _git_mv(tree: Path, old: str, new: str) -> None:
+    """A rename that keeps the mtime, as git mv does."""
+    os.rename(tree / old, tree / new)
+
+
+class TestWildcardInstalls:
+    """Test files lustre/tests/Makefile.am installs by wildcard: a build
+    expands the wildcard once, so a later rename or new file never
+    reached the VM (seen 2026-12-15 with a renamed sanity.d .ltsh)."""
+
+    def test_reads_the_wildcards_and_their_modes(self, tmp_path: Path) -> None:
+        tree, _staging = _with_ltsh(tmp_path)
+        assert ss.installed_globs(tree) == [
+            ("racer/*.sh", 0o755),
+            ("acl/*.test", 0o644),
+            ("except/*.ex", 0o644),
+            ("*.d/*.ltsh", 0o644),
+        ]
+
+    def test_a_renamed_ltsh_replaces_the_old_one(self, tmp_path: Path) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        _git_mv(
+            tree,
+            "lustre/tests/sanity.d/test_398w.ltsh",
+            "lustre/tests/sanity.d/test_398za.ltsh",
+        )
+        assert ss.needs_refresh(staging, tree)
+        got = ss.refresh(staging, tree)
+        assert got == [
+            "lustre/tests/sanity.d/test_398za.ltsh",
+            f"{_TESTS}/sanity.d/test_398w.ltsh (removed)",
+        ]
+        d = staging / _TESTS / "sanity.d"
+        assert sorted(p.name for p in d.iterdir()) == ["test_398za.ltsh"]
+        assert (d / "test_398za.ltsh").stat().st_mode & 0o777 == 0o644
+        assert not ss.needs_refresh(staging, tree)
+        assert ss.refresh(staging, tree) == []
+
+    def test_a_new_suite_directory_is_created(self, tmp_path: Path) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        (tree / "lustre/tests/racer").mkdir()
+        (tree / "lustre/tests/racer/file_new.sh").write_text("echo\n")
+        (tree / "lustre/tests/sanityn.d").mkdir()
+        (tree / "lustre/tests/sanityn.d/test_201.ltsh").write_text("x\n")
+        assert ss.refresh(staging, tree) == [
+            "lustre/tests/racer/file_new.sh",
+            "lustre/tests/sanityn.d/test_201.ltsh",
+        ]
+        racer = staging / _TESTS / "racer/file_new.sh"
+        assert racer.stat().st_mode & 0o777 == 0o755
+
+    def test_files_outside_the_wildcards_are_left_alone(
+        self, tmp_path: Path
+    ) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        (tree / "lustre/tests/sanity.d/notes.txt").write_text("x\n")
+        (tree / "lustre/tests/sanity.d/.hidden.ltsh").write_text("x\n")
+        (staging / _TESTS / "sanity.d/local.txt").write_text("x\n")
+        assert ss.refresh(staging, tree) == []
+        assert (staging / _TESTS / "sanity.d/local.txt").is_file()
+
+    def test_no_makefile_no_change(self, tmp_path: Path) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        (tree / "lustre/tests/Makefile.am").unlink()
+        (tree / "lustre/tests/sanity.d/test_398w.ltsh").unlink()
+        assert ss.refresh(staging, tree) == []
+        assert (staging / _TESTS / "sanity.d/test_398w.ltsh").is_file()
+
+    @needs_git
+    def test_only_files_git_knows_are_added(self, tmp_path: Path) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        _git_init(tree)
+        with (tree / ".gitignore").open("a") as f:
+            f.write("lustre/tests/sanity.d/test_2.ltsh\n")
+        # One untracked file git does not ignore, one it does.
+        (tree / "lustre/tests/sanity.d/test_1.ltsh").write_text("x\n")
+        (tree / "lustre/tests/sanity.d/test_2.ltsh").write_text("x\n")
+        got = ss.refresh(staging, tree)
+        assert got == ["lustre/tests/sanity.d/test_1.ltsh"]
+
+    def test_build_records_the_wildcards(self, tmp_path: Path) -> None:
+        _tree, staging = _with_ltsh(tmp_path)
+        assert ss.read_globs(staging) == [
+            "racer/*.sh",
+            "acl/*.test",
+            "except/*.ex",
+            "*.d/*.ltsh",
+        ]
+
+    def test_an_unsafe_wildcard_is_not_recorded(self, tmp_path: Path) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        with (tree / "lustre/tests/Makefile.am").open("a") as f:
+            f.write("nobase_noinst_DATA += $(shell x)/*.x ../*.y a;b/*.z\n")
+        ss.write_globs(staging, tree)
+        assert "../*.y" not in ss.read_globs(staging)
+        assert all(
+            "$" not in g and ";" not in g for g in ss.read_globs(staging)
+        )
+
+
+class TestGuestTestFileCleanup:
+    def _vm_root(self, root: Path, files: list[str]) -> None:
+        for f in files:
+            p = root / _TESTS / f
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+
+    def test_removes_what_staging_no_longer_holds(self, tmp_path: Path) -> None:
+        from ltvm_pkg import deploy
+
+        tree, staging = _with_ltsh(tmp_path)
+        _git_mv(
+            tree,
+            "lustre/tests/sanity.d/test_398w.ltsh",
+            "lustre/tests/sanity.d/test_398za.ltsh",
+        )
+        ss.refresh(staging, tree)
+        root = tmp_path / "vm"
+        self._vm_root(
+            root,
+            [
+                "sanity.d/test_398w.ltsh",
+                "sanity.d/test_398za.ltsh",
+                "sanity.d/README",
+                "sanity.sh",
+                "except/old.ex",
+            ],
+        )
+        script = deploy.unstaged_test_files_script(staging, root=str(root))
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, check=True
+        )
+        left = sorted(
+            str(p.relative_to(root / _TESTS))
+            for p in root.rglob("*")
+            if p.is_file()
+        )
+        assert left == [
+            "sanity.d/README",
+            "sanity.d/test_398za.ltsh",
+            "sanity.sh",
+        ]
+        assert r.stdout.count("removed ") == 2
+
+    def test_no_recorded_wildcards_no_script(self, tmp_path: Path) -> None:
+        from ltvm_pkg import deploy
+
+        _tree, staging = _tree_and_staging(tmp_path)
+        assert deploy.unstaged_test_files_script(staging) == ""
+
+    def test_deploy_runs_it_userspace_only_too(self, tmp_path: Path) -> None:
+        from ltvm_pkg import deploy
+
+        _tree, staging = _with_ltsh(tmp_path)
+        vm = _make_vm()
+        cmds: list[str] = []
+
+        def fake_ssh(ip, cmd, timeout=60):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            patch("ltvm_pkg.deploy._stream_tree"),
+            patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh),
+        ):
+            deploy.deploy_to_vm(vm, staging, userspace_only=True)
+        assert deploy.unstaged_test_files_script(staging) in cmds
+
+
+class TestDeployShipsRenamedTestFiles:
+    _run = TestDeployRefreshes._run
+
+    def test_full_deploy_fast_path_ships_a_rename(
+        self, tmp_sockets: Path, tmp_path: Path
+    ) -> None:
+        tree, staging = _with_ltsh(tmp_path)
+        _mark_staging_fresh(staging, tree, _stub_tc())
+        _git_mv(
+            tree,
+            "lustre/tests/sanity.d/test_398w.ltsh",
+            "lustre/tests/sanity.d/test_398za.ltsh",
+        )
+        rc, _seen = self._run(tree, staging, userspace_only=False)
+        assert rc == 0
+        d = staging / _TESTS / "sanity.d"
+        assert sorted(p.name for p in d.iterdir()) == ["test_398za.ltsh"]
+
+
+class TestClusterFastPathRefreshes:
+    """A full cluster deploy that skips the build refreshed nothing, so
+    neither an edited script nor a renamed test file reached the nodes."""
+
+    def test_rename_and_edit_reach_staging(self, tmp_path: Path) -> None:
+        from ltvm_pkg.vm_cluster import _refresh_fresh_staging
+
+        tree, staging = _with_ltsh(tmp_path)
+        _git_mv(
+            tree,
+            "lustre/tests/sanity.d/test_398w.ltsh",
+            "lustre/tests/sanity.d/test_398za.ltsh",
+        )
+        _edit_keeping_old_mtime(
+            tree / "lustre/tests/sanity-quota.sh", "echo v2\n"
+        )
+        _refresh_fresh_staging(staging, tree)
+        d = staging / _TESTS / "sanity.d"
+        assert sorted(p.name for p in d.iterdir()) == ["test_398za.ltsh"]
+        assert (staging / _TESTS / "sanity-quota.sh").read_text() == "echo v2\n"
+
+    def test_nothing_to_do_takes_no_exclusive_lock(
+        self, tmp_path: Path
+    ) -> None:
+        from ltvm_pkg import vm_cluster
+
+        tree, staging = _with_ltsh(tmp_path)
+        with patch("ltvm_pkg.cli.deploy._refresh_staged_sources") as refresh:
+            vm_cluster._refresh_fresh_staging(staging, tree)
+        refresh.assert_not_called()

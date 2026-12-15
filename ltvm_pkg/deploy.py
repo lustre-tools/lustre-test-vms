@@ -408,6 +408,7 @@ def _deploy_to_vm(
 
     if not userspace_only:
         remove_unstaged_modules(vm, staging)
+    remove_unstaged_test_files(vm, staging)
 
     # depmod + ldconfig to pick up new modules and libraries.
     post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
@@ -618,6 +619,67 @@ def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
             f"{vm.name}: removed {len(removed)} module(s) the build "
             "did not produce: "
             + ", ".join(Path(ln[8:]).name for ln in removed[:8])
+            + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
+            file=sys.stderr,
+        )
+
+
+def unstaged_test_files_script(staging: Path, root: str = "") -> str:
+    """Shell script that removes from the VM's tests directory every file
+    the tree's install wildcards (``*.d/*.ltsh`` and the like) cover there
+    but staging does not hold.
+
+    As with modules, the stream only adds and replaces, so a test file
+    renamed or deleted in the tree would stay on the VM: a renamed .ltsh
+    then runs under its old name too, and the same subtest in two files
+    fails.  Returns "" when staging recorded no wildcards.
+    """
+    from .staging_sources import glob_files, read_globs, staged_test_roots
+
+    globs = read_globs(staging)
+    if not globs:
+        return ""
+    parts = []
+    for rel_dir in staged_test_roots(staging):
+        d = shlex.quote(f"{root}/{rel_dir}")
+        for pattern in globs:
+            keep = sorted(glob_files(staging / rel_dir, pattern))
+            case = (
+                f'case "${{f#{d}/}}" in '
+                + "|".join(shlex.quote(k) for k in keep)
+                + ") continue;; esac; "
+                if keep
+                else ""
+            )
+            parts.append(
+                f"for f in {d}/{pattern}; do "
+                '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+                + case
+                + 'echo "removed $f"; rm -f "$f"; done'
+            )
+    return "\n".join(parts) + "\n" if parts else ""
+
+
+def remove_unstaged_test_files(vm: VMInfo, staging: Path) -> None:
+    """Remove test files staging no longer holds from the VM (see
+    unstaged_test_files_script)."""
+    script = unstaged_test_files_script(staging)
+    if not script:
+        return
+    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"removing stale test files on {vm.name} failed "
+            f"(rc={r.returncode}): {r.stderr}"
+        )
+    removed = [
+        ln for ln in (r.stdout or "").splitlines() if ln.startswith("removed ")
+    ]
+    if removed:
+        print(
+            f"{vm.name}: removed {len(removed)} test file(s) no longer in "
+            "the tree: "
+            + ", ".join(ln[8:] for ln in removed[:8])
             + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
             file=sys.stderr,
         )

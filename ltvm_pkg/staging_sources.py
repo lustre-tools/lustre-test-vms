@@ -12,12 +12,21 @@ So a build records which source file each uncompiled staged file came
 from -- proven by identical content at install time -- and every deploy
 compares the pairs by content and copies across whatever moved.  That
 is cheap (a few thousand small files) and does not depend on mtimes.
+
+Pairs only cover files staging already has.  lustre/tests/Makefile.am
+also installs by wildcard (``*.d/*.ltsh``, ``except/*.ex``), which `make
+install` expands when it runs, so a test file added, renamed or deleted
+after the build is not in staging, or stays there, and no rebuild is
+triggered (git mv keeps the mtime).  Each deploy therefore also brings
+the files those wildcards cover into line with the tree, and records the
+wildcards so the deploy can remove the same files from the VM.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +34,14 @@ from pathlib import Path
 
 MANIFEST_NAME = ".ltvm-staging-sources.json"
 _MANIFEST_VERSION = 1
+
+GLOBS_NAME = ".ltvm-staging-globs.json"
+_GLOBS_VERSION = 1
+
+# A wildcard install variable of lustre/tests/Makefile.am.
+_GLOB_VAR = re.compile(r"^(nobase_)?noinst_(SCRIPTS|DATA)\s*\+?=\s*(.*)$")
+# Wildcards are also written into a shell script run in the VM.
+_SAFE_GLOB = re.compile(r"^[A-Za-z0-9_.*-]+(/[A-Za-z0-9_.*-]+)*$")
 
 # Directories in a Lustre tree that never hold an installed source.
 _PRUNE_DIRS = frozenset(
@@ -200,6 +217,8 @@ def write_manifest(staging: Path, tree: Path) -> int:
     (staging / MANIFEST_NAME).write_text(
         json.dumps(payload, indent=1, sort_keys=True) + "\n"
     )
+    if staged_test_roots(staging):
+        write_globs(staging, tree)
     return len(files)
 
 
@@ -255,6 +274,128 @@ def _test_dir_pairs(staging: Path, tree: Path) -> dict[str, str]:
     return pairs
 
 
+def installed_globs(tree: Path) -> list[tuple[str, int]]:
+    """The wildcards lustre/tests/Makefile.am installs, with their mode.
+
+    Patterns are relative to lustre/tests and to the installed tests
+    directory alike: nobase variables keep the path, and a pattern
+    without a directory installs under its own name.  A non-nobase
+    pattern with a directory installs flattened and is left out.
+    """
+    try:
+        text = (tree / "lustre" / "tests" / "Makefile.am").read_text()
+    except OSError:
+        return []
+    out: list[tuple[str, int]] = []
+    for line in text.replace("\\\n", " ").splitlines():
+        m = _GLOB_VAR.match(line.strip())
+        if not m:
+            continue
+        nobase, kind, rhs = m.groups()
+        mode = 0o755 if kind == "SCRIPTS" else 0o644
+        for tok in rhs.split():
+            if "*" not in tok or not _SAFE_GLOB.match(tok):
+                continue
+            if ".." in tok.split("/") or (not nobase and "/" in tok):
+                continue
+            if (tok, mode) not in out:
+                out.append((tok, mode))
+    return out
+
+
+def glob_files(root: Path, pattern: str) -> set[str]:
+    """Regular files under root matching pattern, as the shell globs it
+    (no hidden names), relative to root."""
+    out = set()
+    for p in root.glob(pattern):
+        rel = p.relative_to(root)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if p.is_symlink() or not p.is_file():
+            continue
+        out.add(str(rel))
+    return out
+
+
+def write_globs(staging: Path, tree: Path) -> None:
+    """Record the tree's install wildcards in staging, for the deploy's
+    removal of the files they no longer cover from the VM."""
+    globs = [g for g, _mode in installed_globs(tree)]
+    payload = {"version": _GLOBS_VERSION, "globs": globs}
+    text = json.dumps(payload, indent=1) + "\n"
+    path = staging / GLOBS_NAME
+    try:
+        if path.read_text() == text:
+            return
+    except OSError:
+        pass
+    path.write_text(text)
+
+
+def read_globs(staging: Path) -> list[str]:
+    try:
+        data = json.loads((staging / GLOBS_NAME).read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or data.get("version") != _GLOBS_VERSION:
+        return []
+    globs = data.get("globs")
+    if not isinstance(globs, list):
+        return []
+    return [str(g) for g in globs if _SAFE_GLOB.match(str(g))]
+
+
+def staged_test_roots(staging: Path) -> list[str]:
+    """The installed tests directories staging has, staging-relative."""
+    return [d for d in _STAGED_TEST_DIRS if (staging / d).is_dir()]
+
+
+def wildcard_changes(
+    staging: Path, tree: Path
+) -> tuple[list[tuple[Path, Path, str, int]], list[tuple[Path, str]]]:
+    """What staging lacks and holds beyond the tree's install wildcards.
+
+    Returns (to add: (source, staged path, source-relative path, mode),
+    to remove: (staged path, staging-relative path)).  Only files git
+    knows are added, as for a build; a staged file is removed only once
+    its source is gone from the tree.
+    """
+    globs = installed_globs(tree)
+    add: list[tuple[Path, Path, str, int]] = []
+    remove: list[tuple[Path, str]] = []
+    if not globs:
+        return add, remove
+    src_root = tree / "lustre" / "tests"
+    sources = _source_files(tree)
+    for rel_dir in staged_test_roots(staging):
+        staged_root = staging / rel_dir
+        for pattern, mode in globs:
+            present = glob_files(src_root, pattern)
+            have = glob_files(staged_root, pattern)
+            for rel in sorted(present - have):
+                rel_src = f"lustre/tests/{rel}"
+                if sources is not None and rel_src not in sources:
+                    continue
+                add.append((src_root / rel, staged_root / rel, rel_src, mode))
+            for rel in sorted(have - present):
+                staged = staged_root / rel
+                remove.append((staged, str(staged.relative_to(staging))))
+    return add, remove
+
+
+def needs_refresh(staging: Path, tree: Path) -> bool:
+    """Whether :func:`refresh` would change anything in staging."""
+    if stale_sources(staging, tree):
+        return True
+    add, remove = wildcard_changes(staging, tree)
+    if add or remove:
+        return True
+    if not staged_test_roots(staging):
+        return False
+    want = [g for g, _mode in installed_globs(tree)]
+    return not (staging / GLOBS_NAME).is_file() or read_globs(staging) != want
+
+
 def source_pairs(staging: Path, tree: Path) -> dict[str, str]:
     """Every staged file -> source pair a deploy should keep in step."""
     pairs = _test_dir_pairs(staging, tree)
@@ -264,8 +405,12 @@ def source_pairs(staging: Path, tree: Path) -> dict[str, str]:
     return pairs
 
 
-def _replace_from(src: Path, dest: Path, tmp_dir: Path) -> None:
-    mode = dest.stat().st_mode & 0o7777
+def _replace_from(
+    src: Path, dest: Path, tmp_dir: Path, mode: int | None = None
+) -> None:
+    """Copy src over dest atomically, keeping dest's mode unless given."""
+    if mode is None:
+        mode = dest.stat().st_mode & 0o7777
     fd, tmp_str = tempfile.mkstemp(dir=str(tmp_dir), prefix="f.")
     os.close(fd)
     tmp = Path(tmp_str)
@@ -297,25 +442,38 @@ def stale_sources(staging: Path, tree: Path) -> list[tuple[Path, Path, str]]:
 def refresh(staging: Path, tree: Path) -> list[str]:
     """Bring staged copies up to date with their sources, by content.
 
-    Returns the source-relative paths copied over their staged copy.
-    Raises OSError if a staged file cannot be rewritten, since carrying
-    on would deploy the stale copy.
+    Also adds the test files the tree's install wildcards now cover and
+    removes those they no longer do (see :func:`wildcard_changes`).
+
+    Returns the source-relative paths copied in, and the staged paths
+    removed with " (removed)" after them.  Raises OSError if a staged
+    file cannot be rewritten, since carrying on would deploy the stale
+    copy.
     """
     refreshed: list[str] = []
     stale = stale_sources(staging, tree)
-    if not stale:
-        return refreshed
-    # Same filesystem as staging, so the rename is atomic, but outside
-    # the tree deploy streams.
-    tmp_dir = Path(
-        tempfile.mkdtemp(dir=str(staging.parent), prefix=_TMP_PREFIX)
-    )
-    try:
-        for src, staged, rel_src in stale:
-            _replace_from(src, staged, tmp_dir)
-            refreshed.append(rel_src)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    add, remove = wildcard_changes(staging, tree)
+    if stale or add:
+        # Same filesystem as staging, so the rename is atomic, but
+        # outside the tree deploy streams.
+        tmp_dir = Path(
+            tempfile.mkdtemp(dir=str(staging.parent), prefix=_TMP_PREFIX)
+        )
+        try:
+            for src, staged, rel_src in stale:
+                _replace_from(src, staged, tmp_dir)
+                refreshed.append(rel_src)
+            for src, staged, rel_src, mode in add:
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                _replace_from(src, staged, tmp_dir, mode)
+                refreshed.append(rel_src)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    for staged, rel_staged in remove:
+        staged.unlink()
+        refreshed.append(f"{rel_staged} (removed)")
+    if staged_test_roots(staging):
+        write_globs(staging, tree)
     return refreshed
 
 

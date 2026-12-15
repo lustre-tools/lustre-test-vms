@@ -302,7 +302,10 @@ the old modules running; `cluster deploy` does the same on every node.
 `--userspace-only` leaves a running Lustre alone and never rebuilds, but
 edited test scripts, cfg files and other uncompiled sources are copied
 into the staging before every deploy, so a script edit needs no rebuild;
-it warns when compiled sources changed. `cluster deploy --userspace-only`
+it warns when compiled sources changed. Test files the tests Makefile
+installs by wildcard (`sanity.d/*.ltsh`, `except/*.ex`) follow the tree
+too: a new or renamed one is added, and one deleted or renamed away is
+removed from the staging and from the VM. `cluster deploy --userspace-only`
 does the same on every node, from the staging an earlier `cluster deploy`
 built. **The tree flag is never positional** -- `--lustre-tree <path>`
 (`cluster deploy` also accepts `--build`).

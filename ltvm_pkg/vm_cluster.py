@@ -2055,6 +2055,28 @@ def _validate_lustre_source(path: Path) -> None:
         )
 
 
+def _refresh_fresh_staging(staging: Path, src: Path) -> None:
+    """Bring a staging the build is skipped for in line with the tree's
+    scripts and test files, as single-node deploy does."""
+    from .cli.deploy import _refresh_staged_sources
+    from .lustre_build import staging_lock
+    from .staging_sources import needs_refresh
+
+    with staging_lock(staging, exclusive=False):
+        try:
+            copies = needs_refresh(staging, src)
+        except OSError:
+            copies = True
+    if not copies:
+        return
+    with staging_lock(staging, exclusive=True):
+        err = _refresh_staged_sources(
+            staging, src, userspace_only=False, quiet=False
+        )
+    if err is not None:
+        die(err)
+
+
 def _cluster_staging_fresh(
     staging: Path,
     src: Path,
@@ -2352,6 +2374,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     f"--- Staging up to date{which}, skipping build",
                     flush=True,
                 )
+                _refresh_fresh_staging(built, src)
                 continue
             build_cmd = [
                 *_ltvm(),

@@ -564,8 +564,9 @@ class TestClusterDeploy:
         builds: list[list[str]] = []
 
         def run(cmd, *a, **kw):
-            # the freshness check's find runs for real
-            if cmd[0] == "find":
+            # the freshness check's find and the refresh's git ls-files
+            # run for real
+            if cmd[0] in ("find", "git"):
                 return real_run(cmd, *a, **kw)
             builds.append(cmd)
             return MagicMock(returncode=0)
