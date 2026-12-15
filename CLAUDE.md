@@ -1912,13 +1912,15 @@ long jobs still go first.  Failover shapes always clean up, and
 `--no-keep-mounted` turns it off.  The cleanup a job no longer does at
 its end is done by the next job of another suite, before it starts.
 Module state that tests change and a reload resets comes along too.
-The one found so far is the debug buffer: something in sanity 57a..71
-leaves it at 512 MB, and on a 2 GiB ZFS VM that filled buffer failed
-sanity 101c, 101g and 103b in the next job every time.  So a fresh
-run that keeps its mount records the buffer's size once auster loads
-the modules (`DEBUG_MB_CAPTURE`, `/root/ltvm-suite/debug_mb`), and a
-reused run exports it as `DEBUG_SIZE`, which test-framework applies
-to every node when it finds Lustre mounted.
+The one found so far is the debug buffer: sanity 63c sets it to 512
+MB, and its cleanup (`set_default_debug`) puts the size back only from
+`DEBUG_SIZE`.  On a 2 GiB ZFS VM that filled buffer failed sanity
+101c, 101g and 103b in the next job on the mount every time, and on a
+2 GiB ldiskfs VM it ran the guest out of memory in 64i, later in the
+same run.  So every run exports `DEBUG_SIZE` as libcfs's default, 5 MB
+per possible CPU (`DEBUG_SIZE_EXPORT`), which test-framework applies
+to every node as it loads the modules or finds Lustre mounted; a
+`DEBUG_SIZE` in the suite's environment wins.
 
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
