@@ -1742,16 +1742,41 @@ default even though most suites run as fast on fewer; a lower count is
 allowed but loses that coverage.
 
 Single VMs and cluster nodes default to 2048 MiB.  `--mem` sets a
-single VM's memory and a shape's `mem=` sets its memory.  On single
-VMs, sanity 51f and 398c each get their own job with at least 3072 MiB.
-The planner applies the floors in `suite_shape.SUBTEST_MEM` after
-subtest selection.  It copies the selected shape with more memory
-when needed, so the same disks, CPU count and environment apply.
-Single-VM sanity-compr jobs have the same floor because that suite
+single VM's memory and a shape's `mem=` sets its memory.  Admission
+and the summary's GB-hours use each VM's actual size.
+
+A single VM has 2 MDTs and 4 OSTs unless `--mdt-disks` and
+`--ost-disks` say otherwise.  Autotest runs nearly every review suite
+in its DNE groups, with 4 MDTs on 2 MDS hosts and 8 OSTs, and a single
+VM with 1 MDT and 2 OSTs skipped about 300 subtests per backend that
+those groups run.  Running sanity, 2 MDTs and 4 OSTs used about 70 MB
+more guest memory on average than 1 and 2 (65 MB ldiskfs, 80 MB ZFS)
+and each subtest took about 13% longer; 4 MDTs and 8 OSTs on every VM
+would cost about 200 MB (ldiskfs) and 240 MB (ZFS) and 30% longer
+(`lustre_design_docs` plans/ltvm-test-time,
+`research/right-sizing-audit.md`).
+
+The few subtests that need more than that, or less, are in
+`suite_shape.SUBTEST_NEEDS`: per suite and subtest, either bounds
+(`mem>=MIB`, `mdts>=N`, `osts>=N`, `disk>=SIZE`, or `<=` of any:
+sanity 300m and 300ui want one MDT) or a cluster SPEC.  `remote` is a
+combined server and one client (sanity 27T, 78, 100: a client apart
+from the servers; with `disk>=5G` for sanity 300k, whose client
+fail_loc must not reach the MDS), and `MDS2` two MDS hosts (sanity
+24H, 48f: MDT1 on another host).  A cluster need takes the settings it does not name,
+MDTs and OSTs per host among them, from the single VM.  After subtest
+selection the planner copies the job's single shape with the need
+applied (`fit_need`), reusing a shape of the same settings when the
+queue has one, so `osts>=8` lands on sanity-ec's `single-osts8` and
+`remote` on the subtests file's `c2`.  A suite's subtests moved to
+one shape run there together in their order, cut at the job length
+like any run, and the rest of the suite runs as if they had been left
+out.  Those jobs are placed, so a skip there is reported in the
+summary.  A subtest whose shape already meets its need stays where it
+is.  For example, a queue at `--mem 2048` runs sanity 51f and 398c in
+one `single-mem3072` job.  Cluster jobs ignore the table.  Single-VM
+sanity-compr jobs get 3072 MiB (`SUITE_MEM`) because that suite
 invokes sanity.
-For example, a queue at `--mem 2048` uses `single-mem3072` for those
-jobs and `single` for their neighbors.  Admission and the summary's
-GB-hours use each VM's actual size.
 
 Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
 minute of setup and teardown, so 40-minute jobs halve what 20-minute
@@ -1781,7 +1806,7 @@ its extra `shapes`, and a top-level `_shapes` with the spec of each
 shape those name, such as `"c2": "cluster:servers=combined,clients=1"`),
 used when `--subtests-key` is given without `--subtests-file`.  A suite whose
 subtests cannot be listed runs whole unless the caller supplies their
-names.  The planner needs those names to apply memory floors.  `--subtests`,
+names.  The planner needs those names to apply subtest needs.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
 `--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do
 a spec's `ONLY=`, `EXCEPT=`, `START_AT=` and `STOP_AT=`

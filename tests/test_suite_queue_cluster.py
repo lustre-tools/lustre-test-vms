@@ -1147,8 +1147,8 @@ class TestCommandWithShapes:
         out = json.loads(capsys.readouterr().out)
         jobs = out["jobs"]
         assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
-            (["51f"], "single-mem3072-2", []),
             (["398d"], "single", []),
+            (["51f"], "single-mem3072-2", []),
         ]
         assert {
             row["subtest"]: row["shape_gb"] for row in out["dial_table"]
@@ -1157,7 +1157,7 @@ class TestCommandWithShapes:
             "398d": 2.0,
         }
         ops = sq.Ops(out["config"], tmp_path)
-        for job, mem in zip(jobs, (3072, 2048), strict=True):
+        for job, mem in zip(jobs, (2048, 3072), strict=True):
             argv = ops.create_argv("test-q1", job["shape"])
             assert argv[argv.index("--mem") + 1] == str(mem)
             assert not any(a.startswith(f"{option}=") for a in argv)
@@ -1203,16 +1203,14 @@ class TestCommandWithShapes:
         assert sq.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         jobs = out["jobs"]
-        assert [t for j in jobs for t in j["tests"]] == runs[1:-1]
-        if layout.startswith("cluster:"):
-            assert len(jobs) == 1 and jobs[0]["shape"] == "chosen"
+        if big_shape == "chosen":
+            assert [(j["tests"], j["shape"]) for j in jobs] == [
+                (runs[1:-1], "chosen")
+            ]
             return
-        assert [(j["only"], j["shape"]) for j in jobs] == [
-            (["51e"], "chosen"),
-            (["51f"], big_shape),
-            (["51g"], "chosen"),
-            (["398c"], big_shape),
-            (["398d"], "chosen"),
+        assert [(j["only"], j["shape"], j["placed"]) for j in jobs] == [
+            (["51e", "51g", "398d"], "chosen", False),
+            (["51f", "398c"], big_shape, True),
         ]
         cfg = out["config"]
         assert cfg["shapes"][big_shape] == {

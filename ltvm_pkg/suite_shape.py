@@ -5,8 +5,8 @@ its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
     single                    one VM, from --vcpus (default 4), --mem
-                              (default 2048 MiB),
-                              --mdt-disks ...
+                              (default 2048 MiB), --mdt-disks
+                              (default 2), --ost-disks (default 4) ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
                               --vcpus (default 4) and 2048 MB per node,
@@ -76,7 +76,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from .vm_state import MDT_PLACEMENTS
+from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
 SINGLE = "single"
 CLUSTER = "cluster"
@@ -87,6 +87,12 @@ KINDS = (SINGLE, CLUSTER)
 DEFAULT_VCPUS = 4
 # MiB per VM unless --mem or the shape says otherwise.
 SINGLE_MEM = 2048
+# MDTs and OSTs on a single VM unless --mdt-disks, --ost-disks or the
+# shape says otherwise.  Fewer skip hundreds of subtests Autotest's DNE
+# groups (4 MDTs, 8 OSTs) run; the few that want more are in
+# SUBTEST_NEEDS.
+SINGLE_MDTS = 2
+SINGLE_OSTS = 4
 CLUSTER_MEM = 2048
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
@@ -176,9 +182,48 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # sanity-ec skips nearly every subtest below 3 OSTs and 58 below 8;
 # Autotest's DNE groups run it with 8.
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
-# Single-VM subtests that need their own job, with a memory floor in MiB.
-SUBTEST_MEM: dict[str, dict[str, int]] = {
-    "sanity": {"51f": 3072, "398c": 3072},
+REMOTE = "remote"
+REMOTE_SPEC = "cluster:servers=combined,clients=1"
+# MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
+MDS2 = "cluster:mds=2,clients=1"
+# What single-VM subtests need beyond the queue's single VM: a comma
+# list of mem>=MIB, mdts>=N, osts>=N, disk>=SIZE (or <= of any), each
+# set on a copy of the job's shape; or a cluster SPEC, whose unnamed
+# settings, MDTs and OSTs per host among them, come from the single VM;
+# remote, alone or with bounds, is a combined server and one client.  The entries are subtests
+# Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
+# DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  A
+# subtest that needs 3 MDTs gets 4, and one that needs a bigger disk
+# gets 5G, so each group shares a VM.
+SUBTEST_NEEDS: dict[str, dict[str, str]] = {
+    "replay-single": {"112m": "mdts>=4", "112n": "mdts>=4"},
+    "sanity": {
+        "24E": "mdts>=4",
+        "24H": MDS2,
+        "27T": REMOTE,
+        "31q": "mdts>=4",
+        "48f": MDS2,
+        "51b": "disk>=5G",
+        "51c": "disk>=5G",
+        "51f": "mem>=3072",
+        "51k": "mdts>=4",
+        "56xc": "disk>=5G",
+        "78": REMOTE,
+        "100": REMOTE,
+        "230k": "mdts>=4",
+        "230u": "mdts>=4",
+        "230v": "mdts>=4",
+        "300k": "remote,disk>=5G",
+        "300m": "mdts<=1",
+        "300ui": "mdts<=1",
+        "310a": "mdts>=4",
+        "310b": "mdts>=4",
+        "310c": "mdts>=4",
+        "398c": "mem>=3072",
+    },
+    "sanity-flr": {"50e": "osts>=8"},
+    "sanity-pfl": {"13": "osts>=8"},
+    "sanity-quota": {"16b": "mdts>=4", "96": "disk>=5G"},
 }
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
@@ -194,8 +239,8 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "kind": SINGLE,
         "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
         "mem": int(cfg.get("mem") or SINGLE_MEM),
-        "mdts": int(cfg.get("mdt_disks") or 1),
-        "osts": int(cfg.get("ost_disks") or 2),
+        "mdts": int(cfg.get("mdt_disks") or SINGLE_MDTS),
+        "osts": int(cfg.get("ost_disks") or SINGLE_OSTS),
         "mgs": 0,
         "fs2": 0,
         "nics": 1,
@@ -314,29 +359,117 @@ def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
     return _fit_memory(name, SUITE_MEM.get(suite, 0), shapes)
 
 
+_NEED_RE = re.compile(r"^(mem|mdts|osts|disk)(>=|<=)([0-9]+[MG]?)$")
+
+
+def _disk_bytes(size: str) -> int:
+    """A disk size (500M, 3G; a bare number is bytes), '' for create's
+    default."""
+    if not size:
+        return DISK_SIZE_BYTES
+    size = size.upper()
+    scale = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    if size[-1] in scale:
+        return int(size[:-1]) * scale[size[-1]]
+    return int(size)
+
+
+def _need_value(key: str, value: Any) -> int:
+    return _disk_bytes(str(value)) if key == "disk" else int(value)
+
+
+def parse_need(text: str) -> list[tuple[str, str, str]]:
+    """A SUBTEST_NEEDS entry as (setting, '>=' or '<=', value) items,
+    with a ('cluster', '=', SETTINGS) item for remote or a cluster SPEC."""
+    text = text.strip()
+    if text == REMOTE:
+        text = REMOTE_SPEC
+    if text.startswith(f"{CLUSTER}:") or text == CLUSTER:
+        settings = text.partition(":")[2]
+        parse(f"{CLUSTER}:{settings}", {})
+        return [(CLUSTER, "=", settings)]
+    out = []
+    for item in [w.strip() for w in text.split(",") if w.strip()]:
+        if item == REMOTE:
+            out.append((CLUSTER, "=", REMOTE_SPEC.partition(":")[2]))
+            continue
+        m = _NEED_RE.match(item)
+        if not m or (m.group(1) != "disk" and not m.group(3).isdigit()):
+            raise ShapeError(
+                f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, "
+                f"disk>=SIZE (or <= for any of them), remote or a "
+                f"cluster SPEC"
+            )
+        out.append((m.group(1), m.group(2), m.group(3)))
+    return out
+
+
 def subtest_shape(
     suite: str, test: str, name: str, shapes: dict[str, dict[str, Any]]
 ) -> str | None:
-    """The shape for a memory-intensive single-VM subtest's own job."""
-    floor = SUBTEST_MEM.get(suite, {}).get(test)
-    if floor is None or shapes[name]["kind"] != SINGLE:
+    """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
+    added to *shapes* when new; None when it has none, its shape is a
+    cluster, or its shape already meets it."""
+    need = SUBTEST_NEEDS.get(suite, {}).get(test)
+    if need is None or shapes[name]["kind"] != SINGLE:
         return None
-    return _fit_memory(name, floor, shapes)
+    return fit_need(name, parse_need(need), shapes)
+
+
+def fit_need(
+    name: str,
+    need: list[tuple[str, str, str]],
+    shapes: dict[str, dict[str, Any]],
+) -> str | None:
+    """A copy of single shape *name* that meets *need*, by the name of a
+    shape in *shapes* with the same settings if there is one; None when
+    *name* meets it already."""
+    shape = shapes[name]
+    want = dict(shape)
+    parts = []
+    for key, op, value in need:
+        if key == CLUSTER:
+            continue
+        have = _need_value(key, want[key])
+        bound = _need_value(key, value)
+        if (op == ">=" and have < bound) or (op == "<=" and have > bound):
+            want[key] = int(value) if key in _INT else value.upper()
+            parts.append(f"{key}{value.lower()}")
+    for key, _, settings in need:
+        if key != CLUSTER:
+            continue
+        # Settings the spec leaves out come from the single VM: its
+        # MDTs and OSTs go on each MDS and OSS host.
+        named = {w.partition("=")[0] for w in settings.split(",") if w}
+        cluster = parse(f"{CLUSTER}:{settings}", {})
+        for k in ("vcpus", "mdts", "osts", "nics", "target", "disk"):
+            if k not in named and (k != "disk" or want.get("disk")):
+                cluster[k] = want[k]
+        want = cluster
+        if settings == REMOTE_SPEC.partition(":")[2]:
+            parts.append(REMOTE)
+        else:
+            slug = re.sub(r"[^a-z0-9-]+", "", settings.replace(",", "-"))
+            parts.append(slug or CLUSTER)
+    if not parts:
+        return None
+    for other, spec in shapes.items():
+        if spec == want:
+            return other
+    stem = out = f"{name}-{'-'.join(parts)}"
+    n = 1
+    while shapes.setdefault(out, want) != want:
+        n += 1
+        out = f"{stem}-{n}"
+    return out
 
 
 def _fit_memory(
     name: str, floor: int, shapes: dict[str, dict[str, Any]]
 ) -> str:
-    shape = shapes[name]
-    if shape["kind"] != SINGLE or int(shape["mem"]) >= floor:
+    if shapes[name]["kind"] != SINGLE:
         return name
-    stem = out = f"{name}-mem{floor}"
-    larger = {**shape, "mem": floor}
-    n = 1
-    while shapes.setdefault(out, larger) != larger:
-        n += 1
-        out = f"{stem}-{n}"
-    return out
+    return fit_need(name, [("mem", ">=", str(floor))], shapes) or name
 
 
 def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:

@@ -34,7 +34,6 @@ import statistics
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -712,10 +711,11 @@ class _Resolved:
     limited: bool
     secs: dict[str, float]
     src: dict[str, str]
-    isolated: dict[str, str] = field(default_factory=dict)
+    isolated: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def shape_of(self, test: str | None) -> str:
-        return self.isolated.get(test or "", self.spec.shape or "single")
+        placed = self.isolated.get(test or "")
+        return placed[0] if placed else self.spec.shape or "single"
 
 
 def plan(
@@ -729,7 +729,8 @@ def plan(
     ci: Callable[[str], dict[str, float]] | None = ci_means,
     shape_tags: Mapping[str, str] | None = None,
     dial: Dial | None = None,
-    subtest_shape: Callable[[SuiteSpec, str], str | None] | None = None,
+    subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
+    | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -750,8 +751,11 @@ def plan(
     subtests of a group whose bare number it runs (185 with 185a) but
     which the selection left out, since --only 185 would run them.
 
-    *subtest_shape* may give a selected subtest its own job on a shape.
-    Its shape sets its dial cost and cuts the surrounding run at chunking.
+    *subtest_shape* may move a selected subtest to another shape, given
+    as (name, kind).  The suite's subtests moved to one shape run there
+    together, in their order, cut at *chunk_seconds* like any run; those
+    jobs are marked placed, so a skip there is reported.  The shape
+    sets the subtest's dial cost.
 
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
@@ -799,19 +803,30 @@ def plan(
         if not tests:
             continue
         secs, src = r.secs, r.src
-        pieces: list[tuple[list[str], str | None]] = []
-        for isolated, run in groupby(tests, r.isolated.get):
-            if isolated is not None:
-                pieces.extend(([t], isolated) for t in run)
-            else:
-                pieces.extend(
-                    (piece, None)
-                    for piece in split(groups(list(run)), secs, chunk_seconds)
-                )
+        pieces: list[tuple[list[str], tuple[str, str] | None]] = []
+        moved: dict[tuple[str, str], list[str]] = {}
+        for t in tests:
+            if t in r.isolated:
+                moved.setdefault(r.isolated[t], []).append(t)
+        rest = [t for t in tests if t not in r.isolated]
+        if rest:
+            pieces.extend(
+                (piece, None)
+                for piece in split(groups(rest), secs, chunk_seconds)
+            )
+        for target, run_ in moved.items():
+            pieces.extend(
+                (piece, target)
+                for piece in split(groups(run_), secs, chunk_seconds)
+            )
         for i, (piece, isolated) in enumerate(pieces):
             n = len(pieces)
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
-            job_spec = replace(spec, shape=isolated) if isolated else spec
+            job_spec = (
+                replace(spec, shape=isolated[0], kind=isolated[1], placed=True)
+                if isolated
+                else spec
+            )
             only = piece if (n > 1 or r.limited or isolated) else None
             w = {t: round(secs[t], 1) for t in piece}
             bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
@@ -830,7 +845,7 @@ def plan(
                 _job(
                     job_spec,
                     env,
-                    spec.kind,
+                    job_spec.kind,
                     jid,
                     piece,
                     only,
