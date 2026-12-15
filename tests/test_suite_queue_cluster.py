@@ -1220,6 +1220,45 @@ class TestCommandWithShapes:
         argv = sq.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
         assert argv[argv.index("--mem") + 1] == str(mem)
 
+    @pytest.mark.parametrize(
+        ("zfs", "big_shape"), [(True, "single"), (False, "single-mem3072")]
+    )
+    def test_memory_floor_at_the_default_still_gets_a_fresh_vm(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        zfs: bool,
+        big_shape: str,
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        runs = ["50", "51f", "51g", "398c", "400"]
+        script.write_text("".join(f"run_test {t} example\n" for t in runs))
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "--lustre-tree",
+                str(tmp_path),
+                *(["--zfs"] if zfs else []),
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
+            (["50", "51g", "400"], "single", False),
+            (["51f", "398c"], big_shape, True),
+        ]
+        shapes = out["config"]["shapes"]
+        assert shapes["single"]["mem"] == (3072 if zfs else 2048)
+        assert shapes[big_shape]["mem"] == 3072
+
     def test_dry_run_split(
         self,
         tmp_path: Path,

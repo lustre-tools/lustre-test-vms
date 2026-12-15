@@ -253,6 +253,16 @@ class TestSubtestNeeds:
         assert ss.subtest_shape("s", "2", "single", shapes) is None
         assert ss.subtest_shape("s", "1", "single", shapes) == "single-mdts4"
 
+    def test_a_memory_floor_at_or_above_the_shape_keeps_it_apart(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(ss.SUBTEST_NEEDS, "s", {"1": "mem>=3072"})
+        shapes = ss.shapes_from_args(
+            ["m3=single:mem=3072", "m4=single:mem=4096"], {}
+        )
+        assert ss.subtest_shape("s", "1", "m3", shapes) == "m3"
+        assert ss.subtest_shape("s", "1", "m4", shapes) is None
+
 
 class TestNeedsInTheQueue:
     def test_moved_subtests_run_together_per_shape(

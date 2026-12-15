@@ -1774,8 +1774,12 @@ one shape run there together in their order, cut at the job length
 like any run, and the rest of the suite runs as if they had been left
 out.  Those jobs are placed, so a skip there is reported in the
 summary.  A subtest whose shape already meets its need stays where it
-is.  For example, a queue at `--mem 2048` runs sanity 51f and 398c in
-one `single-mem3072` job.  Cluster jobs ignore the table.  Single-VM
+is, except that a memory floor at or above the shape's memory still
+gets a job of its own on that shape, so a fresh VM: on ZFS's 3072 MiB
+default sanity 51f ran out of memory after 470 other subtests and
+passed on a fresh VM.  For example, a queue at `--mem 2048` runs sanity
+51f and 398c in one `single-mem3072` job, and a ZFS queue in one
+`single` job.  Cluster jobs ignore the table.  Single-VM
 sanity-compr jobs get 3072 MiB (`SUITE_MEM`) because that suite
 invokes sanity.
 
