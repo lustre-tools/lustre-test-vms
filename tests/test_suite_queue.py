@@ -143,8 +143,11 @@ class FakeOps(sq.Ops):
         script["only"] = job.get("only")
         self.runs[run_id] = (vm, script)
 
-    def wait(self, vm: str, run_id: str, seconds: int) -> None:
-        pass
+    def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
+        _, s = self.runs[run_id]
+        if s["verdict"] == "lost" and "current" in s:
+            raise Unreachable("ssh disconnected", stdout=s["current"] + "\n")
+        return None
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
         if vm in self.unreachable:
@@ -297,9 +300,11 @@ class TestWorkers:
         assert s["jobs"][0]["result"] == "pass"
 
     def test_second_crash_fails_the_job(self, tmp_path: Path) -> None:
-        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
-        jobs = [_job("sanity", ["1", "2"], 60)]
-        ops = FakeOps({"sanity": [dict(crash), dict(crash)]})
+        crash = {"verdict": "crash", "results": [], "unfinished": "2"}
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        ops = FakeOps(
+            {"sanity": [{**crash, "results": [("1", "PASS", 1)]}, dict(crash)]}
+        )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["state"] == "failed"
@@ -340,6 +345,174 @@ class TestWorkers:
         assert [a["verdict"] for a in jobs[0]["attempts"]] == ["lost", "done"]
         assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
         assert ("save_console", "tt-q1") in ops.calls
+
+    def test_two_losses_requeue_the_suffix_and_keep_both_failures(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3", "4"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "lost",
+                        "current": "== sanity test 2: started\n== nested test 3: started",
+                    },
+                    {"verdict": "lost", "current": "== sanity test 3: started"},
+                    _pass(["4"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        atts = jobs[0]["attempts"]
+        assert [a["only"] for a in atts] == [
+            ["1", "2", "3", "4"],
+            ["3", "4"],
+            ["4"],
+        ]
+        assert [a["verdict"] for a in atts] == ["lost", "lost", "done"]
+        assert atts[2]["dest"] == "jobs/.attempts/sanity/3"
+        s = sq.summarize(tmp_path, q.state)
+        assert s["suites"][0]["pass"] == 1
+        assert s["jobs"][0]["result"] == "fail"
+        assert {f["name"]: f["status"] for f in s["failures"]} == {
+            "test_1": "not run",
+            "test_2": "unfinished",
+            "test_3": "unfinished",
+        }
+
+    @pytest.mark.parametrize("killed", [False, True])
+    def test_died_run_requeues_after_the_unfinished_subtest(
+        self, tmp_path: Path, killed: bool
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        dead = {
+            "verdict": "done" if killed else "died",
+            "rc": 137 if killed else None,
+            "results": [("1", "PASS", 3)],
+            "unfinished": "2",
+        }
+        ops = FakeOps({"sanity": [dead, _pass(["3"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        atts = jobs[0]["attempts"]
+        assert [a["verdict"] for a in atts] == ["died", "done"]
+        assert atts[1]["only"] == ["3"]
+        s = sq.summarize(tmp_path, q.state)
+        assert s["suites"][0]["pass"] == 2
+        assert s["jobs"][0]["result"] == "fail"
+        assert [(f["name"], f["status"]) for f in s["failures"]] == [
+            ("test_2", "unfinished")
+        ]
+
+    def test_new_suffix_can_retry_after_a_loss_without_progress(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "lost", "current": "== sanity test 1: started"},
+                    {"verdict": "lost"},
+                    _pass(["2"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        assert [a["only"] for a in jobs[0]["attempts"]] == [
+            ["1", "2"],
+            ["2"],
+            ["2"],
+        ]
+
+    def test_a_passed_iteration_cannot_hide_a_later_interruption(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "died",
+                        "results": [("1", "PASS", 1)],
+                        "unfinished": "1",
+                    },
+                    _pass(["2"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert jobs[0]["only"] == ["2"]
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert [(f["name"], f["status"]) for f in s["failures"]] == [
+            ("test_1", "unfinished")
+        ]
+
+    def test_killed_after_all_results_keeps_completed_result(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [{**_pass(["1"]), "rc": 137}]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pass"
+
+    def test_skipped_suffix_keeps_the_interruption_as_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "lost", "current": "== sanity test 2: started"},
+                    {"verdict": "done", "suite_status": "SKIP"},
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert {f["name"]: f["status"] for f in s["failures"]} == {
+            "test_1": "not run",
+            "test_2": "unfinished",
+        }
+
+    def test_retry_of_bare_number_does_not_run_the_interrupted_sibling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _job("sanity", ["2a", "2"], 60)
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "died", "unfinished": "2a"},
+                    {
+                        "verdict": "done",
+                        "results": [("2", "PASS", 1), ("2a", "SKIP", 0)],
+                    },
+                ]
+            }
+        )
+        q = _queue(tmp_path, [job], ops, max_vms=1)
+        q.run()
+        assert job["only"] == ["2"]
+        assert sq.job_results(tmp_path, job)["2a"].get("status") is None
+
+        actual = sq.Ops(q.cfg, tmp_path)
+        monkeypatch.setattr(actual, "_t", lambda vm: vm)
+        calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: calls.append(kw)
+        )
+        actual.start("tt-q1", job, "sanity.2")
+        assert calls[0]["only"] == "2"
+        assert calls[0]["except_"] == "2a"
 
     def test_no_subtest_ran_retries_whole(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60, only=False)]

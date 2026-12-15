@@ -67,7 +67,9 @@ _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
 
 class Unreachable(RuntimeError):
-    pass
+    def __init__(self, message: str, *, stdout: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
 
 
 class TargetNotFound(RuntimeError):
@@ -104,7 +106,7 @@ def resolve_target(name: str) -> SuiteTarget:
 
 def _ssh(
     node: str, command: str, *, stdin: str | None = None, timeout: int = 60
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     ip = VMInfo.load(node).ip
     try:
         return subprocess.run(
@@ -119,7 +121,10 @@ def _ssh(
             start_new_session=True,
         )
     except subprocess.TimeoutExpired as e:
-        raise Unreachable(f"{node}: no answer in {timeout}s") from e
+        stdout = (e.stdout or b"").decode(errors="replace")
+        raise Unreachable(
+            f"{node}: no answer in {timeout}s", stdout=stdout
+        ) from e
 
 
 def check_name(kind: str, value: str) -> None:
@@ -896,13 +901,20 @@ def start(
         )
 
 
-def wait_command(run_id: str, seconds: int) -> str:
+def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
     It looks every 2 seconds, in the guest, so the caller learns of the
     end at once without an ssh per look.
     """
     d = run_dir(run_id)
+    if progress:
+        return (
+            f"pid=$(cat {d}/pid 2>/dev/null)\n"
+            "[[ -n $pid ]] || exit 0\n"
+            f'timeout {int(seconds)} tail --pid="$pid" -n +1 -f {d}/out | '
+            "awk '/^== [^ ]+ test [^ ]+:/ { print substr($0, 1, 100); fflush() }'"
+        )
     return "\n".join(
         [
             f"pid=$(cat {d}/pid 2>/dev/null)",
@@ -918,15 +930,19 @@ def wait_command(run_id: str, seconds: int) -> str:
     )
 
 
-def wait_for(t: SuiteTarget, run_id: str, seconds: int) -> None:
+def wait_for(
+    t: SuiteTarget, run_id: str, seconds: int, *, progress: bool = False
+) -> str:
     """Block until the run ends or *seconds* pass.  Raises Unreachable
-    when the node stops answering (ssh's keepalives notice in 45s)."""
-    r = _ssh(t.exec_node, wait_command(run_id, seconds), timeout=seconds + 60)
+    when the node stops answering, with any progress already received."""
+    cmd = wait_command(run_id, seconds, progress=progress)
+    r = _ssh(t.exec_node, cmd, timeout=seconds + 60)
     if r.returncode != 0:
         raise Unreachable(
-            f"{t.exec_node}: wait failed (rc={r.returncode}): "
-            f"{r.stderr.strip()}"
+            f"{t.exec_node}: wait failed (rc={r.returncode}): {r.stderr.strip()}",
+            stdout=r.stdout,
         )
+    return r.stdout
 
 
 def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:

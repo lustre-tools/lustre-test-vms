@@ -1801,10 +1801,15 @@ its VM as soon as no job is left.  A crash (died with a new boot_id), a
 VM that does not answer for 10 minutes, a run that dies, or one past
 its limit (`--job-timeout`, default 4x the estimate and at least an hour
 over it) saves the crash dmesg, /var/crash and the console tail, remakes
-the VM and retries the job once from the subtest it stopped in (after
-it, for a hang); a job that ran no subtest is retried whole, unless the
-suite skipped itself (lnet-selftest without `lst`), which counts as
-done.  Each queue makes its VMs as its own owner (`suite-queue:<dir>`,
+the VM.  After a crash that reboots the guest, it retries from the
+interrupted subtest once.  After a hang, it retries once from the next
+subtest.  When the guest stops answering or the run dies, it requeues
+the suffix after the last subtest seen starting, even if an earlier
+attempt also died.  That subtest still counts as unfinished if the
+queue could not collect a result.  When no progress is known, it
+retries the same selection once.  A suite that skips itself
+(lnet-selftest without `lst`) counts as done.  Each queue makes its VMs
+as its own owner (`suite-queue:<dir>`,
 whatever `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of
 that owner: `ltvm create` on a name that exists converges on that VM.
 A VM it cannot destroy stays in the state and its worker stops.
@@ -1813,8 +1818,9 @@ in their own sessions) and stops the workers changing the state.  The
 queue dir holds `queue.json` (rewritten on every change; `--resume`
 follows runs still going on its VMs that are up, or that do not answer
 (they may be in kdump), and destroys its other VMs the dead runner
-left), `queue.log`, `jobs/<job>[.retry]/` in `suite collect`'s layout
-and `summary.json`: per suite pass/fail/skip, unfinished and planned
+left), `queue.log`, job results in `suite collect`'s layout under
+`jobs/<job>/`, `jobs/<job>.retry/` or `jobs/.attempts/<job>/<attempt>/`, and
+`summary.json` with per suite pass/fail/skip, unfinished and planned
 subtests with no result (`not run`, which fail the queue), per job wall
 time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
