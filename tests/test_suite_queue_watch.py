@@ -296,19 +296,25 @@ class TestGate:
     def test_creates_are_staggered(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
         ops = WatchOps({"a": [_pass(["1"])], "b": [_pass(["1"])]})
-        stamps: list[float] = []
-        create = ops.create
-
-        def timed(vm: str, shape: str = "single") -> bool:
-            stamps.append(time.monotonic())
-            return create(vm, shape)
-
-        ops.create = timed  # type: ignore[method-assign]
         packing = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", stagger=0.2)
         q = _watched(tmp_path, jobs, ops, packing=packing, max_vms=2)
+        # Each gate's release time, read under the gate's lock: when
+        # ops.create is called is up to the scheduler.
+        released: list[float] = []
+        lock = q.stagger
+
+        class Recording:
+            def __enter__(self) -> None:
+                lock.acquire()
+
+            def __exit__(self, *exc: object) -> None:
+                released.append(q.next_create - packing.stagger)
+                lock.release()
+
+        q.stagger = Recording()  # type: ignore[assignment]
         q.run()
-        assert len(stamps) == 2
-        assert abs(stamps[1] - stamps[0]) >= 0.18
+        assert len(released) == 2
+        assert released[1] - released[0] >= 0.199
 
     def test_a_build_killed_in_setup_is_not_a_failure(
         self, tmp_path: Path

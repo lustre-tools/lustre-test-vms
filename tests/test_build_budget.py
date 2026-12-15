@@ -331,17 +331,29 @@ class TestSlotLocks:
 
             t = threading.Thread(target=second)
             t.start()
+
+            # Read under the admission lock, as slot() does: outside it a
+            # read between the waiter's create and its flock takes the
+            # file for a dead holder's and removes it.
+            def waiting() -> list[bb.Holder]:
+                with bb._admission(d):
+                    return [h for h in bb.live_slots(d) if h.waiting]
+
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if any(h.waiting for h in bb.live_slots(d)):
-                    break
+            while time.monotonic() < deadline and not waiting():
                 time.sleep(0.01)
-            [waiter] = [h for h in bb.live_slots(d) if h.waiting]
+            [waiter] = waiting()
             assert waiter.what == "/second"
+            # Hold the first slot until the second has looked and said
+            # why it waits.
+            out = ""
+            while time.monotonic() < deadline and "waiting for" not in out:
+                out += capsys.readouterr().out
+                time.sleep(0.01)
             assert got == []
         t.join(10)
         assert got == [8]
-        out = capsys.readouterr().out
+        out += capsys.readouterr().out
         assert "waiting for a build slot: 1 build(s) hold 8" in out
         assert "lustre /first -j8" in out
 
