@@ -413,11 +413,20 @@ def subtest_shape(
 ) -> str | None:
     """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
     added to *shapes* when new; None when it has none, its shape is a
-    cluster, or its shape already meets it."""
+    cluster, or its shape already meets it.  A memory floor at or above
+    the shape's memory still gives *name* back, so the subtest runs in
+    a job of its own on a fresh VM."""
     need = SUBTEST_NEEDS.get(suite, {}).get(test)
     if need is None or shapes[name]["kind"] != SINGLE:
         return None
-    return fit_need(name, parse_need(need), shapes)
+    items = parse_need(need)
+    fit = fit_need(name, items, shapes)
+    if fit is None and any(
+        k == "mem" and op == ">=" and int(v) >= int(shapes[name]["mem"])
+        for k, op, v in items
+    ):
+        return name
+    return fit
 
 
 def fit_need(
