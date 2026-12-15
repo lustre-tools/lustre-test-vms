@@ -773,8 +773,9 @@ A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
 clients, 2048 MB a node).  Every VM gets 4 vCPUs by default, because
 fewer hide races; `--vcpus` or a shape's `vcpus=` changes it.  A single
-VM gets 2560 MB on ldiskfs and 3072 MB on ZFS unless `--mem` says
-otherwise; no default is below 2 GiB.  Jobs
+VM gets 2048 MiB unless `--mem` or a shape's `mem=` changes it.
+Sanity 51f and 398c each get their own single-VM job with at least
+3072 MiB.  Jobs
 are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines
 more (`c2=cluster:servers=combined,clients=1` for a server node holding
 every target and one client, `c3=cluster:clients=3`,

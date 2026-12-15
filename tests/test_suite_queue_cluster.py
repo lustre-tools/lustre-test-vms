@@ -1101,6 +1101,127 @@ class TestTimingsPerShape:
 
 
 class TestCommandWithShapes:
+    def test_nested_sanity_gets_memory_without_a_wrapper_filter(
+        self, tmp_path: Path
+    ) -> None:
+        script = tmp_path / "lustre" / "tests" / "sanity-compr.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("run_test sanity example\nrun_test sanityn example\n")
+        cfg = {"shapes": ss.shapes_from_args([], {}), "default_shape": "single"}
+        specs = sq.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
+        [job] = sp.plan(specs, tmp_path, 2400, ci=None)
+        assert job["only"] is None
+        assert cfg["shapes"][job["shape"]]["mem"] == 3072
+
+    @pytest.mark.parametrize("option", ["--mem", "--me"])
+    def test_floor_respects_suite_only_and_overrides_low_create_memory(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            "run_test 51e example\nrun_test 51f example\nrun_test 398d example\n"
+        )
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity:SANITY_ONLY=51f+398d",
+                "--lustre-tree",
+                str(tmp_path),
+                "--shape",
+                "single-mem3072=single:osts=4",
+                "--mem",
+                "4096",
+                f"--create-opt={option}=2048",
+                "--dial",
+                "100",
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        jobs = out["jobs"]
+        assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
+            (["51f"], "single-mem3072-2", []),
+            (["398d"], "single", []),
+        ]
+        assert {
+            row["subtest"]: row["shape_gb"] for row in out["dial_table"]
+        } == {
+            "51f": 3.0,
+            "398d": 2.0,
+        }
+        ops = sq.Ops(out["config"], tmp_path)
+        for job, mem in zip(jobs, (3072, 2048), strict=True):
+            argv = ops.create_argv("test-q1", job["shape"])
+            assert argv[argv.index("--mem") + 1] == str(mem)
+            assert not any(a.startswith(f"{option}=") for a in argv)
+
+    @pytest.mark.parametrize(
+        ("layout", "big_shape", "mem"),
+        [
+            ("single:mem=2048,mgs=1", "chosen-mem3072", 3072),
+            ("single:mem=4096,mgs=1", "chosen", 4096),
+            ("cluster:mem=2048", "chosen", 2048),
+        ],
+    )
+    def test_memory_floor_for_selected_single_vm_subtests(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        layout: str,
+        big_shape: str,
+        mem: int,
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        runs = ["50", "51e", "51f", "51g", "398c", "398d", "400"]
+        script.write_text("".join(f"run_test {t} example\n" for t in runs))
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity@chosen",
+                "--lustre-tree",
+                str(tmp_path),
+                "--shape",
+                f"chosen={layout}",
+                "--subtests",
+                "sanity=51e..398d",
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        jobs = out["jobs"]
+        assert [t for j in jobs for t in j["tests"]] == runs[1:-1]
+        if layout.startswith("cluster:"):
+            assert len(jobs) == 1 and jobs[0]["shape"] == "chosen"
+            return
+        assert [(j["only"], j["shape"]) for j in jobs] == [
+            (["51e"], "chosen"),
+            (["51f"], big_shape),
+            (["51g"], "chosen"),
+            (["398c"], big_shape),
+            (["398d"], "chosen"),
+        ]
+        cfg = out["config"]
+        assert cfg["shapes"][big_shape] == {
+            **cfg["shapes"]["chosen"],
+            "mem": mem,
+        }
+        argv = sq.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
+        assert argv[argv.index("--mem") + 1] == str(mem)
+
     def test_dry_run_split(
         self,
         tmp_path: Path,
@@ -1581,9 +1702,9 @@ class TestQueueDefaults:
         assert ss.tag(shapes["cluster"], cfg) == "cluster"
 
     def test_memory_defaults(self) -> None:
-        assert ss.single_default({})["mem"] == 2560
-        assert ss.single_default({"zfs": False})["mem"] == 2560
-        assert ss.single_default({"zfs": True})["mem"] == 3072
+        assert ss.single_default({})["mem"] == 2048
+        assert ss.single_default({"zfs": False})["mem"] == 2048
+        assert ss.single_default({"zfs": True})["mem"] == 2048
         assert ss.cluster_default({})["mem"] == 2048
         assert ss.cluster_default({"zfs": True})["mem"] == 2048
         for spec in (
@@ -1610,11 +1731,11 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 3072)
+        assert sq._default_size(cfg, "single") == (1, 4, 2048)
         assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
         assert sq._default_size(cfg, "c2") == (2, 8, 4096)
         assert sq._default_size({}, "cluster") == (4, 16, 8192)
-        assert sq._default_size({}, "single") == (1, 4, 2560)
+        assert sq._default_size({}, "single") == (1, 4, 2048)
 
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4

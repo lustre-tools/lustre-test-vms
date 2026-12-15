@@ -1812,6 +1812,15 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         )
     except suite_shape.ShapeError as e:
         die(str(e))
+    # Account for memory passed through the create escape hatch before
+    # partitioning jobs by their memory floor.
+    create = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    create.add_argument("--mem", "--me", type=int)
+    overrides, cfg["create_opts"] = create.parse_known_args(cfg["create_opts"])
+    if overrides.mem is not None:
+        for shape in cfg["shapes"].values():
+            if shape["kind"] == suite_shape.SINGLE:
+                shape["mem"] = overrides.mem
     if default not in cfg["shapes"]:
         die(f"--default-shape {default}: no such shape")
     cfg["default_shape"] = default
@@ -2225,7 +2234,10 @@ def print_plan(
             else "whole suite"
         )
         src = " ".join(f"{k}={v}" for k, v in sorted(j["sources"].items()))
-        print(f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  [{src}]")
+        print(
+            f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
+            f"{job_shape(j)}  [{src}]"
+        )
     shapes = cfg.get("shapes") or {}
     by: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
@@ -2297,6 +2309,16 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             die(str(e))
     cfg = config_from_args(args)
     dial = dial_from_args(args, cfg)
+
+    def place_subtest(spec: suite_plan.SuiteSpec, test: str) -> str | None:
+        shapes = cfg["shapes"]
+        name = suite_shape.subtest_shape(
+            spec.suite, test, spec.shape or suite_shape.SINGLE, shapes
+        )
+        if dial is not None and name is not None:
+            dial.shape_gb[name] = suite_shape.size(shapes[name])[2] / 1024
+        return name
+
     try:
         specs, selections = selections_from_args(args, cfg)
         fitted = fit_shapes(specs, cfg)
@@ -2311,6 +2333,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
             },
             dial=dial,
+            subtest_shape=place_subtest,
         )
         stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
     except suite_plan.PlanError as e:
