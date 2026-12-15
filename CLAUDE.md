@@ -1741,8 +1741,13 @@ shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
 allowed but loses that coverage.
 
-Single VMs default to 2048 MiB on ldiskfs and 3072 MiB on ZFS
-(`SINGLE_MEM_ZFS`), and cluster nodes to 2048 MiB.  `--mem` sets a
+Single VMs default to 2048 MiB on ldiskfs and 2560 MiB on ZFS
+(`SINGLE_MEM_ZFS`), and cluster nodes to 2048 MiB.  On Sookie the ZFS
+review set at 2560 MiB had no OOM kills or memory failures and took
+0.6% longer than at 3072 MiB, with about 230 MiB less QEMU RSS per VM
+(17% fewer GB-hours); at 2048 MiB it had four OOM kills and three
+crashes (`lustre_design_docs` plans/ltvm-test-time,
+`data/sookie-zfs2560-1215`).  `--mem` sets a
 single VM's memory and a shape's `mem=` sets its memory.  Admission
 and the summary's GB-hours use each VM's actual size.
 
@@ -1775,16 +1780,19 @@ like any run, and the rest of the suite runs as if they had been left
 out.  Those jobs are placed, so a skip there is reported in the
 summary.  A subtest whose shape already meets its need stays where it
 is, except that a memory floor at or above the shape's memory still
-gets a job of its own on that shape.  For example, a queue at `--mem
-2048` runs sanity 51f and 398c in one `single-mem3072` job, and a ZFS
-queue in one `single` job.  A placed job holding a subtest with a
-memory floor is marked `fresh` (`mark_fresh`) and runs only on a VM
-that has run no other job (`ran` in its machine record): a VM that has
-run one leaves it to a new VM (`pending_for`), and a new VM takes it
-first.  On ZFS's 3072 MiB default sanity 51f ran out of memory after
-470 other subtests on one VM, and on a later run after a passing
-sanity job whose mount the floor job reused; on a fresh VM it passed.
-Cluster jobs ignore the table.  Single-VM
+gets a job of its own on that shape.  For example, a queue at the
+default memory, ldiskfs or ZFS, runs sanity 51f, 398c and 857 in one
+`single-mem3072` job, and a queue at `--mem 3072` in one `single`
+job.  A placed job holding a subtest with a memory floor is marked
+`fresh` (`mark_fresh`) and runs only on a VM that has run no other
+job (`ran` in its machine record): a VM that has run one leaves it to
+a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB on
+ZFS sanity 51f ran out of memory after 470 other subtests on one VM,
+and on a later run after a passing sanity job whose mount the floor
+job reused; on a fresh VM it passed.  sanity 857's floor is for
+LU-21428, an LBUG in the failure_domain store: on ZFS it hit 3 of 9
+runs at 2560 MiB, 0 of 9 at 3072 and 2 of 2 at 2048, and it hit
+ldiskfs at 2048 too.  Cluster jobs ignore the table.  Single-VM
 sanity-compr jobs get 3072 MiB (`SUITE_MEM`) because that suite
 invokes sanity.
 

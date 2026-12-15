@@ -1220,21 +1220,18 @@ class TestCommandWithShapes:
         argv = sq.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
         assert argv[argv.index("--mem") + 1] == str(mem)
 
-    @pytest.mark.parametrize(
-        ("zfs", "big_shape"), [(True, "single"), (False, "single-mem3072")]
-    )
-    def test_memory_floor_at_the_default_still_gets_a_fresh_vm(
+    @pytest.mark.parametrize("zfs", [True, False])
+    def test_memory_floor_above_the_default_gets_a_fresh_vm(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
         zfs: bool,
-        big_shape: str,
     ) -> None:
         from tests.test_parser_coverage import ltvm
 
         script = tmp_path / "lustre" / "tests" / "sanity.sh"
         script.parent.mkdir(parents=True)
-        runs = ["50", "51f", "51g", "398c", "400"]
+        runs = ["50", "51f", "51g", "398c", "400", "857", "900"]
         script.write_text("".join(f"run_test {t} example\n" for t in runs))
         args = ltvm.build_parser().parse_args(
             [
@@ -1252,13 +1249,13 @@ class TestCommandWithShapes:
         assert sq.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
-            (["50", "51g", "400"], "single", False),
-            (["51f", "398c"], big_shape, True),
+            (["50", "51g", "400", "900"], "single", False),
+            (["51f", "398c", "857"], "single-mem3072", True),
         ]
         assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
         shapes = out["config"]["shapes"]
-        assert shapes["single"]["mem"] == (3072 if zfs else 2048)
-        assert shapes[big_shape]["mem"] == 3072
+        assert shapes["single"]["mem"] == (2560 if zfs else 2048)
+        assert shapes["single-mem3072"]["mem"] == 3072
 
     def test_dry_run_split(
         self,
@@ -1744,7 +1741,7 @@ class TestQueueDefaults:
     def test_memory_defaults(self) -> None:
         assert ss.single_default({})["mem"] == 2048
         assert ss.single_default({"zfs": False})["mem"] == 2048
-        assert ss.single_default({"zfs": True})["mem"] == 3072
+        assert ss.single_default({"zfs": True})["mem"] == 2560
         assert ss.cluster_default({})["mem"] == 2048
         assert ss.cluster_default({"zfs": True})["mem"] == 2048
         for spec in (
@@ -1771,7 +1768,7 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 3072)
+        assert sq._default_size(cfg, "single") == (1, 4, 2560)
         assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
         assert sq._default_size(cfg, "c2") == (2, 8, 4096)
         assert sq._default_size({}, "cluster") == (4, 16, 8192)

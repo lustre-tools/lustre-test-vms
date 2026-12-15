@@ -3672,7 +3672,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mem",
         type=int,
         default=None,
-        help="MiB per single VM (default 2048, 3072 with --zfs; some "
+        help="MiB per single VM (default 2048, 2560 with --zfs; some "
         "subtests have a higher floor; a cluster node takes its shape's "
         "mem=, default 2048)",
     )
