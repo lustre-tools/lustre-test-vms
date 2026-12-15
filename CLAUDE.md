@@ -1876,10 +1876,17 @@ reused run exports it as `DEBUG_SIZE`, which test-framework applies
 to every node when it finds Lustre mounted.
 
 **Single VMs after the first of a shape start with the build
-installed.**  Once the first single VM of a shape has deployed, the
-worker copies its root disk overlay to `ready-<shape>.qcow2` in the
+installed.**  The first single VM of a shape to start is its seed
+(`Queue.wait_for_seed`); the shape's other VMs wait, without creating
+anything, until the seed's image is made.  A seed whose create or
+deploy fails hands the role to the next of them, and a copy that fails
+(or a VM from the image that fails to come up) puts the shape in
+`Ops.no_ready`, after which its VMs are made from the target's image
+and deployed in full.  Once the seed has deployed, its worker copies its root disk overlay to `ready-<shape>.qcow2` in the
 queue dir (`Ops.make_ready`: a guest `sync`, then QMP `stop`, which
-drains and flushes the disk, the copy and `cont`, about 5 s), and
+drains and flushes the disk, the copy and `cont`, about 5 s; it
+refuses a guest QMP does not report running, so it never resumes one
+the memory watcher paused), and
 later creates of the shape pass it as `--image`; `create` makes the
 overlay over a qcow2 image with `-F qcow2` (`_image_format`).  The
 queue deploys with `deploy-lustre --if-changed`: every deploy removes
