@@ -1255,6 +1255,7 @@ class TestCommandWithShapes:
             (["50", "51g", "400"], "single", False),
             (["51f", "398c"], big_shape, True),
         ]
+        assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
         shapes = out["config"]["shapes"]
         assert shapes["single"]["mem"] == (3072 if zfs else 2048)
         assert shapes[big_shape]["mem"] == 3072
