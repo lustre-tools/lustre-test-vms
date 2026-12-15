@@ -1704,7 +1704,7 @@ class TestQueueDefaults:
     def test_memory_defaults(self) -> None:
         assert ss.single_default({})["mem"] == 2048
         assert ss.single_default({"zfs": False})["mem"] == 2048
-        assert ss.single_default({"zfs": True})["mem"] == 2048
+        assert ss.single_default({"zfs": True})["mem"] == 3072
         assert ss.cluster_default({})["mem"] == 2048
         assert ss.cluster_default({"zfs": True})["mem"] == 2048
         for spec in (
@@ -1731,7 +1731,7 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 2048)
+        assert sq._default_size(cfg, "single") == (1, 4, 3072)
         assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
         assert sq._default_size(cfg, "c2") == (2, 8, 4096)
         assert sq._default_size({}, "cluster") == (4, 16, 8192)

@@ -5,8 +5,9 @@ its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
     single                    one VM, from --vcpus (default 4), --mem
-                              (default 2048 MiB), --mdt-disks
-                              (default 2), --ost-disks (default 4) ...
+                              (default 2048 MiB, 3072 with --zfs),
+                              --mdt-disks (default 2), --ost-disks
+                              (default 4) ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
                               --vcpus (default 4) and 2048 MB per node,
@@ -87,6 +88,7 @@ KINDS = (SINGLE, CLUSTER)
 DEFAULT_VCPUS = 4
 # MiB per VM unless --mem or the shape says otherwise.
 SINGLE_MEM = 2048
+SINGLE_MEM_ZFS = 3072
 # MDTs and OSTs on a single VM unless --mdt-disks, --ost-disks or the
 # shape says otherwise.  Fewer skip hundreds of subtests Autotest's DNE
 # groups (4 MDTs, 8 OSTs) run; the few that want more are in
@@ -238,7 +240,9 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
         "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
-        "mem": int(cfg.get("mem") or SINGLE_MEM),
+        "mem": int(
+            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
+        ),
         "mdts": int(cfg.get("mdt_disks") or SINGLE_MDTS),
         "osts": int(cfg.get("ost_disks") or SINGLE_OSTS),
         "mgs": 0,

@@ -3672,8 +3672,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--mem",
         type=int,
         default=None,
-        help="MiB per single VM (default 2048; some subtests have a higher "
-        "floor; a cluster node takes its shape's mem=, default 2048)",
+        help="MiB per single VM (default 2048, 3072 with --zfs; some "
+        "subtests have a higher floor; a cluster node takes its shape's "
+        "mem=, default 2048)",
     )
     sqp.add_argument(
         "--mdt-disks",

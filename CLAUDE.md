@@ -1741,7 +1741,8 @@ shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
 allowed but loses that coverage.
 
-Single VMs and cluster nodes default to 2048 MiB.  `--mem` sets a
+Single VMs default to 2048 MiB on ldiskfs and 3072 MiB on ZFS
+(`SINGLE_MEM_ZFS`), and cluster nodes to 2048 MiB.  `--mem` sets a
 single VM's memory and a shape's `mem=` sets its memory.  Admission
 and the summary's GB-hours use each VM's actual size.
 
