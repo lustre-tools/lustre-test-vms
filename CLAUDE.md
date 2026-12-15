@@ -1741,14 +1741,17 @@ shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
 allowed but loses that coverage.
 
-A single VM gets 2560 MB on ldiskfs and 3072 MB on ZFS (sanity 51f
-runs a 2560 MB ZFS VM out of memory), the floors a trial at 4 vCPU
-passed with no new failures (`lustre_design_docs` plans/ltvm-test-time,
-`research/vm-memory.md`).  Cluster nodes, combined server nodes
-included, get 2048 MB: no default goes below 2 GiB, though separate
-MDS, OSS and client nodes passed that trial at 1536 MB
-(`cluster:mem=1536`).  `--mem` sets a single VM's memory and a shape's
-`mem=` any shape's; the summary's GB-hours use each VM's real size.
+Single VMs and cluster nodes default to 2048 MiB.  `--mem` sets a
+single VM's memory and a shape's `mem=` sets its memory.  On single
+VMs, sanity 51f and 398c each get their own job with at least 3072 MiB.
+The planner applies the floors in `suite_shape.SUBTEST_MEM` after
+subtest selection.  It copies the selected shape with more memory
+when needed, so the same disks, CPU count and environment apply.
+Single-VM sanity-compr jobs have the same floor because that suite
+invokes sanity.
+For example, a queue at `--mem 2048` uses `single-mem3072` for those
+jobs and `single` for their neighbors.  Admission and the summary's
+GB-hours use each VM's actual size.
 
 Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
 minute of setup and teardown, so 40-minute jobs halve what 20-minute
@@ -1777,7 +1780,8 @@ run time.  `suite-data/cluster-subsets.json` is the subtests file for
 its extra `shapes`, and a top-level `_shapes` with the spec of each
 shape those name, such as `"c2": "cluster:servers=combined,clients=1"`),
 used when `--subtests-key` is given without `--subtests-file`.  A suite whose
-script names a subtest through a variable runs whole.  `--subtests`,
+subtests cannot be listed runs whole unless the caller supplies their
+names.  The planner needs those names to apply memory floors.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
 `--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do
 a spec's `ONLY=`, `EXCEPT=`, `START_AT=` and `STOP_AT=`

@@ -5,7 +5,7 @@ its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
     single                    one VM, from --vcpus (default 4), --mem
-                              (default 2560 MB, 3072 with --zfs),
+                              (default 2048 MiB),
                               --mdt-disks ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
@@ -85,11 +85,8 @@ KINDS = (SINGLE, CLUSTER)
 # vCPUs per VM, single or cluster node, unless --vcpus or the shape
 # says otherwise.  Fewer hide races.
 DEFAULT_VCPUS = 4
-# MB per VM unless --mem or the shape says otherwise.  A ZFS single VM
-# keeps 3072 until sanity 51f holds less memory; no default is below
-# 2048.
-SINGLE_MEM = 2560
-SINGLE_MEM_ZFS = 3072
+# MiB per VM unless --mem or the shape says otherwise.
+SINGLE_MEM = 2048
 CLUSTER_MEM = 2048
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
@@ -179,6 +176,12 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # sanity-ec skips nearly every subtest below 3 OSTs and 58 below 8;
 # Autotest's DNE groups run it with 8.
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
+# Single-VM subtests that need their own job, with a memory floor in MiB.
+SUBTEST_MEM: dict[str, dict[str, int]] = {
+    "sanity": {"51f": 3072, "398c": 3072},
+}
+# A wrapper inherits ONLY into its child suites, so size the whole wrapper.
+SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
 _SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
 
 
@@ -190,9 +193,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
         "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
-        "mem": int(
-            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
-        ),
+        "mem": int(cfg.get("mem") or SINGLE_MEM),
         "mdts": int(cfg.get("mdt_disks") or 1),
         "osts": int(cfg.get("ost_disks") or 2),
         "mgs": 0,
@@ -299,17 +300,42 @@ def shapes_from_args(
 def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
     """The shape *suite* runs on in place of shape *name*: *name* if it
     has the OSTs SUITE_OSTS asks, else a copy with them (a cluster's
-    spread over its OSS hosts), added to *shapes* as `<name>-osts<N>`."""
+    spread over its OSS hosts), added to *shapes* as `<name>-osts<N>`.
+    A single-VM suite may also ask for a memory floor in SUITE_MEM."""
     want = SUITE_OSTS.get(suite, 0)
     shape = shapes[name]
     hosts = int(shape.get("oss") or 1) if shape["kind"] == CLUSTER else 1
     per = -(-want // hosts)
-    if int(shape["osts"]) >= per:
+    if int(shape["osts"]) < per:
+        name = f"{name}-osts{per}"
+        larger = {**shape, "osts": per}
+        if shapes.setdefault(name, larger) != larger:
+            raise ShapeError(f"shape {name} is defined, as something else")
+    return _fit_memory(name, SUITE_MEM.get(suite, 0), shapes)
+
+
+def subtest_shape(
+    suite: str, test: str, name: str, shapes: dict[str, dict[str, Any]]
+) -> str | None:
+    """The shape for a memory-intensive single-VM subtest's own job."""
+    floor = SUBTEST_MEM.get(suite, {}).get(test)
+    if floor is None or shapes[name]["kind"] != SINGLE:
+        return None
+    return _fit_memory(name, floor, shapes)
+
+
+def _fit_memory(
+    name: str, floor: int, shapes: dict[str, dict[str, Any]]
+) -> str:
+    shape = shapes[name]
+    if shape["kind"] != SINGLE or int(shape["mem"]) >= floor:
         return name
-    out = f"{name}-osts{per}"
-    shapes.setdefault(out, {**shape, "osts": per})
-    if shapes[out] != {**shape, "osts": per}:
-        raise ShapeError(f"shape {out} is defined, as something else")
+    stem = out = f"{name}-mem{floor}"
+    larger = {**shape, "mem": floor}
+    n = 1
+    while shapes.setdefault(out, larger) != larger:
+        n += 1
+        out = f"{stem}-{n}"
     return out
 
 
