@@ -870,6 +870,21 @@ shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
 
+Several queues on one host share it by `--weight` (default 1): each
+gets its weight over the sum of the running queues' weights, a queue
+needing less leaves the rest to the others, and freed room goes to the
+queue furthest below its share. A queue started on a full host reaches
+its share as the others' jobs finish; nothing is evicted for it. VMs
+you make by hand are admitted as before and are never held for a
+queue. To see where things stand:
+
+```bash
+ltvm suite queue --status DIR --json   # jobs, work left, finish estimate
+ltvm suite queue --status              # every queue running here
+ltvm host capacity --json              # room to admit now, and each
+                                       # queue's weight, share and use
+```
+
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted
 during the run (a crash: look in `/var/crash`).  One suite at a time per

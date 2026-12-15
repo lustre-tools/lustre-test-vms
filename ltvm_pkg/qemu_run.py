@@ -32,6 +32,7 @@ from . import (
     mem_watch,
     numa_dist,
     page_reporting,
+    queue_share,
     rootless,
     shmrdma,
     site_config,
@@ -711,6 +712,26 @@ def pooled_room(
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+    guests, tenants, ksm = pooled_inputs(packing, skip)
+    evict = mem_watch.evictable(owner, skip)
+    room = mem_pool.plan(
+        live.available_mb,
+        _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
+        guests,
+        tenants,
+        [(m, kind, unmerged, evict) for m in mems],
+        packing,
+        ksm,
+        reclaim,
+    )
+    return room, live
+
+
+def pooled_inputs(
+    packing: mem_packing.Packing, skip: str = ""
+) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
+    """What pooled packing counts: every running ltvm guest but *skip*,
+    the other QEMUs and build containers, and whether KSM merges."""
     counters = mem_pool.ksm_counters()
     nodes = _cluster_nodes()
     guests = []
@@ -728,6 +749,7 @@ def pooled_room(
                 mem_watch.evictable(o.owner_id, o.name, now, seen),
                 o.unmerged_ram,
                 now - float(o.last_boot or now),
+                o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid),
             )
         )
@@ -735,19 +757,143 @@ def pooled_room(
         packing.build_mb
     )
     guests_mb = host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") >> 20
-    ksm = mem_pool.ksm_merging(counters, guests_mb)
-    evict = mem_watch.evictable(owner, skip, now, seen)
-    room = mem_pool.plan(
-        live.available_mb,
-        _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
-        guests,
-        tenants,
-        [(m, kind, unmerged, evict) for m in mems],
-        packing,
-        ksm,
-        reclaim,
+    return guests, tenants, mem_pool.ksm_merging(counters, guests_mb)
+
+
+@dataclass
+class ShareView:
+    """The host as the queues' fair share sees it (queue_share)."""
+
+    pool: mem_pool.Room
+    live: LiveMemory
+    cap: queue_share.Capacity
+    queues: list[queue_share.QueueUse]
+    room_cpus: float  # CPU admission's room for queue guests, before new
+
+
+def share_view(
+    mems: list[int],
+    kind: str,
+    owner: str | None,
+    skip: str = "",
+    busy: float | None = None,
+    queues: list[queue_share.QueueUse] | None = None,
+    reclaim: bool = False,
+) -> ShareView | None:
+    """The pooled count for new guests *mems* of *owner*, with the
+    running queues (from the registry unless given), what each uses and
+    what they share; None when packing is not pooled or the host cannot
+    say.  *busy* is the host's busy CPU share (None: CPU unknown);
+    *reclaim* says the new guests boot with guest reclaim."""
+    packing = mem_packing.settings()
+    if packing is None or not packing.pooled:
+        return None
+    live = live_memory()
+    if live is None:
+        return None
+    if queues is None:
+        queues = queue_share.running()
+    pool, live = pooled_room(
+        mems, False, skip, packing, live, kind, owner, reclaim
     )
-    return room, live
+    cap, room_cpus = fill_queues(pool, queues, packing, busy)
+    return ShareView(pool, live, cap, queues, room_cpus)
+
+
+def fill_queues(
+    pool: mem_pool.Room,
+    queues: list[queue_share.QueueUse],
+    packing: mem_packing.Packing,
+    busy: float | None,
+) -> tuple[queue_share.Capacity, float]:
+    """Fill in each queue's use from *pool*'s count of its guests, and
+    return what the queues share and CPU admission's room (inf when
+    *busy* is unknown)."""
+    for q in queues:
+        u = pool.owners.get(q.owner)
+        if u is not None:
+            q.mem_mb, q.cpus, q.guests = u.mem_mb, u.cpus, u.guests
+    cpus = mem_packing.host_cpus()
+    cap = queue_share.capacity(
+        pool.room, queues, cpus, packing.cpu_target, busy
+    )
+    room_cpus = (
+        math.inf if busy is None else packing.cpu_target * cpus - busy * cpus
+    )
+    return cap, room_cpus
+
+
+def _cluster_started(vm: VMInfo) -> bool:
+    """Whether another node of the queue machine *vm* is part of (named
+    by queue_share.MACHINE_ENV) already runs."""
+    machine = os.environ.get(queue_share.MACHINE_ENV, "")
+    if not machine or machine == vm.name:
+        return False
+    return any(
+        o.owner_id == vm.owner_id and o.name.startswith(f"{machine}-")
+        for o in _running_vms(skip=vm.name)
+    )
+
+
+def _share_shortfall(
+    vm: VMInfo, busy: float | None, evictable: bool
+) -> _Shortfall | None:
+    """Under pooled packing, hold a suite queue's guest while another
+    queue waiting for room is further below its fair share and the room
+    would not take both (queue_share)."""
+    if not evictable or not vm.owner_id:
+        return None
+    queues = queue_share.running()
+    if len(queues) < 2 or not any(q.owner == vm.owner_id for q in queues):
+        return None
+    if not any(q.waiting and q.owner != vm.owner_id for q in queues):
+        return None
+    if _cluster_started(vm):
+        return None
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    view = share_view(
+        [vm.mem],
+        kind,
+        vm.owner_id,
+        vm.name,
+        busy,
+        queues,
+        guest_reclaim.expected(vm),
+    )
+    if view is None:
+        return None
+    me = next(q for q in queues if q.owner == vm.owner_id)
+    other = queue_share.yield_to(
+        view.cap,
+        me,
+        view.pool.need,
+        mem_pool.CPU_PRIORS[kind],
+        view.pool.room,
+        view.room_cpus,
+        queues,
+    )
+    if other is None:
+        return None
+    use = queue_share.use_of(view.cap, me)
+    theirs = queue_share.use_of(view.cap, other)
+    return _Shortfall(
+        f"holding VM '{vm.name}' for a queue further below its fair share\n"
+        f"  this queue:   weight {me.weight:g}, using {use:.0%} of what "
+        f"the queues share ({me.mem_mb} MiB, {me.cpus:.1f} CPUs)\n"
+        f"  waiting:      {other.info.get('queue_dir') or other.owner}, "
+        f"weight {other.weight:g}, using {theirs:.0%}\n"
+        f"  shared:       {view.cap.mem_mb} MiB, {view.cap.cpus:.1f} CPUs "
+        f"among {len(queues)} queues",
+        True,
+    )
+
+
+def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
+    """What a queue's new guest of *mem* MiB waits for: its expected
+    hold with KSM merging (all of it unmerged) and its expected CPU."""
+    share, _ = mem_pool.prior(kind, True)
+    mb = mem if unmerged else math.ceil(share * mem)
+    return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
 
 
 def _cluster_nodes() -> set[str]:
@@ -1660,38 +1806,68 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
 
     deadline = time.monotonic() + wait_seconds
     waited = False
-    while True:
-        # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
-        # only a guest a suite queue may evict is held to it.
-        packing = mem_packing.settings()
-        evict = (
-            packing is not None
-            and packing.pooled
-            and mem_watch.evictable(vm.owner_id, vm.name)
-        )
-        busy = mem_packing.cpu_busy() if evict else None
-        with _launch_lock():
-            shortfall = _memory_shortfall(vm) or _cpu_shortfall(vm, busy, evict)
-            if shortfall is None:
-                _start_qemu(vm)
-                return
-        if not shortfall.fits_when_idle:
-            die(shortfall.message)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if waited:
-                die(
-                    f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s"
-                )
-            die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
-        if not waited:
-            print(
-                f"{shortfall.message.splitlines()[0]}; waiting up to "
-                f"{wait_seconds}s for room",
-                file=sys.stderr,
+    marker: queue_share.Held | None = None
+    try:
+        while True:
+            # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
+            # only a guest a suite queue may evict is held to it.
+            packing = mem_packing.settings()
+            evict = (
+                packing is not None
+                and packing.pooled
+                and mem_watch.evictable(vm.owner_id, vm.name)
             )
+            busy = mem_packing.cpu_busy() if evict else None
+            with _launch_lock():
+                shortfall = (
+                    _memory_shortfall(vm)
+                    or _cpu_shortfall(vm, busy, evict)
+                    or _share_shortfall(vm, busy, evict)
+                )
+                if shortfall is None:
+                    _start_qemu(vm)
+                    return
+            if evict and marker is None and wait_seconds and vm.owner_id:
+                # Other queues' creates hold back for this one while it
+                # is further below its share (queue_share).
+                kind = (
+                    mem_pool.NODE
+                    if vm.name in _cluster_nodes()
+                    else mem_pool.SINGLE
+                )
+                want_mb, want_cpus = queue_want(vm.mem, kind, vm.unmerged_ram)
+                marker = queue_share.wait_marker(
+                    vm.owner_id, want_mb, want_cpus
+                )
+            _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
             waited = True
-        time.sleep(min(_MEMORY_POLL_SECONDS, remaining))
+    finally:
+        if marker is not None:
+            marker.close()
+
+
+def _launch_wait(
+    vm: VMInfo,
+    shortfall: _Shortfall,
+    wait_seconds: int,
+    deadline: float,
+    waited: bool,
+) -> None:
+    """Refuse *vm* for *shortfall*, or wait a poll for room."""
+    if not shortfall.fits_when_idle:
+        die(shortfall.message)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if waited:
+            die(f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s")
+        die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
+    if not waited:
+        print(
+            f"{shortfall.message.splitlines()[0]}; waiting up to "
+            f"{wait_seconds}s for room",
+            file=sys.stderr,
+        )
+    time.sleep(min(_MEMORY_POLL_SECONDS, remaining))
 
 
 def _shmrdma_preflight(vm: VMInfo) -> None:

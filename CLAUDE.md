@@ -1181,6 +1181,83 @@ guest clock too, so a resumed suite sees no lost time; the follow loop
 adds paused time to the deadline and does not count a paused guest as
 unreachable.
 
+**Fair share between queues** (`queue_share.py`).  Under pooled
+packing the running suite queues share the host by weighted max-min
+fairness.  A queue's use is its dominant share: the larger of its
+guests' pooled count (`mem_pool.Room.owners[owner].mem_mb`, from
+`plan()`, which now keeps per-owner `Usage` and a `breakdown` of
+evictable, fixed, build and foreign-QEMU holds) over the memory the
+queues share, and their `CPU_PRIORS` sum over the CPU the queues share.
+What they share (`queue_share.capacity`) is pooled admission's room now
+plus what the queues' own guests count at, and `packing_cpu_target`
+of the CPUs less the host's busy CPUs beyond the queues' expected burn,
+so ordinary VMs, builds and other QEMUs (admitted as before) leave the
+queues less.  A queue's create waits (`yield_to`) while another
+queue that is waiting for room has less use per unit of weight and the
+room left after this create would not take that queue's next machine;
+a machine that could never fit in the shared capacity is not waited
+for, and equal use never waits, so two queues cannot hold each other.
+The check runs twice: `Queue.share_hold` (from `gate`, polling
+`Ops.share_yield` every POLL_S), so a held queue does not spend
+create's `--wait`, and `qemu_run._share_shortfall` under the launch
+lock, so the room a stopping VM frees goes to the queue furthest below
+its share whichever launch looks first.  A queue reuses its machines,
+so it would never create again; when a job ends and jobs of the shape
+remain, `Queue.machine_yields` asks `Ops.share_release`
+(`queue_share.release_to`: `yield_to` with this queue's use taken
+without the machine, so two queues at their shares do not hand one
+back and forth) and destroys the machine instead of taking the next
+job.  A node of a cluster whose
+other nodes already run is never held (`_cluster_started`: the queue
+sets `LTVM_QUEUE_MACHINE` on its children, and the node's siblings are
+running VMs of the same owner named `<machine>-*`).  Nothing is evicted
+for fairness: a new queue reaches its share as the others' jobs end.
+`queue_share.fair_shares` (water filling, a queue not waiting asking
+only what it uses) is for reporting.
+
+Queues find each other in a registry beside the build slots:
+`/var/tmp/ltvm-queues` (`[memory] queue_registry`,
+`LTVM_QUEUE_REGISTRY`; a per-user directory when it cannot be used,
+as for build slots).  `_run` registers the queue (`q-*.json`: owner,
+queue dir, weight, pid, user, start, `target_minutes`) once its watcher
+starts and holds an flock on it for the run; a create waiting for room
+(at the gate, or in `launch_qemu` after its first refusal, for a queue
+guest only) holds one on a `w-*.json` (owner, `want_mb`, `want_cpus`:
+`qemu_run.queue_want`, the KSM prior share of `-m` and `CPU_PRIORS`).
+Files are opened `O_NOFOLLOW`, written 0644 and closed on exec.  A
+file whose lock can be taken is a dead holder's: skipped and removed
+when this user may.  One that cannot be opened or parsed is skipped,
+so that queue gets no share and its guests count as load outside the
+queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
+`--resume --weight` changes it.  `tests/conftest.py` points
+`LTVM_QUEUE_REGISTRY` at the test's scratch directory.
+
+**Outputs for a scheduler.**  `ltvm host capacity [--json] [--mem MB]
+[--vcpus N]` (`host_capacity.py`, version 1): `memory` (total,
+available, reserve, margin, the four classes' count, `held_mb` and
+`counted_mb`, `free_to_admit_mb` = pooled room with nothing new,
+`admittable_mb` = that plus everything counted, pressure), `ksm`,
+`cpu` (busy share over 2 s, target, `free_cpus`, CPU PSI, vCPUs and
+ceiling), `admit_now` (how many more guests of `--mem`/`--vcpus`,
+default 2048 and 4, by binary search over `plan()`: `queue_single`,
+`queue_node` as evictable guests also held to the CPU target,
+`single`, `node` as ordinary ones; all under the vCPU ceiling),
+`queue_capacity` and `queues` (`queue_share.describe`: weight, `share`
+= weight over the sum, `fair_share` now, `use`, guests, memory, CPUs,
+`waiting`, queue dir, pid, user, start, target).  Without pooled
+packing it prints only `error`.  `ltvm suite queue --status [DIR]
+[--json]` (`suite_queue.queue_status`) reads `queue.json` without the
+runner's lock: `running` (the runner holds `.runner.lock`), weight,
+target, `jobs` (done, running = assigned or running, waiting, failed),
+`subtests` from the last attempts' counts, `machines` up now (single,
+cluster, VMs in all), `work_left` from the job estimates less a running
+attempt's unpaused time (`vm_minutes` counts a cluster job once per
+node), `eta_s`/`eta` (per kind, the larger of the longest job left and
+the work over the machines of that kind; null with no machine of a
+kind that has work, or the runner stopped) and, with a target,
+`machines_for_target` per kind (null when the longest job does not fit
+the time left).  With no DIR it lists every queue in the registry.
+
 An eviction is the `evicted` verdict: `evict_attempt` requeues the
 attempt's whole subtest list (nothing is collected from the killed
 machine), `job["evictions"]` counts it, `tries()` leaves it out of
@@ -2088,7 +2165,9 @@ Under `[memory] packing = pooled` (the default) the queue also runs
 the memory watcher (Pooled packing, above): it holds creates while the
 host is short and may pause or evict the queue's own machines, never
 anything else.  An evicted
-job reruns whole and its retry is untouched.
+job reruns whole and its retry is untouched.  It also shares the host
+with the other queues running there by `--weight` (Fair share between
+queues, above), and `--status` reports its progress.
 
 **A patch's run: `--review`.**  It adds the suites Autotest's review
 testing runs on a patch for the backend (`suite_plan.review_suites`,
