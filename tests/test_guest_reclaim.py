@@ -36,6 +36,16 @@ def _ksm_runs() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def _linux_host() -> Iterator[None]:
+    """Guest reclaim is Linux-only; the launch tests mean a Linux host."""
+    with (
+        patch.object(guest_reclaim, "is_macos", return_value=False),
+        patch.object(page_reporting, "is_macos", return_value=False),
+    ):
+        yield
+
+
 @pytest.fixture(scope="module")
 def parser() -> argparse.ArgumentParser:
     loader = importlib.machinery.SourceFileLoader(
