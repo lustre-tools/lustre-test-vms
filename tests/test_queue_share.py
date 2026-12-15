@@ -483,6 +483,7 @@ class TestLaunchHold:
 
         with (
             patch.object(qemu_run, "is_running", return_value=False),
+            patch.object(qemu_run, "is_macos", return_value=False),
             patch("ltvm_pkg.image_store.check_backing", return_value=None),
             patch("ltvm_pkg.kernel_store.check_kernel", return_value=None),
             patch.object(qemu_run, "_shmrdma_preflight"),
