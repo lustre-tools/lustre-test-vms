@@ -22,14 +22,14 @@ is work for them and destroys each as soon as there is none:
 - a worker with no job left of its machine's shape destroys it at once,
   and makes one of another shape of its kind if that has jobs;
 - a VM that crashes, stops answering or hangs past the job's limit is
-  destroyed and made again; its job is failed once and what was left of
-  it requeued once.  A job that ran no subtest at all (a wedged VM) is
-  requeued whole, once.
+  destroyed and made again.  The queue requeues the remaining subtests
+  of a dead run after the last subtest seen starting.  Without progress,
+  it retries the same selection once.
 
 Everything goes in the queue directory: queue.json (the state, rewritten
 on every change, which --resume reads), queue.log, vms/<name>.log
 (create, deploy and destroy output, a cluster's under its name),
-jobs/<job>/ (what `suite collect` makes; a retry in jobs/<job>.retry/)
+jobs/<job>/ (what `suite collect` makes; retries may use jobs/.attempts/)
 and summary.json.
 """
 
@@ -81,7 +81,7 @@ MAX_SETUP_FAILURES = 2
 DEFAULT_PREFIX = "ltvmq"
 DEFAULT_MAX_VMS = 4
 DEFAULT_MAX_CLUSTERS = 1
-_CURRENT = re.compile(r"^== \S+ test (\S+?):")
+_CURRENT = re.compile(r"^== (\S+) test (\S+?):")
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 # Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
@@ -432,11 +432,8 @@ class Ops:
             suite_shape.env(spec) + list(job.get("env") or [])
         )
         only = job.get("only")
-        excl = " ".join(
-            x
-            for x in [sel.get("except_"), " ".join(job.get("except") or [])]
-            if x
-        )
+        omitted = (job.get("except") or []) + retry_exclusions(job, only)
+        excl = " ".join(x for x in [sel.get("except_"), " ".join(omitted)] if x)
         try:
             suite_run.start(
                 self._t(vm),
@@ -455,8 +452,8 @@ class Ops:
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
 
-    def wait(self, vm: str, run_id: str, seconds: int) -> None:
-        suite_run.wait_for(self._t(vm), run_id, seconds)
+    def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
+        return suite_run.wait_for(self._t(vm), run_id, seconds, progress=True)
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
         found = suite_run.query(self._t(vm), run_id, report_done=True)
@@ -899,8 +896,12 @@ class Queue:
     # -- running a job
 
     def dest(self, job: dict[str, Any], attempt: int) -> Path:
-        name = job["id"] if attempt == 1 else f"{job['id']}.retry"
-        return self.qdir / "jobs" / name
+        if attempt == 1:
+            return self.qdir / "jobs" / str(job["id"])
+        name = f"{job['id']}.retry"
+        if attempt == 2 and all(j["id"] != name for j in self.jobs()):
+            return self.qdir / "jobs" / name
+        return self.qdir / "jobs" / ".attempts" / str(job["id"]) / str(attempt)
 
     def launch(self, vm: str, job: dict[str, Any]) -> Outcome | None:
         """Start the job's next attempt on *vm*; an Outcome when it could
@@ -947,16 +948,33 @@ class Queue:
         att = job["attempts"][-1]
         rid = att["run_id"]
         deadline = att["started"] + self.job_timeout(job)
+        order = {
+            t: i
+            for i, t in enumerate(att.get("only") or job.get("tests") or [])
+        }
         lost_since: float | None = None
-        current = ""
+        current: str | None = None
+        furthest = -1
+
+        def remember_progress(progress: str) -> None:
+            nonlocal current, furthest
+            for line in reversed(progress.splitlines()):
+                marker = _CURRENT.match(line)
+                if marker and marker[1] == job["suite"]:
+                    position = order.get(marker[2], -1)
+                    if position >= furthest and position >= 0:
+                        furthest, current = position, marker[2]
+                        break
+
         status: RunStatus | None = None
         verdict = ""
         while True:
             left = max(1, int(deadline - now()))
             try:
-                self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
-            except Unreachable:
-                pass
+                progress = self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
+            except Unreachable as e:
+                progress = e.stdout
+            remember_progress(progress or "")
             try:
                 status = self.ops.status(vm, rid)
             except Unreachable as e:
@@ -971,7 +989,7 @@ class Queue:
             if status is None:
                 verdict = "vanished"
                 break
-            current = status.current or current
+            remember_progress(status.current)
             if status.rebooted:
                 # On a cluster the run lives on a client: a server that
                 # crashed and came back leaves it going, or ends it.
@@ -1011,19 +1029,33 @@ class Queue:
             else {"counts": {}, "failures": [], "unfinished": []}
         )
         crashed = bool(att.get("rebooted"))
+        rows = result_rows(dest)
+        recorded = dict(rows)
+        tests = att.get("only") or job.get("tests")
+        if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
+            complete = (
+                all(recorded.get(t) for t in tests)
+                if tests
+                else summary.get("suites")
+                and all(s.get("status") for s in summary["suites"])
+                and not summary["unfinished"]
+            )
+            if not complete:
+                verdict = "crash" if crashed else "died"
+        omitted = set(job.get("except") or []) | set(
+            retry_exclusions(job, att.get("only"))
+        )
         if verdict == "done" and not crashed:
             suite_run.learn(
                 dest,
                 "zfs" if self.cfg.get("zfs") else None,
                 suite_shape.tag(self.ops.spec(job_shape(job)), self.cfg),
-                skip=set(job.get("except") or []),
+                skip=omitted,
             )
         ran = sum(
             1
-            for name, st in result_rows(dest)
-            if st
-            and name not in FRAMEWORK_STEPS
-            and name not in (job.get("except") or [])
+            for name, st in rows
+            if st and name not in FRAMEWORK_STEPS and name not in omitted
         )
         if verdict == "done" and ran == 0:
             # A suite that skips itself (lnet-selftest without lst)
@@ -1084,10 +1116,27 @@ class Queue:
             # Every subtest has its result; a machine a node crashed in
             # is not reused.
             return Outcome("done", rebuild=crashed)
-        rest = self.remainder(job, att, summary, current, verdict)
+        rest, interrupted = self.remainder(job, att, rows, current, verdict)
+        dead = verdict in ("lost", "died")
+        advanced = (
+            dead
+            and rest is not None
+            and tests is not None
+            and len(rest) < len(tests)
+        )
+        tries = sum(
+            a.get("verdict") != "evicted"
+            and (
+                (a.get("only") or job.get("tests")) == tests
+                or (not dead and a.get("verdict") not in ("lost", "died"))
+            )
+            for a in job["attempts"]
+        )
         with self.lock:
+            if advanced and interrupted:
+                att["interrupted"] = interrupted
             job["vm"] = None
-            if len(job["attempts"]) < MAX_ATTEMPTS and rest != []:
+            if rest != [] and (advanced or tries < MAX_ATTEMPTS):
                 job["state"] = "pending"
                 job["only"] = rest
                 if rest is not None and job.get("weights"):
@@ -1110,37 +1159,35 @@ class Queue:
         self,
         job: dict[str, Any],
         att: dict[str, Any],
-        summary: dict[str, Any],
+        rows: list[tuple[str, str | None]],
         current: str | None,
         verdict: str,
-    ) -> list[str] | None:
-        """What a retry runs: from the subtest the attempt stopped in (a
-        crash may not be repeatable, so it gets a second run), or after
-        it for a hang, which would only hang again.  None runs the job's
-        subtests whole; [] means nothing is left."""
+    ) -> tuple[list[str] | None, str | None]:
+        """The retry's selection and the interrupted subtest.
+        Resume after an interruption for a hang or dead run. Retry the
+        interrupted subtest after a reboot. None selects the whole job."""
         only: list[str] | None = att.get("only")
         tests: list[str] | None = only or job.get("tests")
         if verdict in ("setup-fail", "launch-failed") or not tests:
-            return only
-        stopped = None
-        if summary["unfinished"]:
-            stopped = subname(summary["unfinished"][-1]["name"])
-        elif current:
-            m = _CURRENT.match(current)
-            stopped = m.group(1) if m else None
+            return only, None
+        recorded = dict(rows)
+        stopped = next(
+            (
+                n
+                for n, st in reversed(rows)
+                if not st and n in tests and not recorded[n]
+            ),
+            None,
+        )
+        stopped = stopped or current
+        done = {name for name, st in recorded.items() if st}
+        last = max((i for i, t in enumerate(tests) if t in done), default=-1)
         if stopped in tests:
             i = tests.index(stopped)
-            return tests[i + 1 :] if verdict == "timeout" else tests[i:]
-        dest = self.qdir / att["dest"]
-        done = {
-            subname(t["name"])
-            for p in suite_run._results_files(dest)
-            for s in suite_run.parse_results(p.read_text(errors="replace"))
-            for t in s["subtests"]
-            if t.get("status")
-        }
-        last = max((i for i, t in enumerate(tests) if t in done), default=-1)
-        return list(tests[last + 1 :])
+            if verdict in ("timeout", "lost", "died"):
+                return tests[max(i, last) + 1 :], stopped if i > last else None
+            return tests[i:], stopped
+        return tests[last + 1 :], None
 
     # -- workers
 
@@ -1347,6 +1394,19 @@ def result_rows(dest: Path) -> list[tuple[str, str | None]]:
     ]
 
 
+def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
+    """Siblings a retry's bare number would include from the original job."""
+    selected = set(only or [])
+    bare = {
+        t for t in selected if t[:1].isdigit() and t == suite_plan.basetest(t)
+    }
+    return [
+        t
+        for t in job.get("tests") or []
+        if t not in selected and suite_plan.basetest(t) in bare
+    ]
+
+
 # -- resume --------------------------------------------------------------
 
 
@@ -1410,16 +1470,25 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     others = set(job.get("except") or []) - set(job.get("tests") or [])
     for att in job["attempts"]:
         dest = qdir / att["dest"]
-        if not dest.is_dir():
-            continue
+        excluded = others | set(retry_exclusions(job, att.get("only")))
         for p in suite_run._results_files(dest):
             for s in suite_run.parse_results(p.read_text(errors="replace")):
                 for t in s["subtests"]:
                     name = subname(t["name"])
-                    if name in others:
+                    if name in excluded:
                         continue
                     if t.get("status") or name not in out:
                         out[name] = {"suite": s["name"], **t, "job": job["id"]}
+        if (stopped := att.get("interrupted")) and out.get(stopped, {}).get(
+            "status", True
+        ):
+            out[stopped] = {
+                "suite": job["suite"],
+                "name": f"test_{stopped}",
+                "status": None,
+                "error": f"guest run {att['verdict']} after this subtest started",
+                "job": job["id"],
+            }
     return out
 
 
@@ -1431,9 +1500,10 @@ def not_run(
     subtest a result, a skip included."""
     if job["state"] not in ("done", "failed") or job.get("tests") is None:
         return []
+    skipped: set[str] = set()
     if job["attempts"] and job["attempts"][-1].get("verdict") == "skip":
-        return []
-    return [t for t in job["tests"] if t not in results]
+        skipped.update(job["attempts"][-1].get("only") or job["tests"])
+    return [t for t in job["tests"] if t not in results and t not in skipped]
 
 
 def job_label(
@@ -1446,12 +1516,14 @@ def job_label(
     last = job["attempts"][-1]["verdict"]
     if job["state"] == "running":
         return "running"
-    if last == "done":
+    if last in ("done", "skip"):
         bad = missing or any(
             not r.get("status") or r["status"] not in ("PASS", "SKIP")
             for r in results.values()
         )
-        return "fail" if bad else "pass"
+        if bad:
+            return "fail"
+        return "skip" if last == "skip" else "pass"
     return str(last)
 
 
