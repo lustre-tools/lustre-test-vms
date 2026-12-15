@@ -1915,9 +1915,11 @@ Module state that tests change and a reload resets comes along too.
 The one found so far is the debug buffer: sanity 63c sets it to 512
 MB, and its cleanup (`set_default_debug`) puts the size back only from
 `DEBUG_SIZE`.  On a 2 GiB ZFS VM that filled buffer failed sanity
-101c, 101g and 103b in the next job on the mount every time, and on a
-2 GiB ldiskfs VM it ran the guest out of memory in 64i, later in the
-same run.  So every run exports `DEBUG_SIZE` as libcfs's default, 5 MB
+101c, 101g and 103b in the next job on the mount every time.  On 2 GiB
+ldiskfs VMs running sanity 56rf to 64i, the buffer filling in the 64
+grant tests left about 30 MiB available, and two of three runs ran
+out of memory in 64i or the cleanup after it; with `DEBUG_SIZE` set,
+three runs kept at least 233 MiB available and none did.  So every run exports `DEBUG_SIZE` as libcfs's default, 5 MB
 per possible CPU (`DEBUG_SIZE_EXPORT`), which test-framework applies
 to every node as it loads the modules or finds Lustre mounted; a
 `DEBUG_SIZE` in the suite's environment wins.
