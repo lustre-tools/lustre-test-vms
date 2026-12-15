@@ -1790,9 +1790,9 @@ a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB on
 ZFS sanity 51f ran out of memory after 470 other subtests on one VM,
 and on a later run after a passing sanity job whose mount the floor
 job reused; on a fresh VM it passed.  sanity 857's floor is for
-LU-21428, an LBUG in the failure_domain store: on ZFS it hit 3 of 9
-runs at 2560 MiB, 0 of 9 at 3072 and 2 of 2 at 2048, and it hit
-ldiskfs at 2048 too.  Cluster jobs ignore the table.  Single-VM
+LU-21428, an LBUG in the failure_domain store: on ZFS it hit 2 of 5
+runs at 2560 MiB, none of 5 at 3072 and 2 of 2 at 2048, and on
+ldiskfs it hit at 2048 and 2560.  Cluster jobs ignore the table.  Single-VM
 sanity-compr jobs get 3072 MiB (`SUITE_MEM`) because that suite
 invokes sanity.
 
