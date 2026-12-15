@@ -704,10 +704,6 @@ class Queue:
         self.creating: dict[str, int] = {}
         # Shapes whose ready image a worker is making.
         self.readying: set[str] = set()
-        # The VM each single shape's ready image is coming from while it
-        # is made, and the condition the shape's other VMs wait on.
-        self.seeds: dict[str, str] = {}
-        self.ready_cv = threading.Condition(self.lock)
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.
         self.cluster_create = threading.Lock()
@@ -870,49 +866,7 @@ class Queue:
                 return r
         return None
 
-    def wait_for_seed(self, vm: str, shape: str) -> bool:
-        """Before a single VM of *shape* is made: True when *vm* is to
-        deploy in full and copy its disk as the shape's ready image (it
-        is the first, or the one before it failed), False once there is
-        an image to start from or none will come."""
-        if not self.cfg.get("ready_image", True):
-            return False
-        with self.ready_cv:
-            waited = False
-            while True:
-                if shape in self.ops.ready or shape in self.ops.no_ready:
-                    break
-                if self.stopping:
-                    break
-                if self.seeds.get(shape) in (None, vm):
-                    self.seeds[shape] = vm
-                    return True
-                if not waited:
-                    self.log(
-                        f"{vm}: waiting for {self.seeds[shape]}'s ready image"
-                    )
-                    waited = True
-                self.ready_cv.wait(10)
-        return False
-
-    def seed_done(self, vm: str, shape: str) -> None:
-        with self.ready_cv:
-            if self.seeds.get(shape) == vm:
-                del self.seeds[shape]
-            self.ready_cv.notify_all()
-
     def bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
-        kind = self.kind_of(shape)
-        seed = kind == suite_shape.SINGLE and self.wait_for_seed(vm, shape)
-        if self.stopping:
-            return False
-        try:
-            return self._bring_up(vm, idx, shape)
-        finally:
-            if seed:
-                self.seed_done(vm, shape)
-
-    def _bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
         rec = self.vm_record(vm, idx, shape)
         kind = self.kind_of(shape)
         self.ops.kinds[vm] = kind

@@ -336,20 +336,6 @@ class TestReadyImage:
         )["vms"]
         return recs
 
-    def test_the_other_vms_wait_for_the_first_ones_image(
-        self, tmp_path: Path
-    ) -> None:
-        jobs, ops = self._three()
-        _queue(tmp_path, jobs, ops, max_vms=3).run()
-        what = [w for w, _ in ops.calls if w in ("create", "ready single")]
-        assert what == ["create", "ready single", "create", "create"]
-        recs = self._records(tmp_path)
-        assert sorted(bool(r.get("ready_image")) for r in recs) == [
-            False,
-            True,
-            True,
-        ]
-
     def test_a_failed_copy_deploys_every_vm_in_full(
         self, tmp_path: Path
     ) -> None:
@@ -362,16 +348,6 @@ class TestReadyImage:
         assert not any(r.get("ready_image") for r in self._records(tmp_path))
         assert len([w for w, _ in ops.calls if w == "deploy"]) == 3
         assert "--image" not in ops.create_argv("v")
-
-    def test_a_failed_first_vm_hands_the_image_to_the_next(
-        self, tmp_path: Path
-    ) -> None:
-        jobs, ops = self._three()
-        ops.fail_create = {"tt-q1"}
-        _queue(tmp_path, jobs, ops, max_vms=3).run()
-        made = [vm for w, vm in ops.calls if w == "ready single"]
-        assert len(made) == 1 and made[0] != "tt-q1"
-        assert all(j["state"] == "done" for j in jobs)
 
     def test_a_vm_from_the_image_that_fails_falls_back(
         self, tmp_path: Path
@@ -504,10 +480,9 @@ class TestWorkers:
     ) -> None:
         jobs = [_job("long", ["1"], 900), _job("short", ["1"], 60)]
         ops = FakeOps({"long": [_pass(["1"])], "short": [_pass(["1"])]})
-        # tt-q1 waits for memory until tt-q2 has started a job (with a
-        # ready image, tt-q2 would wait for tt-q1's).
+        # tt-q1 waits for memory until tt-q2 has started a job.
         ops.gates["tt-q1"] = ops.started
-        _queue(tmp_path, jobs, ops, ready_image=False).run()
+        _queue(tmp_path, jobs, ops).run()
         first = next((w, vm) for w, vm in ops.calls if w.startswith("start"))
         assert first == ("start long", "tt-q2")
 
