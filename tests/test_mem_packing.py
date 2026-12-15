@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, qemu_run, vm_cluster
+from ltvm_pkg import mem_packing, mem_pool, qemu_run, vm_cluster
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
 
@@ -109,6 +110,9 @@ class TestSettings:
 
 
 class TestReaders:
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="reads /proc/<pid>/smaps_rollup"
+    )
     def test_rss_of_this_process(self) -> None:
         rss = mem_packing.rss_mb(os.getpid())
         assert rss is not None and rss > 0
@@ -169,6 +173,16 @@ def _running(tmp_vmdir: Path, *specs: tuple[str, int, bool]) -> None:  # noqa: F
 
 
 class TestAdmission:
+    @pytest.fixture(autouse=True)
+    def _no_foreign_qemus(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Pooled admission scans /proc for other QEMUs; macOS has none.
+        if sys.platform != "linux":
+            proc = tmp_path / "proc"
+            proc.mkdir()
+            monkeypatch.setattr(mem_pool, "PROC", proc)
+
     def _live(self, available: int, psi: float | None = 0.0) -> object:
         return (
             patch.object(

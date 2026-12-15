@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import textwrap
 from collections.abc import Callable
@@ -150,6 +151,24 @@ def _scratch_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def _scratch(base: Path, name: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
+
+
+@pytest.fixture(autouse=True)
+def _portable_proc_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the queue watcher a process start time off Linux.
+
+    mem_watch reads it from /proc/<pid>/stat, which macOS lacks, so no
+    watcher file would ever look live.  Any live pid gets one start time.
+    """
+    if sys.platform == "linux":
+        return
+    from ltvm_pkg import mem_watch
+
+    monkeypatch.setattr(
+        mem_watch,
+        "_proc_start",
+        lambda pid: "start-of-this-process" if pid == os.getpid() else None,
+    )
 
 
 @pytest.fixture(autouse=True)

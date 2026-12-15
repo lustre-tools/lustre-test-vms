@@ -164,8 +164,12 @@ def test_higher_pages_to_scan_is_kept(ksm: Path, root: None) -> None:
     assert _value(ksm, "pages_to_scan") == "20000"
 
 
-def test_ubuntu_started_ksm_is_reported_slow(advisor: Path) -> None:
+def test_ubuntu_started_ksm_is_reported_slow(
+    advisor: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Sookie before the hand fix: on, 100 pages every 200 ms, 16 guests."""
+    # The scan time depends on the page size; macOS arm64 has 16 KiB.
+    monkeypatch.setattr(host_ksm, "_page_size", lambda: 4096)
     (advisor / "run").write_text("1\n")
     (advisor / "sleep_millisecs").write_text("200\n")
     for pid in range(100, 116):
@@ -194,8 +198,11 @@ def test_fix_of_ubuntu_started_ksm(advisor: Path, root: None) -> None:
     assert host_ksm.problems() == []
 
 
-def test_slow_scan_judged_against_guests_or_host(ksm: Path) -> None:
+def test_slow_scan_judged_against_guests_or_host(
+    ksm: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """1000 pages every 20 ms: 100 GiB is too much, 8 GiB of guests is not."""
+    monkeypatch.setattr(host_ksm, "_page_size", lambda: 4096)
     (ksm / "run").write_text("1\n")
     (ksm / "pages_to_scan").write_text("1000\n")
     (ksm / "use_zero_pages").write_text("1\n")

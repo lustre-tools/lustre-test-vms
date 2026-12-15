@@ -96,6 +96,13 @@ class TestSiteDefault:
         assert page_reporting.site_default() is page_reporting.DEFAULT
 
 
+@pytest.fixture(autouse=True)
+def _linux_host() -> object:
+    """The balloon is Linux-only; the launch tests mean a Linux host."""
+    with patch.object(page_reporting, "is_macos", return_value=False):
+        yield
+
+
 def _argv(vm: VMInfo) -> list[str]:
     h = _LaunchHarness()
     _run_launch(vm, h)
