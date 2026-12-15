@@ -1876,13 +1876,15 @@ reused run exports it as `DEBUG_SIZE`, which test-framework applies
 to every node when it finds Lustre mounted.
 
 **Single VMs after the first of a shape start with the build
-installed.**  The first single VM of a shape to start is its seed
-(`Queue.wait_for_seed`); the shape's other VMs wait, without creating
-anything, until the seed's image is made.  A seed whose create or
-deploy fails hands the role to the next of them, and a copy that fails
-(or a VM from the image that fails to come up) puts the shape in
-`Ops.no_ready`, after which its VMs are made from the target's image
-and deployed in full.  Once the seed has deployed, its worker copies its root disk overlay to `ready-<shape>.qcow2` in the
+installed.**  A copy that fails, or a VM from the copy that fails to
+come up, puts the shape in `Ops.no_ready`, after which its VMs are made
+from the target's image and deployed in full.  Holding a queue's first
+VMs until one has deployed and been copied was tried and measured
+slower on Sookie (14 VMs: 45 s against 40 s on ldiskfs, 55 s against
+35 s on ZFS, from queue start to every VM in a job): full deploys side
+by side take about 25 s each, so the copy helps the VMs a queue makes
+later, not its first ones.  Once the first single VM of a shape has
+deployed, its worker copies its root disk overlay to `ready-<shape>.qcow2` in the
 queue dir (`Ops.make_ready`: a guest `sync`, then QMP `stop`, which
 drains and flushes the disk, the copy and `cont`, about 5 s; it
 refuses a guest QMP does not report running, so it never resumes one

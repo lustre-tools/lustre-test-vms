@@ -1383,12 +1383,9 @@ class TestReviewFixes2:
         ]
         ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
         ops.create_seconds = 0.05
-        # Two single VMs are made at once however the threads are run
-        # (with a ready image, they wait for the first one's).
+        # Two single VMs are made at once however the threads are run.
         ops.overlap = {"single": 2}
-        q = _queue(
-            tmp_path, jobs, ops, max_vms=3, max_clusters=3, ready_image=False
-        )
+        q = _queue(tmp_path, jobs, ops, max_vms=3, max_clusters=3)
         q.run()
         assert all(j["state"] == "done" for j in jobs)
         assert ops.most_in_create["cluster"] == 1
