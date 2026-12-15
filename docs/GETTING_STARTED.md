@@ -8,9 +8,9 @@ path to more advanced setups.
 - Linux host, or WSL2 on Windows 11 (see "Running on Windows
   (WSL2)" in README.md for the settings it needs)
 - podman installed
-- Python 3.10+ -- EL8/EL9 ship an older `python3`, so there:
-  `dnf install -y python3.11 python3.11-pyyaml`, then run ltvm
-  as `python3.11 ./ltvm <args>` until it is installed
+- Python 3.10+.  EL8/EL9 ship an older `python3`; there `sudo
+  ./ltvm install` installs python3.11 and its PyYAML, and ltvm
+  restarts itself under that Python from then on
 - Root access (for VM lifecycle)
 
 Run the one-time host setup:

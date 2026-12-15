@@ -1403,12 +1403,12 @@ toolchain), so the node needs podman plus a
 `ltvm target fetch <target>` first.
 
 On an EL8/EL9 image the distro `python3` (3.6 / 3.9) is
-below ltvm's 3.10 floor, so run ltvm with the 3.11 the
-image now ships:
+below ltvm's 3.10 floor, and ltvm restarts itself under
+the 3.11 the image now ships:
 
 ```bash
 dnf install -y podman            # not in the image
-python3.11 /path/to/ltvm make-install --lustre-tree .
+/path/to/ltvm make-install --lustre-tree .
 ```
 
 Images built before this was added need

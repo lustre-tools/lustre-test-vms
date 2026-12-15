@@ -1065,8 +1065,8 @@ ltvm make-uninstall
 ```
 
 Both refuse unless the machine is one ltvm built and the working
-directory is a Lustre tree. On EL8/EL9 images run them with
-`python3.11`, and install podman first.
+directory is a Lustre tree. On EL8/EL9 images ltvm restarts itself
+under the image's `python3.11`; install podman first.
 
 ## On Google Cloud
 

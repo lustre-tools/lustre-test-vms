@@ -54,8 +54,11 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   service is not in -- and a launchd job reloads ltvm's dnsmasq when a VM
   name is added. `ltvm doctor` reports anything missing; an install from
   before 2026-10-21 needs `./ltvm install` once more for the socket.
-- **Install Python deps first** with [uv](https://docs.astral.sh/uv/);
-  the system Python lacks PyYAML. `./ltvm` auto-uses `.venv/` when present.
+- **Python comes from [uv](https://docs.astral.sh/uv/).** The system
+  Python (3.9) is below ltvm's floor and lacks PyYAML, so `./ltvm
+  install` installs uv from Homebrew if needed and runs `uv sync`, which
+  puts a Python and the deps in `.venv/`. `./ltvm` uses `.venv/` from
+  then on.
 - **podman backend is pinned to `applehv`** (Apple's Hypervisor.framework).
   `./ltvm install` forces the applehv machine provider; ltvm has no use for
   the GPU-only libkrun backend.
@@ -117,7 +120,6 @@ Windows and open the distribution again. `ltvm install` switches WSL2 to
 git clone git@github.com:lustre-tools/lustre-test-vms.git
 cd lustre-test-vms
 
-brew install uv && uv sync              # Python deps into .venv/
 ./ltvm install                          # NO sudo -- prompts internally
 ltvm doctor                             # sanity-check the host
 
