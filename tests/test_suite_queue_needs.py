@@ -316,3 +316,38 @@ class TestNeedsInTheQueue:
         )
         assert argv[:3] == ["cluster", "create", "q-cl1"]
         assert "mgs+mds+oss:q-cl1-srv:2:4" in argv
+
+    def test_memory_floors_share_one_job_per_suite(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        tree = _tree(
+            tmp_path,
+            {
+                "sanity.sh": _script(["50", "51f", "398c", "400"]),
+                "sanityn.sh": _script(["16j", "16k", "16l"]),
+            },
+        )
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "sanityn",
+                "--lustre-tree",
+                str(tree),
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        got = sorted((j["suite"], j["only"], j["shape"]) for j in out["jobs"])
+        assert got == [
+            ("sanity", ["50", "400"], "single"),
+            ("sanity", ["51f", "398c"], "single-mem3072"),
+            ("sanityn", ["16j", "16l"], "single"),
+            ("sanityn", ["16k"], "single-mem3072"),
+        ]
