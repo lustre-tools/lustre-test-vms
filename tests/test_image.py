@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -427,8 +428,9 @@ class TestSelinuxLabels:
         assert "selinux-labels" in script
 
     @pytest.mark.skipif(
-        subprocess.run(["sh", "-c", "command -v fakeroot"]).returncode != 0,
-        reason="needs fakeroot",
+        subprocess.run(["sh", "-c", "command -v fakeroot"]).returncode != 0
+        or not hasattr(os, "setxattr"),
+        reason="needs fakeroot and Linux extended attributes",
     )
     def test_the_labels_land_on_the_tree(self, tmp_path: Path) -> None:
         import sys
