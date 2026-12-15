@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -85,8 +86,17 @@ def sshpass_ssh_argv(
     *,
     extra_opts: list[str] | None = None,
 ) -> list[str]:
-    """argv for `sshpass ssh [opts] root@<ip> <command>`."""
+    """argv for `sshpass ssh [opts] root@<ip> <command>`.
+
+    *ip* may be a node on another host, IP~HOST (remote_host.join):
+    ssh then goes through HOST.
+    """
+    from . import remote_host
+
     opts = SSH_OPTS + (extra_opts or [])
+    ip, host = remote_host.split(ip)
+    if host:
+        opts = opts + remote_host.proxy_opts(host)
     return [
         *sshpass_argv(),
         "ssh",
@@ -107,14 +117,33 @@ def sshpass_scp_argv(
     Either src or dst may be a `root@host:/path` remote spec; scp
     figures out the direction itself.
     """
+    from . import remote_host
+
     opts = SSH_OPTS + (extra_opts or [])
+    hosts = set()
+    ends = []
+    for end in (src, dst):
+        m = _SCP_REMOTE.match(end)
+        if m:
+            ip, host = remote_host.split(m.group(2))
+            if host:
+                hosts.add(host)
+                end = f"{m.group(1)}{ip}:{m.group(3)}"
+        ends.append(end)
+    if len(hosts) > 1:
+        raise ValueError("scp between VMs on two other hosts")
+    for host in hosts:
+        opts = opts + remote_host.proxy_opts(host)
     return [
         *sshpass_argv(),
         "scp",
         *opts,
-        src,
-        dst,
+        *ends,
     ]
+
+
+# root@IP~HOST:/path, the remote end of an scp to a node on another host.
+_SCP_REMOTE = re.compile(r"^([^@/:]+@)([^:/]+~[^:/]+):(.*)$", re.S)
 
 
 def _open_lock_file(path: Path) -> IO[str]:

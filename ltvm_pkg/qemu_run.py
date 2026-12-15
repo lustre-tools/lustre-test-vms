@@ -2579,6 +2579,10 @@ def _signal_qemu(vm: VMInfo, sig: int) -> bool:
     silently doing nothing.  Returns False when the signal could not
     be sent: sudo refused, or had no terminal to ask for a password.
     """
+    # pid 0 would signal our own process group: a VM record with no
+    # QEMU here (never started, or a cluster node on another host).
+    if vm.pid <= 0 or vm.remote_host:
+        return False
     try:
         os.kill(vm.pid, sig)
         return True

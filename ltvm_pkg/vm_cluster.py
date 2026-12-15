@@ -646,8 +646,12 @@ def _create_one_node(
     pin: bool | None = None,
     page_reporting: bool | None = None,
     guest_reclaim: bool | None = None,
+    host: str = "",
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
+
+    With *host*, the VM is created by ltvm on that host, over ssh, as
+    root there when it has a passthrough NIC.
 
     Returns (node_name, returncode, combined_output).
     Running via subprocess avoids threading issues with shared print/state
@@ -667,8 +671,7 @@ def _create_one_node(
     # child's ~/.ssh bookkeeping would target root's home instead of the
     # invoking user's.  (On macOS that is a hard failure -- root's home is
     # /var/root and /root is on the read-only system volume.)
-    cmd = _sudo_prefix() + [
-        *_ltvm(),
+    cmd = [
         "create",
         node.name,
         "--vcpus",
@@ -749,6 +752,20 @@ def _create_one_node(
         cmd += ["--eth0-speed", str(eth0_speed)]
     if wait_seconds:
         cmd += ["--wait", str(wait_seconds)]
+    if host:
+        from . import remote_host
+
+        env = {"LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT)}
+        if os.environ.get("LTVM_SSH_TIMEOUT", "").isdigit():
+            env["LTVM_SSH_TIMEOUT"] = os.environ["LTVM_SSH_TIMEOUT"]
+        cmd = remote_host.host_ltvm_argv(
+            host,
+            cmd,
+            sudo=any(n.startswith("passthrough") for n in nics or []),
+            env=env,
+        )
+    else:
+        cmd = _sudo_prefix() + [*_ltvm(), *cmd]
 
     try:
         r = _run_prefixed(
@@ -766,6 +783,177 @@ def _create_one_node(
     if r.stderr:
         combined = combined + r.stderr if combined else r.stderr
     return node.name, r.returncode, combined.rstrip("\n")
+
+
+def _placement(
+    args: argparse.Namespace,
+    spec_nodes: list[ClusterNode],
+    partners: list[ClusterNode],
+    nic_specs: list[Any],
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
+    """Where each node runs, its own NICs, and its cross-host address.
+
+    Returns (node_hosts, node_nics, cluster_addrs): the ssh destination
+    of each node placed on another host (`--node-host`), each node's
+    extra NICs besides --nic (`--node-nic`), and, when the cluster spans
+    hosts, every node's address on the network they share (the IPoIB
+    interface of its passthrough NIC, from --cluster-subnet).
+    """
+    from . import remote_host
+    from .vm_commands import parse_nics
+
+    names = {n.name for n in spec_nodes}
+    node_hosts: dict[str, str] = {}
+    for name, host in (getattr(args, "node_hosts", None) or {}).items():
+        if name not in names:
+            die(
+                f"--node-host {name}={host}: no node {name!r} in the node specs"
+            )
+        try:
+            node_hosts[name] = remote_host.check_host(host)
+        except ValueError as e:
+            die(f"--node-host {name}={host}: {e}")
+    node_nics: dict[str, list[str]] = {}
+    parsed: dict[str, list[Any]] = {}
+    for name, specs in (getattr(args, "node_nics", None) or {}).items():
+        if name not in names:
+            die(f"--node-nic {name}=...: no node {name!r} in the node specs")
+        parsed[name] = parse_nics(list(specs))
+        node_nics[name] = [str(n) for n in parsed[name]]
+    # One host's device can go to one node.
+    taken: dict[tuple[str, str], str] = {}
+    for name, nics in parsed.items():
+        for nic in nics:
+            if not getattr(nic, "bdf", ""):
+                continue
+            key = (node_hosts.get(name, ""), nic.bdf)
+            if key in taken:
+                die(
+                    f"--node-nic: {nic.bdf} on "
+                    f"{key[0] or 'this host'} is given to both "
+                    f"{taken[key]} and {name}"
+                )
+            taken[key] = name
+    if not node_hosts:
+        return node_hosts, node_nics, {}
+
+    if partners:
+        die(
+            "--failover with --node-host: a failover pair shares its "
+            "disks, which cannot cross hosts"
+        )
+    if any(n.type == "passthrough" for n in nic_specs):
+        die(
+            "--nic passthrough gives every node the same device; give "
+            "each node its own with --node-nic NODE=passthrough:BDF"
+        )
+    lacking = [
+        n.name
+        for n in spec_nodes
+        if not any(x.type == "passthrough" for x in parsed.get(n.name, []))
+    ]
+    if lacking:
+        die(
+            f"nodes on different hosts reach each other over InfiniBand: "
+            f"give {', '.join(lacking)} a VF with --node-nic "
+            f"NODE=passthrough:BDF (each host's VM network is its own)"
+        )
+    subnet = getattr(args, "cluster_subnet", None) or (
+        remote_host.DEFAULT_CLUSTER_SUBNET
+    )
+    try:
+        addrs = remote_host.cluster_addresses(
+            [n.name for n in spec_nodes], subnet
+        )
+    except ValueError as e:
+        die(str(e))
+    return node_hosts, node_nics, addrs
+
+
+def _destroy_argv(name: str, host: str, nics: list[str]) -> list[str]:
+    """argv destroying VM *name*, on its own host."""
+    if host:
+        from . import remote_host
+
+        return remote_host.host_ltvm_argv(
+            host,
+            ["destroy", name],
+            sudo=any(n.startswith("passthrough") for n in nics),
+        )
+    return _sudo_prefix() + [*_ltvm(), "destroy", name]
+
+
+def _join_hosts_network(nodes: list[ClusterNode]) -> None:
+    """Make nodes on different hosts able to reach each other.
+
+    Each node's passthrough InfiniBand interface gets its address
+    (node.addr), and every node's root key goes into every node's
+    authorized_keys: images built on different hosts have different
+    keys, and pdsh runs from any node to any other.
+    """
+    from . import remote_host
+
+    prefix = 24
+    print("\n--- Joining the nodes across hosts (InfiniBand addresses)...")
+    failed = _parallel_cluster_op(
+        nodes,
+        lambda node: _node_step(
+            node,
+            remote_host.ipoib_script(node.addr, prefix),
+            f"{node.addr} on IPoIB",
+        ),
+        success_verb="address set",
+        failure_verb="address FAILED",
+    )
+    if failed:
+        die(f"no InfiniBand address on {', '.join(failed)}")
+    keys: set[str] = set()
+    for node in nodes:
+        r = run_ssh(node.ip, "cat /root/.ssh/id_ed25519.pub", timeout=60)
+        if r.returncode != 0 or not r.stdout.strip().startswith("ssh-"):
+            die(f"{node.name}: cannot read its root key")
+        keys.add(r.stdout.strip().splitlines()[0])
+    block = "\n".join(sorted(keys)) + "\n"
+    script = (
+        "umask 077; f=/root/.ssh/authorized_keys; touch $f; "
+        'while read -r k; do grep -qxF "$k" $f || echo "$k" >> $f; done'
+    )
+    failed = []
+    for node in nodes:
+        r = subprocess.run(
+            sshpass_ssh_argv(node.ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
+            input=block,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if r.returncode != 0:
+            failed.append(node.name)
+    if failed:
+        die(f"root keys not shared with {', '.join(failed)}")
+    # Each node reaches every other one by its IB address.
+    probe = " && ".join(f"ping -c1 -W3 {n.addr} >/dev/null" for n in nodes)
+    failed = _parallel_cluster_op(
+        nodes,
+        lambda node: _node_step(node, probe, "reaches every node"),
+        success_verb="reaches the others",
+        failure_verb="cannot reach the others",
+    )
+    if failed:
+        die(
+            f"{', '.join(failed)} cannot reach every node over "
+            f"InfiniBand: is a subnet manager running on the fabric?"
+        )
+
+
+def _node_step(
+    node: ClusterNode, script: str, what: str
+) -> tuple[str, int, str]:
+    try:
+        r = run_ssh(node.ip, script, timeout=120)
+    except subprocess.TimeoutExpired as e:
+        return node.name, 1, f"{what}: timed out after {e.timeout}s"
+    return node.name, r.returncode, (r.stdout + r.stderr).strip()
 
 
 def _run_prefixed(
@@ -1319,6 +1507,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if network_issue:
         die(network_issue)
     nics = [str(n) for n in nic_specs]
+    node_hosts, node_nics, cluster_addrs = _placement(
+        args, spec_nodes, partners, nic_specs
+    )
     kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
     disable_nesting = getattr(args, "disable_nesting", False)
     no_ksm = bool(getattr(args, "no_ksm", False))
@@ -1393,10 +1584,20 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             no_ksm=no_ksm,
             **disk_opts,
         )
+        if node_hosts or node_nics:
+            print("Placement:")
+            for node in node_specs:
+                where = node_hosts.get(node.name) or "this host"
+                extra = ", ".join(node_nics.get(node.name, [])) or "-"
+                addr = cluster_addrs.get(node.name, "")
+                print(
+                    f"  {node.name:20} on {where}; nics: {extra}"
+                    + (f"; IB address {addr}" if addr else "")
+                )
         return
 
     _require_cluster_memory(
-        node_specs,
+        [n for n in node_specs if not node_hosts.get(n.name)],
         mem,
         node_targets,
         os_target,
@@ -1446,7 +1647,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     arch,
                     disk_size,
                     root_size,
-                    nics,
+                    nics + node_nics.get(node.name, []),
                     kernel_args,
                     owner_id,
                     wait_seconds=wait_seconds,
@@ -1467,6 +1668,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     pin=getattr(args, "pin", None),
                     page_reporting=getattr(args, "page_reporting", None),
                     guest_reclaim=getattr(args, "guest_reclaim", None),
+                    host=node_hosts.get(node.name, ""),
                     **disk_opts,
                 ): node
                 for node in wave
@@ -1507,8 +1709,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         # node and necessary to avoid leaking partial state.  A partner
         # goes first: destroy refuses a primary whose partner stays.
         for node in sorted(node_specs, key=lambda n: not n.failover_for):
+            host = node_hosts.get(node.name, "")
             r = subprocess.run(
-                _sudo_prefix() + [*_ltvm(), "destroy", node.name],
+                _destroy_argv(node.name, host, node_nics.get(node.name, [])),
                 capture_output=True,
             )
             if r.returncode != 0:
@@ -1518,8 +1721,18 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 )
         die(f"vm create failed for: {', '.join(failed)}")
 
-    # Load IPs now that all VMs are running
+    # Load IPs now that all VMs are running; a node on another host is
+    # known here by a copy of that host's record.
     for node in node_specs:
+        node.host = node_hosts.get(node.name, "")
+        node.addr = cluster_addrs.get(node.name, "")
+        if node.host:
+            from . import remote_host
+
+            try:
+                remote_host.mirror_record(node.host, node.name)
+            except (remote_host.RemoteHostError, ValueError) as e:
+                die(f"{node.name}: {e}")
         vm = VMInfo.load(node.name)
         node.ip = vm.ip
 
@@ -1536,11 +1749,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 # Only when set, so a cluster without failover keeps
                 # the record an older ltvm reads without a warning.
                 **({"failover_for": n.failover_for} if n.failover_for else {}),
+                **({"host": n.host} if n.host else {}),
+                **({"addr": n.addr} if n.addr else {}),
             }
             for n in node_specs
         ],
     )
     cluster.save()
+
+    if cluster_addrs:
+        _join_hosts_network(node_specs)
 
     print("\n--- Writing the cluster's names into each node's /etc/hosts...")
     hosts_failed = _distribute_cluster_hosts(
@@ -1880,8 +2098,10 @@ def _distribute_cluster_hosts(
     the AAAA query for one it does, can leave each lookup waiting out
     the resolver's timeout.  Returns the nodes that failed.
     """
+    # A cluster spanning hosts names its nodes by their addresses on
+    # the network they share (node.addr); ips stays what ssh reaches.
     block = cluster_hosts_block(
-        cluster_name, [(n.name, ips[n.name]) for n in nodes]
+        cluster_name, [(n.name, n.addr or ips[n.name]) for n in nodes]
     )
     return _parallel_cluster_op(
         nodes,
@@ -1988,7 +2208,7 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
     export_line = " ".join(
         [SHARED_EXPORT]
         + [
-            f"{node_ips[n.name]}(rw,sync,no_root_squash,no_subtree_check)"
+            f"{n.addr or node_ips[n.name]}(rw,sync,no_root_squash,no_subtree_check)"
             for n in clients
         ]
     )
@@ -2863,12 +3083,21 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             continue
         vm_claim.require_all([n.name for n in cluster.get_nodes()], "destroy")
         print(f"=== Destroying cluster '{cluster.name}' ===")
-        cmd_destroy(
-            argparse.Namespace(
-                names=[n.name for n in cluster.get_nodes()],
-                drop_cluster_records=False,
-            )
+        from . import remote_host
+
+        local, by_host = remote_host.remote_nodes(
+            [n.name for n in cluster.get_nodes()]
         )
+        failed = remote_host.on_hosts("destroy", by_host)
+        if local:
+            cmd_destroy(
+                argparse.Namespace(names=local, drop_cluster_records=False)
+            )
+        if failed:
+            die(
+                f"cluster {cluster.name}: could not destroy "
+                f"{', '.join(failed)} on their hosts; the record stays"
+            )
         cluster.path.unlink(missing_ok=True)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
@@ -2885,6 +3114,11 @@ def _node_status(name: str) -> tuple[str, list[int]]:
         return "missing", []
     except ValueError:
         return "corrupt", []
+    from . import remote_host
+
+    host = remote_host.host_of(vm)
+    if host:
+        return remote_host.state(name, host), vm.nvme_sizes
     return ("up" if is_running(vm) else "down"), vm.nvme_sizes
 
 
@@ -2982,6 +3216,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "nvme_sizes": sizes,
                             "mgs_disk": bool(node.is_mgs and not node.is_mds),
                             "failover_for": node.failover_for or None,
+                            "host": node.host or None,
+                            "addr": node.addr or None,
                         }
                         for node, (state, sizes) in zip(nodes, states)
                     ],

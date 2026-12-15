@@ -330,6 +330,7 @@ try:
         cmd_update,
         cmd_validate,
         cmd_vm_link,
+        cmd_vm_record,
         cmd_vm_set,
         cmd_vm_shmrdmad,
         cmd_vm_start,
@@ -2255,6 +2256,16 @@ def build_parser() -> argparse.ArgumentParser:
     _vnp_name.completer = complete_vms  # type: ignore[attr-defined]
     vnp.set_defaults(func=cmd_nmi)
 
+    vrecp = vm_sub.add_parser(
+        "record",
+        parents=[common],
+        help="Print a VM's stored record (what a cluster spanning hosts "
+        "copies from the node's host)",
+    )
+    _vrecp_name = vrecp.add_argument("name", help="VM name")
+    _vrecp_name.completer = complete_vms  # type: ignore[attr-defined]
+    vrecp.set_defaults(func=cmd_vm_record)
+
     vsp = vm_sub.add_parser(
         "snapshot",
         parents=[common],
@@ -3001,6 +3012,39 @@ def build_parser() -> argparse.ArgumentParser:
         "co7-c16k=rocky10-16k for 4K servers with a 16K client; that "
         "node boots its target's default kernel (or its --node-kernel) "
         "and base variant. Repeat for more nodes.",
+    )
+    ccp.add_argument(
+        "--node-host",
+        dest="node_host",
+        action="append",
+        default=None,
+        metavar="VM=HOST",
+        help="Run one node on another host: HOST is an ssh destination "
+        "(host or user@host) where the same ltvm is installed, which "
+        "creates the VM there; this host builds, deploys and runs the "
+        "cluster, reaching the node through HOST.  Nodes on different "
+        "hosts talk over InfiniBand, so each node needs a VF of its "
+        "host's HCA (--node-nic VM=passthrough:BDF).  Repeat for more "
+        "nodes.",
+    )
+    ccp.add_argument(
+        "--node-nic",
+        dest="node_nic",
+        action="append",
+        default=None,
+        metavar="VM=SPEC",
+        help="An extra NIC for one node, besides --nic, in --nic's "
+        "syntax, e.g. co1-s1=passthrough:0000:02:00.1 for a VF of its "
+        "host's HCA. Repeat for more NICs or nodes.",
+    )
+    ccp.add_argument(
+        "--cluster-subnet",
+        dest="cluster_subnet",
+        default=None,
+        metavar="CIDR",
+        help="With --node-host: the IPv4 subnet the nodes' InfiniBand "
+        "interfaces get their addresses from, in node order "
+        "(default 10.199.0.0/24).",
     )
     ccp.add_argument(
         "--failover",

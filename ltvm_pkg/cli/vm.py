@@ -11,6 +11,7 @@ host operations that require it.
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import Any
 
 from ltvm_pkg.cli.util import (
@@ -112,6 +113,25 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_commands import cmd_nmi as _nmi
 
     return _vm_call(_nmi, args, use_json)
+
+
+def cmd_vm_record(args: argparse.Namespace) -> int:
+    """Print VM *name*'s record as this host stores it.
+
+    The host that runs a cluster spanning hosts copies its remote
+    nodes' records with this (remote_host.mirror_record).
+    """
+    from ltvm_pkg.vm_commands import _validate_vm_name
+    from ltvm_pkg.vm_state import SOCKETS
+
+    _validate_vm_name(args.name)
+    path = SOCKETS / f"{args.name}.info"
+    try:
+        sys.stdout.write(path.read_text())
+    except FileNotFoundError:
+        print(f"error: VM {args.name!r} not found", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:

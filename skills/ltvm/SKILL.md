@@ -758,6 +758,49 @@ the new helper.
 
 A primary has one partner at most.
 
+### Clusters across hosts (InfiniBand)
+
+One cluster can span hosts: some nodes run on this host, others on
+hosts reached over ssh, where the same ltvm is installed.  This host
+builds, deploys and runs the cluster.  The nodes on different hosts
+talk over InfiniBand, so each node gets a VF of its own host's HCA:
+
+```bash
+ltvm cluster create mh rocky9 --kernel 5.14-rhel9.7 --mem 4096 \
+    mgs+mds:mh-mds1:2 oss:mh-oss1:4 client:mh-c1 client:mh-c2 \
+    --node-host mh-mds1=cluster1.local --node-host mh-oss1=cluster1.local \
+    --node-nic mh-mds1=passthrough:0000:02:00.1 \
+    --node-nic mh-oss1=passthrough:0000:02:00.2 \
+    --node-nic mh-c1=passthrough:0000:02:00.1 \
+    --node-nic mh-c2=passthrough:0000:02:00.2
+ltvm cluster deploy mh --build <tree>
+ltvm suite run mh sanity --wait
+```
+
+- `--node-host NODE=HOST`: HOST is an ssh destination (`host` or
+  `user@host`) that this user reaches with a key (BatchMode), whose
+  user can `sudo -n` there (a VF needs a root QEMU).  ltvm on HOST
+  creates, starts, stops and destroys the node.
+- `--node-nic NODE=SPEC`: an extra NIC for one node, in `--nic`'s
+  syntax.  Every node of a cluster that spans hosts needs a
+  `passthrough` VF; one VF goes to one node.  A VF that a stopped VM
+  holds is still taken: `ltvm create` refuses it.
+- `--cluster-subnet CIDR` (default 10.199.0.0/24): each node's IPoIB
+  interface gets an address from it, in node order.  `/etc/hosts` on
+  every node names the nodes by these addresses, and LNet runs `o2ib0`
+  on the VF, so the MGS NID is on InfiniBand.  A subnet manager must
+  run on the fabric (opensm on one host).
+- The hosts' own VM networks stay apart (both are usually
+  192.168.100.0/24).  This host reaches a remote node through its
+  host: its record here (`/opt/qemu-vms/sockets/remote/NODE.info`,
+  copied with `ltvm vm record NODE` on that host) spells its IP as
+  `IP~HOST`, and ssh to it goes through HOST.  `cluster exec`,
+  `vm exec`, `cluster deploy`, `llmount` and `suite run` work on it;
+  `ltvm list` here does not show it.
+- Not across hosts: `--failover` (the pair shares disks) and
+  `--nic passthrough` for every node (one device would go to all).
+  `cluster create --dry-run` shows where each node goes.
+
 ## Running tests
 
 For a whole suite, or a long `--only` list, use `ltvm suite`.  It starts
