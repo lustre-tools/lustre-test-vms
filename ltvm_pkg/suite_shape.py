@@ -5,7 +5,7 @@ its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
     single                    one VM, from --vcpus (default 4), --mem
-                              (default 2048 MiB, 3072 with --zfs),
+                              (default 2048 MiB, 2560 with --zfs),
                               --mdt-disks (default 2), --ost-disks
                               (default 4) ...
     cluster                   the October layout: an MGS+MDS host with 2
@@ -88,7 +88,7 @@ KINDS = (SINGLE, CLUSTER)
 DEFAULT_VCPUS = 4
 # MiB per VM unless --mem or the shape says otherwise.
 SINGLE_MEM = 2048
-SINGLE_MEM_ZFS = 3072
+SINGLE_MEM_ZFS = 2560
 # MDTs and OSTs on a single VM unless --mdt-disks, --ost-disks or the
 # shape says otherwise.  Fewer skip hundreds of subtests Autotest's DNE
 # groups (4 MDTs, 8 OSTs) run; the few that want more are in
@@ -222,6 +222,8 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "310b": "mdts>=4",
         "310c": "mdts>=4",
         "398c": "mem>=3072",
+        # LU-21428 LBUG, more often with less memory, on both backends.
+        "857": "mem>=3072",
     },
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
