@@ -984,11 +984,13 @@ CURVE = tuple(range(10, 101, 10))
 
 def _fill(costs: list[float], budget: float, everything: bool) -> list[bool]:
     """The budget rule over costs in rank order: take each that still
-    fits, skip one that does not and go on."""
+    fits, skip one that does not and go on.  A cost that fills the budget
+    exactly fits, whatever the rounding of the running total."""
     used = 0.0
+    limit = budget * (1 + 1e-9)
     out = []
     for c in costs:
-        fits = everything or used + c <= budget
+        fits = everything or used + c <= limit
         if fits:
             used += c
         out.append(fits)
@@ -1047,14 +1049,16 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
                 items.append((r, t, vals[t], r.secs[t] / 3600 * gb))
             else:
                 always.append(row(r, t, NO_VALUE))
-    total = sum(i[3] for i in items)
-    value = sum(i[2] for i in items)
+    # fsum: sum() rounds differently before Python 3.12, which moved
+    # the budget enough to change what was kept.
+    total = math.fsum(i[3] for i in items)
+    value = math.fsum(i[2] for i in items)
     order = sorted(items, key=lambda i: -(i[2] / max(i[3], _MIN_COST)))
     costs = [i[3] for i in order]
 
     def shares(fit: list[bool]) -> tuple[float | None, float | None]:
-        c = sum(i[3] for i, f in zip(order, fit) if f)
-        v = sum(i[2] for i, f in zip(order, fit) if f)
+        c = math.fsum(i[3] for i, f in zip(order, fit) if f)
+        v = math.fsum(i[2] for i, f in zip(order, fit) if f)
         return (
             round(c / total, 4) if total else None,
             round(v / value, 4) if value else None,

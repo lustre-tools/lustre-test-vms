@@ -846,6 +846,10 @@ class TestDial:
             n for n in plain if sp.rotated_in("a", "sanity", n, 2)
         }
 
+    def test_a_cost_that_fills_the_budget_exactly_fits(self) -> None:
+        # 0.1 + 0.1 + 0.1 > 0.3 in floating point.
+        assert sp._fill([0.1] * 4, 0.3, False) == [True, True, True, False]
+
     def test_bundled_values_load(self) -> None:
         for fs in ("ldiskfs", "zfs"):
             values, generated = sp.dial_values(fs)
