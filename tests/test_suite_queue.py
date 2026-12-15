@@ -66,6 +66,8 @@ class FakeOps(sq.Ops):
         # The first hold_starts job starts wait until that many began.
         self.hold_starts = 0
         self.n_started = 0
+        self.fail_ready = False
+        self.fail_from_image = 0
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
@@ -94,6 +96,13 @@ class FakeOps(sq.Ops):
             assert gate.wait(10)
         if vm in self.fail_create:
             return False
+        if (
+            self.fail_from_image
+            and shape in self.ready
+            and shape not in self.no_ready
+        ):
+            self.fail_from_image -= 1
+            return False
         self.vms.add(vm)
         return True
 
@@ -103,6 +112,8 @@ class FakeOps(sq.Ops):
 
     def make_ready(self, vm: str, shape: str) -> str | None:
         self._call(f"ready {shape}", vm)
+        if self.fail_ready:
+            return "copy failed"
         self.ready[shape] = Path(f"/q/ready-{shape}.qcow2")
         return None
 
@@ -315,6 +326,97 @@ class TestReadyImage:
         q_vms = json.loads((tmp_path / sq.STATE).read_text())["vms"]
         assert [bool(r.get("ready_image")) for r in q_vms] == [False, True]
 
+    def _three(self) -> tuple[list[dict[str, Any]], FakeOps]:
+        jobs = [_job(f"sanity.{i}of3", [str(i)], 300) for i in (1, 2, 3)]
+        return jobs, FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+
+    def _records(self, tmp_path: Path) -> list[dict[str, Any]]:
+        recs: list[dict[str, Any]] = json.loads(
+            (tmp_path / sq.STATE).read_text()
+        )["vms"]
+        return recs
+
+    def test_the_other_vms_wait_for_the_first_ones_image(
+        self, tmp_path: Path
+    ) -> None:
+        jobs, ops = self._three()
+        _queue(tmp_path, jobs, ops, max_vms=3).run()
+        what = [w for w, _ in ops.calls if w in ("create", "ready single")]
+        assert what == ["create", "ready single", "create", "create"]
+        recs = self._records(tmp_path)
+        assert sorted(bool(r.get("ready_image")) for r in recs) == [
+            False,
+            True,
+            True,
+        ]
+
+    def test_a_failed_copy_deploys_every_vm_in_full(
+        self, tmp_path: Path
+    ) -> None:
+        jobs, ops = self._three()
+        ops.fail_ready = True
+        _queue(tmp_path, jobs, ops, max_vms=3).run()
+        assert [w for w, _ in ops.calls if w.startswith("ready")] == [
+            "ready single"
+        ]
+        assert not any(r.get("ready_image") for r in self._records(tmp_path))
+        assert len([w for w, _ in ops.calls if w == "deploy"]) == 3
+        assert "--image" not in ops.create_argv("v")
+
+    def test_a_failed_first_vm_hands_the_image_to_the_next(
+        self, tmp_path: Path
+    ) -> None:
+        jobs, ops = self._three()
+        ops.fail_create = {"tt-q1"}
+        _queue(tmp_path, jobs, ops, max_vms=3).run()
+        made = [vm for w, vm in ops.calls if w == "ready single"]
+        assert len(made) == 1 and made[0] != "tt-q1"
+        assert all(j["state"] == "done" for j in jobs)
+
+    def test_a_vm_from_the_image_that_fails_falls_back(
+        self, tmp_path: Path
+    ) -> None:
+        jobs, ops = self._three()
+        # The first job crashes its VM; the slot's next VM, from the
+        # image, fails to come up, and the one after deploys in full.
+        ops.scripts["sanity.1of3"].insert(0, {"verdict": "crash"})
+        ops.fail_from_image = 1
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        recs = self._records(tmp_path)
+        assert [bool(r.get("ready_image")) for r in recs] == [
+            False,
+            True,
+            False,
+        ]
+        assert recs[1]["result"] == "setup failed"
+        assert all(j["state"] == "done" for j in jobs)
+
+    def test_never_copies_a_guest_something_else_paused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from ltvm_pkg import vm_commands
+
+        vm = SimpleNamespace(
+            ip="10.0.0.2",
+            socket_path=tmp_path / "qmp",
+            overlay_path=tmp_path / "root.qcow2",
+        )
+        monkeypatch.setattr(sq.VMInfo, "load", staticmethod(lambda n: vm))
+        sent: list[str] = []
+
+        def qmp(path: Path, cmd: str, *a: Any, **kw: Any) -> Any:
+            sent.append(cmd)
+            return {"running": False, "status": "paused"}
+
+        monkeypatch.setattr(vm_commands, "qmp_execute", qmp)
+        ops = sq.Ops({"vcpus": 2, "mem": 2048, "lustre_tree": "/t"}, tmp_path)
+        why = ops.make_ready("v", "single")
+        assert why == "the guest is not running (paused)"
+        assert sent == ["query-status"]
+        assert "single" not in ops.ready
+
     def test_later_creates_use_it(self, tmp_path: Path) -> None:
         ops = sq.Ops({"vcpus": 2, "mem": 2048, "lustre_tree": "/t"}, tmp_path)
         assert "--image" not in ops.create_argv("v")
@@ -402,9 +504,10 @@ class TestWorkers:
     ) -> None:
         jobs = [_job("long", ["1"], 900), _job("short", ["1"], 60)]
         ops = FakeOps({"long": [_pass(["1"])], "short": [_pass(["1"])]})
-        # tt-q1 waits for memory until tt-q2 has started a job.
+        # tt-q1 waits for memory until tt-q2 has started a job (with a
+        # ready image, tt-q2 would wait for tt-q1's).
         ops.gates["tt-q1"] = ops.started
-        _queue(tmp_path, jobs, ops).run()
+        _queue(tmp_path, jobs, ops, ready_image=False).run()
         first = next((w, vm) for w, vm in ops.calls if w.startswith("start"))
         assert first == ("start long", "tt-q2")
 

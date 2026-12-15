@@ -135,6 +135,9 @@ class Ops:
             p.name[len("ready-") : -len(".qcow2")]: p
             for p in sorted(qdir.glob("ready-*.qcow2"))
         }
+        # Shapes whose ready image could not be made or used: their VMs
+        # are made from the target's image and deployed in full.
+        self.no_ready: set[str] = set()
 
     @property
     def owner(self) -> str:
@@ -265,7 +268,7 @@ class Ops:
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
-        if shape in self.ready:
+        if shape in self.ready and shape not in self.no_ready:
             argv += ["--image", str(self.ready[shape])]
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
@@ -325,6 +328,12 @@ class Ops:
         dst = self.qdir / f"ready-{shape}.qcow2"
         tmp = dst.with_name(dst.name + ".tmp")
         try:
+            # Never resume a guest something else paused (the memory
+            # watcher pauses and resumes guests over QMP too).
+            st = qmp_execute(vm.socket_path, "query-status", timeout=60)
+            if not (isinstance(st, dict) and st.get("running")):
+                status = st.get("status") if isinstance(st, dict) else st
+                return f"the guest is not running ({status})"
             r = run_ssh(vm.ip, "sync", timeout=300)
             if r.returncode != 0:
                 return f"sync in the guest failed: {r.stderr.strip()}"
@@ -695,6 +704,10 @@ class Queue:
         self.creating: dict[str, int] = {}
         # Shapes whose ready image a worker is making.
         self.readying: set[str] = set()
+        # The VM each single shape's ready image is coming from while it
+        # is made, and the condition the shape's other VMs wait on.
+        self.seeds: dict[str, str] = {}
+        self.ready_cv = threading.Condition(self.lock)
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.
         self.cluster_create = threading.Lock()
@@ -857,12 +870,58 @@ class Queue:
                 return r
         return None
 
+    def wait_for_seed(self, vm: str, shape: str) -> bool:
+        """Before a single VM of *shape* is made: True when *vm* is to
+        deploy in full and copy its disk as the shape's ready image (it
+        is the first, or the one before it failed), False once there is
+        an image to start from or none will come."""
+        if not self.cfg.get("ready_image", True):
+            return False
+        with self.ready_cv:
+            waited = False
+            while True:
+                if shape in self.ops.ready or shape in self.ops.no_ready:
+                    break
+                if self.stopping:
+                    break
+                if self.seeds.get(shape) in (None, vm):
+                    self.seeds[shape] = vm
+                    return True
+                if not waited:
+                    self.log(
+                        f"{vm}: waiting for {self.seeds[shape]}'s ready image"
+                    )
+                    waited = True
+                self.ready_cv.wait(10)
+        return False
+
+    def seed_done(self, vm: str, shape: str) -> None:
+        with self.ready_cv:
+            if self.seeds.get(shape) == vm:
+                del self.seeds[shape]
+            self.ready_cv.notify_all()
+
     def bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
+        kind = self.kind_of(shape)
+        seed = kind == suite_shape.SINGLE and self.wait_for_seed(vm, shape)
+        if self.stopping:
+            return False
+        try:
+            return self._bring_up(vm, idx, shape)
+        finally:
+            if seed:
+                self.seed_done(vm, shape)
+
+    def _bring_up(self, vm: str, idx: int, shape: str = "single") -> bool:
         rec = self.vm_record(vm, idx, shape)
         kind = self.kind_of(shape)
         self.ops.kinds[vm] = kind
         what = "" if shape == "single" else f" ({shape})"
-        if kind == suite_shape.SINGLE and shape in self.ops.ready:
+        if (
+            kind == suite_shape.SINGLE
+            and shape in self.ops.ready
+            and shape not in self.ops.no_ready
+        ):
             with self.lock:
                 rec["ready_image"] = True
             what += " from the ready image"
@@ -893,6 +952,9 @@ class Queue:
         if not ok:
             with self.lock:
                 rec["result"] = "setup failed"
+                if rec.get("ready_image"):
+                    # The next VM of the shape deploys in full.
+                    self.ops.no_ready.add(shape)
             self.log(
                 f"{vm}: create or deploy failed; see "
                 f"{self.qdir / 'vms' / (vm + '.log')}"
@@ -918,6 +980,7 @@ class Queue:
             if (
                 not self.cfg.get("ready_image", True)
                 or shape in self.ops.ready
+                or shape in self.ops.no_ready
                 or shape in self.readying
             ):
                 return
@@ -926,7 +989,12 @@ class Queue:
             t0 = time.time()
             why = self.ops.make_ready(vm, shape)
             if why:
-                self.log(f"{vm}: no ready image for {shape}: {why}")
+                with self.lock:
+                    self.ops.no_ready.add(shape)
+                self.log(
+                    f"{vm}: no ready image for {shape}, its VMs deploy"
+                    f" in full: {why}"
+                )
             else:
                 self.log(
                     f"{vm}: ready image for {shape} made in "
