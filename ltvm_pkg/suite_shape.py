@@ -226,6 +226,8 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
     "sanity-quota": {"16b": "mdts>=4", "96": "disk>=5G"},
+    # Five fsx processes at once, OOM-killed at 2048 MiB on both backends.
+    "sanityn": {"16k": "mem>=3072"},
 }
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
