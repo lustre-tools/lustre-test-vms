@@ -1781,7 +1781,7 @@ out.  Those jobs are placed, so a skip there is reported in the
 summary.  A subtest whose shape already meets its need stays where it
 is, except that a memory floor at or above the shape's memory still
 gets a job of its own on that shape.  For example, a queue at the
-default memory, ldiskfs or ZFS, runs sanity 51f, 398c and 857 in one
+default memory, ldiskfs or ZFS, runs sanity 51f and 398c in one
 `single-mem3072` job, and a queue at `--mem 3072` in one `single`
 job.  A placed job holding a subtest with a memory floor is marked
 `fresh` (`mark_fresh`) and runs only on a VM that has run no other
@@ -1789,12 +1789,13 @@ job (`ran` in its machine record): a VM that has run one leaves it to
 a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB on
 ZFS sanity 51f ran out of memory after 470 other subtests on one VM,
 and on a later run after a passing sanity job whose mount the floor
-job reused; on a fresh VM it passed.  sanity 857's floor is for
-LU-21428, an LBUG in the failure_domain store: on ZFS it hit 2 of 5
-runs at 2560 MiB, none of 5 at 3072 and 2 of 2 at 2048, and on
-ldiskfs it hit at 2048 and 2560.  Cluster jobs ignore the table.  Single-VM
-sanity-compr jobs get 3072 MiB (`SUITE_MEM`) because that suite
-invokes sanity.
+job reused; on a fresh VM it passed.  sanity 857 has no floor although
+its LBUG, LU-21428, is more likely with less memory (on ZFS 2 of 5
+runs at 2560 MiB, none of 5 at 3072, 2 of 2 at 2048): the crash
+depends on what the lu_site cache holds, and on a fresh 3072 MiB VM it
+crashed in all 12 runs after 51f and in none of 9 without it, on both
+backends.  Cluster jobs ignore the table.  Single-VM sanity-compr jobs
+get 3072 MiB (`SUITE_MEM`) because that suite invokes sanity.
 
 Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
 minute of setup and teardown, so 40-minute jobs halve what 20-minute

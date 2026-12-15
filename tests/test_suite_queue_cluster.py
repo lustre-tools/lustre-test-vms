@@ -1231,7 +1231,7 @@ class TestCommandWithShapes:
 
         script = tmp_path / "lustre" / "tests" / "sanity.sh"
         script.parent.mkdir(parents=True)
-        runs = ["50", "51f", "51g", "398c", "400", "857", "900"]
+        runs = ["50", "51f", "51g", "398c", "400"]
         script.write_text("".join(f"run_test {t} example\n" for t in runs))
         args = ltvm.build_parser().parse_args(
             [
@@ -1249,8 +1249,8 @@ class TestCommandWithShapes:
         assert sq.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
-            (["50", "51g", "400", "900"], "single", False),
-            (["51f", "398c", "857"], "single-mem3072", True),
+            (["50", "51g", "400"], "single", False),
+            (["51f", "398c"], "single-mem3072", True),
         ]
         assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
         shapes = out["config"]["shapes"]

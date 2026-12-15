@@ -222,8 +222,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "310b": "mdts>=4",
         "310c": "mdts>=4",
         "398c": "mem>=3072",
-        # LU-21428 LBUG, more often with less memory, on both backends.
-        "857": "mem>=3072",
+        # No floor for 857: after 51f it hits LU-21428's LBUG every time.
     },
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
