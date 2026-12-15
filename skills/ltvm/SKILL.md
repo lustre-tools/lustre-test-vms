@@ -25,7 +25,9 @@ ltvm build status               # what is stale
 
 On macOS it is `./ltvm install` with no `sudo`: it refuses to run as
 root there and prompts for sudo itself where it must (README.md,
-"Running on macOS").
+"Running on macOS").  On Windows, ltvm runs in WSL2 on Windows 11 with
+the Linux commands; README.md "Running on Windows (WSL2)" lists the
+settings it needs (systemd, nested virtualization, memory).
 
 Native aarch64 VMs on macOS expose Arm EL2 by default on capable
 Apple Silicon (M3 or later), macOS 15+, and QEMU 11.1+. A Linux guest

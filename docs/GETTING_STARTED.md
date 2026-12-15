@@ -5,7 +5,8 @@ path to more advanced setups.
 
 ## Prerequisites
 
-- Linux host (WSL2 works)
+- Linux host, or WSL2 on Windows 11 (see "Running on Windows
+  (WSL2)" in README.md for the settings it needs)
 - podman installed
 - Python 3.10+ -- EL8/EL9 ship an older `python3`, so there:
   `dnf install -y python3.11 python3.11-pyyaml`, then run ltvm

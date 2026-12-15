@@ -37,24 +37,26 @@ sudo modprobe kvm_amd     # AMD
 
 ## WSL2 (Windows)
 
-From an **elevated PowerShell** on the Windows host:
+WSL2 on Windows 11 exposes nested virtualization by default, so
+`/dev/kvm` is normally there already.  If it is missing, turn it on
+in `%UserProfile%\.wslconfig` on the Windows side:
+
+```ini
+[wsl2]
+nestedVirtualization=true
+```
+
+Then restart WSL from PowerShell or a command prompt, and check
+inside the distribution with `ls -l /dev/kvm`:
 
 ```powershell
-# Find your WSL VM
-wsl -l -v
-
-# Enable nested virt (requires Hyper-V)
-Set-VMProcessor -VMName "WSL" -ExposeVirtualizationExtensions $true
-
-# Restart WSL
 wsl --shutdown
 ```
 
-Then verify inside WSL: `ls /dev/kvm`
-
-**Note:** WSL2 nested virt requires Windows 11 or Windows 10
-21H2+ with Hyper-V enabled. Older Windows versions do not
-support this.
+The WSL2 VM is not a Hyper-V Manager VM, so `Set-VMProcessor` does
+not apply to it.  Windows 10's WSL2 has no nested virtualization.
+The rest of the WSL2 setup ltvm needs (systemd, memory, where to
+keep the tree) is under "Running on Windows (WSL2)" in README.md.
 
 ## VMware (ESXi / Workstation / Fusion)
 

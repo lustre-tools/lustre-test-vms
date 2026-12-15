@@ -17,6 +17,7 @@ Multiple kernel versions per target are supported (e.g., Rocky 9.5 and 9.7).
 
 ```bash
 sudo ./ltvm install                              # one-time host setup; macOS: no sudo
+                                                 # (Windows: see "Running on Windows")
 ./ltvm target fetch rocky9                       # container + kernel + image + Lustre
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single                          # mount Lustre inside the VM
@@ -77,6 +78,40 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   to a Linux VM, run ltvm inside that guest or inside a UTM Linux guest
   with nested virtualization enabled on the Apple Virtualization backend. See
   [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#apple-silicon----aarch64).
+
+## Running on Windows (WSL2)
+
+ltvm runs inside a WSL2 Linux distribution (Ubuntu 24.04 is the one we
+use) on Windows 11, with the same commands as on Linux, `sudo ./ltvm
+install` included. WSL2 needs a few settings first:
+
+- **systemd on.** ltvm's bridge and dnsmasq are systemd units. Recent
+  Ubuntu images for WSL turn it on; if `ps -p 1 -o comm=` does not print
+  `systemd`, add this to `/etc/wsl.conf`:
+
+  ```ini
+  [boot]
+  systemd=true
+  ```
+
+- **`/dev/kvm` present.** WSL2 on Windows 11 exposes nested
+  virtualization by default. If `/dev/kvm` is missing, set
+  `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`
+  (see [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#wsl2-windows)).
+  Windows 10's WSL2 has no nested virtualization, so VMs there would run
+  without KVM and are too slow to use.
+- **Enough memory.** WSL2 gets half of Windows' RAM by default, and every
+  VM's memory comes out of that. Raise it with `memory=` under `[wsl2]`
+  in `.wslconfig`.
+- **Work on the Linux file system.** Keep the Lustre tree and ltvm's
+  artifacts on the distribution's own disk (under `~`), not under
+  `/mnt/c`: Windows drives are much slower from WSL2 and are
+  case-insensitive.
+
+After changing `.wslconfig` or `/etc/wsl.conf`, run `wsl --shutdown` from
+Windows and open the distribution again. `ltvm install` switches WSL2 to
+`iptables-legacy` itself, and `ltvm doctor` checks the rest. vCPU pinning
+(`--pin`) does nothing on WSL2, whose CPUs are virtual processors.
 
 ```bash
 git clone git@github.com:lustre-tools/lustre-test-vms.git
