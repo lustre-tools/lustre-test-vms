@@ -4,9 +4,9 @@ each job should take.
 A suite is cut into contiguous runs of its subtests, in the order the
 suite runs them, because a subtest often leaves state its successor
 expects (conf-sanity 57a leaves a failnode on ost1 that 57b's reformat
-clears).  Subtests sharing a number (56a, 56b, ...) are never split, which
-also keeps `--only` exact: the framework runs every 56* subtest for an
-ONLY entry of "56".
+clears).  A bare number stays with its lettered siblings unless one
+needs its own guest.  A job that runs the bare number excludes siblings
+outside that job, since ONLY=56 runs every 56* subtest.
 
 The order comes from the suite script's run_test lines, merged with the
 subtests in `<suite>.d/*.ltsh` files (LU-20455) the way ltsh.sh merges
@@ -33,7 +33,8 @@ import re
 import statistics
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +101,7 @@ class SuiteSpec:
 
     @property
     def tag(self) -> str:
-        """The job id stem: base_tag, plus the shape unless that is the
-        plain single VM."""
+        """The suite and shape label, also used as the ID stem for a plan."""
         if self.shape in (None, "single"):
             return self.base_tag
         return f"{self.base_tag}+{self.shape}"
@@ -712,6 +712,10 @@ class _Resolved:
     limited: bool
     secs: dict[str, float]
     src: dict[str, str]
+    isolated: dict[str, str] = field(default_factory=dict)
+
+    def shape_of(self, test: str | None) -> str:
+        return self.isolated.get(test or "", self.spec.shape or "single")
 
 
 def plan(
@@ -725,6 +729,7 @@ def plan(
     ci: Callable[[str], dict[str, float]] | None = ci_means,
     shape_tags: Mapping[str, str] | None = None,
     dial: Dial | None = None,
+    subtest_shape: Callable[[SuiteSpec, str], str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -745,6 +750,9 @@ def plan(
     subtests of a group whose bare number it runs (185 with 185a) but
     which the selection left out, since --only 185 would run them.
 
+    *subtest_shape* may give a selected subtest its own job on a shape.
+    Its shape sets its dial cost and cuts the surrounding run at chunking.
+
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
     into auster's options.
@@ -761,6 +769,13 @@ def plan(
         ci,
         shape_tags or {},
     )
+    if subtest_shape is not None:
+        for r in resolved:
+            r.isolated = {
+                t: shape
+                for t in r.tests or []
+                if (shape := subtest_shape(r.spec, t)) is not None
+            }
     if dial is not None:
         dial.record = apply_dial(resolved, dial)
     jobs: list[dict[str, Any]] = []
@@ -784,11 +799,20 @@ def plan(
         if not tests:
             continue
         secs, src = r.secs, r.src
-        pieces = split(groups(tests), secs, chunk_seconds)
-        for i, piece in enumerate(pieces):
+        pieces: list[tuple[list[str], str | None]] = []
+        for isolated, run in groupby(tests, r.isolated.get):
+            if isolated is not None:
+                pieces.extend(([t], isolated) for t in run)
+            else:
+                pieces.extend(
+                    (piece, None)
+                    for piece in split(groups(list(run)), secs, chunk_seconds)
+                )
+        for i, (piece, isolated) in enumerate(pieces):
             n = len(pieces)
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
-            only = piece if (n > 1 or r.limited) else None
+            job_spec = replace(spec, shape=isolated) if isolated else spec
+            only = piece if (n > 1 or r.limited or isolated) else None
             w = {t: round(secs[t], 1) for t in piece}
             bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
             extra = (
@@ -804,7 +828,7 @@ def plan(
             )
             jobs.append(
                 _job(
-                    spec,
+                    job_spec,
                     env,
                     spec.kind,
                     jid,
@@ -848,13 +872,14 @@ def _resolve_specs(
         sels += spec.extra
         shape = spec.shape or "single"
         stag = shape_tags.get(shape, "")
-        if "ONLY" in vars_ or "EXCEPT" in vars_:
-            sels.append(
-                Selection(
-                    _words(vars_["ONLY"]) if "ONLY" in vars_ else None,
-                    _words(vars_.get("EXCEPT", "")),
-                )
-            )
+        only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
+        if listed is not None:
+            env, suite_only = _take_suite_only(env, spec.suite)
+            if suite_only:
+                picked = select(listed, only or [], spec.suite)
+                only = picked + _framework_only(listed, suite_only)
+        if only is not None or "EXCEPT" in vars_:
+            sels.append(Selection(only, _words(vars_.get("EXCEPT", ""))))
         if listed is not None and ("START_AT" in vars_ or "STOP_AT" in vars_):
             span = f"{vars_.get('START_AT', '')}..{vars_.get('STOP_AT', '')}"
             sels.append(Selection([span]))
@@ -976,7 +1001,7 @@ class Dial:
 
     pct: int
     values: Mapping[str, Mapping[str, float]]
-    shape_gb: Mapping[str, float]
+    shape_gb: dict[str, float]
     rotate: int = 0
     key: str = ""
     generated: str = ""
@@ -1048,7 +1073,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     def row(
         r: _Resolved, t: str | None, decision: str, **kw: Any
     ) -> dict[str, Any]:
-        shape = r.spec.shape or "single"
+        shape = r.shape_of(t)
         gb = dial.shape_gb.get(shape)
         secs = r.secs.get(t, 0.0) if t else sum(r.secs.values())
         out: dict[str, Any] = {c: None for c in DIAL_TABLE_COLUMNS}
@@ -1074,12 +1099,12 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         if vals is None:
             always += [row(r, t, NO_SUITE) for t in r.tests]
             continue
-        shape = r.spec.shape or "single"
-        if shape not in dial.shape_gb:
-            raise PlanError(f"--dial: no memory size for shape {shape}")
-        gb = dial.shape_gb[shape]
         for t in r.tests:
             if t in vals:
+                shape = r.shape_of(t)
+                if shape not in dial.shape_gb:
+                    raise PlanError(f"--dial: no memory size for shape {shape}")
+                gb = dial.shape_gb[shape]
                 items.append((r, t, vals[t], r.secs[t] / 3600 * gb))
             else:
                 always.append(row(r, t, NO_VALUE))
@@ -1177,6 +1202,53 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         "curve": curve,
         "left_out_by": left_out,
     }
+
+
+def _take_suite_only(env: list[str], suite: str) -> tuple[list[str], str]:
+    name = suite.replace("-", "_") + "_ONLY"
+    keys = {name, name.upper()}
+    rest = []
+    values = {}
+    for item in env:
+        k, _, v = item.partition("=")
+        if k in keys:
+            values[k] = v
+        else:
+            rest.append(item)
+    return rest, values.get(name, "") or values.get(name.upper(), "")
+
+
+def _framework_only(tests: list[str], value: str) -> list[str]:
+    """The framework unions suite-specific ONLY words with auster's ONLY."""
+    names = set()
+    ranges = []
+    for word in _words(value.replace("+", " ")):
+        if re.fullmatch(r"[0-9]+-[0-9]+", word):
+            lo, hi = word.split("-")
+            try:
+                ranges.append(
+                    (
+                        int(lo, 8 if lo.startswith("0") else 10),
+                        int(hi, 8 if hi.startswith("0") else 10),
+                    )
+                )
+            except ValueError:
+                continue
+        else:
+            names.add(word)
+    out = []
+    for test in tests:
+        base = basetest(test)
+        if (
+            test in names
+            or base in names
+            or (
+                base.isdigit()
+                and any(lo <= int(base) <= hi for lo, hi in ranges)
+            )
+        ):
+            out.append(test)
+    return out
 
 
 def _split_selection(env: list[str]) -> tuple[list[str], dict[str, str]]:
