@@ -100,61 +100,54 @@ class TestRunScript:
         # the check sees the suite's environment
         assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
 
-    def test_a_reused_run_starts_with_the_fresh_debug_buffer(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        "kw",
+        [{}, {"keep_mounted": True}, {"keep_mounted": True, "reuse": True}],
+    )
+    def test_every_run_exports_the_default_debug_buffer(
+        self, tmp_path: Path, kw: dict[str, bool]
     ) -> None:
-        """A fresh run that keeps the mount records the debug buffer's
-        size once auster loads the modules; a reused one hands it to
-        test-framework as DEBUG_SIZE."""
-        fresh = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", keep_mounted=True
+        """DEBUG_SIZE is libcfs's default, 5 MB per possible CPU, on
+        every run, so test-framework puts back a buffer a test resized
+        (sanity 63c: 512 MB) instead of leaving it."""
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", **kw)
+        lines = s.splitlines()
+        export = suite_run.DEBUG_SIZE_EXPORT.splitlines()
+        i = lines.index(export[0])
+        assert lines[i : i + len(export)] == export
+        auster = next(j for j, x in enumerate(lines) if "auster -k" in x)
+        assert i < auster
+        possible = tmp_path / "possible"
+        script = suite_run.DEBUG_SIZE_EXPORT.replace(
+            "/sys/devices/system/cpu/possible", str(possible)
         )
-        assert suite_run.DEBUG_MB_CAPTURE in fresh
-        plain = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
-        assert suite_run.DEBUG_MB_CAPTURE not in plain
-        f = tmp_path / "debug_mb"
-        capture = suite_run.DEBUG_MB_CAPTURE.replace(
-            suite_run.DEBUG_MB_FILE, str(f)
-        )
-        # lctl answers only once the modules are in.
-        (tmp_path / "lctl").write_text(
-            f"#!/bin/bash\n[[ -e {tmp_path}/loaded ]] && echo 11\n"
-        )
-        (tmp_path / "lctl").chmod(0o755)
-        f.write_text("512\n")
-        subprocess.run(
-            ["bash", "-c", f"{capture}; sleep 0.5; touch loaded; wait"],
-            cwd=tmp_path,
-            check=True,
-            timeout=30,
-            env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
-        )
-        assert f.read_text() == "11\n"
-
-        reused = suite_run.run_script(
-            RID,
-            "/usr/lib64/lustre",
-            "sanity",
-            keep_mounted=True,
-            reuse=True,
-        )
-        d = tmp_path / "run"
-        d.mkdir()
-        lines = reused.splitlines()
-        i = next(i for i, x in enumerate(lines) if "DEBUG_SIZE" in x)
-        export = "\n".join(lines[i - 1 : i + 1]).replace(
-            suite_run.DEBUG_MB_FILE, str(f)
-        )
-        export = export.replace(suite_run.run_dir(RID), str(d))
-        for was, size in (("yes", "11"), ("no", "")):
-            (d / "reused").write_text(was + "\n")
+        for text, size in (
+            ("0-3\n", "20"),
+            ("0\n", "5"),
+            ("0-1,4-5\n", "20"),
+            (None, ""),
+        ):
+            if text is None:
+                possible.unlink()
+            else:
+                possible.write_text(text)
             r = subprocess.run(
-                ["bash", "-c", export + '\necho "${DEBUG_SIZE-}"'],
+                ["bash", "-c", script + '\necho "${DEBUG_SIZE-}"'],
                 capture_output=True,
                 text=True,
                 check=True,
+                env={"PATH": "/usr/bin:/bin"},
             )
             assert r.stdout.strip() == size
+
+    def test_a_given_debug_size_wins(self) -> None:
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", env=["DEBUG_SIZE=64"]
+        )
+        assert any(
+            x.startswith("DEBUG_SIZE=64 ") and "auster -k" in x
+            for x in s.splitlines()
+        )
 
     def test_reuse_check_exports_the_mapper_devices(
         self, tmp_path: Path
