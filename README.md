@@ -847,6 +847,45 @@ with KSM merging, where the CPU rule would allow about 150. Any other
 VM is held only to that vCPU ceiling, so a busy host does not stop a
 person's `ltvm create`, as under the reserved count.
 
+### Several suite queues on one host
+
+Suite queues running on the same host share it by weight. Each running
+queue is entitled to its weight over the sum of the weights
+(`ltvm suite queue --weight W`, default 1) of what the queues may use:
+the memory pooled packing would still admit plus what the queues' own
+guests count at, and the CPU under `packing_cpu_target`. A queue's use
+is the larger of its share of that memory and its share of that CPU.
+VMs that are not a queue's (`ltvm create`, clusters, builds, other
+users' QEMUs) are admitted as before and leave the queues less.
+
+A queue that needs less than its share leaves the rest to the others.
+When room frees, the queue furthest below its share gets it: a
+queue's new VM waits while another queue that is waiting for room
+uses less per unit of weight, unless there is room for both. A queue
+over its share also gives up a VM when its job ends, instead of
+running its next job there. So a second queue started on a host the
+first has filled reaches its share as the first queue's jobs finish.
+Nothing is evicted to make room for it.
+
+Queues find each other in `/var/tmp/ltvm-queues`, shared by every user
+like the build slots (`[memory] queue_registry` moves it). A queue that
+has died drops out on its own, and one whose entry cannot be read
+counts as ordinary load.
+
+Two commands report what a scheduler above ltvm needs. Both take
+`--json`, with stable keys documented in `CLAUDE.md`:
+
+```bash
+ltvm host capacity            # memory free to admit and what holds the
+                              # rest, KSM, CPU headroom, how many more
+                              # 2 GiB VMs or cluster nodes fit now, and
+                              # each running queue's weight, share and use
+ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
+                              # left in VM-minutes; estimated finish at
+                              # its current machines; target if set
+ltvm suite queue --status     # every queue running on this host
+```
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on

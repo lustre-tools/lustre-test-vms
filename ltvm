@@ -298,6 +298,7 @@ try:
         cmd_doctor,
         cmd_exec,
         cmd_fetch,
+        cmd_host_capacity,
         cmd_list,
         cmd_llmount,
         cmd_make_install,
@@ -2524,6 +2525,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.set_defaults(func=cmd_doctor)
 
+    # -- host: what this host would admit now, for a scheduler --
+    host_parser = sub.add_parser(
+        "host",
+        help="What this host would admit now",
+    )
+    host_sub = host_parser.add_subparsers(
+        dest="host_command", metavar="<subcommand>"
+    )
+    hcp = host_sub.add_parser(
+        "capacity",
+        parents=[common],
+        help="Admittable memory and CPU now, and the running suite "
+        "queues' shares",
+        description=(
+            "Read the host the way pooled admission does and report the "
+            "memory it would admit now (and what holds the rest), KSM, "
+            "CPU headroom, how many more VMs of --mem and --vcpus it "
+            "would admit, and each running suite queue's weight, share "
+            "and use.  --json gives stable keys for a scheduler."
+        ),
+    )
+    hcp.add_argument(
+        "--mem",
+        type=int,
+        default=2048,
+        help="MiB per VM for the admit counts (default 2048)",
+    )
+    hcp.add_argument(
+        "--vcpus",
+        type=int,
+        default=4,
+        help="vCPUs per VM for the admit counts (default 4)",
+    )
+    hcp.set_defaults(func=cmd_host_capacity)
+
+    def _host_no_action(args: argparse.Namespace) -> int:
+        host_parser.print_help()
+        return EXIT_ERROR
+
+    host_parser.set_defaults(func=_host_no_action)
+
     # -- clean (smart prune of stale per-target artifacts) --
     # Distinct from `target clean`, which wipes a single target's whole
     # arch dir.  This walks artifacts/ and prunes superseded kernels,
@@ -4019,6 +4061,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the jobs and their estimates; make no VM",
     )
+    sqp.add_argument(
+        "--weight",
+        type=float,
+        default=None,
+        metavar="W",
+        help="This queue's weight in sharing the host with other running "
+        "queues: each gets W over the sum of their weights (default 1)",
+    )
+    _sqp_status = sqp.add_argument(
+        "--status",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DIR",
+        help="Print where the queue in DIR stands (jobs, machines, work "
+        "left, finish estimate), or with no DIR every queue running on "
+        "this host; --json for the scheduler's form",
+    )
+    _sqp_status.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(func=cmd_suite_queue)
 
     sdp = suite_sub.add_parser(

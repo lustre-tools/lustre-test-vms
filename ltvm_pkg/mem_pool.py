@@ -175,6 +175,7 @@ class Guest:
     evictable: bool = False
     unmerged: bool = False
     age: float = 0.0  # seconds since QEMU started
+    owner: str = ""  # its owner id (a suite queue's: suite-queue:<dir>)
     # Booted with guest reclaim's arguments (guest_reclaim.booted_with).
     reclaim: bool = False
 
@@ -188,6 +189,15 @@ class Tenant:
     held: int
     growth: int
     path: str = ""  # a container's cgroup
+
+
+@dataclass
+class Usage:
+    """One owner's running guests, as pooled packing counts them."""
+
+    guests: int = 0
+    mem_mb: int = 0
+    cpus: float = 0.0
 
 
 @dataclass
@@ -207,6 +217,14 @@ class Room:
     # Running guests: evictable (pooled) and not.
     pooled: int = 0
     held: int = 0
+    # What each class of running guest and tenant holds now and is
+    # counted at (MiB): "evictable", "fixed" (not evictable), "build",
+    # "qemu" (QEMUs ltvm did not start), each {count, held_mb,
+    # counted_mb}.
+    breakdown: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Per owner id, its running guests: count, counted MiB and the CPUs
+    # they are expected to burn (CPU_PRIORS).
+    owners: dict[str, Usage] = field(default_factory=dict)
 
     @property
     def room(self) -> int:
@@ -301,6 +319,11 @@ def plan(
     var = 0.0
     growth = 0
     pooled = 0
+    breakdown = {
+        c: {"count": 0, "held_mb": 0, "counted_mb": 0}
+        for c in ("evictable", "fixed", "build", "qemu")
+    }
+    owners: dict[str, Usage] = {}
     for g in guests:
         mean, sd = prior(g.kind, ksm, g.reclaim)
         share = share_of(g.kind, g.reclaim)
@@ -316,6 +339,20 @@ def plan(
                 peak = max(share, worst_share(g.kind, ksm))
             expect = max(g.held, math.ceil(peak * g.mem))
         growth += max(0, expect - g.held)
+        b = breakdown["evictable" if g.evictable else "fixed"]
+        b["count"] += 1
+        b["held_mb"] += g.held
+        b["counted_mb"] += expect
+        if g.owner:
+            u = owners.setdefault(g.owner, Usage())
+            u.guests += 1
+            u.mem_mb += expect
+            u.cpus += CPU_PRIORS.get(g.kind, CPU_PRIORS[SINGLE])
+    for t in tenants:
+        b = breakdown["build" if t.kind == "build" else "qemu"]
+        b["count"] += 1
+        b["held_mb"] += t.held
+        b["counted_mb"] += t.held + t.growth
     running_pooled = pooled
     others = sum(t.growth for t in tenants)
     need = 0
@@ -349,6 +386,8 @@ def plan(
         fixed=fixed,
         pooled=running_pooled,
         held=len(guests) - running_pooled,
+        breakdown=breakdown,
+        owners=owners,
     )
 
 
