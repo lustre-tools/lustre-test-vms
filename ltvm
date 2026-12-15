@@ -3676,10 +3676,20 @@ def build_parser() -> argparse.ArgumentParser:
         "floor; a cluster node takes its shape's mem=, default 2048)",
     )
     sqp.add_argument(
-        "--mdt-disks", dest="mdt_disks", type=int, default=1, help="Default 1"
+        "--mdt-disks",
+        dest="mdt_disks",
+        type=int,
+        default=None,
+        help="MDTs per single VM (default 2; subtests that need more, or "
+        "1, get their own jobs)",
     )
     sqp.add_argument(
-        "--ost-disks", dest="ost_disks", type=int, default=2, help="Default 2"
+        "--ost-disks",
+        dest="ost_disks",
+        type=int,
+        default=None,
+        help="OSTs per single VM (default 4; subtests that need more get "
+        "their own jobs)",
     )
     sqp.add_argument("--disk-size", dest="disk_size", default=None)
     sqp.add_argument("--root-size", dest="root_size", default=None)

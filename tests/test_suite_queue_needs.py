@@ -1,5 +1,6 @@
 """suite_queue: a suite that needs more OSTs than its shape has gets a
-copy of the shape with them (suite_shape.fit)."""
+copy of the shape with them (suite_shape.fit), and a subtest with a
+need in SUBTEST_NEEDS runs on a shape that meets it (fit_need)."""
 
 from __future__ import annotations
 
@@ -102,7 +103,15 @@ class TestQueue:
         by = {j["suite"]: j["shape"] for j in out["jobs"]}
         assert by == {"sanity-ec": "single-osts8", "sanity": "single"}
         assert out["config"]["shapes"]["single-osts8"]["osts"] == 8
-        assert out["config"]["shapes"]["single"]["osts"] == 2
+        assert out["config"]["shapes"]["single"]["osts"] == 4
+
+    def test_single_vm_defaults_to_two_mdts_and_four_osts(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out = self._run(tmp_path, capsys, "sanity")
+        single = out["config"]["shapes"]["single"]
+        assert (single["mdts"], single["osts"]) == (2, 4)
+        assert ss.tag(single, out["config"]) == ""
 
     def test_on_a_named_shape_and_split(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -131,3 +140,169 @@ class TestQueue:
         specs = [sp.SuiteSpec("sanity-ec", [], "single", "single")]
         with pytest.raises(sp.PlanError):
             sq.fit_shapes(specs, {"shapes": shapes, "default_shape": "single"})
+
+
+class TestSubtestNeeds:
+    def test_parse(self) -> None:
+        assert ss.parse_need("mdts>=4, disk>=1G") == [
+            ("mdts", ">=", "4"),
+            ("disk", ">=", "1G"),
+        ]
+        assert ss.parse_need("remote") == [
+            ("cluster", "=", "servers=combined,clients=1")
+        ]
+        assert ss.parse_need("cluster:mds=2") == [("cluster", "=", "mds=2")]
+        for bad in (
+            "mdts>4",
+            "clients>=2",
+            "mem>=3G",
+            "remote=1",
+            "cluster:mds=0",
+            "cluster:color=red",
+        ):
+            with pytest.raises(ss.ShapeError):
+                ss.parse_need(bad)
+
+    def test_every_entry_parses(self) -> None:
+        for tests in ss.SUBTEST_NEEDS.values():
+            for need in tests.values():
+                assert ss.parse_need(need)
+
+    def test_raise_and_lower(self) -> None:
+        shapes = ss.shapes_from_args([], {})
+        assert ss.fit_need("single", ss.parse_need("mdts>=4"), shapes) == (
+            "single-mdts4"
+        )
+        assert shapes["single-mdts4"] == {**shapes["single"], "mdts": 4}
+        assert ss.fit_need("single", ss.parse_need("mdts<=1"), shapes) == (
+            "single-mdts1"
+        )
+        assert shapes["single-mdts1"]["mdts"] == 1
+        # Met already: no shape, so the subtest stays in its run.
+        assert ss.fit_need("single", ss.parse_need("osts>=3"), shapes) is None
+        assert ss.fit_need("single", ss.parse_need("mdts<=2"), shapes) is None
+
+    def test_disk_sizes_compare_as_sizes(self) -> None:
+        shapes = ss.shapes_from_args(["d=single:disk=2G"], {})
+        # '' is create's 500M default.
+        assert ss.fit_need("single", ss.parse_need("disk>=1G"), shapes) == (
+            "single-disk1g"
+        )
+        assert shapes["single-disk1g"]["disk"] == "1G"
+        assert ss.fit_need("d", ss.parse_need("disk>=1G"), shapes) is None
+        assert ss.fit_need("d", ss.parse_need("disk>=5G"), shapes) == "d-disk5g"
+
+    def test_a_shape_with_the_same_settings_is_reused(self) -> None:
+        shapes = ss.shapes_from_args([], {})
+        assert ss.fit("sanity-ec", "single", shapes) == "single-osts8"
+        assert ss.fit_need("single", ss.parse_need("osts>=8"), shapes) == (
+            "single-osts8"
+        )
+        shapes = ss.shapes_from_args(
+            ["c2=cluster:servers=combined,clients=1"], {}
+        )
+        assert ss.fit_need("single", ss.parse_need("remote"), shapes) == "c2"
+
+    def test_remote_is_a_combined_server_and_a_client(self) -> None:
+        shapes = ss.shapes_from_args(["m=single:mdts=3,osts=5,disk=1G"], {})
+        name = ss.fit_need("m", ss.parse_need("remote"), shapes)
+        assert name == "m-remote"
+        c = shapes[name]
+        assert c["kind"] == ss.CLUSTER
+        assert (c["servers"], c["clients"]) == ("combined", 1)
+        assert (c["mdts"], c["osts"], c["disk"]) == (3, 5, "1G")
+        assert ss.node_names("x", c) == ["x-srv", "x-c1"]
+
+    def test_remote_with_a_bound(self) -> None:
+        assert ss.parse_need("remote,disk>=5G") == [
+            ("cluster", "=", "servers=combined,clients=1"),
+            ("disk", ">=", "5G"),
+        ]
+        shapes = ss.shapes_from_args([], {})
+        name = ss.fit_need("single", ss.parse_need("remote,disk>=5G"), shapes)
+        assert name == "single-disk5g-remote"
+        c = shapes[name]
+        assert (c["kind"], c["mdts"], c["osts"]) == (ss.CLUSTER, 2, 4)
+        assert c["disk"] == "5G"
+
+    def test_a_cluster_spec_takes_the_rest_from_the_single_vm(self) -> None:
+        shapes = ss.shapes_from_args([], {})
+        name = ss.fit_need("single", ss.parse_need(ss.MDS2), shapes)
+        assert name == "single-mds2-clients1"
+        c = shapes[name]
+        assert (c["mds"], c["mdts"], c["oss"], c["osts"]) == (2, 2, 1, 4)
+        assert ss.node_names("x", c) == ["x-mds1", "x-mds2", "x-oss1", "x-c1"]
+        shapes = ss.shapes_from_args([], {})
+        name = ss.fit_need(
+            "single", ss.parse_need("cluster:mds=2,mdts=1,clients=1"), shapes
+        )
+        assert shapes[name]["mdts"] == 1
+
+    def test_a_taken_name_gets_a_number(self) -> None:
+        shapes = ss.shapes_from_args(["single-mdts4=single:osts=8"], {})
+        assert ss.fit_need("single", ss.parse_need("mdts>=4"), shapes) == (
+            "single-mdts4-2"
+        )
+
+    def test_clusters_ignore_the_table(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(ss.SUBTEST_NEEDS, "s", {"1": "mdts>=4"})
+        shapes = ss.shapes_from_args([], {})
+        assert ss.subtest_shape("s", "1", "cluster", shapes) is None
+        assert ss.subtest_shape("s", "2", "single", shapes) is None
+        assert ss.subtest_shape("s", "1", "single", shapes) == "single-mdts4"
+
+
+class TestNeedsInTheQueue:
+    def test_moved_subtests_run_together_per_shape(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setitem(
+            ss.SUBTEST_NEEDS,
+            "sanity",
+            {
+                "2": "mdts>=4",
+                "3": "remote",
+                "5": "mdts>=4",
+                "6": "osts>=3",
+                "7": "remote",
+            },
+        )
+        tree = _tree(
+            tmp_path,
+            {"sanity.sh": _script(["1", "2", "3", "4", "5", "6", "7"])},
+        )
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "--lustre-tree",
+                str(tree),
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        got = [
+            (j["only"], j["shape"], j["kind"], j["placed"]) for j in out["jobs"]
+        ]
+        # 6 needs 3 OSTs, which the single VM has: it stays in its run.
+        assert got == [
+            (["1", "4", "6"], "single", "single", False),
+            (["2", "5"], "single-mdts4", "single", True),
+            (["3", "7"], "single-remote", "cluster", True),
+        ]
+        argv = sq.Ops(out["config"], tmp_path).create_argv(
+            "q-cl1", "single-remote"
+        )
+        assert argv[:3] == ["cluster", "create", "q-cl1"]
+        assert "mgs+mds+oss:q-cl1-srv:2:4" in argv

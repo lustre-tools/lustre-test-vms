@@ -6924,11 +6924,6 @@
    "155a",
    "156",
    "157",
-   "158",
-   "159",
-   "160",
-   "161",
-   "162",
    "163",
    "164",
    "170",
@@ -7286,24 +7281,24 @@
     "local LNet configuration only"
    ],
    "158": [
-    "single",
-    "skips on both shapes: Interface has no IPv6"
+    "nis2",
+    "needs an IPv6 address on its LNet interface: eth0 has none, the extra NICs do"
    ],
    "159": [
-    "single",
-    "skips on both shapes: Interface has no IPv6"
+    "nis2",
+    "needs an IPv6 address on its LNet interface: eth0 has none, the extra NICs do"
    ],
    "160": [
-    "single",
-    "skips on both shapes: Interface has no IPv6"
+    "nis2",
+    "needs an IPv6 address on its LNet interface: eth0 has none, the extra NICs do"
    ],
    "161": [
-    "single",
-    "skips on both shapes: Interface has no IPv6"
+    "nis2",
+    "needs an IPv6 address on its LNet interface: eth0 has none, the extra NICs do"
    ],
    "162": [
-    "single",
-    "skips on both shapes: Interface has no IPv6"
+    "nis2",
+    "needs an IPv6 address on its LNet interface: eth0 has none, the extra NICs do"
    ],
    "163": [
     "single",
@@ -7840,7 +7835,12 @@
   },
   "shapes": {
    "nis2": [
-    "218"
+    "218",
+    "158",
+    "159",
+    "160",
+    "161",
+    "162"
    ],
    "nis2-cluster": [
     "550"

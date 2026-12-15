@@ -2487,14 +2487,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     cfg = config_from_args(args)
     dial = dial_from_args(args, cfg)
 
-    def place_subtest(spec: suite_plan.SuiteSpec, test: str) -> str | None:
+    def place_subtest(
+        spec: suite_plan.SuiteSpec, test: str
+    ) -> tuple[str, str] | None:
         shapes = cfg["shapes"]
         name = suite_shape.subtest_shape(
             spec.suite, test, spec.shape or suite_shape.SINGLE, shapes
         )
-        if dial is not None and name is not None:
+        if name is None:
+            return None
+        if dial is not None:
             dial.shape_gb[name] = suite_shape.size(shapes[name])[2] / 1024
-        return name
+        return name, str(shapes[name]["kind"])
 
     try:
         specs, selections = selections_from_args(args, cfg)
