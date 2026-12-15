@@ -1692,16 +1692,6 @@ def _user_can_write(directory: Path) -> bool:
     return os.geteuid() != 0 and os.access(directory, os.W_OK | os.X_OK)
 
 
-def _image_format(image: str) -> str:
-    """A target's images are raw; a suite queue's ready image (a copy of
-    a deployed VM's root disk) is qcow2."""
-    try:
-        with open(image, "rb") as f:
-            return "qcow2" if f.read(4) == b"QFI\xfb" else "raw"
-    except OSError:
-        return "raw"
-
-
 def _create_disks(vm: VMInfo, image: str) -> bool:
     """Create overlay + backing disks for *vm*.  On any failure,
     unlink everything already created (best-effort) and re-raise so
@@ -1758,7 +1748,7 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
                 "-b",
                 image,
                 "-F",
-                _image_format(image),
+                "raw",
                 str(vm.overlay_path),
             ],
         )
