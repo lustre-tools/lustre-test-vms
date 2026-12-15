@@ -608,6 +608,23 @@ def run_key(job: dict[str, Any]) -> list[Any]:
     return [job["suite"], sorted(job.get("env") or [])]
 
 
+def mark_fresh(jobs: list[dict[str, Any]]) -> None:
+    """Mark the single-VM jobs SUBTEST_NEEDS moved subtests with a
+    memory floor to: they run on a VM that has run no other job, since
+    sanity 51f ran out of memory on ZFS after 470 other subtests on the
+    same VM and passed on a fresh one."""
+    for j in jobs:
+        if (
+            j.get("placed")
+            and j["kind"] == suite_shape.SINGLE
+            and any(
+                suite_shape.memory_floor(j["suite"], t)
+                for t in j.get("tests") or []
+            )
+        ):
+            j["fresh"] = True
+
+
 def job_shape(job: dict[str, Any]) -> str:
     """The shape a job runs on; a state from before shapes has only
     its kind."""
@@ -716,21 +733,32 @@ class Queue:
 
     # -- jobs
 
+    def pending_for(
+        self, vm: str, shape: str = "single"
+    ) -> list[dict[str, Any]]:
+        """The pending jobs of *shape* that *vm* may take: not a fresh
+        one (mark_fresh) once it has run a job."""
+        ran = bool((self.live_record(vm) or {}).get("ran"))
+        return [
+            j
+            for j in self.jobs()
+            if j["state"] == "pending"
+            and job_shape(j) == shape
+            and not (ran and j.get("fresh"))
+        ]
+
     def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
         """Reserve the longest pending job of *shape* for *vm*'s worker,
         or one of the suite *vm* has mounted from its last run when that
         is at least half as long: it saves the cleanup, format and
-        mount, and the half keeps the long jobs going first."""
+        mount, and the half keeps the long jobs going first.  A VM that
+        has run nothing takes a fresh job first, as only it may."""
         with self.lock:
-            pending = [
-                j
-                for j in self.jobs()
-                if j["state"] == "pending" and job_shape(j) == shape
-            ]
+            pending = self.pending_for(vm, shape)
             if not pending or self.stopping:
                 return None
             order = suite_plan.deal_order(pending)
-            job = order[0]
+            job = next((j for j in order if j.get("fresh")), order[0])
             rec = self.live_record(vm)
             last = rec.get("mounted") if rec else None
             if last:
@@ -930,6 +958,7 @@ class Queue:
             if rec is not None:
                 # whatever this run leaves, until it ends clean
                 rec["mounted"] = None
+                rec["ran"] = True
             if reuse:
                 att["reuse"] = True
             self.save()
@@ -1243,9 +1272,10 @@ class Queue:
                         if not self.tear_down(vm, shape):
                             return
                         up = False
-                if up and not self.pending_of(shape):
-                    # Nothing left of this shape; another of the kind
-                    # may have jobs.
+                if up and not self.pending_for(vm, shape):
+                    # Nothing left of this shape that this machine may
+                    # run; another of the kind may have jobs, and a
+                    # fresh job of this shape gets a new machine.
                     if not self.tear_down(vm, shape):
                         return
                     up = False
@@ -2537,6 +2567,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             chunk = fit
             jobs = cut(chunk)
         cfg["chunk_minutes"] = round(chunk / 60, 1)
+        mark_fresh(jobs)
         stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
     except suite_plan.PlanError as e:
         die(str(e))

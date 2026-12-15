@@ -431,6 +431,14 @@ def subtest_shape(
     return fit
 
 
+def memory_floor(suite: str, test: str) -> bool:
+    """Does SUBTEST_NEEDS give the subtest a memory floor (mem>=)?"""
+    need = SUBTEST_NEEDS.get(suite, {}).get(test)
+    return need is not None and any(
+        k == "mem" and op == ">=" for k, op, _ in parse_need(need)
+    )
+
+
 def fit_need(
     name: str,
     need: list[tuple[str, str, str]],

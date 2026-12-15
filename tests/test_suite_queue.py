@@ -293,6 +293,73 @@ class TestKeepMounted:
         assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
 
 
+class TestFreshJobs:
+    """A job SUBTEST_NEEDS isolated for a memory floor runs on a VM that
+    has run no other job."""
+
+    @staticmethod
+    def _fresh(jid: str, tests: list[str], est: int) -> dict[str, Any]:
+        j = _job(jid, tests, est)
+        j["placed"] = j["fresh"] = True
+        return j
+
+    @staticmethod
+    def _firsts(calls: list[tuple[str, str]]) -> dict[str, bool]:
+        """Each job started: whether it was its VM's first start."""
+        out, used = {}, set()
+        for what, vm in calls:
+            if what == "create":
+                used.discard(vm)
+            elif what.startswith("start "):
+                out[what.split()[1]] = vm not in used
+                used.add(vm)
+        return out
+
+    def test_zfs_floor_job_on_the_default_shape_gets_a_fresh_vm(
+        self, tmp_path: Path
+    ) -> None:
+        """On ZFS the floor job is a sanity job on single, the main
+        jobs' shape, with their run_key: it must not follow them on a
+        VM, mount kept or not."""
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+            self._fresh("sanity.3of3", ["51f", "398c"], 450),
+        ]
+        jobs[2]["tag"] = "sanity"
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        assert self._firsts(ops.calls)["sanity.3of3"]
+        assert not jobs[2]["attempts"][0].get("reuse")
+
+    def test_a_vm_that_ran_a_job_leaves_fresh_ones_to_a_new_vm(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            self._fresh("sanity+m3.1of1", ["51f"], 300),
+            self._fresh("sanityn+m3.1of1", ["16k"], 200),
+            _job("sanity.1of1", ["1"], 100),
+        ]
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.vm_record("tt-q1", 1)
+        assert q.take("tt-q1")["id"] == "sanity+m3.1of1"  # type: ignore[index]
+        q.release(jobs[0])
+        q.live_record("tt-q1")["ran"] = True  # type: ignore[index]
+        assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
+        assert q.take("tt-q1") is None
+        q.release(jobs[2])
+        q.live_record("tt-q1")["destroyed"] = sq.now()  # type: ignore[index]
+
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        firsts = self._firsts(ops.calls)
+        assert firsts["sanity+m3.1of1"] and firsts["sanityn+m3.1of1"]
+        assert [w for w, _ in ops.calls].count("create") == 2
+
+
 class TestChunkForTarget:
     def _jobs(self, n: int, est: float) -> list[dict[str, Any]]:
         return [_job(f"s.{i}", ["1"], int(est)) for i in range(n)]
