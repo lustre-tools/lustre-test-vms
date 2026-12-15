@@ -779,7 +779,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             )
 
         try:
-            copied = _cli_attr("deploy_to_vm")(
+            _cli_attr("deploy_to_vm")(
                 vm,
                 staging,
                 os_family=os_family,
@@ -792,12 +792,9 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 ost_count=ost_count,
                 lnet=True,
                 lnet_required=bool(args.mount),
-                if_changed=bool(getattr(args, "if_changed", False)),
             )
         except RuntimeError as e:
             return _error(str(e), use_json)
-        if copied is False and not use_json:
-            print(f"  {args.vm} already holds this build; copied nothing")
 
     # Record successful deploy.  Swallow VMNotFound: the deploy itself
     # already succeeded, so a concurrent `ltvm destroy` racing with the

@@ -1875,33 +1875,6 @@ the modules (`DEBUG_MB_CAPTURE`, `/root/ltvm-suite/debug_mb`), and a
 reused run exports it as `DEBUG_SIZE`, which test-framework applies
 to every node when it finds Lustre mounted.
 
-**Single VMs after the first of a shape start with the build
-installed.**  A copy that fails, or a VM from the copy that fails to
-come up, puts the shape in `Ops.no_ready`, after which its VMs are made
-from the target's image and deployed in full.  Holding a queue's first
-VMs until one has deployed and been copied was tried and measured
-slower on Sookie (14 VMs: 45 s against 40 s on ldiskfs, 55 s against
-35 s on ZFS, from queue start to every VM in a job): full deploys side
-by side take about 25 s each, so the copy helps the VMs a queue makes
-later, not its first ones.  Once the first single VM of a shape has
-deployed, its worker copies its root disk overlay to `ready-<shape>.qcow2` in the
-queue dir (`Ops.make_ready`: a guest `sync`, then QMP `stop`, which
-drains and flushes the disk, the copy and `cont`, about 5 s; it
-refuses a guest QMP does not report running, so it never resumes one
-the memory watcher paused), and
-later creates of the shape pass it as `--image`; `create` makes the
-overlay over a qcow2 image with `-F qcow2` (`_image_format`).  The
-queue deploys with `deploy-lustre --if-changed`: every deploy removes
-`/var/lib/ltvm/deployed` before it changes anything and a full deploy
-writes `staging_token` there (each staged file's path, size and mtime,
-ZFS's too) when its modules are in, so a VM made from the copy skips
-the stream, depmod and checks and runs only the configuration steps
-(2 s instead of 30 s locally, a minute on a loaded host).  The guest's
-name and addresses come from the kernel command line at each boot, so
-a copy is a new VM.  The images go when the queue ends with every VM
-destroyed; `--no-ready-image` turns it off.  Clusters still deploy each
-node.
-
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
 setting (`config.shapes`, kept in queue.json so `--resume` makes the

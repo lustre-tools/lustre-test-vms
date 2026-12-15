@@ -279,12 +279,10 @@ class TestDeployToVm:
         ):
             with pytest.raises(RuntimeError, match="tar deploy failed"):
                 deploy.deploy_to_vm(vm, staging)
-        # The unload, the marker's removal, then the read of
-        # cfg/local.sh's kept blocks.
+        # The unload, then the read of cfg/local.sh's kept blocks.
         assert ssh_cmds[0] == deploy._UNLOAD_SCRIPT
         assert ssh_cmds[1:] == [
-            deploy._TAKE_MARKER,
-            "cat /usr/lib64/lustre/tests/cfg/local.sh 2>/dev/null; true",
+            "cat /usr/lib64/lustre/tests/cfg/local.sh 2>/dev/null; true"
         ]
 
     def test_depmod_timeout_is_an_error_not_a_traceback(
@@ -386,12 +384,10 @@ class TestDeployToVm:
         ):
             deploy.deploy_to_vm(vm, staging, userspace_only=True)
         stream.assert_called_once_with(vm, staging, exclude_modules=True)
-        # post-deploy should be ldconfig only (no depmod); first the
-        # marker goes (the install no longer matches it), and the read
-        # of cfg/local.sh, whose blocks the stream replaces
-        assert ssh_cmds[0] == deploy._TAKE_MARKER
-        assert ssh_cmds[2:] == ["ldconfig", deploy.AUSTER_WRAPPER_SCRIPT]
-        assert ssh_cmds[1].startswith("cat ")
+        # post-deploy should be ldconfig only (no depmod); the first
+        # reads cfg/local.sh, whose blocks the stream replaces
+        assert ssh_cmds[1:] == ["ldconfig", deploy.AUSTER_WRAPPER_SCRIPT]
+        assert ssh_cmds[0].startswith("cat ")
 
     def test_full_deploy_runs_depmod(self, staging: Path) -> None:
         """Normal (kernel-module) deploy runs depmod -a && ldconfig."""
@@ -408,74 +404,11 @@ class TestDeployToVm:
         ):
             deploy.deploy_to_vm(vm, staging)
         assert ssh_cmds[0] == deploy._UNLOAD_SCRIPT
-        assert ssh_cmds[1] == deploy._TAKE_MARKER
-        assert ssh_cmds[3] == deploy.unstaged_modules_script(staging)
-        token = deploy.staging_token(staging)
-        assert ssh_cmds[4:] == [
+        assert ssh_cmds[2] == deploy.unstaged_modules_script(staging)
+        assert ssh_cmds[3:] == [
             "depmod -a && ldconfig",
             deploy.AUSTER_WRAPPER_SCRIPT,
-            f"mkdir -p /var/lib/ltvm && echo {token} > "
-            f"{deploy.DEPLOYED_MARKER}",
         ]
-
-    def _deploy_holding(
-        self, staging: Path, held: str, **kw: Any
-    ) -> tuple[bool, list[str], MagicMock]:
-        ssh_cmds: list[str] = []
-
-        def fake_ssh(ip: str, cmd: str, timeout: int = 60) -> MagicMock:
-            ssh_cmds.append(cmd)
-            return _ok(stdout=held + "\n" if cmd == deploy._TAKE_MARKER else "")
-
-        with (
-            patch("ltvm_pkg.deploy._stream_tree") as stream,
-            patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh),
-            patch("ltvm_pkg.deploy.verify_deployed_modules"),
-        ):
-            copied = deploy.deploy_to_vm(_make_vm(), staging, **kw)
-        return copied, ssh_cmds, stream
-
-    def test_if_changed_copies_nothing_to_a_vm_holding_the_build(
-        self, staging: Path
-    ) -> None:
-        token = deploy.staging_token(staging)
-        copied, cmds, stream = self._deploy_holding(
-            staging, token, if_changed=True
-        )
-        assert copied is False
-        stream.assert_not_called()
-        assert not any(c.startswith("depmod") for c in cmds)
-        # the marker goes back, and the configuration steps still run
-        assert cmds[-1].endswith(f"echo {token} > {deploy.DEPLOYED_MARKER}")
-        assert deploy.AUSTER_WRAPPER_SCRIPT in cmds
-
-    def test_if_changed_copies_another_build(self, staging: Path) -> None:
-        copied, cmds, stream = self._deploy_holding(
-            staging, "0" * 64, if_changed=True
-        )
-        assert copied is True
-        stream.assert_called_once()
-        assert "depmod -a && ldconfig" in cmds
-
-    def test_without_if_changed_a_matching_marker_still_copies(
-        self, staging: Path
-    ) -> None:
-        token = deploy.staging_token(staging)
-        copied, _, stream = self._deploy_holding(staging, token)
-        assert copied is True
-        stream.assert_called_once()
-
-    def test_the_token_follows_the_staging(self, staging: Path) -> None:
-        before = deploy.staging_token(staging)
-        assert deploy.staging_token(staging) == before
-        ko = staging / "lib/modules/5.14/lustre.ko"
-        ko.write_text("rebuilt")
-        assert deploy.staging_token(staging) != before
-        zfs = staging.parent / "zfs"
-        (zfs / "lib").mkdir(parents=True)
-        assert deploy.staging_token(staging, zfs) != deploy.staging_token(
-            staging
-        )
 
     def test_a_lustre_that_will_not_unload_stops_the_deploy(
         self, staging: Path

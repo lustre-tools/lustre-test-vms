@@ -2505,14 +2505,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deploy only userspace (tools, tests) -- skip kernel modules and depmod",
     )
     sp.add_argument(
-        "--if-changed",
-        dest="if_changed",
-        action="store_true",
-        help="Copy the build only if the VM's last full deploy was not of "
-        "this staging (a VM made from a copy of a deployed VM's disk); "
-        "the configuration steps run either way",
-    )
-    sp.add_argument(
         "--ost-count",
         dest="ost_count",
         type=int,
@@ -3773,14 +3765,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Patch-level timeouts for every job (see `suite run "
         "--short-timeouts`); --resume keeps it",
-    )
-    sqp.add_argument(
-        "--no-ready-image",
-        dest="no_ready_image",
-        action="store_true",
-        help="Make every single VM from the target's image and copy the "
-        "build to it, rather than copy the first deployed VM's disk for "
-        "the later ones",
     )
     sqp.add_argument(
         "--no-keep-mounted",
