@@ -2,8 +2,10 @@
 
 The KDC runs on the cluster's first MDS node (the MGS node when it has
 none).  Every node gets krb5.conf naming it and its own lustre_{mgs,
-mds,oss,root}/<node> and host/<node> keys in /etc/krb5.keytab; the test
-users get password principals.  The request-key rule for lgss_keyring
+mds,oss,root}/<node> and host/<node> keys in /etc/krb5.keytab; the users
+that own sanity-krb5's uids (RUNAS_ID 500 and 501) get password
+principals, named as the nodes name them, since krb5_login.sh kinits as
+`getent passwd $UID`.  The request-key rule for lgss_keyring
 is Lustre's own, from the deployed tree, so Lustre must be deployed
 first.  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
 this module.
@@ -28,8 +30,8 @@ NODE_SCRIPT = Path(__file__).parent / "krb5-node.sh"
 KDC_SCRIPT = Path(__file__).parent / "krb5-kdc.sh"
 
 DEFAULT_REALM = "LTVM.TEST"
-# sanity-krb5's runas users (uid 500/501 in the image)
-DEFAULT_USERS = ("sanityusr", "sanityusr1")
+# sanity-krb5's RUNAS_ID and the second user its tests run as
+RUNAS_UIDS = (500, 501)
 
 
 def _ssh(
@@ -58,16 +60,64 @@ def kdc_node(cluster: ClusterInfo) -> ClusterNode:
     return mds[0] if mds else cluster.mgs_node()
 
 
+def uid_owners(
+    node: ClusterNode, ip: str, uids: tuple[int, ...], timeout: int
+) -> dict[int, str]:
+    """The user each of ``uids`` belongs to on ``node``."""
+    r = _ssh(ip, "getent passwd " + " ".join(map(str, uids)), timeout=timeout)
+    owners: dict[int, str] = {}
+    for line in r.stdout.decode(errors="replace").splitlines():
+        f = line.split(":")
+        if len(f) > 2 and f[2].isdigit():
+            owners[int(f[2])] = f[0]
+    missing = [u for u in uids if u not in owners]
+    if missing:
+        die(
+            f"{node.name}: no user owns uid "
+            f"{', '.join(map(str, missing))}, which sanity-krb5 runs as"
+        )
+    return owners
+
+
+def runas_users(
+    nodes: list[ClusterNode],
+    ips: dict[str, str],
+    uids: tuple[int, ...],
+    timeout: int,
+) -> tuple[str, ...]:
+    """The users owning ``uids``, the same on every node.
+
+    A principal maps to a uid through the server's own passwd, so a
+    node that names a uid differently would get another user's identity.
+    """
+    by_node = {n.name: uid_owners(n, ips[n.name], uids, timeout) for n in nodes}
+    for uid in uids:
+        names = {owners[uid] for owners in by_node.values()}
+        if len(names) > 1:
+            detail = ", ".join(
+                f"{node}: {owners[uid]}" for node, owners in by_node.items()
+            )
+            die(f"the nodes disagree on who owns uid {uid} ({detail})")
+    first = next(iter(by_node.values()))
+    return tuple(first[u] for u in uids)
+
+
 def setup(
     cluster: ClusterInfo,
     *,
     realm: str = DEFAULT_REALM,
-    users: tuple[str, ...] = DEFAULT_USERS,
+    uids: tuple[int, ...] = RUNAS_UIDS,
     timeout: int = 600,
 ) -> None:
     nodes = cluster.get_nodes()
     ips = {n.name: VMInfo.load(n.name).ip for n in nodes}
     kdc = kdc_node(cluster)
+    users = runas_users(nodes, ips, uids, timeout)
+    print(
+        "user principals: "
+        + ", ".join(f"{u} (uid {i})" for u, i in zip(users, uids)),
+        flush=True,
+    )
 
     for n in nodes:
         print(f"{n.name}: krb5 client configuration", flush=True)
@@ -94,10 +144,11 @@ def setup(
             "kdestroy"
         )
         for u in users:
-            smoke += (
-                f" && su - {u} -c 'echo {u} | kinit > /dev/null && "
-                "klist -s && kdestroy'"
+            login = (
+                f"echo {shlex.quote(u)} | kinit > /dev/null && "
+                "klist -s && kdestroy"
             )
+            smoke += f" && su - {shlex.quote(u)} -c {shlex.quote(login)}"
         r = _ssh(ips[n.name], smoke, stdin=r.stdout, timeout=120)
         if r.returncode != 0:
             out = (r.stdout + r.stderr).decode(errors="replace").strip()
