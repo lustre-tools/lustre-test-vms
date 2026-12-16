@@ -171,6 +171,15 @@ def _mixed() -> ClusterInfo:
     )
 
 
+def _dedicated() -> ClusterInfo:
+    return _cluster(
+        ("co9-mgs", ["mgs"]),
+        ("co9-mds", ["mds"]),
+        ("co9-oss", ["oss"]),
+        ("co9-c1", ["client"]),
+    )
+
+
 def test_debian_clients_with_rhel_servers_are_accepted() -> None:
     families = {
         "co9-mds": "rhel",
@@ -181,42 +190,32 @@ def test_debian_clients_with_rhel_servers_are_accepted() -> None:
     assert cluster_krb5.family_problem(_mixed(), families) == ""
 
 
-def test_a_debian_server_is_refused() -> None:
-    families = {
-        "co9-mds": "rhel",
-        "co9-oss": "debian",
-        "co9-c1": "debian",
-        "co9-c2": "rhel",
-    }
-    problem = cluster_krb5.family_problem(_mixed(), families)
-    assert "co9-oss (KDC/server, debian)" in problem
-    assert "co9-c1" not in problem
+def test_an_all_debian_cluster_is_accepted() -> None:
+    families = dict.fromkeys(
+        ("co9-mgs", "co9-mds", "co9-oss", "co9-c1"), "debian"
+    )
+    assert cluster_krb5.family_problem(_dedicated(), families) == ""
 
 
-def test_the_kdc_must_be_rhel_and_every_node_is_checked() -> None:
+def test_a_debian_kdc_with_rhel_nodes_is_accepted() -> None:
     families = {
+        "co9-mgs": "rhel",
         "co9-mds": "debian",
         "co9-oss": "rhel",
         "co9-c1": "rhel",
-        "co9-c2": "suse",
     }
-    problem = cluster_krb5.family_problem(_mixed(), families)
-    assert "co9-mds (KDC/server, debian)" in problem
-    assert "co9-c2 (client, suse)" in problem
+    assert cluster_krb5.family_problem(_dedicated(), families) == ""
 
 
-def test_a_failover_partner_counts_as_a_server() -> None:
-    c = ClusterInfo(
-        name="co9",
-        nodes=[
-            {"name": "co9-mds", "roles": ["mgs", "mds"]},
-            {
-                "name": "co9-mds-fo",
-                "roles": ["failover"],
-                "failover_for": "co9-mds",
-            },
-            {"name": "co9-c1", "roles": ["client"]},
-        ],
-    )
-    families = {"co9-mds": "rhel", "co9-mds-fo": "debian", "co9-c1": "debian"}
-    assert "co9-mds-fo (KDC/server" in cluster_krb5.family_problem(c, families)
+def test_every_node_is_checked_and_named_by_role() -> None:
+    families = {
+        "co9-mgs": "rhel",
+        "co9-mds": "suse",
+        "co9-oss": "suse",
+        "co9-c1": "suse",
+    }
+    problem = cluster_krb5.family_problem(_dedicated(), families)
+    assert "co9-mds (KDC, suse)" in problem
+    assert "co9-oss (oss, suse)" in problem
+    assert "co9-c1 (client, suse)" in problem
+    assert "co9-mgs" not in problem

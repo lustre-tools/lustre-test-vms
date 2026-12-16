@@ -7,9 +7,9 @@ that own sanity-krb5's uids (RUNAS_ID 500 and 501) get password
 principals, named as the nodes name them, since krb5_login.sh kinits as
 `getent passwd $UID`.  The request-key rule for lgss_keyring
 is Lustre's own, from the deployed tree, so Lustre must be deployed
-first.  Servers and the KDC are rhel-family; clients may also be
-debian-family (Ubuntu, Debian).  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
-this module.
+first.  Every node, the KDC included, may be rhel- or debian-family
+(Ubuntu, Debian).  The guest-side work is krb5-node.sh and krb5-kdc.sh
+beside this module.
 
 A single VM cannot run sanity-krb5 at all: every connection there is
 over 0@lo, and sptlrpc applies no flavor on 0@lo (LU-13343).
@@ -61,10 +61,9 @@ def kdc_node(cluster: ClusterInfo) -> ClusterNode:
     return mds[0] if mds else cluster.mgs_node()
 
 
-# OS families krb5-node.sh configures.  The KDC (krb5-kdc.sh) and the
-# servers stay rhel: an Ubuntu server's lsvcgssd is untried.
-CLIENT_FAMILIES = ("rhel", "debian")
-SERVER_FAMILIES = ("rhel",)
+# OS families krb5-node.sh and krb5-kdc.sh know how to set up, in any
+# role.  suse has no path in either yet.
+FAMILIES = ("rhel", "debian")
 
 
 def family_problem(cluster: ClusterInfo, families: dict[str, str]) -> str:
@@ -77,16 +76,14 @@ def family_problem(cluster: ClusterInfo, families: dict[str, str]) -> str:
     bad = []
     for n in cluster.get_nodes():
         fam = families[n.name]
-        server = n.is_server or n.name == kdc
-        allowed = SERVER_FAMILIES if server else CLIENT_FAMILIES
-        if fam not in allowed:
-            what = "KDC/server" if server else "client"
+        if fam not in FAMILIES:
+            what = "KDC" if n.name == kdc else ", ".join(n.roles)
             bad.append(f"{n.name} ({what}, {fam})")
     if not bad:
         return ""
     return (
-        "cluster krb5 supports rhel-family servers and rhel- or "
-        "debian-family (Ubuntu, Debian) clients; not: " + ", ".join(bad)
+        "cluster krb5 supports rhel- and debian-family (Ubuntu, Debian) "
+        "nodes; not: " + ", ".join(bad)
     )
 
 

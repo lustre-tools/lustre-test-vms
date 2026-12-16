@@ -1841,10 +1841,18 @@ MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
 its own /etc/krb5.keytab, password principals for the test users.  The
 guest-side work is `krb5-node.sh` and `krb5-kdc.sh` beside it, piped to
-`bash -s`.  The servers and the KDC must be rhel-family; clients may also
-be debian-family (Ubuntu, Debian), whose images carry sssd-kcm but not
-the KDC.  `family_problem` checks every node before anything runs.  An
-Ubuntu server is refused: its lsvcgssd is untried.
+`bash -s`.  Every node, the KDC included, may be rhel- or debian-family
+(Ubuntu, Debian), and `family_problem` checks them all before anything
+runs; suse is refused.  On Debian the KDC is `krb5-kdc` (kdc.conf in
+/etc/krb5kdc, database in /var/lib/krb5kdc), and the images keep it and
+kadmind disabled until `cluster krb5` enables the KDC.  An Ubuntu server
+needs Lustre's `lsvcgss.service`, which `l_getauth` restarts lsvcgssd
+through: configure installs systemd units only when `pkg-config systemd`
+answers, and Debian moved systemd.pc into `systemd-dev`, which the
+package maps add to the build containers.  VM-proven 2026-12-16 on
+aarch64: sanity-krb5 from an ubuntu2404 client on a rocky9 server, and
+on ubuntu2604-server with MGS, MDS, OSS and client on their own nodes
+(22 pass; test_102 is a known flake).
 
 The framework runs every remote command through pdsh.  The rocky10
 and mainline images take it from the epel-10 branch (their 10.1 base
