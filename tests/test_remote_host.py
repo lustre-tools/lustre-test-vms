@@ -119,6 +119,26 @@ class TestClusterAddresses:
         with pytest.raises(ValueError, match="IPv4"):
             remote_host.cluster_addresses(["a"], "fd00::/64")
 
+    def test_ib_subnet_follows(self) -> None:
+        assert remote_host.ib_subnet("10.199.0.0/24") == "10.199.1.0/24"
+        assert remote_host.ib_subnet("10.9.0.0/30") == "10.9.0.4/30"
+
+    def test_link_script_both_links(self) -> None:
+        mac = "AA:FC:00:01:02:03"
+        both = remote_host.link_script(
+            "10.9.0.1", 24, mac, "10.9.1.1", ("tcp", "o2ib")
+        )
+        assert "10.9.0.1/24" in both and "10.9.1.1/24" in both
+        assert "con-name ltvm-cluster " in both
+        assert "con-name ltvm-cluster-ib " in both
+        assert 'networks="o2ib0(%s),tcp0(%s)"' in both
+        ib_only = remote_host.link_script(
+            "10.9.0.3", 24, mac, "10.9.1.3", ("o2ib",)
+        )
+        assert 'networks="o2ib0(%s)"' in ib_only
+        with pytest.raises(ValueError, match="o2ib"):
+            remote_host.link_script("10.9.0.1", 24, mac, "", ("o2ib",))
+
     def test_ipoib_script_quotes_the_address(self) -> None:
         script = remote_host.ipoib_script("10.9.0.3", 24)
         assert "10.9.0.3/24" in script
@@ -176,7 +196,7 @@ class TestPlacement:
         ]
 
     def test_one_host_cluster_is_untouched(self) -> None:
-        hosts, nics, addrs = vm_cluster._placement(
+        hosts, nics, addrs, _ib = vm_cluster._placement(
             self._args(), self._nodes(), [], []
         )
         assert (hosts, nics, addrs) == ({}, {}, {})
@@ -191,7 +211,9 @@ class TestPlacement:
             },
             cluster_subnet="10.9.0.0/24",
         )
-        hosts, nics, addrs = vm_cluster._placement(args, self._nodes(), [], [])
+        hosts, nics, addrs, _ib = vm_cluster._placement(
+            args, self._nodes(), [], []
+        )
         assert hosts == {"s1": "cluster1.local", "s2": "cluster1.local"}
         assert nics["c1"] == ["passthrough:0000:02:00.1"]
         assert addrs == {"s1": "10.9.0.1", "s2": "10.9.0.2", "c1": "10.9.0.3"}
@@ -213,7 +235,9 @@ class TestPlacement:
             cluster_subnet="10.9.0.0/24",
         )
         lan = [NicSpec.parse("tcp:lan=eno1")]
-        hosts, nics, addrs = vm_cluster._placement(args, self._nodes(), [], lan)
+        hosts, nics, addrs, _ib = vm_cluster._placement(
+            args, self._nodes(), [], lan
+        )
         assert addrs == {"s1": "10.9.0.1", "s2": "10.9.0.2", "c1": "10.9.0.3"}
 
     @pytest.mark.parametrize(
@@ -244,7 +268,7 @@ class TestPlacement:
             )
         assert "--shmrdma" in capsys.readouterr().err
 
-    def test_one_network_for_all_nodes(
+    def test_mixed_fabrics_meet_on_ethernet(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         args = self._args(
@@ -258,14 +282,63 @@ class TestPlacement:
         with pytest.raises(SystemExit):
             vm_cluster._placement(args, self._nodes(), [], [])
         err = capsys.readouterr().err
-        assert "s1, s2 are on InfiniBand" in err and "c1 on Ethernet" in err
+        assert "meets on Ethernet" in err and "give s1, s2 a tcp:lan=" in err
 
-    def test_one_link_per_node(
+    def test_mixed_fabrics_servers_on_both(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         args = self._args(
             node_hosts={"s1": "cluster1.local"},
-            node_nics={"s1": ["passthrough:0000:02:00.1"]},
+            node_nics={
+                "s1": ["passthrough:0000:02:00.1"],
+                "c1": ["passthrough:0000:02:00.2"],
+            },
+        )
+        with pytest.raises(SystemExit):
+            vm_cluster._placement(
+                args, self._nodes(), [], [NicSpec.parse("tcp:lan=eno1")]
+            )
+        assert "give s2 a VF" in capsys.readouterr().err
+
+    def test_mixed_fabrics(self) -> None:
+        """Servers on both, one InfiniBand client, one Ethernet client."""
+        nodes = [*self._nodes(), ClusterNode(name="c2", roles=["client"])]
+        args = self._args(
+            node_hosts={"c1": "cluster4.local", "c2": "cluster4.local"},
+            node_nics={
+                "s1": ["passthrough:0000:02:00.1"],
+                "s2": ["passthrough:0000:02:00.2"],
+                "c1": ["passthrough:0000:02:00.1"],
+            },
+            cluster_subnet="10.9.0.0/24",
+        )
+        _h, _n, addrs, ib = vm_cluster._placement(
+            args, nodes, [], [NicSpec.parse("tcp:lan=eno1")]
+        )
+        assert addrs == {
+            "s1": "10.9.0.1",
+            "s2": "10.9.0.2",
+            "c1": "10.9.0.3",
+            "c2": "10.9.0.4",
+        }
+        assert ib == {"s1": "10.9.1.1", "s2": "10.9.1.2", "c1": "10.9.1.3"}
+
+    def test_mixed_lnet_nets(self) -> None:
+        server = ClusterNode(name="s", roles=["oss"], addr="a", ib_addr="b")
+        ib_client = ClusterNode(
+            name="c", roles=["client"], addr="a", ib_addr="b"
+        )
+        eth_client = ClusterNode(name="e", roles=["client"], addr="a")
+        assert vm_cluster._lnet_nets(server) == ("o2ib", "tcp")
+        assert vm_cluster._lnet_nets(ib_client) == ("o2ib",)
+        assert vm_cluster._lnet_nets(eth_client) == ()
+
+    def test_one_link_of_a_kind_per_node(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = self._args(
+            node_hosts={"s1": "cluster1.local"},
+            node_nics={"s1": ["tcp:lan=eno2"]},
         )
         with pytest.raises(SystemExit):
             vm_cluster._placement(

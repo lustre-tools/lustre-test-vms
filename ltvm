@@ -3030,8 +3030,9 @@ def build_parser() -> argparse.ArgumentParser:
         "cluster, reaching the node through HOST.  Each node needs one "
         "NIC on a network the hosts share: a VF of its host's HCA "
         "(--node-nic VM=passthrough:BDF, LNet o2ib), or a NIC on the "
-        "hosts' own Ethernet (--nic tcp:lan=IFACE, LNet tcp).  Repeat "
-        "for more nodes.",
+        "hosts' own Ethernet (--nic tcp:lan=IFACE, LNet tcp), or, to "
+        "mix them, a lan= NIC on every node and a VF on the servers "
+        "and the InfiniBand clients.  Repeat for more nodes.",
     )
     ccp.add_argument(
         "--node-nic",
@@ -3051,7 +3052,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --node-host: the IPv4 subnet the nodes' links to "
         "the other hosts (InfiniBand or lan=) get their addresses "
         "from, in node order (default 10.199.0.0/24).  On a shared "
-        "Ethernet, pick one no other machine there uses.",
+        "Ethernet, pick one no other machine there uses.  A cluster "
+        "mixing InfiniBand and Ethernet takes its InfiniBand addresses "
+        "from the next subnet of the same size (10.199.1.0/24).",
     )
     ccp.add_argument(
         "--failover",

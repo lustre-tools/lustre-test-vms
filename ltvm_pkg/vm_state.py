@@ -1194,6 +1194,9 @@ class ClusterNode:
     # /etc/hosts names it by.
     host: str = ""
     addr: str = ""
+    # In a cluster that mixes fabrics, where addr is on the hosts'
+    # Ethernet: the node's address on InfiniBand, when it has a VF.
+    ib_addr: str = ""
 
     @property
     def is_server(self) -> bool:

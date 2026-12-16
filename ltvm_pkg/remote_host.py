@@ -230,62 +230,123 @@ def cluster_addresses(names: list[str], subnet: str) -> dict[str, str]:
     return out
 
 
+def ib_subnet(subnet: str) -> str:
+    """The InfiniBand subnet of a cluster that mixes fabrics.
+
+    Ethernet is the network every node of such a cluster shares, and it
+    takes --cluster-subnet; the nodes with a VF are on InfiniBand too,
+    in the subnet of the same size right after it.
+    """
+    net = ipaddress.ip_network(subnet, strict=True)
+    nxt = int(net.broadcast_address) + 1
+    if nxt >= 2**32:
+        raise ValueError(f"--cluster-subnet {subnet}: no subnet after it")
+    return str(ipaddress.ip_network((nxt, net.prefixlen)))
+
+
 def ipoib_script(addr: str, prefix: int) -> str:
     """link_script() for a node's passthrough InfiniBand VF."""
     return link_script(addr, prefix)
 
 
-def link_script(addr: str, prefix: int, mac: str = "") -> str:
-    """Shell run on a node: put *addr* on its link to the other hosts.
+def _address_link(addr: str, prefix: int, mac: str, var: str) -> str:
+    """Shell finding a node's link to the other hosts into $*var* and
+    giving it *addr*.
 
     With *mac*, the link is the Ethernet NIC with that address (a
-    tcp:lan= NIC) and LNet runs tcp0 on it.  Without, it is the IPoIB
-    netdev of the first non-emulated RDMA device (not rxe*, not
-    shmrdma*), and LNet runs o2ib0.  The address is set persistently
-    through NetworkManager where the image has it, else for this boot
-    with ip(8) plus an rc.local line.  Prints the netdev.
+    tcp:lan= NIC); without, the IPoIB netdev of the first non-emulated
+    RDMA device (not rxe*, not shmrdma*).  The address is set
+    persistently through NetworkManager where the image has it, else for
+    this boot with ip(8) plus an rc.local line.  Each link has its own
+    connection and rc.local tag, so a node can have both.
     """
     a = shlex.quote(f"{addr}/{prefix}")
     if mac:
         m = shlex.quote(mac.lower())
         find = (
-            "set -e; dev=; for n in /sys/class/net/*; do "
+            f"{var}=; for n in /sys/class/net/*; do "
             f'[ "$(cat "$n/address" 2>/dev/null)" = {m} ] && '
-            'dev=$(basename "$n") && break; done; '
-            f'[ -n "$dev" ] || {{ echo "no NIC with MAC "{m} >&2; exit 3; }}; '
+            f'{var}=$(basename "$n") && break; done; '
+            f'[ -n "${var}" ] || {{ echo "no NIC with MAC "{m} >&2; exit 3; }}; '
         )
-        con_type, lnet = "ethernet", "tcp0"
+        con_type, con = "ethernet", "ltvm-cluster"
     else:
         find = (
-            "set -e; dev=; for d in /sys/class/infiniband/*; do "
+            f"{var}=; for d in /sys/class/infiniband/*; do "
             '[ -e "$d" ] || continue; b=$(basename "$d"); '
             'case "$b" in rxe*|shmrdma*) continue;; esac; '
-            'for n in "$d"/device/net/*; do [ -e "$n" ] && dev=$(basename "$n") && break; done; '
-            '[ -n "$dev" ] && break; done; '
-            '[ -n "$dev" ] || { echo "no InfiniBand netdev" >&2; exit 3; }; '
+            f'for n in "$d"/device/net/*; do [ -e "$n" ] && {var}=$(basename "$n") && break; done; '
+            f'[ -n "${var}" ] && break; done; '
+            f'[ -n "${var}" ] || {{ echo "no InfiniBand netdev" >&2; exit 3; }}; '
             "modprobe ib_ipoib 2>/dev/null || true; "
         )
-        con_type, lnet = "infiniband", "o2ib0"
+        con_type, con = "infiniband", "ltvm-cluster-ib"
+    dev = f'"${var}"'
     return (
         find
         + "if command -v nmcli >/dev/null && nmcli -t general status >/dev/null 2>&1; then "
-        'nmcli -t -f NAME con show | grep -qx "ltvm-cluster" && '
-        "nmcli con delete ltvm-cluster >/dev/null; "
-        f'nmcli con add type {con_type} con-name ltvm-cluster ifname "$dev" '
+        f'nmcli -t -f NAME con show | grep -qx "{con}" && '
+        f"nmcli con delete {con} >/dev/null; "
+        f"nmcli con add type {con_type} con-name {con} ifname {dev} "
         f"ipv4.method manual ipv4.addresses {a} ipv6.method disabled "
         "connection.autoconnect yes >/dev/null; "
-        "nmcli con up ltvm-cluster >/dev/null; "
+        f"nmcli con up {con} >/dev/null; "
         "else "
-        f'ip addr flush dev "$dev"; ip addr add {a} dev "$dev"; ip link set "$dev" up; '
+        f"ip addr flush dev {dev}; ip addr add {a} dev {dev}; ip link set {dev} up; "
         "f=/etc/rc.d/rc.local; [ -e $f ] || f=/etc/rc.local; "
-        "sed -i '/# ltvm-cluster$/d' $f; "
-        f'echo "ip addr add {a} dev $dev; ip link set $dev up # ltvm-cluster" >> $f; '
+        f"sed -i '/# {con}$/d' $f; "
+        f'echo "ip addr add {a} dev ${var}; ip link set ${var} up # {con}" >> $f; '
         "fi; "
-        # LNet on the link: the nodes reach each other only there.  An
+    )
+
+
+def link_script(
+    addr: str,
+    prefix: int,
+    mac: str = "",
+    ib_addr: str = "",
+    lnet: tuple[str, ...] = (),
+) -> str:
+    """Shell run on a node: put its addresses on its links to the other
+    hosts and run LNet there.
+
+    *addr* goes on the Ethernet NIC with MAC *mac* (a tcp:lan= NIC), or
+    without *mac* on the IPoIB netdev of its VF.  *ib_addr*, with *mac*,
+    puts the node on InfiniBand too (a cluster that mixes fabrics).
+    *lnet* names the nets LNet runs, of "o2ib" and "tcp"; by default the
+    one its link carries.  Prints the netdevs.
+    """
+    script = "set -e; "
+    # Each net LNet can run here, and the shell variable naming its netdev.
+    nets: dict[str, str] = {}
+    if mac:
+        script += _address_link(addr, prefix, mac, "edev")
+        nets["tcp"] = "edev"
+        if ib_addr:
+            script += _address_link(ib_addr, prefix, "", "idev")
+            nets["o2ib"] = "idev"
+    else:
+        script += _address_link(addr, prefix, "", "idev")
+        nets["o2ib"] = "idev"
+    wanted = list(lnet) or list(nets)[:1]
+    missing = [n for n in wanted if n not in nets]
+    if missing:
+        raise ValueError(
+            f"LNet on {', '.join(missing)}: the node has no such link"
+        )
+    # o2ib first: a node's first net is the one its own NID is taken from.
+    wanted.sort(key=lambda n: n != "o2ib")
+    fmt = ",".join(f"{n}0(%s)" for n in wanted)
+    args = " ".join(f'"${nets[n]}"' for n in wanted)
+    devs = " ".join(f"${v}" for v in nets.values())
+    return (
+        script
+        # LNet on the links: the nodes reach each other only there.  An
         # image's own emitter may predate passthrough NICs and write
         # nothing, and rc.local leaves an existing file alone.
-        f'printf \'options lnet networks="{lnet}(%s)"\\n\' "$dev" > /etc/modprobe.d/lnet.conf; '
-        'echo "$dev"'
+        + f"printf 'options lnet networks=\"{fmt}\"\\n' {args} "
+        "> /etc/modprobe.d/lnet.conf; "
+        f'echo "{devs}"'
     )
 
 

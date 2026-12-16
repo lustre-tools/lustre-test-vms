@@ -247,19 +247,37 @@ class ClusterLnet:
     force_large_nid: bool = False
 
 
-def lnet_from_probe(output: str, ip_family: str = "ipv4") -> ClusterLnet:
+def lnet_from_probe(
+    output: str, ip_family: str = "ipv4", all_nets: bool = False
+) -> ClusterLnet:
     """Read LNET_PROBE output from the MGS into its NETTYPE and MGSNID.
 
     The first net in lnet.conf is the one the MGS NID is on, and its
     first interface is the one that carries it.  With no lnet.conf,
     LNet runs tcp on the first interface, which is eth0.  *ip_family*
-    picks which of that interface's addresses the NID uses.
+    picks which of that interface's addresses the NID uses.  With
+    *all_nets* (a cluster whose clients are on different nets), MGSNID
+    lists the MGS's NID on every net, comma-separated, and NETTYPE is
+    the first one's.
 
-    Raises ValueError when the MGS has no usable address for that net.
+    Raises ValueError when the MGS has no usable address for a net.
     """
     networks, _, addrs = output.partition("--\n")
     addrs, _, ibdevs = addrs.partition(f"{_IBDEV_MARK}\n")
-    m = _NET_RE.match(networks.strip() or "tcp0(eth0)")
+    networks = networks.strip() or "tcp0(eth0)"
+    if not all_nets:
+        return _net_lnet(networks, addrs, ibdevs, ip_family)
+    # Nets are comma-separated, and so are a net's interfaces.
+    parts = [p for p in re.split(r",(?![^(]*\))", networks) if p.strip()]
+    each = [_net_lnet(p, addrs, ibdevs, ip_family) for p in parts]
+    return dataclasses.replace(each[0], mgsnid=",".join(x.mgsnid for x in each))
+
+
+def _net_lnet(
+    networks: str, addrs: str, ibdevs: str, ip_family: str
+) -> ClusterLnet:
+    """lnet_from_probe() for the first net of *networks*."""
+    m = _NET_RE.match(networks)
     if not m:
         raise ValueError(f"cannot parse lnet.conf networks={networks!r}")
     nettype, index, ifaces = m.group(1), m.group(2), m.group(3) or "eth0"
@@ -298,7 +316,9 @@ def lnet_from_probe(output: str, ip_family: str = "ipv4") -> ClusterLnet:
     raise ValueError(f"no {family} address on {where}, which carries {net}")
 
 
-def _probe_node_lnet(node: ClusterNode, ip_family: str) -> ClusterLnet:
+def _probe_node_lnet(
+    node: ClusterNode, ip_family: str, all_nets: bool = False
+) -> ClusterLnet:
     """Ask *node* which net and address its NID is on."""
     r = run_ssh(node.ip, LNET_PROBE, timeout=30)
     if r.returncode != 0:
@@ -307,7 +327,7 @@ def _probe_node_lnet(node: ClusterNode, ip_family: str) -> ClusterLnet:
             f"{(r.stderr or r.stdout).strip()}"
         )
     try:
-        return lnet_from_probe(r.stdout, ip_family)
+        return lnet_from_probe(r.stdout, ip_family, all_nets)
     except ValueError as e:
         die(f"{node.name}: {e}")
 
@@ -322,7 +342,9 @@ def probe_mgs_lnet(
     MGS that can run on either node.
     """
     mgs = cluster.mgs_node()
-    lnet = _probe_node_lnet(mgs, ip_family)
+    lnet = _probe_node_lnet(
+        mgs, ip_family, all_nets=any(n.ib_addr for n in cluster.get_nodes())
+    )
     partner = cluster.failover_partners().get(mgs.name)
     if partner is None:
         return lnet
@@ -790,16 +812,21 @@ def _placement(
     spec_nodes: list[ClusterNode],
     partners: list[ClusterNode],
     nic_specs: list[Any],
-) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
-    """Where each node runs, its own NICs, and its cross-host address.
+) -> tuple[
+    dict[str, str], dict[str, list[str]], dict[str, str], dict[str, str]
+]:
+    """Where each node runs, its own NICs, and its cross-host addresses.
 
-    Returns (node_hosts, node_nics, cluster_addrs): the ssh destination
-    of each node placed on another host (`--node-host`), each node's
-    extra NICs besides --nic (`--node-nic`), and, when the cluster spans
-    hosts, every node's address on the network they share, from
-    --cluster-subnet.  That network is InfiniBand (each node's
-    passthrough VF, IPoIB) or the hosts' own Ethernet (each node's
-    tcp:lan= NIC); each node has exactly one NIC on it.
+    Returns (node_hosts, node_nics, cluster_addrs, ib_addrs): the ssh
+    destination of each node placed on another host (`--node-host`),
+    each node's extra NICs besides --nic (`--node-nic`), and, when the
+    cluster spans hosts, every node's address on the network they all
+    share, from --cluster-subnet.  That network is InfiniBand (each
+    node's passthrough VF, IPoIB) or the hosts' own Ethernet (each
+    node's tcp:lan= NIC).  A cluster can mix them: then every node is on
+    Ethernet, the servers and any client with a VF on InfiniBand too,
+    and ib_addrs holds their addresses there, from the subnet after
+    --cluster-subnet.
     """
     from . import remote_host
     from .vm_commands import parse_nics
@@ -837,7 +864,7 @@ def _placement(
                 )
             taken[key] = name
     if not node_hosts:
-        return node_hosts, node_nics, {}
+        return node_hosts, node_nics, {}, {}
 
     if partners:
         die(
@@ -854,7 +881,7 @@ def _placement(
             "--shmrdma with --node-host: shmrdma shares the hosts' memory, "
             "which nodes on different hosts cannot"
         )
-    links: dict[str, str] = {}
+    links: dict[str, set[str]] = {}
     for n in spec_nodes:
         nics = [*nic_specs, *parsed.get(n.name, [])]
         for x in nics:
@@ -871,42 +898,70 @@ def _placement(
                     f"put it on the hosts' shared network with "
                     f"tcp:lan=IFACE"
                 )
-        own = [x for x in nics if x.type == "passthrough" or x.lan]
-        if len(own) > 1:
-            die(
-                f"{n.name}: nodes on different hosts reach each other on "
-                f"one NIC each, and it has {len(own)}: "
-                f"{', '.join(str(x) for x in own)}"
-            )
-        if own:
-            links[n.name] = "o2ib" if own[0].type == "passthrough" else "tcp"
-    lacking = [n.name for n in spec_nodes if n.name not in links]
+        for kind, own in (
+            ("VF", [x for x in nics if x.type == "passthrough"]),
+            ("lan= NIC", [x for x in nics if x.lan]),
+        ):
+            if len(own) > 1:
+                die(
+                    f"{n.name}: nodes on different hosts reach each other "
+                    f"on one {kind} each, and it has {len(own)}: "
+                    f"{', '.join(str(x) for x in own)}"
+                )
+        links[n.name] = {
+            "o2ib" if x.type == "passthrough" else "tcp"
+            for x in nics
+            if x.type == "passthrough" or x.lan
+        }
+    lacking = [n.name for n in spec_nodes if not links[n.name]]
     if lacking:
         die(
-            f"nodes on different hosts reach each other on one NIC each: "
+            f"nodes on different hosts reach each other on their own NICs: "
             f"give {', '.join(lacking)} a VF with --node-nic "
             f"NODE=passthrough:BDF (InfiniBand), or every node a NIC on "
             f"the hosts' shared Ethernet with --nic tcp:lan=IFACE (each "
             f"host's VM network is its own)"
         )
-    if len(set(links.values())) > 1:
-        ib = sorted(k for k, v in links.items() if v == "o2ib")
-        eth = sorted(k for k, v in links.items() if v == "tcp")
-        die(
-            f"nodes on different hosts must share one network: "
-            f"{', '.join(ib)} are on InfiniBand and {', '.join(eth)} on "
-            f"Ethernet (lan=)"
+    kinds = set().union(*links.values())
+    mixed = len(kinds) > 1
+    if mixed:
+        # Without an LNet router an InfiniBand-only node and an
+        # Ethernet-only one cannot meet, and every node reaches every
+        # other by name (pdsh, NFS): Ethernet is what all of them share,
+        # and servers are on both, for clients of either.
+        no_eth = sorted(k for k, v in links.items() if "tcp" not in v)
+        if no_eth:
+            die(
+                f"a cluster mixing InfiniBand and Ethernet meets on "
+                f"Ethernet: give {', '.join(no_eth)} a tcp:lan= NIC too "
+                f"(clients with a VF run LNet over InfiniBand)"
+            )
+        no_ib = sorted(
+            n.name
+            for n in spec_nodes
+            if n.is_server and "o2ib" not in links[n.name]
         )
+        if no_ib:
+            die(
+                f"a cluster mixing InfiniBand and Ethernet has its servers "
+                f"on both, for clients of either: give {', '.join(no_ib)} a "
+                f"VF with --node-nic NODE=passthrough:BDF"
+            )
     subnet = getattr(args, "cluster_subnet", None) or (
         remote_host.DEFAULT_CLUSTER_SUBNET
     )
+    order = [n.name for n in spec_nodes]
+    ib_addrs: dict[str, str] = {}
     try:
-        addrs = remote_host.cluster_addresses(
-            [n.name for n in spec_nodes], subnet
-        )
+        addrs = remote_host.cluster_addresses(order, subnet)
+        if mixed:
+            ib_all = remote_host.cluster_addresses(
+                order, remote_host.ib_subnet(subnet)
+            )
+            ib_addrs = {k: v for k, v in ib_all.items() if "o2ib" in links[k]}
     except ValueError as e:
         die(str(e))
-    return node_hosts, node_nics, addrs
+    return node_hosts, node_nics, addrs, ib_addrs
 
 
 def _root_nics(nics: list[str]) -> bool:
@@ -942,14 +997,29 @@ def _join_hosts_network(nodes: list[ClusterNode]) -> None:
 
     prefix = 24
     macs = {n.name: _lan_mac(n.name) for n in nodes}
-    fabric = "Ethernet" if any(macs.values()) else "InfiniBand"
+    mixed = any(n.ib_addr for n in nodes)
+    fabric = (
+        "Ethernet and InfiniBand"
+        if mixed
+        else "Ethernet"
+        if any(macs.values())
+        else "InfiniBand"
+    )
     print(f"\n--- Joining the nodes across hosts ({fabric} addresses)...")
     failed = _parallel_cluster_op(
         nodes,
         lambda node: _node_step(
             node,
-            remote_host.link_script(node.addr, prefix, macs[node.name]),
-            f"{node.addr} on the {fabric} link",
+            remote_host.link_script(
+                node.addr,
+                prefix,
+                macs[node.name],
+                node.ib_addr,
+                _lnet_nets(node),
+            ),
+            f"{node.addr}"
+            + (f" and {node.ib_addr}" if node.ib_addr else "")
+            + f" on the {fabric} link",
         ),
         success_verb="address set",
         failure_verb="address FAILED",
@@ -980,24 +1050,46 @@ def _join_hosts_network(nodes: list[ClusterNode]) -> None:
             failed.append(node.name)
     if failed:
         die(f"root keys not shared with {', '.join(failed)}")
-    # Each node reaches every other one by its cluster address.
-    probe = " && ".join(f"ping -c1 -W3 {n.addr} >/dev/null" for n in nodes)
+
+    # Each node reaches every other one by its cluster address, and a
+    # node on InfiniBand every other one there.
+    def probe_of(node: ClusterNode) -> str:
+        peers = [n.addr for n in nodes]
+        if node.ib_addr:
+            peers += [n.ib_addr for n in nodes if n.ib_addr]
+        return " && ".join(f"ping -c1 -W3 {a} >/dev/null" for a in peers)
+
     failed = _parallel_cluster_op(
         nodes,
-        lambda node: _node_step(node, probe, "reaches every node"),
+        lambda node: _node_step(node, probe_of(node), "reaches every node"),
         success_verb="reaches the others",
         failure_verb="cannot reach the others",
     )
     if failed:
-        hint = (
-            "is a subnet manager running on the fabric?"
-            if fabric == "InfiniBand"
-            else "are the lan= interfaces on one L2 network, and does it "
-            "let a port carry other MAC addresses (not Wi-Fi)?"
-        )
+        hints = []
+        if "InfiniBand" in fabric:
+            hints.append("is a subnet manager running on the fabric?")
+        if "Ethernet" in fabric:
+            hints.append(
+                "are the lan= interfaces on one L2 network, and does it "
+                "let a port carry other MAC addresses (not Wi-Fi)?"
+            )
+        hint = " ".join(hints)
         die(
             f"{', '.join(failed)} cannot reach every node over {fabric}: {hint}"
         )
+
+
+def _lnet_nets(node: ClusterNode) -> tuple[str, ...]:
+    """The nets LNet runs on *node* in a cluster that mixes fabrics.
+
+    Servers run both, for clients of either; a client runs InfiniBand
+    when it has a VF, else Ethernet.  Empty outside such a cluster: the
+    node's one link decides.
+    """
+    if not node.ib_addr:
+        return ()
+    return ("o2ib", "tcp") if node.is_server else ("o2ib",)
 
 
 def _lan_mac(name: str) -> str:
@@ -1569,7 +1661,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if network_issue:
         die(network_issue)
     nics = [str(n) for n in nic_specs]
-    node_hosts, node_nics, cluster_addrs = _placement(
+    node_hosts, node_nics, cluster_addrs, ib_addrs = _placement(
         args, spec_nodes, partners, nic_specs
     )
     kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
@@ -1652,9 +1744,11 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 where = node_hosts.get(node.name) or "this host"
                 extra = ", ".join(node_nics.get(node.name, [])) or "-"
                 addr = cluster_addrs.get(node.name, "")
+                ib = ib_addrs.get(node.name, "")
                 print(
                     f"  {node.name:20} on {where}; nics: {extra}"
                     + (f"; cluster address {addr}" if addr else "")
+                    + (f", InfiniBand {ib}" if ib else "")
                 )
         return
 
@@ -1788,6 +1882,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for node in node_specs:
         node.host = node_hosts.get(node.name, "")
         node.addr = cluster_addrs.get(node.name, "")
+        node.ib_addr = ib_addrs.get(node.name, "")
         if node.host:
             from . import remote_host
 
@@ -1813,6 +1908,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 **({"failover_for": n.failover_for} if n.failover_for else {}),
                 **({"host": n.host} if n.host else {}),
                 **({"addr": n.addr} if n.addr else {}),
+                **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
             }
             for n in node_specs
         ],
