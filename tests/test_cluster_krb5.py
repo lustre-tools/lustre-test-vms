@@ -160,3 +160,63 @@ def test_setup_refuses_nodes_that_name_a_uid_differently(
     assert "disagree on who owns uid 501" in err
     assert "co9-mds: sanityusr1" in err and "co9-c1: other" in err
     assert all(cmd.startswith("getent") for cmd in asked)
+
+
+def _mixed() -> ClusterInfo:
+    return _cluster(
+        ("co9-mds", ["mgs", "mds"]),
+        ("co9-oss", ["oss"]),
+        ("co9-c1", ["client"]),
+        ("co9-c2", ["client"]),
+    )
+
+
+def test_debian_clients_with_rhel_servers_are_accepted() -> None:
+    families = {
+        "co9-mds": "rhel",
+        "co9-oss": "rhel",
+        "co9-c1": "debian",
+        "co9-c2": "rhel",
+    }
+    assert cluster_krb5.family_problem(_mixed(), families) == ""
+
+
+def test_a_debian_server_is_refused() -> None:
+    families = {
+        "co9-mds": "rhel",
+        "co9-oss": "debian",
+        "co9-c1": "debian",
+        "co9-c2": "rhel",
+    }
+    problem = cluster_krb5.family_problem(_mixed(), families)
+    assert "co9-oss (KDC/server, debian)" in problem
+    assert "co9-c1" not in problem
+
+
+def test_the_kdc_must_be_rhel_and_every_node_is_checked() -> None:
+    families = {
+        "co9-mds": "debian",
+        "co9-oss": "rhel",
+        "co9-c1": "rhel",
+        "co9-c2": "suse",
+    }
+    problem = cluster_krb5.family_problem(_mixed(), families)
+    assert "co9-mds (KDC/server, debian)" in problem
+    assert "co9-c2 (client, suse)" in problem
+
+
+def test_a_failover_partner_counts_as_a_server() -> None:
+    c = ClusterInfo(
+        name="co9",
+        nodes=[
+            {"name": "co9-mds", "roles": ["mgs", "mds"]},
+            {
+                "name": "co9-mds-fo",
+                "roles": ["failover"],
+                "failover_for": "co9-mds",
+            },
+            {"name": "co9-c1", "roles": ["client"]},
+        ],
+    )
+    families = {"co9-mds": "rhel", "co9-mds-fo": "debian", "co9-c1": "debian"}
+    assert "co9-mds-fo (KDC/server" in cluster_krb5.family_problem(c, families)

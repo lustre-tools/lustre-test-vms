@@ -1,20 +1,39 @@
 #!/bin/bash
 # Kerberos client configuration for one Lustre node, run as root by
-# `ltvm cluster krb5`.  Usage: krb5-node.sh REALM KDC_HOST
+# `ltvm cluster krb5`, on EL and on Debian/Ubuntu.  Usage: krb5-node.sh
+# REALM KDC_HOST
 set -euo pipefail
 
 REALM=$1
 KDC=$2
 
-# in images built since they joined packages-test.txt; dnf for older ones
-pkgs="krb5-workstation sssd-kcm keyutils"
-rpm -q $pkgs > /dev/null || dnf install -y -q $pkgs
+# In images built since they joined packages-test.txt (and the debian
+# package maps); installed here for older ones.
+if command -v dnf > /dev/null; then
+	pkgs="krb5-workstation sssd-kcm keyutils"
+	rpm -q $pkgs > /dev/null || dnf install -y -q $pkgs
+elif command -v apt-get > /dev/null; then
+	pkgs="krb5-user sssd-kcm keyutils"
+	if ! dpkg -s $pkgs > /dev/null 2>&1; then
+		export DEBIAN_FRONTEND=noninteractive
+		apt-get update -qq
+		apt-get install -y -qq --no-install-recommends $pkgs
+	fi
+else
+	echo "no dnf or apt-get: cannot install the Kerberos client"
+	exit 1
+fi
 
-# sssd-kcm's drop-in makes KCM: the default ccache ahead of anything
-# krb5.conf says; keep the keyring default (sanity-krb5 test_11 asks for
-# KCM itself).
-sed -i 's/^[[:space:]]*default_ccache_name/#&/' \
-	/etc/krb5.conf.d/kcm_default_ccache
+# sssd-kcm's drop-in (EL's kcm_default_ccache) makes KCM: the default
+# ccache ahead of anything krb5.conf says; keep the keyring default
+# (sanity-krb5 test_11 asks for KCM itself).  krb5.conf below includes
+# the directory, which Debian does not create.
+mkdir -p /etc/krb5.conf.d
+for f in /etc/krb5.conf.d/*; do
+	if [[ -f $f ]]; then
+		sed -i 's/^[[:space:]]*default_ccache_name/#&/' "$f"
+	fi
+done
 systemctl enable -q --now sssd-kcm.socket
 
 # The request-key rule for lgss_keyring is Lustre's own

@@ -616,7 +616,8 @@ cannot pass there.  SSK needs nothing more.  sanity-krb5 needs a KDC and
 keytabs, which one command sets up after `cluster deploy` (KDC on the
 first MDS, realm LTVM.TEST; rerunning keeps the keys, recreating the
 cluster loses them).  The lgss_keyring request-key rule comes with the
-deployed Lustre, not from this command:
+deployed Lustre, not from this command.  Servers must be Rocky (EL);
+clients may be Rocky or Ubuntu/Debian (`--node-target co2-c1=ubuntu2404`):
 
 ```bash
 ltvm cluster deploy co2 --lustre-tree ~/lustre-release

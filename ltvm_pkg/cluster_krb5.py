@@ -7,7 +7,8 @@ that own sanity-krb5's uids (RUNAS_ID 500 and 501) get password
 principals, named as the nodes name them, since krb5_login.sh kinits as
 `getent passwd $UID`.  The request-key rule for lgss_keyring
 is Lustre's own, from the deployed tree, so Lustre must be deployed
-first.  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
+first.  Servers and the KDC are rhel-family; clients may also be
+debian-family (Ubuntu, Debian).  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
 this module.
 
 A single VM cannot run sanity-krb5 at all: every connection there is
@@ -58,6 +59,35 @@ def _run_script(
 def kdc_node(cluster: ClusterInfo) -> ClusterNode:
     mds = cluster.mds_nodes()
     return mds[0] if mds else cluster.mgs_node()
+
+
+# OS families krb5-node.sh configures.  The KDC (krb5-kdc.sh) and the
+# servers stay rhel: an Ubuntu server's lsvcgssd is untried.
+CLIENT_FAMILIES = ("rhel", "debian")
+SERVER_FAMILIES = ("rhel",)
+
+
+def family_problem(cluster: ClusterInfo, families: dict[str, str]) -> str:
+    """Why ``cluster krb5`` cannot set up these nodes, or "".
+
+    ``families`` maps each node to its target's OS family.  Every node
+    is checked, so a mixed cluster is refused before anything runs.
+    """
+    kdc = kdc_node(cluster).name
+    bad = []
+    for n in cluster.get_nodes():
+        fam = families[n.name]
+        server = n.is_server or n.name == kdc
+        allowed = SERVER_FAMILIES if server else CLIENT_FAMILIES
+        if fam not in allowed:
+            what = "KDC/server" if server else "client"
+            bad.append(f"{n.name} ({what}, {fam})")
+    if not bad:
+        return ""
+    return (
+        "cluster krb5 supports rhel-family servers and rhel- or "
+        "debian-family (Ubuntu, Debian) clients; not: " + ", ".join(bad)
+    )
 
 
 def uid_owners(
@@ -173,7 +203,11 @@ def cmd_cluster_krb5(args: argparse.Namespace) -> None:
         )
     from .vm_commands import _os_family_for_vm
 
-    family = _os_family_for_vm(VMInfo.load(names[0]), "krb5")
-    if family != "rhel":
-        die(f"cluster krb5 supports rhel-family targets only, not {family}")
+    families = {
+        n.name: _os_family_for_vm(VMInfo.load(n.name), "krb5")
+        for n in cluster.get_nodes()
+    }
+    problem = family_problem(cluster, families)
+    if problem:
+        die(problem)
     setup(cluster, realm=args.realm, timeout=args.timeout)

@@ -1841,7 +1841,10 @@ MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
 its own /etc/krb5.keytab, password principals for the test users.  The
 guest-side work is `krb5-node.sh` and `krb5-kdc.sh` beside it, piped to
-`bash -s`.  rhel-family targets only (dnf, sssd-kcm's drop-in).
+`bash -s`.  The servers and the KDC must be rhel-family; clients may also
+be debian-family (Ubuntu, Debian), whose images carry sssd-kcm but not
+the KDC.  `family_problem` checks every node before anything runs.  An
+Ubuntu server is refused: its lsvcgssd is untried.
 
 The framework runs every remote command through pdsh.  The rocky10
 and mainline images take it from the epel-10 branch (their 10.1 base
