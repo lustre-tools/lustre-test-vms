@@ -2392,7 +2392,9 @@ def cmd_llmount(args: argparse.Namespace) -> None:
         sys.exit(EXIT_NOT_FOUND)
     vm_claim.require(name, "unmount" if cleanup else "mount")
 
-    if not is_running(vm):
+    from .remote_host import host_of
+
+    if not host_of(vm) and not is_running(vm):
         print(f"error: VM '{name}' not running", file=sys.stderr)
         sys.exit(EXIT_UNREACHABLE)
 
@@ -3037,7 +3039,11 @@ def cmd_exec(args: argparse.Namespace) -> int:
         return _handler_error(args, "vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
     vm = VMInfo.load(args.name)
-    if not is_running(vm):
+    from .remote_host import host_of
+
+    # A cluster node on another host has no QEMU here: ssh, which goes
+    # through that host, finds out whether it is up.
+    if not host_of(vm) and not is_running(vm):
         return _handler_error(
             args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
         )

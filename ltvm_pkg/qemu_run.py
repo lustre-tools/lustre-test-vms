@@ -1654,7 +1654,7 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
     service -- does not bound it, and the user manager's app.slice does.
     ``None`` means the caller's cgroup, as for a root QEMU.
     """
-    if os.geteuid() == 0 or any(n.type == "passthrough" for n in vm.nics):
+    if os.geteuid() == 0 or any(n.needs_root for n in vm.nics):
         return None
     if not _guest_scope(vm) or not rootless.readiness().ok:
         return None
@@ -1705,6 +1705,103 @@ def vhost_net_usable(as_user: bool) -> bool:
         return False
     os.close(fd)
     return True
+
+
+# First descriptor a macvtap NIC's /dev/tapN is opened on for QEMU.
+_MACVTAP_FD0 = 10
+# Where the host's interfaces and their character devices are.
+_SYS_NET = Path("/sys/class/net")
+_DEV = Path("/dev")
+
+
+def _off_lan(vm: VMInfo, addrs: list[str]) -> list[str]:
+    """*addrs* (one per extra NIC) with a lan= NIC's left empty.
+
+    A NIC on a host's own network must not take ltvm's automatic data
+    address: other hosts' VMs on that network pick theirs from the same
+    pool.  The guest leaves an empty entry unaddressed; a cluster across
+    hosts gives the NIC its --cluster-subnet address.
+    """
+    return [
+        "" if i < len(vm.nics) and vm.nics[i].lan else a
+        for i, a in enumerate(addrs)
+    ]
+
+
+def _lan_member_problem(lan: str) -> str:
+    """Why *lan* cannot carry a macvtap, or "".
+
+    A port of a bridge or a bond hands every frame to its master (the
+    kernel's one rx handler on it is taken: `ip link add` says only
+    "Device or resource busy"), and the host's traffic runs on the
+    master, so the master is the interface to name.
+    """
+    master = _SYS_NET / lan / "master"
+    if not master.exists():
+        return ""
+    name = Path(os.readlink(master)).name
+    if (_SYS_NET / lan / "brport").exists():
+        what, use = "bridge", f"; name the bridge: tcp:lan={name}"
+    elif (_SYS_NET / lan / "bonding_slave").exists():
+        what, use = "bond", f"; name the bond: tcp:lan={name}"
+    else:
+        what, use = "device", f"; name that: tcp:lan={name}"
+    return f"--nic tcp:lan={lan}: {lan} is a port of {what} {name}{use}"
+
+
+def _lan_port(lan: str, tap: str, mac: str, user: str) -> str:
+    """Put NIC device *tap* on host interface *lan*; as root.
+
+    A bridge gets a TAP, as ltvm's own bridge does.  Any other
+    interface gets a macvtap in bridge mode, which needs no change to
+    the host's network: VMs on it reach each other and the rest of the
+    network, though not this host through it.  Returns the macvtap's
+    character device for QEMU, or "" for a TAP.
+    """
+    base = _SYS_NET / lan
+    if not base.exists():
+        die(f"--nic tcp:lan={lan}: this host has no interface {lan}")
+    if (base / "bridge").exists():
+        for cmd in (
+            ["ip", "tuntap", "add", "dev", tap, "mode", "tap", "user", user],
+            ["ip", "link", "set", tap, "master", lan],
+            ["ip", "link", "set", tap, "up"],
+        ):
+            sudo_run(cmd, check=True, quiet=True)
+        return ""
+    problem = _lan_member_problem(lan)
+    if problem:
+        die(problem)
+    sudo_run(
+        [
+            "ip",
+            "link",
+            "add",
+            "link",
+            lan,
+            "name",
+            tap,
+            "type",
+            "macvtap",
+            "mode",
+            "bridge",
+        ],
+        check=True,
+        quiet=True,
+    )
+    sudo_run(
+        ["ip", "link", "set", tap, "address", mac, "up"],
+        check=True,
+        quiet=True,
+    )
+    index = (_SYS_NET / tap / "ifindex").read_text().strip()
+    dev = _DEV / f"tap{int(index)}"
+    # udev makes the node; it is usually there before ip(8) returns.
+    for _ in range(50):
+        if dev.exists():
+            return str(dev)
+        time.sleep(0.1)
+    die(f"--nic tcp:lan={lan}: {dev} for macvtap {tap} did not appear")
 
 
 def bridge_netdev(
@@ -2009,7 +2106,9 @@ def _start_qemu(vm: VMInfo) -> None:
         # The prefix travels in its own parallel array, which such an
         # image simply ignores -- and 24 is what it assumes anyway.
         if vm.nic_ips:
-            fc_nic_ips_fragment = f" fc_nic_ips={','.join(vm.nic_ips)}"
+            fc_nic_ips_fragment = (
+                f" fc_nic_ips={','.join(_off_lan(vm, vm.nic_ips))}"
+            )
             fc_nic_prefixes_fragment = " fc_nic_prefixes=" + prefixes(vm)
         # The extras' IPv6 addresses travel in their own pair of
         # parallel arrays, omitted entirely when there are none: a VM
@@ -2017,7 +2116,9 @@ def _start_qemu(vm: VMInfo) -> None:
         # cmdline, and an image built before them ignores two unknown
         # parameters.
         if vm.nic_ip6s:
-            fc_nic_ip6s_fragment = f" fc_nic_ip6s={','.join(vm.nic_ip6s)}"
+            fc_nic_ip6s_fragment = (
+                f" fc_nic_ip6s={','.join(_off_lan(vm, vm.nic_ip6s))}"
+            )
             fc_nic_ip6_prefixes_fragment = " fc_nic_ip6_prefixes=" + prefixes(
                 vm, ipv6=True
             )
@@ -2106,10 +2207,13 @@ def _start_qemu(vm: VMInfo) -> None:
     # On a shared host QEMU runs as the user.  On Linux each NIC's tap
     # is created by the bridge helper and goes away with QEMU; on macOS
     # QEMU connects to socket_vmnet's socket itself.  Passthrough still
-    # needs a root QEMU for the vfio device.
+    # needs a root QEMU for the vfio device, and a NIC on a host
+    # interface (lan=) one for its TAP or macvtap.
     helper: Path | None = None
     as_user = False
-    if not has_passthrough and os.geteuid() != 0:
+    if macos and any(n.lan for n in vm.nics):
+        die(f"{vm.name}: --nic tcp:lan= works on Linux hosts only")
+    if not any(n.needs_root for n in vm.nics) and os.geteuid() != 0:
         ready = rootless.readiness()
         if ready.ok:
             helper = ready.helper
@@ -2166,8 +2270,17 @@ def _start_qemu(vm: VMInfo) -> None:
     # vfio-pci with no TAP for passthrough).  Keep the construction
     # shape as a per-type dispatch so those follow-ups slot in without
     # reworking this loop.
+    # A macvtap NIC's QEMU end is its /dev/tapN, opened by the root
+    # shell that execs QEMU (sudo closes inherited descriptors): NIC
+    # index -> (descriptor, device).
+    macvtaps: dict[int, tuple[int, str]] = {}
     for _idx, _nic, _tap, _mac in extra_nics:
         _base_type = _nic.type
+        if _nic.lan:
+            macvtap = _lan_port(_nic.lan, _tap, _mac, _user)
+            if macvtap:
+                macvtaps[_idx] = (_MACVTAP_FD0 + len(macvtaps), macvtap)
+            continue
         if _base_type in ("tcp", "softroce"):
             # softroce presents to QEMU exactly like tcp (a virtio-net
             # on the bridge); the rxe layer is built inside the guest
@@ -2372,6 +2485,13 @@ def _start_qemu(vm: VMInfo) -> None:
                     f"stream,id={_netdev_id},addr.type=unix,"
                     f"addr.path={vmnet_socket},server=off"
                 )
+            elif _idx in macvtaps:
+                _netdev_arg = f"tap,id={_netdev_id},fd={macvtaps[_idx][0]}" + (
+                    ",vhost=on" if vhost else ""
+                )
+            elif _nic.lan:
+                # A TAP ltvm made on the host's bridge: no helper.
+                _netdev_arg = bridge_netdev(_netdev_id, _tap, None, vhost)
             else:
                 _netdev_arg = bridge_netdev(_netdev_id, _tap, helper, vhost)
             qemu_args += [
@@ -2458,6 +2578,10 @@ def _start_qemu(vm: VMInfo) -> None:
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
+
+    if macvtaps:
+        opens = " ".join(f"{fd}<>{dev}" for fd, dev in macvtaps.values())
+        qemu_args = ["sh", "-c", f'exec "$@" {opens}', "qemu", *qemu_args]
 
     try:
         _prepare_log(vm)
@@ -2579,6 +2703,10 @@ def _signal_qemu(vm: VMInfo, sig: int) -> bool:
     silently doing nothing.  Returns False when the signal could not
     be sent: sudo refused, or had no terminal to ask for a password.
     """
+    # pid 0 would signal our own process group: a VM record with no
+    # QEMU here (never started, or a cluster node on another host).
+    if vm.pid <= 0 or vm.remote_host:
+        return False
     try:
         os.kill(vm.pid, sig)
         return True

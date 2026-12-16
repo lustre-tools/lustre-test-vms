@@ -581,6 +581,14 @@ class TestLnetFromProbe:
         lnet = vm_cluster.lnet_from_probe(_probe("tcp0(eth1,eth0),o2ib0(eth0)"))
         assert lnet.mgsnid == "172.16.100.23@tcp"
 
+    def test_all_nets_lists_every_nid(self) -> None:
+        """A cluster mixing fabrics: MGSNID names the MGS on each net."""
+        lnet = vm_cluster.lnet_from_probe(
+            _probe("o2ib0(eth0),tcp0(eth1,eth0)"), all_nets=True
+        )
+        assert lnet.nettype == "o2ib"
+        assert lnet.mgsnid == "192.168.122.10@o2ib,172.16.100.23@tcp"
+
     def test_nonzero_net_index_is_kept(self) -> None:
         lnet = vm_cluster.lnet_from_probe(_probe("tcp1(eth1)"))
         assert lnet.nettype == "tcp"

@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -634,13 +635,16 @@ class Ops:
             (dest / "crash-dmesg.txt").write_text(
                 r.stdout or "(no vmcore-dmesg)\n"
             )
-            ip = VMInfo.load(vm).ip
-            ssh = " ".join(
+            from .remote_host import via
+
+            ip, hop = via(VMInfo.load(vm).ip)
+            ssh = shlex.join(
                 [
                     *suite_run.sshpass_argv(),
                     "ssh",
                     *suite_run.SSH_OPTS,
                     *suite_run._SSH_EXTRA,
+                    *hop,
                 ]
             )
             subprocess.run(

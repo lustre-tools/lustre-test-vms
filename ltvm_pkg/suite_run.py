@@ -695,8 +695,10 @@ DEBUG_LOG_GLOB = "*.debug_log.*"
 def rsync_argv(
     t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
 ) -> list[str]:
-    ip = VMInfo.load(t.exec_node).ip
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    from .remote_host import via
+
+    ip, hop = via(VMInfo.load(t.exec_node).ip)
+    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA, *hop])
     exclude = [] if debug_logs else ["--exclude", DEBUG_LOG_GLOB]
     return [
         "rsync",
@@ -856,7 +858,15 @@ def failed(status: RunStatus, summary: dict[str, Any]) -> bool:
 
 
 def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
-    down = [n for n in nodes if not is_running(VMInfo.load(n))]
+    from . import remote_host
+
+    def up(vm: VMInfo) -> bool:
+        host = remote_host.host_of(vm)
+        if host:  # a cluster node on another host: ask that host
+            return remote_host.state(vm.name, host) == "up"
+        return is_running(vm)
+
+    down = [n for n in nodes if not up(VMInfo.load(n))]
     if not down:
         return
     if t.kind == "cluster":

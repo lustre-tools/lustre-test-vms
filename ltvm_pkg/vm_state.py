@@ -591,6 +591,11 @@ EXIT_UNREACHABLE = 4
 # ── VM data ──────────────────────────────────────────────
 
 
+def remote_dir() -> Path:
+    """Where the copies of other hosts' VM records live."""
+    return SOCKETS / "remote"
+
+
 @dataclass
 class VMInfo:
     name: str
@@ -734,9 +739,17 @@ class VMInfo:
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
     eth0_speed: int | None = None
+    # For a node of a cluster that spans hosts (`cluster create
+    # --node-host`): the ssh destination of the host whose ltvm runs this
+    # VM.  Its record here is a copy of that host's, kept under
+    # SOCKETS/remote/ so nothing that manages local QEMU processes sees
+    # it, and its IP is spelled IP~HOST, which ssh reaches through HOST.
+    remote_host: str = ""
 
     @property
     def info_path(self) -> Path:
+        if self.remote_host:
+            return remote_dir() / f"{self.name}.info"
         return SOCKETS / f"{self.name}.info"
 
     @property
@@ -880,7 +893,10 @@ class VMInfo:
             f"DISK_PREALLOC={self.disk_prealloc}\n"
             f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
+            + (f"REMOTE_HOST={self.remote_host}\n" if self.remote_host else "")
         )
+        if self.remote_host:
+            self.info_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(self.info_path, text)
 
     @property
@@ -1000,6 +1016,8 @@ class VMInfo:
     def load(name: str) -> VMInfo:
         path = SOCKETS / f"{name}.info"
         if not path.exists():
+            path = remote_dir() / f"{name}.info"
+        if not path.exists():
             raise VMNotFound(name)
         vals = {}
         for line in path.read_text().splitlines():
@@ -1106,6 +1124,7 @@ class VMInfo:
                 if size
             ],
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
+            remote_host=vals.get("REMOTE_HOST", ""),
         )
 
     @staticmethod
@@ -1169,6 +1188,15 @@ class ClusterNode:
     # For a failover partner (`cluster create --failover`): the node
     # whose disks this one attaches and whose targets it can mount.
     failover_for: str = ""
+    # In a cluster that spans hosts (`--node-host`): the ssh destination
+    # of the host this node runs on ("" for this host), and its address
+    # on the network the nodes share across hosts, which the nodes'
+    # /etc/hosts names it by.
+    host: str = ""
+    addr: str = ""
+    # In a cluster that mixes fabrics, where addr is on the hosts'
+    # Ethernet: the node's address on InfiniBand, when it has a VF.
+    ib_addr: str = ""
 
     @property
     def is_server(self) -> bool:
