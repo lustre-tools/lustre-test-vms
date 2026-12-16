@@ -1728,6 +1728,27 @@ def _off_lan(vm: VMInfo, addrs: list[str]) -> list[str]:
     ]
 
 
+def _lan_member_problem(lan: str) -> str:
+    """Why *lan* cannot carry a macvtap, or "".
+
+    A port of a bridge or a bond hands every frame to its master (the
+    kernel's one rx handler on it is taken: `ip link add` says only
+    "Device or resource busy"), and the host's traffic runs on the
+    master, so the master is the interface to name.
+    """
+    master = _SYS_NET / lan / "master"
+    if not master.exists():
+        return ""
+    name = Path(os.readlink(master)).name
+    if (_SYS_NET / lan / "brport").exists():
+        what, use = "bridge", f"; name the bridge: tcp:lan={name}"
+    elif (_SYS_NET / lan / "bonding_slave").exists():
+        what, use = "bond", f"; name the bond: tcp:lan={name}"
+    else:
+        what, use = "device", f"; name that: tcp:lan={name}"
+    return f"--nic tcp:lan={lan}: {lan} is a port of {what} {name}{use}"
+
+
 def _lan_port(lan: str, tap: str, mac: str, user: str) -> str:
     """Put NIC device *tap* on host interface *lan*; as root.
 
@@ -1748,6 +1769,9 @@ def _lan_port(lan: str, tap: str, mac: str, user: str) -> str:
         ):
             sudo_run(cmd, check=True, quiet=True)
         return ""
+    problem = _lan_member_problem(lan)
+    if problem:
+        die(problem)
     sudo_run(
         [
             "ip",

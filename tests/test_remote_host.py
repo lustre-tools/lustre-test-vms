@@ -516,6 +516,36 @@ class TestLanPort:
         monkeypatch.setattr(qemu_run, "sudo_run", fake_sudo_run)
         return qemu_run, cmds, dev
 
+    @pytest.mark.parametrize(
+        ("mark", "master", "says"),
+        [
+            (
+                "brport",
+                "br0",
+                "port of bridge br0; name the bridge: tcp:lan=br0",
+            ),
+            ("bonding_slave", "bond0", "port of bond bond0; name the bond"),
+        ],
+    )
+    def test_member_port_is_refused(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        mark: str,
+        master: str,
+        says: str,
+    ) -> None:
+        qemu_run, cmds, _dev = self._host(tmp_path, monkeypatch, bridge=False)
+        port = qemu_run._SYS_NET / "eno1"
+        (qemu_run._SYS_NET / master).mkdir()
+        (port / "master").symlink_to(f"../{master}")
+        (port / mark).mkdir()
+        with pytest.raises(SystemExit):
+            qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
+        assert says in capsys.readouterr().err
+        assert cmds == []
+
     def test_bridge_gets_a_tap(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

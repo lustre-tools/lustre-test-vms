@@ -809,6 +809,17 @@ ltvm suite run mh sanity --wait
   host.  Wired Ethernet only: Wi-Fi, and switches or clouds that allow
   one MAC per port, drop the VMs' frames.  A macvtap VM cannot reach
   its own host through that NIC (it does not need to).
+- One port per host is enough: the port the host itself uses works,
+  and the host keeps its address.  When that port is in a bridge or a
+  bond, name the bridge or bond (`lan=br0`); ltvm refuses the member
+  port.  A spare port (`lan=eno2`) keeps the cluster's traffic off
+  the host's own.  The nodes' addresses travel on that wire like any
+  other's: on a shared LAN pick a `--cluster-subnet` nobody uses
+  there, and remember the nodes are test images that let root in
+  over ssh; on a LAN you do not trust, use a port or VLAN of their
+  own.  If the host filters bridged traffic (bridge-nf-call-iptables
+  on, as Docker sets it), its firewall applies to a bridge's VMs; a
+  macvtap's traffic bypasses the host's firewall.
 - `--cluster-subnet CIDR` (default 10.199.0.0/24): each node's link
   gets an address from it, in node order; on a shared Ethernet pick
   one no other machine uses.  `/etc/hosts` on every node names the
