@@ -17,9 +17,15 @@ sed -i 's/^[[:space:]]*default_ccache_name/#&/' \
 	/etc/krb5.conf.d/kcm_default_ccache
 systemctl enable -q --now sssd-kcm.socket
 
-mkdir -p /etc/request-key.d
-echo "create lgssc * * $(command -v lgss_keyring) %o %k %t %d %c %u %g %T %P %S" \
-	> /etc/request-key.d/lgssc.conf
+# The request-key rule for lgss_keyring is Lustre's own
+# (/etc/request-key.d/lgssc.conf, installed with the tools); its key
+# type changed with LU-21092, so it must come from the Lustre deployed.
+if [[ ! -f /etc/request-key.d/lgssc.conf ]] ||
+	! command -v lgss_keyring > /dev/null; then
+	echo "no lgss_keyring or /etc/request-key.d/lgssc.conf:" \
+		"deploy a Lustre built with GSS first"
+	exit 1
+fi
 
 # Lustre names a node's principals after the reverse lookup of its NID.
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')

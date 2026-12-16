@@ -613,10 +613,13 @@ Security suites need a cluster, not one VM: on a single node every
 connection is over `0@lo`, which Lustre never gives a security flavor
 (LU-13343), so sanity-krb5 and sanity-sec's SSK runs (`SHARED_KEY=true`)
 cannot pass there.  SSK needs nothing more.  sanity-krb5 needs a KDC and
-keytabs, which one command sets up (KDC on the first MDS, realm
-LTVM.TEST; rerunning keeps the keys, recreating the cluster loses them):
+keytabs, which one command sets up after `cluster deploy` (KDC on the
+first MDS, realm LTVM.TEST; rerunning keeps the keys, recreating the
+cluster loses them).  The lgss_keyring request-key rule comes with the
+deployed Lustre, not from this command:
 
 ```bash
+ltvm cluster deploy co2 --lustre-tree ~/lustre-release
 ltvm cluster krb5 co2
 ```
 

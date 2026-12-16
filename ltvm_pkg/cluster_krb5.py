@@ -1,10 +1,11 @@
 """Kerberos for a cluster: the setup Lustre's sanity-krb5 needs.
 
 The KDC runs on the cluster's first MDS node (the MGS node when it has
-none).  Every node gets krb5.conf naming it, its own lustre_{mgs,mds,
-oss,root}/<node> and host/<node> keys in /etc/krb5.keytab, and the
-request-key line for lgss_keyring; the test users get password
-principals.  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
+none).  Every node gets krb5.conf naming it and its own lustre_{mgs,
+mds,oss,root}/<node> and host/<node> keys in /etc/krb5.keytab; the test
+users get password principals.  The request-key rule for lgss_keyring
+is Lustre's own, from the deployed tree, so Lustre must be deployed
+first.  The guest-side work is krb5-node.sh and krb5-kdc.sh beside
 this module.
 
 A single VM cannot run sanity-krb5 at all: every connection there is
