@@ -28,16 +28,16 @@ from ltvm_pkg.target_config import TargetConfig
 GOLDEN = [
     ("rocky8", "container", None, None, "f4c47eb9eaee15b0"),
     ("rocky8", "kernel", None, None, "e62e0946be2d3db1"),
-    ("rocky8", "image", None, None, "e71fbf8f6d477e19"),
-    ("rocky9", "container", None, None, "0945951ffb14ddab"),
-    ("rocky9", "kernel", None, None, "e3b0c2b2722bbc13"),
-    ("rocky9", "image", None, None, "809ca760b7078e33"),
+    ("rocky8", "image", None, None, "a45512b800104be4"),
+    ("rocky9", "container", None, None, "cfe920273a757480"),
+    ("rocky9", "kernel", None, None, "4beb2d0ec0f70610"),
+    ("rocky9", "image", None, None, "afc6841893643a64"),
     ("rocky9-64k", "container", None, None, "3f77b553f13af02e"),
     ("rocky9-64k", "kernel", None, None, "786e9391c88aceba"),
     ("rocky9-64k", "image", None, None, "641de4d6ef1e0f48"),
-    ("rocky10", "container", None, None, "54e8bdccbcf0ac2b"),
-    ("rocky10", "kernel", None, None, "5b2896dd9a4139a0"),
-    ("rocky10", "image", None, None, "6725d2e1db7b3246"),
+    ("rocky10", "container", None, None, "2f29f43e435a0ce3"),
+    ("rocky10", "kernel", None, None, "e6384b12a794ccea"),
+    ("rocky10", "image", None, None, "139c17177df11b3f"),
     ("rocky10-kasan", "container", None, None, "f760157a5903ed34"),
     ("rocky10-kasan", "kernel", None, None, "4848f25cde52c2d9"),
     ("rocky10-kasan", "image", None, None, "ca5df6cdae6654d6"),
@@ -64,11 +64,11 @@ GOLDEN = [
     ("opensuse156", "image", None, None, "36e5bb350cbf48aa"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
-    ("rocky9", "container", None, "mofed-24", "7628a186d8d1b89b"),
-    ("rocky9", "image", None, "mofed-24", "794201c209277765"),
+    ("rocky9", "container", None, "mofed-24", "043403c837b1857e"),
+    ("rocky9", "image", None, "mofed-24", "38f2fed7ae579575"),
     # An explicitly named kernel.
-    ("rocky9", "kernel", "5.14-rhel9.5", None, "4b8cb32cd59e3ec8"),
-    ("rocky9", "image", "5.14-rhel9.5", None, "1df9d0c8f35bf225"),
+    ("rocky9", "kernel", "5.14-rhel9.5", None, "9eb49d596d8e63eb"),
+    ("rocky9", "image", "5.14-rhel9.5", None, "6b9907ae790e956e"),
 ]
 
 
@@ -114,7 +114,7 @@ def test_extra_bytes_still_fold_in() -> None:
     vmlinuz -- the exact workflow ltvm exists for.
     """
     tc = TargetConfig("rocky9")
-    assert tc.input_hash("kernel", extra=b"patchbytes") == "46805f93902a4dd5"
+    assert tc.input_hash("kernel", extra=b"patchbytes") == "95528dd0d12650ab"
     assert tc.input_hash("kernel", extra=b"patchbytes") != tc.input_hash(
         "kernel"
     )

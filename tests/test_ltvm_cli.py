@@ -1212,7 +1212,7 @@ class TestValidationGating:
         # Seed a fake kernel + snapshot so cmd_publish's
         # _resolve_kernel + snapshot-presence check both pass without
         # a real build tree.
-        kdir = tc.output_dir / "kernels" / "5.14-rhel9.7"
+        kdir = tc.output_dir / "kernels" / "5.14-rhel9.9"
         snap_dir = kdir / "lustre-artifacts"
         snap_dir.mkdir(parents=True)
         (kdir / "vmlinux").write_text("")

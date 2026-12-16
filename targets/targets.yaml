@@ -73,7 +73,7 @@ targets:
       - 5.14-rhel9.1
       config:
         CONFIG_XEN_PVH: y
-      default: 5.14-rhel9.7
+      default: 5.14-rhel9.9
     lustre:
       mode: server_ldiskfs
     os_name: rocky
@@ -166,7 +166,7 @@ targets:
         # unavailable on this target.  The driver is upstream in 6.12;
         # Red Hat disabled it by policy, not because it is broken.
         CONFIG_RDMA_RXE: m
-      default: 6.12-rhel10.0
+      default: 6.12-rhel10.3
     lustre:
       mode: server_ldiskfs
     os_name: rocky
