@@ -1870,7 +1870,12 @@ def build_parser() -> argparse.ArgumentParser:
             "speed=MBPS (tcp, softroce) is the link speed the "
             "NIC advertises, "
             f"default {DEFAULT_SPEED}; speed=0 or speed=none advertises "
-            "none, as upstream CI's VMs do."
+            "none, as upstream CI's VMs do.  lan=IFACE (tcp, Linux) "
+            "puts the NIC on the host's own network instead of ltvm's "
+            "NAT'd bridge: its TAP joins IFACE when that is a bridge, "
+            "else it is a macvtap on IFACE (no change to the host's "
+            "network; the VM cannot reach this host through it).  It "
+            "gets no automatic address, and QEMU runs as root."
         ),
     )
     _add_eth0_speed_arg(_vm_create_args)
@@ -3022,10 +3027,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run one node on another host: HOST is an ssh destination "
         "(host or user@host) where the same ltvm is installed, which "
         "creates the VM there; this host builds, deploys and runs the "
-        "cluster, reaching the node through HOST.  Nodes on different "
-        "hosts talk over InfiniBand, so each node needs a VF of its "
-        "host's HCA (--node-nic VM=passthrough:BDF).  Repeat for more "
-        "nodes.",
+        "cluster, reaching the node through HOST.  Each node needs one "
+        "NIC on a network the hosts share: a VF of its host's HCA "
+        "(--node-nic VM=passthrough:BDF, LNet o2ib), or a NIC on the "
+        "hosts' own Ethernet (--nic tcp:lan=IFACE, LNet tcp).  Repeat "
+        "for more nodes.",
     )
     ccp.add_argument(
         "--node-nic",
@@ -3042,9 +3048,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="cluster_subnet",
         default=None,
         metavar="CIDR",
-        help="With --node-host: the IPv4 subnet the nodes' InfiniBand "
-        "interfaces get their addresses from, in node order "
-        "(default 10.199.0.0/24).",
+        help="With --node-host: the IPv4 subnet the nodes' links to "
+        "the other hosts (InfiniBand or lan=) get their addresses "
+        "from, in node order (default 10.199.0.0/24).  On a shared "
+        "Ethernet, pick one no other machine there uses.",
     )
     ccp.add_argument(
         "--failover",

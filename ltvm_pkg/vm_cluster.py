@@ -761,7 +761,7 @@ def _create_one_node(
         cmd = remote_host.host_ltvm_argv(
             host,
             cmd,
-            sudo=any(n.startswith("passthrough") for n in nics or []),
+            sudo=_root_nics(nics or []),
             env=env,
         )
     else:
@@ -796,8 +796,10 @@ def _placement(
     Returns (node_hosts, node_nics, cluster_addrs): the ssh destination
     of each node placed on another host (`--node-host`), each node's
     extra NICs besides --nic (`--node-nic`), and, when the cluster spans
-    hosts, every node's address on the network they share (the IPoIB
-    interface of its passthrough NIC, from --cluster-subnet).
+    hosts, every node's address on the network they share, from
+    --cluster-subnet.  That network is InfiniBand (each node's
+    passthrough VF, IPoIB) or the hosts' own Ethernet (each node's
+    tcp:lan= NIC); each node has exactly one NIC on it.
     """
     from . import remote_host
     from .vm_commands import parse_nics
@@ -847,16 +849,53 @@ def _placement(
             "--nic passthrough gives every node the same device; give "
             "each node its own with --node-nic NODE=passthrough:BDF"
         )
-    lacking = [
-        n.name
-        for n in spec_nodes
-        if not any(x.type == "passthrough" for x in parsed.get(n.name, []))
-    ]
+    if getattr(args, "shmrdma", ""):
+        die(
+            "--shmrdma with --node-host: shmrdma shares the hosts' memory, "
+            "which nodes on different hosts cannot"
+        )
+    links: dict[str, str] = {}
+    for n in spec_nodes:
+        nics = [*nic_specs, *parsed.get(n.name, [])]
+        for x in nics:
+            if x.on_switch:
+                die(
+                    f"{n.name}: a {x.type} NIC is a port on this host's "
+                    f"shared-memory switch, which nodes on other hosts "
+                    f"cannot reach"
+                )
+            if x.type in ("tcp", "softroce") and not x.lan:
+                die(
+                    f"{n.name}: a {x} NIC is on this host's own NAT'd VM "
+                    f"network, which nodes on other hosts cannot reach; "
+                    f"put it on the hosts' shared network with "
+                    f"tcp:lan=IFACE"
+                )
+        own = [x for x in nics if x.type == "passthrough" or x.lan]
+        if len(own) > 1:
+            die(
+                f"{n.name}: nodes on different hosts reach each other on "
+                f"one NIC each, and it has {len(own)}: "
+                f"{', '.join(str(x) for x in own)}"
+            )
+        if own:
+            links[n.name] = "o2ib" if own[0].type == "passthrough" else "tcp"
+    lacking = [n.name for n in spec_nodes if n.name not in links]
     if lacking:
         die(
-            f"nodes on different hosts reach each other over InfiniBand: "
+            f"nodes on different hosts reach each other on one NIC each: "
             f"give {', '.join(lacking)} a VF with --node-nic "
-            f"NODE=passthrough:BDF (each host's VM network is its own)"
+            f"NODE=passthrough:BDF (InfiniBand), or every node a NIC on "
+            f"the hosts' shared Ethernet with --nic tcp:lan=IFACE (each "
+            f"host's VM network is its own)"
+        )
+    if len(set(links.values())) > 1:
+        ib = sorted(k for k, v in links.items() if v == "o2ib")
+        eth = sorted(k for k, v in links.items() if v == "tcp")
+        die(
+            f"nodes on different hosts must share one network: "
+            f"{', '.join(ib)} are on InfiniBand and {', '.join(eth)} on "
+            f"Ethernet (lan=)"
         )
     subnet = getattr(args, "cluster_subnet", None) or (
         remote_host.DEFAULT_CLUSTER_SUBNET
@@ -870,6 +909,13 @@ def _placement(
     return node_hosts, node_nics, addrs
 
 
+def _root_nics(nics: list[str]) -> bool:
+    """Do these NICs (as --nic spells them) need a root QEMU?"""
+    from .vm_commands import parse_nics
+
+    return any(n.needs_root for n in parse_nics(list(nics)))
+
+
 def _destroy_argv(name: str, host: str, nics: list[str]) -> list[str]:
     """argv destroying VM *name*, on its own host."""
     if host:
@@ -878,7 +924,7 @@ def _destroy_argv(name: str, host: str, nics: list[str]) -> list[str]:
         return remote_host.host_ltvm_argv(
             host,
             ["destroy", name],
-            sudo=any(n.startswith("passthrough") for n in nics),
+            sudo=_root_nics(nics),
         )
     return _sudo_prefix() + [*_ltvm(), "destroy", name]
 
@@ -886,27 +932,30 @@ def _destroy_argv(name: str, host: str, nics: list[str]) -> list[str]:
 def _join_hosts_network(nodes: list[ClusterNode]) -> None:
     """Make nodes on different hosts able to reach each other.
 
-    Each node's passthrough InfiniBand interface gets its address
-    (node.addr), and every node's root key goes into every node's
+    Each node's NIC on the network the hosts share -- its passthrough
+    InfiniBand VF, or its tcp:lan= NIC -- gets its address (node.addr),
+    and LNet runs there.  Every node's root key goes into every node's
     authorized_keys: images built on different hosts have different
     keys, and pdsh runs from any node to any other.
     """
     from . import remote_host
 
     prefix = 24
-    print("\n--- Joining the nodes across hosts (InfiniBand addresses)...")
+    macs = {n.name: _lan_mac(n.name) for n in nodes}
+    fabric = "Ethernet" if any(macs.values()) else "InfiniBand"
+    print(f"\n--- Joining the nodes across hosts ({fabric} addresses)...")
     failed = _parallel_cluster_op(
         nodes,
         lambda node: _node_step(
             node,
-            remote_host.ipoib_script(node.addr, prefix),
-            f"{node.addr} on IPoIB",
+            remote_host.link_script(node.addr, prefix, macs[node.name]),
+            f"{node.addr} on the {fabric} link",
         ),
         success_verb="address set",
         failure_verb="address FAILED",
     )
     if failed:
-        die(f"no InfiniBand address on {', '.join(failed)}")
+        die(f"no {fabric} address on {', '.join(failed)}")
     keys: set[str] = set()
     for node in nodes:
         r = run_ssh(node.ip, "cat /root/.ssh/id_ed25519.pub", timeout=60)
@@ -931,7 +980,7 @@ def _join_hosts_network(nodes: list[ClusterNode]) -> None:
             failed.append(node.name)
     if failed:
         die(f"root keys not shared with {', '.join(failed)}")
-    # Each node reaches every other one by its IB address.
+    # Each node reaches every other one by its cluster address.
     probe = " && ".join(f"ping -c1 -W3 {n.addr} >/dev/null" for n in nodes)
     failed = _parallel_cluster_op(
         nodes,
@@ -940,10 +989,23 @@ def _join_hosts_network(nodes: list[ClusterNode]) -> None:
         failure_verb="cannot reach the others",
     )
     if failed:
-        die(
-            f"{', '.join(failed)} cannot reach every node over "
-            f"InfiniBand: is a subnet manager running on the fabric?"
+        hint = (
+            "is a subnet manager running on the fabric?"
+            if fabric == "InfiniBand"
+            else "are the lan= interfaces on one L2 network, and does it "
+            "let a port carry other MAC addresses (not Wi-Fi)?"
         )
+        die(
+            f"{', '.join(failed)} cannot reach every node over {fabric}: {hint}"
+        )
+
+
+def _lan_mac(name: str) -> str:
+    """MAC of VM *name*'s tcp:lan= NIC, or "" when it has none."""
+    for _idx, nic, _tap, mac in VMInfo.load(name).extra_nics():
+        if nic.lan:
+            return mac
+    return ""
 
 
 def _node_step(
@@ -1592,7 +1654,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 addr = cluster_addrs.get(node.name, "")
                 print(
                     f"  {node.name:20} on {where}; nics: {extra}"
-                    + (f"; IB address {addr}" if addr else "")
+                    + (f"; cluster address {addr}" if addr else "")
                 )
         return
 

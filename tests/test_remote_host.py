@@ -6,12 +6,13 @@ from __future__ import annotations
 import argparse
 import shlex
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from ltvm_pkg import remote_host, vm_cluster
-from ltvm_pkg.nic_spec import NicSpec
+from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
 from ltvm_pkg.vm_state import ClusterNode, VMInfo, remote_dir
 
@@ -206,6 +207,72 @@ class TestPlacement:
             vm_cluster._placement(args, self._nodes(), [], [])
         assert "give s2, c1 a VF" in capsys.readouterr().err
 
+    def test_lan_nics_join_hosts_over_ethernet(self) -> None:
+        args = self._args(
+            node_hosts={"s1": "cluster1.local", "s2": "cluster1.local"},
+            cluster_subnet="10.9.0.0/24",
+        )
+        lan = [NicSpec.parse("tcp:lan=eno1")]
+        hosts, nics, addrs = vm_cluster._placement(args, self._nodes(), [], lan)
+        assert addrs == {"s1": "10.9.0.1", "s2": "10.9.0.2", "c1": "10.9.0.3"}
+
+    @pytest.mark.parametrize(
+        ("nic", "words"),
+        [
+            ("shmnet", "shared-memory switch"),
+            ("shmrdma", "shared-memory switch"),
+            ("tcp", "NAT'd VM network"),
+            ("softroce", "NAT'd VM network"),
+        ],
+    )
+    def test_nics_that_stay_on_one_host_are_refused(
+        self, nic: str, words: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = self._args(node_hosts={"s1": "cluster1.local"})
+        specs = [NicSpec.parse("tcp:lan=eno1"), NicSpec.parse(nic)]
+        with pytest.raises(SystemExit):
+            vm_cluster._placement(args, self._nodes(), [], specs)
+        assert words in capsys.readouterr().err
+
+    def test_shmrdma_flag_is_refused(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = self._args(node_hosts={"s1": "cluster1.local"}, shmrdma="on")
+        with pytest.raises(SystemExit):
+            vm_cluster._placement(
+                args, self._nodes(), [], [NicSpec.parse("tcp:lan=eno1")]
+            )
+        assert "--shmrdma" in capsys.readouterr().err
+
+    def test_one_network_for_all_nodes(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = self._args(
+            node_hosts={"s1": "cluster1.local"},
+            node_nics={
+                "s1": ["passthrough:0000:02:00.1"],
+                "s2": ["passthrough:0000:02:00.2"],
+                "c1": ["tcp:lan=eno1"],
+            },
+        )
+        with pytest.raises(SystemExit):
+            vm_cluster._placement(args, self._nodes(), [], [])
+        err = capsys.readouterr().err
+        assert "s1, s2 are on InfiniBand" in err and "c1 on Ethernet" in err
+
+    def test_one_link_per_node(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = self._args(
+            node_hosts={"s1": "cluster1.local"},
+            node_nics={"s1": ["passthrough:0000:02:00.1"]},
+        )
+        with pytest.raises(SystemExit):
+            vm_cluster._placement(
+                args, self._nodes(), [], [NicSpec.parse("tcp:lan=eno1")]
+            )
+        assert "s1:" in capsys.readouterr().err
+
     def test_one_device_one_node_per_host(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -303,3 +370,118 @@ def test_suite_rsync_goes_through_the_nodes_host(monkeypatch):
     assert argv[-2].startswith("root@192.168.100.5:")
     assert "ProxyCommand=" in argv[argv.index("-e") + 1]
     assert "cluster4.local" in argv[argv.index("-e") + 1]
+
+
+class TestLanNic:
+    def test_parse(self) -> None:
+        nic = NicSpec.parse("tcp:lan=br0")
+        assert (nic.lan, nic.needs_root, str(nic)) == (
+            "br0",
+            True,
+            "tcp:lan=br0",
+        )
+        # The guest sees a plain tcp NIC.
+        assert nic.cmdline_entry() == "tcp"
+        assert not NicSpec.parse("tcp").needs_root
+        assert NicSpec.parse("passthrough:0000:02:00.1").needs_root
+
+    @pytest.mark.parametrize(
+        "raw", ["softroce:lan=eno1", "tcp:lan=a/b", "tcp:lan=" + "x" * 16]
+    )
+    def test_refused(self, raw: str) -> None:
+        with pytest.raises(NicSpecError):
+            NicSpec.parse(raw)
+
+    def test_no_automatic_address_on_the_lan(self) -> None:
+        from ltvm_pkg import qemu_run
+
+        vm = SimpleNamespace(
+            nics=[NicSpec.parse("tcp"), NicSpec.parse("tcp:lan=eno1")]
+        )
+        assert qemu_run._off_lan(vm, ["172.16.1.5", "172.16.2.5"]) == [
+            "172.16.1.5",
+            "",
+        ]
+
+    def test_remote_create_runs_as_root(self) -> None:
+        assert vm_cluster._root_nics(["tcp:lan=eno1"])
+        assert not vm_cluster._root_nics(["tcp", "shmnet"])
+
+    def test_link_script(self) -> None:
+        eth = remote_host.link_script("10.9.0.1", 24, "AA:FC:00:01:02:03")
+        assert "aa:fc:00:01:02:03" in eth
+        assert "type ethernet" in eth and 'networks="tcp0(%s)"' in eth
+        ib = remote_host.link_script("10.9.0.1", 24)
+        assert "type infiniband" in ib and 'networks="o2ib0(%s)"' in ib
+        assert ib == remote_host.ipoib_script("10.9.0.1", 24)
+
+
+class TestLanPort:
+    def _host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge: bool
+    ):
+        from ltvm_pkg import qemu_run
+
+        net, dev = tmp_path / "net", tmp_path / "dev"
+        (net / "eno1").mkdir(parents=True)
+        if bridge:
+            (net / "eno1" / "bridge").mkdir()
+        dev.mkdir()
+        cmds: list[list[str]] = []
+
+        def fake_sudo_run(cmd: list[str], **_kw: object) -> None:
+            cmds.append(cmd)
+            if "macvtap" in cmd:
+                (net / cmd[cmd.index("name") + 1]).mkdir()
+                (net / cmd[cmd.index("name") + 1] / "ifindex").write_text(
+                    "17\n"
+                )
+                (dev / "tap17").touch()
+
+        monkeypatch.setattr(qemu_run, "_SYS_NET", net)
+        monkeypatch.setattr(qemu_run, "_DEV", dev)
+        monkeypatch.setattr(qemu_run, "sudo_run", fake_sudo_run)
+        return qemu_run, cmds, dev
+
+    def test_bridge_gets_a_tap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        qemu_run, cmds, _dev = self._host(tmp_path, monkeypatch, bridge=True)
+        assert (
+            qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
+            == ""
+        )
+        assert ["ip", "link", "set", "tap-x-1", "master", "eno1"] in cmds
+
+    def test_other_interface_gets_a_macvtap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        qemu_run, cmds, dev = self._host(tmp_path, monkeypatch, bridge=False)
+        got = qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
+        assert got == str(dev / "tap17")
+        assert cmds[0][:7] == [
+            "ip",
+            "link",
+            "add",
+            "link",
+            "eno1",
+            "name",
+            "tap-x-1",
+        ]
+        assert cmds[0][-3:] == ["macvtap", "mode", "bridge"]
+        assert [
+            "ip",
+            "link",
+            "set",
+            "tap-x-1",
+            "address",
+            "AA:FC:00:01:02:03",
+            "up",
+        ] in cmds
+
+    def test_missing_interface(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        qemu_run, _cmds, _dev = self._host(tmp_path, monkeypatch, bridge=False)
+        with pytest.raises(SystemExit):
+            qemu_run._lan_port("eth9", "tap-x-1", "AA:FC:00:01:02:03", "u")

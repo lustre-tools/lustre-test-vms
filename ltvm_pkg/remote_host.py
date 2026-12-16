@@ -231,27 +231,47 @@ def cluster_addresses(names: list[str], subnet: str) -> dict[str, str]:
 
 
 def ipoib_script(addr: str, prefix: int) -> str:
-    """Shell run on a node: put *addr* on its passthrough IB device.
+    """link_script() for a node's passthrough InfiniBand VF."""
+    return link_script(addr, prefix)
 
-    The IPoIB netdev of the first non-emulated RDMA device (not rxe*,
-    not shmrdma*) gets the address, persistently through NetworkManager
-    where the image has it, else for this boot with ip(8) plus an
-    rc.local line, and LNet's networks= names o2ib0 on it.  Prints the
-    netdev.
+
+def link_script(addr: str, prefix: int, mac: str = "") -> str:
+    """Shell run on a node: put *addr* on its link to the other hosts.
+
+    With *mac*, the link is the Ethernet NIC with that address (a
+    tcp:lan= NIC) and LNet runs tcp0 on it.  Without, it is the IPoIB
+    netdev of the first non-emulated RDMA device (not rxe*, not
+    shmrdma*), and LNet runs o2ib0.  The address is set persistently
+    through NetworkManager where the image has it, else for this boot
+    with ip(8) plus an rc.local line.  Prints the netdev.
     """
     a = shlex.quote(f"{addr}/{prefix}")
+    if mac:
+        m = shlex.quote(mac.lower())
+        find = (
+            "set -e; dev=; for n in /sys/class/net/*; do "
+            f'[ "$(cat "$n/address" 2>/dev/null)" = {m} ] && '
+            'dev=$(basename "$n") && break; done; '
+            f'[ -n "$dev" ] || {{ echo "no NIC with MAC "{m} >&2; exit 3; }}; '
+        )
+        con_type, lnet = "ethernet", "tcp0"
+    else:
+        find = (
+            "set -e; dev=; for d in /sys/class/infiniband/*; do "
+            '[ -e "$d" ] || continue; b=$(basename "$d"); '
+            'case "$b" in rxe*|shmrdma*) continue;; esac; '
+            'for n in "$d"/device/net/*; do [ -e "$n" ] && dev=$(basename "$n") && break; done; '
+            '[ -n "$dev" ] && break; done; '
+            '[ -n "$dev" ] || { echo "no InfiniBand netdev" >&2; exit 3; }; '
+            "modprobe ib_ipoib 2>/dev/null || true; "
+        )
+        con_type, lnet = "infiniband", "o2ib0"
     return (
-        "set -e; dev=; for d in /sys/class/infiniband/*; do "
-        '[ -e "$d" ] || continue; b=$(basename "$d"); '
-        'case "$b" in rxe*|shmrdma*) continue;; esac; '
-        'for n in "$d"/device/net/*; do [ -e "$n" ] && dev=$(basename "$n") && break; done; '
-        '[ -n "$dev" ] && break; done; '
-        '[ -n "$dev" ] || { echo "no InfiniBand netdev" >&2; exit 3; }; '
-        "modprobe ib_ipoib 2>/dev/null || true; "
-        "if command -v nmcli >/dev/null && nmcli -t general status >/dev/null 2>&1; then "
+        find
+        + "if command -v nmcli >/dev/null && nmcli -t general status >/dev/null 2>&1; then "
         'nmcli -t -f NAME con show | grep -qx "ltvm-cluster" && '
         "nmcli con delete ltvm-cluster >/dev/null; "
-        f'nmcli con add type infiniband con-name ltvm-cluster ifname "$dev" '
+        f'nmcli con add type {con_type} con-name ltvm-cluster ifname "$dev" '
         f"ipv4.method manual ipv4.addresses {a} ipv6.method disabled "
         "connection.autoconnect yes >/dev/null; "
         "nmcli con up ltvm-cluster >/dev/null; "
@@ -261,10 +281,10 @@ def ipoib_script(addr: str, prefix: int) -> str:
         "sed -i '/# ltvm-cluster$/d' $f; "
         f'echo "ip addr add {a} dev $dev; ip link set $dev up # ltvm-cluster" >> $f; '
         "fi; "
-        # LNet on the fabric: the nodes reach each other only there.  An
+        # LNet on the link: the nodes reach each other only there.  An
         # image's own emitter may predate passthrough NICs and write
         # nothing, and rc.local leaves an existing file alone.
-        'printf \'options lnet networks="o2ib0(%s)"\\n\' "$dev" > /etc/modprobe.d/lnet.conf; '
+        f'printf \'options lnet networks="{lnet}(%s)"\\n\' "$dev" > /etc/modprobe.d/lnet.conf; '
         'echo "$dev"'
     )
 
@@ -289,11 +309,12 @@ def remote_nodes(names: list[str]) -> tuple[list[str], dict[str, list[str]]]:
 
 
 def needs_root(name: str) -> bool:
-    """Does the VM's own host need root to run it (a passthrough NIC)?"""
+    """Does the VM's own host need root to run it (a passthrough NIC,
+    or one on a host interface)?"""
     from .vm_state import VMInfo
 
     try:
-        return any(n.type == "passthrough" for n in VMInfo.load(name).nics)
+        return any(n.needs_root for n in VMInfo.load(name).nics)
     except Exception:
         return False
 
