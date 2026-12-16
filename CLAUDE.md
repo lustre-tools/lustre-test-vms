@@ -2764,6 +2764,13 @@ without ZFS, which on a tree a ZFS queue shared reconfigured away the
 ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
 ZFS takes a staging built with it (it has ldiskfs too).
 
+Copying a staging tree into a VM only adds and replaces.  Beyond the
+modules and the wildcard-installed test files, each deploy records what
+it installed in the guest's `/var/lib/ltvm/deployed-files`
+(`deploy.DEPLOYED_FILES`), and the next removes what that record names
+and the new staging lacks, never a file a package owns.  A VM with no
+record yet has nothing removed by it.
+
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
 `ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
