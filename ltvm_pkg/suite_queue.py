@@ -238,6 +238,7 @@ class Ops:
             ]
             argv += self._common_create(s) + nics
             argv += suite_shape.variant_args(name, s)
+            argv += self.interop_create_args(name, s)
             if c.get("no_ksm"):
                 argv.append("--no-ksm")
             argv += list(c.get("cluster_create_opts") or [])
@@ -271,24 +272,50 @@ class Ops:
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
 
+    def interop_create_args(self, name: str, s: dict[str, Any]) -> list[str]:
+        """In an interop queue, the server nodes' own target and kernel
+        (`--node-target`, `--node-kernel`); the clients take the queue's
+        (or the shape's) target and kernel."""
+        io = self.cfg.get("interop")
+        if not io or s["kind"] != suite_shape.CLUSTER:
+            return []
+        out: list[str] = []
+        for node in suite_shape.server_nodes(name, s):
+            if io.get("server_target"):
+                out += ["--node-target", f"{node}={io['server_target']}"]
+            if io.get("server_kernel"):
+                out += ["--node-kernel", f"{node}={io['server_kernel']}"]
+        return out
+
     def deploy_argv(self, name: str, shape: str = "single") -> list[str]:
+        return self.deploy_argvs(name, shape)[0]
+
+    def deploy_argvs(self, name: str, shape: str = "single") -> list[list[str]]:
+        """The deploys that put Lustre on a machine, in order.  An
+        interop cluster takes two: its servers from the server tree
+        (which records the backend in the cluster), then its clients
+        from --lustre-tree, whose test scripts run the suite."""
         c = self.cfg
+        io = c.get("interop")
         if self.is_cluster(shape):
-            argv = [
-                "cluster",
-                "deploy",
-                name,
-                "--lustre-tree",
-                c["lustre_tree"],
-            ]
-            argv += suite_shape.deploy_args(self.spec(shape))
-            opts = c.get("cluster_deploy_opts")
-        else:
-            argv = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
-            opts = c.get("deploy_opts")
+            layout = suite_shape.deploy_args(self.spec(shape))
+            opts = list(c.get("cluster_deploy_opts") or [])
+            zfs = ["--zfs"] if c.get("zfs") else []
+
+            def argv(tree: str) -> list[str]:
+                return ["cluster", "deploy", name, "--lustre-tree", tree]
+
+            if io:
+                return [
+                    argv(io["server_tree"])
+                    + ["--server-only", *layout, *zfs, *opts],
+                    argv(c["lustre_tree"]) + ["--client-only", *layout, *opts],
+                ]
+            return [argv(c["lustre_tree"]) + layout + zfs + opts]
+        single = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
         if c.get("zfs"):
-            argv.append("--zfs")
-        return argv + list(opts or [])
+            single.append("--zfs")
+        return [single + list(c.get("deploy_opts") or [])]
 
     def create(self, name: str, shape: str = "single") -> bool:
         return self._ltvm(
@@ -306,7 +333,10 @@ class Ops:
         return wait + 1800
 
     def deploy(self, name: str, shape: str = "single") -> bool:
-        return self._ltvm(name, self.deploy_argv(name, shape), 3600)
+        return all(
+            self._ltvm(name, argv, 3600)
+            for argv in self.deploy_argvs(name, shape)
+        )
 
     def nodes(self, name: str, shape: str) -> list[str]:
         """The VMs the machine is made of: a cluster's record, and the
@@ -2330,6 +2360,14 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     }
     if state.get("dial"):
         out["dial"] = state["dial"]
+    cfg = state.get("config") or {}
+    if cfg.get("interop"):
+        out["interop"] = {
+            **cfg["interop"],
+            "client_tree": cfg.get("lustre_tree"),
+            "client_target": cfg.get("target"),
+            "client_kernel": cfg.get("kernel"),
+        }
     return out
 
 
@@ -2468,6 +2506,12 @@ def print_summary(summary: dict[str, Any]) -> None:
         f"queue {summary['queue_dir']}: {len(summary['jobs'])} jobs, "
         f"wall {_fmt(summary['wall_s'])}"
     )
+    io = summary.get("interop")
+    if io:
+        print(
+            f"  interop: servers {io.get('server_version') or '?'}, "
+            f"clients {io.get('client_version') or '?'}"
+        )
     print(
         f"  {'suite':<32} {'pass':>5} {'fail':>5} {'skip':>5} "
         f"{'unfin':>5} {'norun':>5}  jobs"
@@ -2576,10 +2620,12 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     max_vms = DEFAULT_MAX_VMS if args.max_vms is None else args.max_vms
     if max_vms < 1:
         die("--max-vms must be at least 1")
+    interop = interop_from_args(args, tree)
     max_clusters = getattr(args, "max_clusters", None)
-    max_clusters = (
-        DEFAULT_MAX_CLUSTERS if max_clusters is None else max_clusters
-    )
+    if max_clusters is None:
+        # An interop queue runs on clusters alone, so it takes the
+        # machines --max-vms would have had.
+        max_clusters = max_vms if interop else DEFAULT_MAX_CLUSTERS
     if max_clusters < 0:
         die("--max-clusters must be 0 or more")
     target = getattr(args, "target_minutes", None)
@@ -2629,7 +2675,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
             getattr(args, "cluster_deploy_opt", None) or []
         ),
     }
-    default = getattr(args, "default_shape", None) or suite_shape.SINGLE
+    if interop:
+        cfg["interop"] = interop
+    default = getattr(args, "default_shape", None) or (
+        suite_shape.INTEROP if interop else suite_shape.SINGLE
+    )
     flags = list(getattr(args, "shape", None) or [])
     defs: list[str] = []
     if getattr(args, "subtests_key", None) == "split" and getattr(
@@ -2664,8 +2714,51 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
                 shape["mem"] = overrides.mem
     if default not in cfg["shapes"]:
         die(f"--default-shape {default}: no such shape")
+    if interop and cfg["shapes"][default]["kind"] != suite_shape.CLUSTER:
+        die(
+            f"--server-tree runs on clusters; --default-shape {default} is not one"
+        )
     cfg["default_shape"] = default
     return cfg
+
+
+def interop_from_args(
+    args: argparse.Namespace, client_tree: Path
+) -> dict[str, Any] | None:
+    """An interop queue's servers, from --server-tree, --server-target
+    and --server-kernel, with both trees' versions; None without
+    --server-tree.  The clients are the queue's own (--lustre-tree,
+    --target, --kernel): their test scripts run every suite, as in
+    Autotest's interop testing."""
+    from .lustre_version import release_of, tree_version
+
+    given = getattr(args, "server_tree", None)
+    target = getattr(args, "server_target", None)
+    kernel = getattr(args, "server_kernel", None)
+    if not given:
+        if target or kernel:
+            die("--server-target and --server-kernel go with --server-tree")
+        return None
+    server = Path(os.path.abspath(os.path.expanduser(given)))
+    if not server.is_dir():
+        die(f"--server-tree {server}: no such directory")
+    if server == client_tree:
+        die("--server-tree is --lustre-tree; an interop run wants two trees")
+    versions = {
+        "server": tree_version(server),
+        "client": tree_version(client_tree),
+    }
+    releases = {k: release_of(v) or "unknown" for k, v in versions.items()}
+    return {
+        "server_tree": str(server),
+        "server_target": target,
+        "server_kernel": kernel,
+        "server_version": versions["server"],
+        "client_version": versions["client"],
+        # What keys the timings: releases, not builds, so the next
+        # commit on either side still finds them.
+        "label": f"s{releases['server']}-c{releases['client']}",
+    }
 
 
 def _named_shapes(args: argparse.Namespace) -> set[str]:
@@ -2762,6 +2855,9 @@ def selections_from_args(
         suite_shape.CLUSTER: {"kind": suite_shape.CLUSTER},
     }
     default = str(cfg.get("default_shape") or suite_shape.SINGLE)
+    # An interop queue has no single VMs: a split's single list runs on
+    # its default cluster.
+    single = default if cfg.get("interop") else suite_shape.SINGLE
     split = args.subtests_key == "split"
     tree = Path(cfg["lustre_tree"]) if cfg.get("lustre_tree") else None
     from_file: dict[str, suite_plan.Selection] = {}
@@ -2836,7 +2932,7 @@ def selections_from_args(
             specs.append(
                 with_shape(
                     spec,
-                    suite_shape.SINGLE,
+                    single,
                     extra
                     + [suite_plan.Selection(entry.single, [], strict=False)],
                 )
@@ -3144,8 +3240,24 @@ def print_plan(
             f"{_fmt(total)} by estimate; about {_fmt(total / n if n else 0)} "
             f"on {n} {what}"
         )
+    for line in interop_lines(cfg):
+        print(line)
     for line in dial_lines(dial) if dial else []:
         print(line)
+
+
+def interop_lines(cfg: dict[str, Any]) -> list[str]:
+    """What an interop queue runs where, for the plan and summary."""
+    io = cfg.get("interop")
+    if not io:
+        return []
+    client = cfg.get("target") or "create's target"
+    return [
+        f"interop: servers {io.get('server_version') or '?'} from "
+        f"{io['server_tree']} on {io.get('server_target') or client}",
+        f"         clients {io.get('client_version') or '?'} from "
+        f"{cfg['lustre_tree']} on {client}, running the suites",
+    ]
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
@@ -3254,6 +3366,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die(str(e))
     if not jobs:
         die("the selections leave no subtest to run")
+    if cfg.get("interop"):
+        lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
+        if lone:
+            die(
+                f"--server-tree runs on clusters; shape {lone[0]} is a single "
+                f"VM (put its suites on a cluster shape)"
+            )
     if cfg["max_clusters"] < 1 and any(
         j["kind"] == suite_shape.CLUSTER for j in jobs
     ):

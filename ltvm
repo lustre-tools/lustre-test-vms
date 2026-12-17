@@ -451,6 +451,7 @@ _COMPLETERS_BY_OPTION: dict[str, Any] = {
     "--node-nvme": complete_node_nvme,
     "--nvme": complete_nvme_sizes,
     "--outdir": complete_directories,
+    "--server-tree": complete_directories,
     "--variant": complete_variants,
     "--zfs-version": complete_zfs_versions,
 }
@@ -3764,6 +3765,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
+    sqp.add_argument(
+        "--server-tree",
+        dest="server_tree",
+        default=None,
+        metavar="DIR",
+        help="Interop run: the servers run this tree's Lustre and the "
+        "clients --lustre-tree's, whose test scripts run the suites; every "
+        "job runs on a cluster (default shape interop: one server, one "
+        "client), and --max-clusters defaults to --max-vms",
+    )
+    _sqp_server_target = sqp.add_argument(
+        "--server-target",
+        dest="server_target",
+        default=None,
+        help="OS target for an interop run's servers (default: --target)",
+    )
+    _sqp_server_target.completer = complete_targets  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--server-kernel",
+        dest="server_kernel",
+        default=None,
+        help="Kernel for an interop run's servers, one of --server-target's",
+    )
     sqp.add_argument(
         "--vcpus",
         type=int,

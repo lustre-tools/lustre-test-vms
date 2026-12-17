@@ -871,6 +871,25 @@ the summary (`--no-placed-skips-fail` turns that off): a shape too
 small for a subtest makes it skip, not fail.  A suite the file does not
 name runs whole on `--default-shape`.
 
+**Interop** (servers on one Lustre version, clients on another) is a
+queue too: `--server-tree DIR` deploys DIR's Lustre to the servers
+(`cluster deploy --server-only`) and `--lustre-tree`'s to the clients
+(`--client-only`), whose test scripts run the suites, as in Autotest.
+Every job runs on a cluster, by default `interop`, a server holding
+every target and one client, and `--max-clusters` defaults to
+`--max-vms`.  The clients take `--target`/`--kernel`, the servers
+`--server-target`/`--server-kernel`:
+
+```bash
+ltvm suite queue sanity sanityn --lustre-tree ~/lustre-2_15 \
+    --target rocky8 --server-tree ~/lustre-release --server-target rocky9 \
+    --max-vms 6 --chunk-minutes 20 --dry-run
+```
+
+Its timings are kept apart from same-version runs, under the two
+releases (`interop=s2.17.60-c2.15.8`), and summary.json's `interop`
+names both trees and versions.
+
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
 of pass/fail/skip per suite, planned subtests that left no result
