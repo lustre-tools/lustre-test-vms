@@ -34,8 +34,10 @@ whether they can be evicted (mem_watch.evictable):
   (PEAKS) while KSM merges, all of its ``-m`` when KSM does not.  A
   running one may instead be counted at ``packing_others`` of its
   ``-m`` when that is set (0 counts it at what it holds now).  A new
-  one always counts at its worst case.  Either way it adds nothing to
-  the margin.  With KSM merging this is safer than measured mode's
+  one always counts at its worst case.  ``[memory] overcommit`` divides
+  that worst case, as it stretches the reserved count's budget, down to
+  no less than an evictable guest's share (fixed_share).  Either way it
+  adds nothing to the margin.  With KSM merging this is safer than measured mode's
   ``packing_hold`` (0.5 of ``-m``); without, it equals the reserved
   count's full ``-m``.
 - A guest whose RAM KSM cannot merge (--no-ksm, shared memory) is
@@ -225,6 +227,8 @@ class Room:
     # Per owner id, its running guests: count, counted MiB and the CPUs
     # they are expected to burn (CPU_PRIORS).
     owners: dict[str, Usage] = field(default_factory=dict)
+    # [memory] overcommit, which divides the not-evictable worst case.
+    overcommit: float = 1.0
 
     @property
     def room(self) -> int:
@@ -237,6 +241,8 @@ class Room:
     def describe(self) -> list[str]:
         mean = ", ".join(f"{k} {v:.2f}" for k, v in sorted(self.shares.items()))
         worst = "at the most a test guest held" if self.ksm else "at all its -m"
+        if self.overcommit != 1.0:
+            worst += f" over overcommit {self.overcommit:g}"
         new = (
             f"; {self.fixed} MiB of it not evictable, counted {worst}"
             if self.fixed
@@ -273,6 +279,14 @@ def worst_share(kind: str, ksm: bool) -> float:
     return PEAKS[kind if kind in (SINGLE, NODE) else SINGLE]
 
 
+def fixed_share(kind: str, ksm: bool, floor: float, overcommit: float) -> float:
+    """The share of -m a guest nobody may evict is counted at: its worst
+    case divided by ``[memory] overcommit``, as the reserved count
+    stretches its budget, but never below *floor*, the share an
+    evictable guest of its kind is expected to hold."""
+    return max(floor, worst_share(kind, ksm) / overcommit)
+
+
 def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
     """The mean share of -m the settled evictable guests hold, per kind
     (and "<kind> reclaim" for guests booted with guest reclaim), where
@@ -300,7 +314,7 @@ def plan(
 
     Only evictable guests pool: each counts at its kind's mean share
     and adds its variance to the shared margin.  Every other guest
-    counts at its own worst case (worst_share; packing_others instead
+    counts at its own worst case (fixed_share; packing_others instead
     for running ones when set), with no margin, since nothing will
     evict it if the host runs short."""
     seen = observed_shares(guests)
@@ -336,7 +350,7 @@ def plan(
         else:
             peak = packing.others
             if peak is None:
-                peak = max(share, worst_share(g.kind, ksm))
+                peak = fixed_share(g.kind, ksm, share, packing.overcommit)
             expect = max(g.held, math.ceil(peak * g.mem))
         growth += max(0, expect - g.held)
         b = breakdown["evictable" if g.evictable else "fixed"]
@@ -364,7 +378,10 @@ def plan(
             fixed += 0 if evict else mem
             continue
         if not evict:
-            worst = math.ceil(worst_share(kind, ksm) * mem)
+            share = fixed_share(
+                kind, ksm, share_of(kind, reclaim), packing.overcommit
+            )
+            worst = math.ceil(share * mem)
             need += worst
             fixed += worst
             continue
@@ -388,6 +405,7 @@ def plan(
         held=len(guests) - running_pooled,
         breakdown=breakdown,
         owners=owners,
+        overcommit=packing.overcommit,
     )
 
 

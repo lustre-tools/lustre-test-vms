@@ -1117,10 +1117,14 @@ KSM-merged pages times the share of merged pages that are copies,
 within about 10% of PSS and without the 17 ms smaps_rollup read) and
 its kind's share of `-m`, and adds its variance to the margin; every
 other guest counts alone at the larger of its hold and
-`worst_share()` of its `-m` (`PEAKS`, 0.86 single and 0.79 node, with
-KSM merging; 1.0 without), or for a running one `packing_others` of
-it when set; an unmerged one at its `-m`.  A new non-evictable guest
-always counts at `worst_share` (`Room.fixed`).  The share is the
+`fixed_share()` of its `-m`: the worst case (`PEAKS`, 0.86 single and
+0.79 node, with KSM merging; 1.0 without) divided by `[memory]
+overcommit`, but not below its kind's evictable share; or for a
+running one `packing_others` of it when set; an unmerged one at its
+`-m`.  A new non-evictable guest always counts at `fixed_share`
+(`Room.fixed`).  Without the overcommit division the setting did
+nothing under pooled packing: on Sookie, 28 such guests with 110 GB of
+`-m` and 31 GB held left 3 GB of room out of 70 GB available.  The share is the
 larger of the `PRIORS` mean and what the settled evictable guests
 (SETTLED_S) hold now.  A guest booted with guest reclaim's arguments
 (`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
