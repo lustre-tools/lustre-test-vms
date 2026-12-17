@@ -153,6 +153,7 @@ def test_launch_puts_device_under_the_switch(
     assert port < rdma
     assert devs[rdma].endswith(",bus=p2pdn1")
     assert any(d.startswith("ivshmem-plain") for d in devs)
+    assert "nokaslr" in argv[argv.index("-append") + 1].split()
     assert VMInfo.load(vm.name).p2pmem == "64M"
 
 

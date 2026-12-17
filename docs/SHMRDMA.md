@@ -237,7 +237,10 @@ ltvm vm set co1-c --p2pmem none                   # drop it (stopped VM)
 from `kmod/ltvm_p2pmem.c`, on kernels with `CONFIG_PCI_P2PDMA`: not
 EL8) registers that BAR with the P2PDMA core and publishes it.  A
 process then mmaps it from `/sys/bus/pci/devices/<bdf>/p2pmem/allocate`,
-as from an NVMe CMB.  The BAR is fd-backed RAM, so QEMU sends it to
+as from an NVMe CMB.  ltvm boots such a VM with `nokaslr`: QEMU puts
+the BAR at the top of the guest's 64-bit window (about 14 TiB), past the
+direct map that KASLR sizes from RAM, and the P2PDMA core refuses memory
+there ("exceeds maximum addressable range").  The BAR is fd-backed RAM, so QEMU sends it to
 shmrdmad in `SET_MEM_TABLE` along with guest RAM (its log shows it as
 one more region, at the BAR's address), and an RDMA transfer from or
 into that memory is a real copy.  An emulated BAR such as QEMU's NVMe

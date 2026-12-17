@@ -2060,6 +2060,10 @@ def _start_qemu(vm: VMInfo) -> None:
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
     boot_args += guest_reclaim.kernel_args(vm)
+    # QEMU places the P2P BAR at the top of the 64-bit window, above the
+    # direct map KASLR sizes from RAM, and the P2PDMA core then refuses it.
+    if vm.p2pmem:
+        boot_args += " nokaslr"
     # Last, so that a parameter whose last occurrence wins
     # (crashkernel=, panic=) takes the user's value.
     if vm.kernel_args:
