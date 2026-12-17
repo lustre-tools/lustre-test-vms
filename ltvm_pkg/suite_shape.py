@@ -61,6 +61,10 @@ whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
 Lustre gives 0@lo no flavor).  target names the OS target of the
 shape's machines, in place of the queue's --target (and --kernel).
 
+An interop queue (`suite queue --server-tree`) gives every cluster
+shape an `interop` setting naming its server and client releases, which
+keys the timings apart from same-version runs; no SPEC sets it.
+
 A few shapes are named in PRESETS and need no --shape:
 
     ipv6                      Autotest's review-dne-ipv6: 2 MDS hosts
@@ -69,6 +73,9 @@ A few shapes are named in PRESETS and need no --shape:
     dne-selinux-ssk           Autotest's review-dne-selinux-ssk: RHEL
                               8.10, 2 MDS hosts with 4 MDTs, an OSS with
                               8 OSTs, 2 SELinux-enforcing clients, SSK
+    interop                   the smallest cluster: one server with every
+                              MDT and OST, and one client; an interop
+                              queue's default
 """
 
 from __future__ import annotations
@@ -115,7 +122,14 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "selinux": 0,
     "ssk": 0,
     "target": "",
+    # An interop queue's server/client pair (--server-tree), set from
+    # the queue's config, never by a SPEC: it keys the timings.
+    "interop": "",
 }
+# The smallest cluster: one server with every target, and one client.
+REMOTE_SPEC = "cluster:servers=combined,clients=1"
+# The default shape of an interop queue.
+INTEROP = "interop"
 # Shapes a suite may name without --shape, as SPECs; a --shape of the
 # same name replaces one.  Each is the layout of an Autotest test group.
 PRESETS: dict[str, str] = {
@@ -123,6 +137,7 @@ PRESETS: dict[str, str] = {
     "dne-selinux-ssk": (
         "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
     ),
+    INTEROP: REMOTE_SPEC,
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
@@ -143,6 +158,7 @@ _LAYOUT = {
         "selinux",
         "ssk",
         "target",
+        "interop",
     ),
 }
 _INT = {
@@ -176,7 +192,7 @@ _KEYS = {
         "selinux",
         "target",
     },
-    CLUSTER: set(CLUSTER_DEFAULT),
+    CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -185,7 +201,6 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Autotest's DNE groups run it with 8.
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
 REMOTE = "remote"
-REMOTE_SPEC = "cluster:servers=combined,clients=1"
 # MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
 MDS2 = "cluster:mds=2,clients=1"
 # What single-VM subtests need beyond the queue's single VM: a comma
@@ -262,6 +277,8 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
+    if cfg.get("interop"):
+        d["interop"] = str(cfg["interop"]["label"])
     if cfg.get("vcpus"):
         d["vcpus"] = int(cfg["vcpus"])
     if cfg.get("disk_size"):
@@ -538,6 +555,16 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     return specs
 
 
+def server_nodes(name: str, shape: dict[str, Any]) -> list[str]:
+    """The nodes of cluster *name* that hold a server role (failover
+    partners take their primary's target, so they are left out)."""
+    return [
+        s.split(":")[1]
+        for s in node_specs(name, shape)
+        if s.split(":")[0] != "client"
+    ]
+
+
 def deploy_args(shape: dict[str, Any]) -> list[str]:
     """`ltvm cluster deploy` options for a cluster of *shape*."""
     out: list[str] = []
@@ -667,6 +694,8 @@ def describe(shape: dict[str, Any]) -> str:
         extra += ", SHARED_KEY=true"
     if shape.get("target"):
         extra += f", {shape['target']}"
+    if shape.get("interop"):
+        extra += f", interop {shape['interop']}"
     if shape["kind"] == SINGLE:
         mgt = " + MGT" if shape.get("mgs") else ""
         fs2 = " + fs2 disks" if shape.get("fs2") else ""

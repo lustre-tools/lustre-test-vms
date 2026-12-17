@@ -99,6 +99,24 @@ def pin_version(tree: Path) -> LustreVersion:
     return LustreVersion(None, "default", default, why)
 
 
+def tree_version(tree: Path) -> str | None:
+    """The version a build of *tree* would carry, as pin_version decides
+    it, without writing anything: git's, else LUSTRE-VERSION-FILE's,
+    else DEFAULT_VERSION's."""
+    version, _ = git_version(tree)
+    return version or read_version_file(tree) or default_version(tree)
+
+
+_RELEASE_RE = re.compile(r"^v?(\d+)[._](\d+)[._](\d+)")
+
+
+def release_of(version: str | None) -> str | None:
+    """MAJOR.MINOR.PATCH of a version (2.17.50 of 2.17.50_123_gabcdef1),
+    or None."""
+    m = _RELEASE_RE.match(version or "")
+    return ".".join(m.groups()) if m else None
+
+
 def configure_is_stale(tree: Path, pin: LustreVersion) -> bool:
     """Whether <tree>/configure was generated for another version.
 

@@ -2192,6 +2192,32 @@ default single VM, and skips its test 4 there and on any cluster with
 the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
 (`single:mgs=1`), where it fails today (LU-17209).
 
+**Interop: `--server-tree DIR`.**  Servers run DIR's Lustre and
+clients `--lustre-tree`'s, whose test scripts drive every suite, as in
+Autotest's interop testing: the suite lists, `merge_ltsh` listing,
+estimates and dial key all read the client tree, as they read the
+queue's one tree otherwise.  `interop_from_args` keeps the pair in
+`cfg["interop"]` (server tree, `--server-target`, `--server-kernel`, both
+trees' versions from `lustre_version.tree_version`, which writes
+nothing, and a `label` of their releases, `s2.17.60-c2.15.8`).  Every
+job runs on a cluster: the default shape is the `interop` preset
+(`servers=combined,clients=1`, one server holding the 2 MDTs and 4
+OSTs, and a client), a split's `single` list goes to it, and a job left
+on a single shape is refused; `--max-clusters` defaults to `--max-vms`.
+`cluster_default` puts the label in every cluster shape as `interop`, a
+setting no SPEC may give, which keys the timings
+(`ldiskfs@cluster:clients=1,servers=combined,interop=s2.17.60-c2.15.8`),
+so the store's same-version durations stay clean.  A machine is made
+with `--node-target`/`--node-kernel` for its server nodes
+(`suite_shape.server_nodes`; failover partners follow their primary)
+and deployed twice (`Ops.deploy_argvs`): `cluster deploy --server-only`
+from the server tree with `--zfs`, which records the backend in the
+cluster, then `--client-only` from the client tree, which takes it from
+there.  Each tree is built once for all the clusters, by the deploy
+build turn.  The plan and summary name both sides, and summary.json's
+`interop` records both trees, targets and versions.  Mounting stays
+with the run's llmountcleanup and auster, from the client.
+
 **The next job of a suite runs on the Lustre its last one left
 mounted**, as Autotest runs a whole suite on one setup.  Cleanup,
 format and mount were most of the time outside subtests on Sookie
