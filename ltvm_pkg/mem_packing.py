@@ -125,6 +125,9 @@ class Packing:
     # The share of -m another session's ltvm guest is expected to reach;
     # None takes the most a test guest was seen to hold (mem_pool.PEAKS).
     others: float | None = None
+    # [memory] overcommit: divides the worst case of a guest nobody may
+    # evict (mem_pool.fixed_share), as it stretches the reserved count.
+    overcommit: float = 1.0
     build_mb: int = DEFAULT_BUILD_MB
     react: float = DEFAULT_REACT
     stagger: float = DEFAULT_STAGGER
@@ -237,6 +240,7 @@ def settings() -> Packing | None:
             if parser.has_option("memory", "packing_others")
             else None
         ),
+        overcommit=_number(parser, "overcommit", 1.0, 1.0, 100.0),
         build_mb=int(
             _number(parser, "packing_build_mb", DEFAULT_BUILD_MB, 0, 1 << 22)
         ),
