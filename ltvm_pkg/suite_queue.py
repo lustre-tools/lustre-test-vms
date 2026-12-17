@@ -36,6 +36,7 @@ and summary.json.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import math
@@ -53,6 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    disk_floor,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -76,6 +78,12 @@ DEFAULT_CHUNK_MINUTES = 40.0
 STATE = "queue.json"
 LOG = "queue.log"
 LOCK = ".runner.lock"
+# `--set` writes the runner's new limits here; the runner applies them
+# within a second and removes it.
+CONTROL = "control.json"
+# How often the disk watch measures free space and asks the queue's
+# guests whether QEMU paused them on a write error.
+DISK_POLL_S = 10
 # One blocking wait in the guest lasts this long, so the runner looks at
 # the job's time limit in between.
 WAIT_WINDOW = 120
@@ -114,6 +122,17 @@ def _fmt(seconds: float | None) -> str:
 
 
 # -- talking to ltvm and the guest ----------------------------------------
+
+
+def _note(f: Any, text: str) -> None:
+    """Write a line to an ltvm child's log; a full filesystem loses the
+    line, not the command."""
+    try:
+        f.write(text)
+        f.flush()
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
 
 
 class Ops:
@@ -164,10 +183,17 @@ class Ops:
         env = dict(os.environ, LTVM_NO_UPDATE="1", LTVM_OWNER_ID=self.owner)
         env[queue_share.MACHINE_ENV] = name
         log = self.qdir / "vms" / f"{name}.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "a") as f:
-            f.write(f"\n$ ltvm {' '.join(args)}\n")
-            f.flush()
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            f = open(log, "a")
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+            # A full filesystem must not stop a destroy, which is what
+            # frees it: run without the log.
+            f = open(os.devnull, "w")
+        with f:
+            _note(f, f"\n$ ltvm {' '.join(args)}\n")
             p = subprocess.Popen(
                 [*_ltvm(), *args],
                 stdout=f,
@@ -187,12 +213,12 @@ class Ops:
                 # outlive their parent otherwise.
                 kill_group(p.pid)
                 p.wait()
-                f.write(f"(timed out after {timeout:.0f}s)\n")
+                _note(f, f"(timed out after {timeout:.0f}s)\n")
                 return False
             finally:
                 if self.on_child:
                     self.on_child(name, None)
-            f.write(f"(rc={rc})\n")
+            _note(f, f"(rc={rc})\n")
         return rc == 0
 
     def _common_create(self, s: dict[str, Any]) -> list[str]:
@@ -201,6 +227,7 @@ class Ops:
         for flag, key in (
             ("--root-size", "root_size"),
             ("--disk-cache", "disk_cache"),
+            ("--disk-floor", "disk_floor"),
             ("--kernel", "kernel"),
         ):
             if c.get(key) is None:
@@ -566,6 +593,39 @@ class Ops:
                     pass
         return ok
 
+    # The disk watch's view (disk_floor).
+    def disk_files(
+        self, name: str, shape: str
+    ) -> tuple[list[Path], list[Path]]:
+        """The machine's root overlays and its data disks."""
+        roots: list[Path] = []
+        datas: list[Path] = []
+        for info in self._infos(name, shape):
+            roots.append(info.overlay_path)
+            datas += info.disk_paths()
+        return roots, datas
+
+    def run_states(self, name: str, shape: str) -> dict[str, str]:
+        """QEMU's run state of each node that answers ("running",
+        "io-error", ...)."""
+        from .vm_commands import run_state
+
+        out: dict[str, str] = {}
+        for info in self._infos(name, shape):
+            if info.pid <= 0:
+                continue
+            state = run_state(info)
+            if state is not None:
+                out[info.name] = state
+        return out
+
+    def cont_node(self, node: str) -> bool:
+        """QMP cont to one node."""
+        try:
+            return self._cont(VMInfo.load(node))
+        except VMNotFound:
+            return False
+
     # The guest, through suite_run.
     def _t(self, name: str) -> SuiteTarget:
         kind = self.kinds.get(name)
@@ -853,6 +913,17 @@ class Queue:
         # The queue's entry in the host's queue registry (queue_share),
         # while the runner runs under pooled packing.
         self.registration: queue_share.Held | None = None
+        # Free disk space (DiskWatch), while the runner runs.
+        self.disk: DiskWatch | None = None
+        # The worker slots running, per kind of machine, by index: a
+        # slot over the kind's limit (lowered by --set) retires when its
+        # job ends.
+        self.slots: dict[str, set[int]] = {}
+        self.threads: list[threading.Thread] = []
+        # Set while the state could not be written (a full filesystem):
+        # the next save tries again.
+        self.unsaved = False
+        self._log_failed = False
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -871,8 +942,21 @@ class Queue:
                 file=sys.stderr if self.use_json else sys.stdout,
                 flush=True,
             )
-            with open(self.qdir / LOG, "a") as f:
-                f.write(line + "\n")
+            try:
+                with open(self.qdir / LOG, "a") as f:
+                    f.write(line + "\n")
+                self._log_failed = False
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                if not self._log_failed:
+                    self._log_failed = True
+                    print(
+                        f"{time.strftime('%H:%M:%S')} cannot write "
+                        f"{self.qdir / LOG}: {e.strerror}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     def save(self, force: bool = False) -> None:
         """Write the state.  Every change to it is made under self.lock,
@@ -882,11 +966,26 @@ class Queue:
                 return
             text = json.dumps(self.state, indent=1)
             tmp = self.qdir / f".{STATE}.tmp"
-            with open(tmp, "w") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.qdir / STATE)
+            try:
+                with open(tmp, "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.qdir / STATE)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                # Keep going on the state in memory: the next save
+                # writes it all, and a half-written temp file must not
+                # hold the space it needs.
+                tmp.unlink(missing_ok=True)
+                if not self.unsaved:
+                    self.unsaved = True
+                    self.log(f"cannot write {self.qdir / STATE}: {e.strerror}")
+                return
+            if self.unsaved:
+                self.unsaved = False
+                self.log(f"{STATE} written again")
 
     def stop(self) -> None:
         with self.lock:
@@ -910,8 +1009,24 @@ class Queue:
 
     def max_of(self, kind: str) -> int:
         if kind == suite_shape.CLUSTER:
-            return int(self.cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
+            n = self.cfg.get("max_clusters")
+            return DEFAULT_MAX_CLUSTERS if n is None else int(n)
         return int(self.cfg["max_vms"])
+
+    def over_limit(self, kind: str) -> bool:
+        """More slots of *kind* run than its limit allows (--set)."""
+        with self.lock:
+            return len(self.slots.get(kind, ())) > self.max_of(kind)
+
+    def retire(self, kind: str, idx: int) -> bool:
+        """Retire slot *idx* if its kind has more slots than its limit:
+        True when the slot should destroy its machine and stop."""
+        with self.lock:
+            slots = self.slots.get(kind, set())
+            if idx in slots and len(slots) > self.max_of(kind):
+                slots.discard(idx)
+                return True
+            return False
 
     # -- jobs
 
@@ -1020,7 +1135,14 @@ class Queue:
         kind = self.kind_of(shape)
         self.ops.kinds[vm] = kind
         what = "" if shape == "single" else f" ({shape})"
-        self.gate(vm, shape)
+        try:
+            self.gate(vm, shape)
+        except Retire:
+            with self.lock:
+                rec["destroyed"] = now()
+                rec["result"] = "not made"
+                self.save()
+            raise
         self.log(f"{vm}: creating{what}")
         if kind == suite_shape.CLUSTER:
             with self.cluster_create:
@@ -1070,11 +1192,15 @@ class Queue:
         further below its fair share of the host, and start creates
         packing_stagger seconds apart, so a batch of guests does not
         boot, deploy and format at once."""
+        kind = self.kind_of(shape)
+        self.disk_hold(vm, shape)
         w = self.watch
         if w is None:
             return
         waited = False
         while not self.stopping and not w.admitting():
+            if self.over_limit(kind):
+                raise Retire(vm)
             if not waited:
                 self.log(f"{vm}: waiting, host memory {w.level()}")
                 waited = True
@@ -1085,6 +1211,30 @@ class Queue:
             if pause > 0:
                 time.sleep(pause)
             self.next_create = now() + w.packing.stagger
+
+    def disk_hold(self, vm: str, shape: str) -> None:
+        """Hold a machine's create while a filesystem its disks go on
+        would keep less than the floor free once it and the queue's
+        running machines have grown to what they are expected to hold
+        (disk_floor).  A machine let through counts as running for the
+        next one's check, so two creates never take the same room."""
+        d = self.disk
+        if d is None:
+            return
+        kind = self.kind_of(shape)
+        since: float | None = None
+        while not self.stopping:
+            r = d.admit(vm, shape)
+            if r.ok:
+                break
+            if self.over_limit(kind):
+                raise Retire(vm)
+            if since is None:
+                since = now()
+                self.log(f"{vm}: waiting for disk space: {r.reason}")
+            d.wait(DISK_POLL_S)
+        if since is not None:
+            self.log(f"{vm}: held {_fmt(now() - since)} for disk space")
 
     def machine_yields(self, vm: str, shape: str) -> bool:
         """Whether the machine *vm*, whose job just ended, should be
@@ -1330,6 +1480,11 @@ class Queue:
         return self.finish_attempt(vm, job, verdict, status, current)
 
     def paused(self, vm: str) -> bool:
+        """The watcher paused the machine, or QEMU did on a disk write
+        error: either way the guest is not running, so the time counts
+        toward neither the job's limit nor the wait for a lost node."""
+        if self.disk is not None and vm in self.disk.io_error:
+            return True
         return self.watch is not None and vm in self.watch.paused
 
     def evicted(self, vm: str) -> bool:
@@ -1612,6 +1767,14 @@ class Queue:
                         return
                     up = False
                 ended = False
+                if self.retire(kind, idx):
+                    if up or self.live_record(vm) is not None:
+                        self.log(
+                            f"{vm}: more {kind} machines than the limit of "
+                            f"{self.max_of(kind)} now; destroying it"
+                        )
+                        self.tear_down(vm, shape or None)
+                    return
                 if up and not self.pending_for(vm, shape):
                     # Nothing left of this shape that this machine may
                     # run; another of the kind may have jobs, and a
@@ -1663,9 +1826,32 @@ class Queue:
             except NotOurs:
                 self.log(f"{vm}: the name is someone else's VM; worker stops")
                 return
+            except Retire:
+                if self.retire(kind, idx):
+                    self.log(
+                        f"{vm}: not made: more {kind} machines than the "
+                        f"limit of {self.max_of(kind)} now"
+                    )
+                    return
+                continue
             except Exception as e:  # noqa: BLE001 -- the worker must clean up
-                errors += 1
-                self.log(f"{vm}: worker error: {e!r}")
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    # The host's disk, not the job or the machine: the
+                    # job goes back whole, uncounted, as after an
+                    # eviction, and the machine is remade once the disk
+                    # watch sees room.
+                    self.log(
+                        f"{vm}: no space left on device"
+                        + (f" ({e.filename})" if e.filename else "")
+                        + (
+                            f"; {job['id']} back to pending, not counted"
+                            if job is not None
+                            else ""
+                        )
+                    )
+                else:
+                    errors += 1
+                    self.log(f"{vm}: worker error: {e!r}")
                 if job is not None:
                     self.drop_attempt(job)
                     job = None
@@ -1699,51 +1885,117 @@ class Queue:
     def run(self) -> None:
         """Run the workers until no job is left or none can run: up to
         --max-vms single-VM slots and --max-clusters cluster slots,
-        never more of a kind than it has jobs."""
-        threads: list[threading.Thread] = []
-        used: dict[str, set[int]] = {}
-        for job in self.jobs():
-            if job["state"] == "running" and job.get("vm"):
-                kind = self.kind_of(job_shape(job))
-                idx = self.index_of(job["vm"])
-                used.setdefault(kind, set()).add(idx)
-                self.log(f"{job['vm']}: following {job['id']}")
-                threads.append(
-                    threading.Thread(
-                        target=self.worker,
-                        args=(idx, job, kind),
-                        name=job["vm"],
-                        daemon=True,
-                    )
-                )
-        for kind in suite_shape.KINDS:
-            taken = used.get(kind, set())
+        never more of a kind than it has jobs.  `--set` changes the
+        limits meanwhile (apply_control)."""
+        with self.lock:
+            for job in self.jobs():
+                if job["state"] == "running" and job.get("vm"):
+                    kind = self.kind_of(job_shape(job))
+                    self.log(f"{job['vm']}: following {job['id']}")
+                    self.spawn(kind, self.index_of(job["vm"]), job)
+            for kind in suite_shape.KINDS:
+                self.fill_slots(kind)
+        while True:
+            with self.lock:
+                alive = [t for t in self.threads if t.is_alive()]
+            if not alive:
+                break
+            alive[0].join(1)
+            self.apply_control()
+
+    def spawn(self, kind: str, idx: int, adopt: dict[str, Any] | None) -> None:
+        """Start worker slot *idx* of *kind* (under self.lock)."""
+        self.slots.setdefault(kind, set()).add(idx)
+        t = threading.Thread(
+            target=self._slot,
+            args=(idx, adopt, kind),
+            name=self.machine_name(kind, idx),
+            daemon=True,
+        )
+        self.threads.append(t)
+        t.start()
+
+    def _slot(self, idx: int, adopt: dict[str, Any] | None, kind: str) -> None:
+        try:
+            self.worker(idx, adopt, kind)
+        finally:
+            with self.lock:
+                self.slots.get(kind, set()).discard(idx)
+
+    def fill_slots(self, kind: str) -> int:
+        """Start slots of *kind* up to its limit and its pending jobs;
+        how many were started."""
+        with self.lock:
+            if self.stopping:
+                return 0
+            slots = self.slots.setdefault(kind, set())
             pending = sum(
                 1
                 for j in self.jobs()
                 if j["state"] == "pending"
                 and self.kind_of(job_shape(j)) == kind
             )
-            want = max(0, min(self.max_of(kind) - len(taken), pending))
+            want = max(0, min(self.max_of(kind) - len(slots), pending))
+            started = 0
             idx = 0
-            while want > 0:
+            while started < want:
                 idx += 1
-                if idx in taken:
+                name = self.machine_name(kind, idx)
+                if idx in slots or self.live_record(name) is not None:
                     continue
-                threads.append(
-                    threading.Thread(
-                        target=self.worker,
-                        args=(idx, None, kind),
-                        name=self.machine_name(kind, idx),
-                        daemon=True,
-                    )
+                self.spawn(kind, idx, None)
+                started += 1
+            return started
+
+    def apply_control(self) -> None:
+        """Take the limits `--set` left in CONTROL: a raised limit starts
+        slots at once; a lowered one lets the running jobs finish, and
+        each slot over it then destroys its machine and stops."""
+        path = self.qdir / CONTROL
+        if self.stopping or not path.exists():
+            return
+        taking = self.qdir / f".{CONTROL}.applying"
+        try:
+            os.replace(path, taking)
+            want = json.loads(taking.read_text())
+            if not isinstance(want, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError) as e:
+            self.log(f"ignoring {path}: {e}")
+            return
+        finally:
+            taking.unlink(missing_ok=True)
+        try:
+            new = control_values(want)
+        except ValueError as e:
+            self.log(f"ignoring {path}: {e}")
+            return
+        changes = []
+        with self.lock:
+            for key, value in new.items():
+                old = self.cfg.get(key)
+                if key == "max_clusters" and old is None:
+                    old = DEFAULT_MAX_CLUSTERS
+                if value != old:
+                    changes.append(f"{key} {old} -> {value}")
+                    self.cfg[key] = value
+            if changes:
+                self.save()
+        if not changes:
+            return
+        self.log(f"--set: {', '.join(changes)}")
+        if "disk_floor" in new and self.disk is not None:
+            self.disk.floor = disk_floor.floor_of(self.cfg)
+        for kind in suite_shape.KINDS:
+            surplus = len(self.slots.get(kind, ())) - self.max_of(kind)
+            if surplus > 0:
+                self.log(
+                    f"{surplus} {kind} machine(s) over the limit: each is "
+                    "destroyed when its job ends"
                 )
-                want -= 1
-        for t in threads:
-            t.start()
-        for t in threads:
-            while t.is_alive():
-                t.join(1)
+            n = self.fill_slots(kind)
+            if n:
+                self.log(f"starting {n} more {kind} slot(s)")
 
     def index_of(self, vm: str) -> int:
         for rec in reversed(self.state["vms"]):
@@ -2036,6 +2288,238 @@ class QueueWatch:
                 self.paused.pop(name, None)
             else:
                 self._resume(name, t)
+
+
+class DiskWatch:
+    """Free disk space for the queue's machines (disk_floor), while the
+    runner runs.  Creates ask `admit`, which holds a machine until every
+    filesystem its disks go on keeps the floor after it and the queue's
+    running machines have grown to what they are expected to hold.  A
+    thread looks every DISK_POLL_S seconds: it logs once when a
+    filesystem falls below the floor and once when it is back, and asks
+    each of the queue's guests for QEMU's run state.  A guest QEMU
+    paused on a write error (io-error) is logged, counted as paused by
+    the job's follow loop, and sent QMP cont once the space is back.
+    Only the queue's own guests: another user's are never touched."""
+
+    def __init__(
+        self,
+        q: Queue,
+        floor: int,
+        statvfs: Callable[[str], Any] = os.statvfs,
+    ) -> None:
+        self.q = q
+        self.floor = floor
+        self.statvfs = statvfs
+        self.root_dir = disk_floor.overlays_dir()
+        cfg = q.cfg
+        self.data_dirs = {
+            suite_shape.SINGLE: disk_floor.disk_dir_of(
+                cfg.get("create_opts") or []
+            )
+            or self.root_dir,
+            suite_shape.CLUSTER: disk_floor.disk_dir_of(
+                cfg.get("cluster_create_opts") or []
+            )
+            or self.root_dir,
+        }
+        # Machine -> its nodes QEMU paused on a write error.
+        self.io_error: dict[str, list[str]] = {}
+        self.low = False
+        self.last: disk_floor.Room | None = None
+        self._admit = threading.Lock()
+        self.cond = threading.Condition()
+        self.done = threading.Event()
+        self.thread: threading.Thread | None = None
+        self._errors = 0
+
+    @classmethod
+    def for_queue(cls, q: Queue) -> DiskWatch:
+        floor = disk_floor.floor_of(q.cfg)
+        w = cls(q, floor)
+        dirs = sorted({str(w.root_dir), *map(str, w.data_dirs.values())})
+        q.log(
+            f"disk: keeping {disk_floor.fmt(floor)} free under "
+            f"{' and '.join(dirs)}"
+        )
+        return w
+
+    def data_dir(self, shape: str) -> Path:
+        return self.data_dirs.get(self.q.kind_of(shape), self.root_dir)
+
+    def _counted(self, rec: dict[str, Any]) -> bool:
+        """A machine that holds room: up, booted, or let through."""
+        return rec["destroyed"] is None and bool(
+            rec.get("up") or rec.get("booted") or rec.get("disk_admitted")
+        )
+
+    def room(
+        self, shape: str | None = None, exclude: str | None = None
+    ) -> disk_floor.Room:
+        """The room for one more machine of *shape*, or with None the
+        filesystems as they stand."""
+        q = self.q
+        with q.lock:
+            recs = [
+                (str(r["name"]), str(r.get("shape") or "single"))
+                for r in q.state["vms"]
+                if self._counted(r) and r["name"] != exclude
+            ]
+        running: list[tuple[Path, int, list[Path]]] = []
+        for name, sh in recs:
+            grow = disk_floor.Growth.of(q.ops.spec(sh))
+            try:
+                roots, datas = q.ops.disk_files(name, sh)
+            except (OSError, RuntimeError, ValueError):
+                roots, datas = [], []
+            running.append((self.root_dir, grow.root, roots))
+            running.append((self.data_dir(sh), grow.data, datas))
+        new = (
+            disk_floor.Growth.of(q.ops.spec(shape)).where(
+                self.root_dir, self.data_dir(shape)
+            )
+            if shape is not None
+            else []
+        )
+        return disk_floor.room(
+            self.floor,
+            new,
+            running,
+            watch=[self.root_dir, *self.data_dirs.values()],
+            statvfs=self.statvfs,
+        )
+
+    def admit(self, vm: str, shape: str) -> disk_floor.Room:
+        """Room for machine *vm*; when there is, it counts from now."""
+        with self._admit:
+            r = self.room(shape, exclude=vm)
+            if r.ok:
+                with self.q.lock:
+                    rec = self.q.live_record(vm)
+                    if rec is not None:
+                        rec["disk_admitted"] = True
+            return r
+
+    def wait(self, seconds: float) -> None:
+        with self.cond:
+            self.cond.wait(seconds)
+
+    def start(self) -> None:
+        self.thread = threading.Thread(
+            target=self.run, name="disk-watch", daemon=True
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.done.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.thread is not None:
+            self.thread.join(10)
+
+    def run(self) -> None:
+        while not self.done.wait(DISK_POLL_S):
+            try:
+                self.tick()
+            except Exception as e:  # noqa: BLE001 -- keep watching
+                self._errors += 1
+                if self._errors <= 3:
+                    self.q.log(f"disk watch: error {e!r}")
+
+    def tick(self) -> None:
+        q = self.q
+        r = self.room()
+        self.last = r
+        low = bool(r.low)
+        if low and not self.low:
+            where = ", ".join(
+                f"{f.path} {disk_floor.fmt(f.free)}" for f in r.low
+            )
+            q.log(
+                f"disk: free space below the floor of "
+                f"{disk_floor.fmt(self.floor)} ({where}); no new machines "
+                "until it is back.  Other users' VMs on that filesystem "
+                "may pause too: `ltvm list` shows them"
+            )
+        elif self.low and not low:
+            q.log("disk: free space back above the floor")
+        self.low = low
+        self.scan(resume=not low)
+        with q.lock:
+            disk = {
+                "floor": self.floor,
+                "low": low,
+                "io_error": {k: list(v) for k, v in self.io_error.items()},
+            }
+            if q.state.get("disk") != disk:
+                q.state["disk"] = disk
+                q.save()
+        with self.cond:
+            self.cond.notify_all()
+
+    def scan(self, resume: bool) -> None:
+        """Ask the queue's running guests for QEMU's run state; with
+        *resume*, cont those paused on a write error."""
+        q = self.q
+        with q.lock:
+            recs = [
+                (str(r["name"]), str(r.get("shape") or "single"))
+                for r in q.state["vms"]
+                if r["destroyed"] is None and r.get("booted")
+            ]
+        seen: dict[str, list[str]] = {}
+        for name, sh in recs:
+            states = q.ops.run_states(name, sh)
+            bad = sorted(n for n, st in states.items() if st == "io-error")
+            if bad:
+                seen[name] = bad
+        for name, bad in seen.items():
+            if name not in self.io_error:
+                q.log(
+                    f"{name}: QEMU paused {', '.join(bad)} on a disk write "
+                    "error (io-error)"
+                    + ("" if resume else "; resumed once space is back")
+                )
+        live = {name for name, _ in recs}
+        for name in (set(self.io_error) - set(seen)) & live:
+            q.log(f"{name}: running again")
+        if resume:
+            for name, bad in list(seen.items()):
+                # One the memory watcher paused is its to resume.
+                if q.watch is not None and name in q.watch.paused:
+                    continue
+                if all(q.ops.cont_node(n) for n in bad):
+                    q.log(f"{name}: sent QMP cont to {', '.join(bad)}")
+        self.io_error = seen
+
+
+def control_values(want: dict[str, Any]) -> dict[str, Any]:
+    """The settings a CONTROL file (or `--set`) may change, checked:
+    max_vms (1 or more), max_clusters (0 or more), disk_floor (a
+    size)."""
+    out: dict[str, Any] = {}
+    for key in ("max_vms", "max_clusters"):
+        if want.get(key) is None:
+            continue
+        v = want[key]
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise ValueError(f"{key} must be a whole number")
+        low = 1 if key == "max_vms" else 0
+        if v < low:
+            raise ValueError(f"{key} must be {low} or more")
+        out[key] = v
+    if want.get("disk_floor") is not None:
+        try:
+            disk_floor.parse_size(want["disk_floor"])
+        except disk_floor.SizeError as e:
+            raise ValueError(f"disk_floor: {e}") from None
+        out["disk_floor"] = str(want["disk_floor"])
+    return out
+
+
+class Retire(Exception):
+    """A worker slot over its kind's limit, lowered by --set, while it
+    waited to make a machine: the slot stops rather than make it."""
 
 
 class NotOurs(RuntimeError):
@@ -2588,13 +3072,43 @@ def print_summary(summary: dict[str, Any]) -> None:
 
 
 def _lock(qdir: Path) -> Any:
+    """Take the queue's runner lock, and write in it who holds it: the
+    pid, its start time against reuse, and the host, which `--stop`
+    reads."""
     f = open(qdir / LOCK, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
         die(f"another runner is working on {qdir}")
+    pid = os.getpid()
+    f.seek(0)
+    f.truncate()
+    f.write(
+        json.dumps(
+            {"pid": pid, "start": proc_start(pid), "host": os.uname().nodename}
+        )
+        + "\n"
+    )
+    f.flush()
     return f
+
+
+def runner_info(qdir: Path) -> dict[str, Any] | None:
+    """Who holds the runner lock, as _lock wrote it."""
+    try:
+        info = json.loads((qdir / LOCK).read_text() or "null")
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+class _Stopped(KeyboardInterrupt):
+    """SIGTERM to the runner (`--stop`): handled as a Ctrl-C is."""
+
+
+def _on_sigterm(signum: int, frame: Any) -> None:
+    raise _Stopped()
 
 
 def _weight_arg(value: float | None) -> float:
@@ -2606,6 +3120,14 @@ def _weight_arg(value: float | None) -> float:
             f"{queue_share.MAX_WEIGHT:g}"
         )
     return float(value)
+
+
+def _disk_floor_arg(value: str) -> str:
+    try:
+        disk_floor.parse_size(value)
+    except disk_floor.SizeError as e:
+        die(f"--disk-floor: {e}")
+    return str(value)
 
 
 def default_qdir() -> Path:
@@ -2668,6 +3190,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
         "weight": _weight_arg(getattr(args, "weight", None)),
+        "disk_floor": (
+            None
+            if getattr(args, "disk_floor", None) is None
+            else _disk_floor_arg(args.disk_floor)
+        ),
         "cluster_create_opts": list(
             getattr(args, "cluster_create_opt", None) or []
         ),
@@ -3264,6 +3791,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     use_json = args.json
     if getattr(args, "status", None) is not None:
         return cmd_queue_status(args.status, use_json)
+    for flag, value in (
+        ("--stop", getattr(args, "stop", None)),
+        ("--set", getattr(args, "set_dir", None)),
+    ):
+        if value and (args.suites or args.resume):
+            die(
+                f"{flag} acts on a queue that exists; give no suites or --resume"
+            )
+    if getattr(args, "stop", None):
+        return cmd_queue_stop(args.stop, getattr(args, "stop_wait", 60))
+    if getattr(args, "set_dir", None):
+        return cmd_queue_set(args)
     if getattr(args, "subtests_key", None) and not args.subtests_file:
         args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if args.resume:
@@ -3288,6 +3827,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved["config"]["placed_skips_fail"] = args.placed_skips_fail
         if getattr(args, "weight", None) is not None:
             saved["config"]["weight"] = _weight_arg(args.weight)
+        if getattr(args, "disk_floor", None) is not None:
+            saved["config"]["disk_floor"] = _disk_floor_arg(args.disk_floor)
         held = _lock(qdir)
         q = Queue(qdir, saved, Ops(saved["config"], qdir), use_json)
         q.log(f"resuming {qdir}")
@@ -3450,6 +3991,16 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 
 
 def _run(q: Queue, held: Any) -> int:
+    old_term = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        return _run_held(q, held)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+
+
+def _run_held(q: Queue, held: Any) -> int:
+    q.disk = DiskWatch.for_queue(q)
+    q.disk.start()
     q.watch = QueueWatch.for_queue(q)
     if q.watch is not None:
         q.watch.start()
@@ -3462,9 +4013,12 @@ def _run(q: Queue, held: Any) -> int:
         )
     try:
         q.run()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
+        if isinstance(e, _Stopped):
+            q.log("stopped by `ltvm suite queue --stop`")
         if q.watch is not None:
             q.watch.stop()
+        q.disk.stop()
         q.stop()
         live = [r for r in q.state["vms"] if r["destroyed"] is None]
         vms = [
@@ -3481,19 +4035,25 @@ def _run(q: Queue, held: Any) -> int:
             give_up.append(f"ltvm destroy {' '.join(vms)}")
         if clusters:
             give_up.append(f"ltvm cluster destroy {' '.join(clusters)}")
-        print(
-            f"\nstopped.  Runs in the guests go on, and ltvm children "
-            f"making or removing machines; --resume stops those.  "
+        msg = (
+            "stopped.  Runs in the guests go on, and ltvm children "
+            "making or removing machines; --resume stops those.  "
             f"Continue with: ltvm suite queue --resume {q.qdir}"
-            + (f"\n  or give up: {'; '.join(give_up)}" if give_up else ""),
-            file=sys.stderr,
+            + (f"\n  or give up: {'; '.join(give_up)}" if give_up else "")
         )
+        print(f"\n{msg}", file=sys.stderr)
+        try:
+            with open(q.qdir / LOG, "a") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        except OSError:
+            pass
         return EXIT_ERROR
     finally:
         if q.registration is not None:
             q.registration.close()
         if q.watch is not None:
             q.watch.stop()
+        q.disk.stop()
         held.close()
     with q.lock:
         q.state["finished"] = now()
@@ -3713,6 +4273,16 @@ def queue_status(
         },
         "eta_s": None if eta_s is None or not alive else round(eta_s),
         "eta": None if eta_s is None or not alive else round(t + eta_s),
+        "limits": {
+            "max_vms": cfg.get("max_vms"),
+            "max_clusters": (
+                DEFAULT_MAX_CLUSTERS
+                if cfg.get("max_clusters") is None
+                else cfg["max_clusters"]
+            ),
+        },
+        "pending_set": pending_control(qdir) if alive else None,
+        "disk": disk_status(cfg, state),
     }
     if target and started and alive:
         rest = started + float(target) * 60 - t
@@ -3722,6 +4292,29 @@ def queue_status(
             )
             for kind, work in left.items()
         }
+    return out
+
+
+def disk_status(cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Free space on the filesystems the queue's disks go on, now, and
+    the guests QEMU paused on a write error at the runner's last look."""
+    root = disk_floor.overlays_dir()
+    dirs = [root] + [
+        d
+        for d in (
+            disk_floor.disk_dir_of(cfg.get("create_opts") or []),
+            disk_floor.disk_dir_of(cfg.get("cluster_create_opts") or []),
+        )
+        if d is not None
+    ]
+    try:
+        floor = disk_floor.floor_of(cfg)
+    except disk_floor.SizeError:
+        floor = disk_floor.DEFAULT_FLOOR
+    r = disk_floor.room(floor, [], [], watch=dirs)
+    out = r.as_dict()
+    del out["ok"], out["reason"]
+    out["io_error"] = (state.get("disk") or {}).get("io_error") or {}
     return out
 
 
@@ -3756,6 +4349,29 @@ def print_status(st: dict[str, Any]) -> None:
         f"({m['vms']} VMs in all)"
     )
     print(f"  work left: {w['vm_minutes']:g} VM-minutes{eta}")
+    lim = st.get("limits") or {}
+    if lim:
+        line = (
+            f"  limits: --max-vms {lim['max_vms']}, --max-clusters "
+            f"{lim['max_clusters']}"
+        )
+        pend = st.get("pending_set")
+        if pend:
+            asked = ", ".join(f"{k} {v}" for k, v in pend.items() if k != "at")
+            line += f" (asked, not yet taken: {asked})"
+        print(line)
+    disk = st.get("disk") or {}
+    for f in disk.get("filesystems") or []:
+        print(
+            f"  disk: {f['path']} {disk_floor.fmt(f['free'])} free, floor "
+            f"{disk_floor.fmt(disk['floor'])}"
+            + ("  BELOW THE FLOOR: no new machines" if f["low"] else "")
+        )
+    for vm, nodes in (disk.get("io_error") or {}).items():
+        print(
+            f"  {vm}: QEMU paused {', '.join(nodes)} on a disk write error "
+            "(io-error)"
+        )
     need = st.get("machines_for_target")
     if need:
         parts = [f"{k} {'cannot' if v is None else v}" for k, v in need.items()]
@@ -3790,6 +4406,115 @@ def cmd_queue_status(where: str, use_json: bool) -> int:
         for st in out:
             print_status(st)
     return EXIT_OK
+
+
+def _qdir_of(where: str) -> Path:
+    qdir = Path(os.path.abspath(os.path.expanduser(where)))
+    if not (qdir / STATE).is_file():
+        die(f"{qdir}: no {STATE} there; not a suite queue directory")
+    return qdir
+
+
+def pending_control(qdir: Path) -> dict[str, Any] | None:
+    """What `--set` asked that the runner has not applied yet."""
+    try:
+        want = json.loads((qdir / CONTROL).read_text())
+    except (OSError, ValueError):
+        return None
+    return want if isinstance(want, dict) else None
+
+
+def cmd_queue_set(args: argparse.Namespace) -> int:
+    """``--set DIR``: change the limits of a queue.  With a runner, ask
+    it through CONTROL (it applies them within a second); without one,
+    write them into queue.json under the runner lock, for --resume."""
+    qdir = _qdir_of(args.set_dir)
+    want = {
+        "max_vms": args.max_vms,
+        "max_clusters": getattr(args, "max_clusters", None),
+        "disk_floor": getattr(args, "disk_floor", None),
+    }
+    try:
+        new = control_values(want)
+    except ValueError as e:
+        die(f"--set: {e}")
+    if not new:
+        die("--set: give --max-vms, --max-clusters or --disk-floor")
+    said = ", ".join(f"{k} {v}" for k, v in new.items())
+    if runner_alive(qdir):
+        merged = {**(pending_control(qdir) or {}), **new, "at": now()}
+        tmp = qdir / f".{CONTROL}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(merged) + "\n")
+        os.replace(tmp, qdir / CONTROL)
+        info = runner_info(qdir) or {}
+        print(
+            f"asked the runner{' (pid ' + str(info['pid']) + ')' if info.get('pid') else ''} "
+            f"for {said}; queue.log says when it took them"
+        )
+        return EXIT_OK
+    held = _lock(qdir)
+    try:
+        state = json.loads((qdir / STATE).read_text())
+        state["config"].update(new)
+        tmp = qdir / f".{STATE}.tmp"
+        tmp.write_text(json.dumps(state, indent=1))
+        os.replace(tmp, qdir / STATE)
+        (qdir / CONTROL).unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError) as e:
+        die(f"cannot update {qdir / STATE}: {e}")
+    finally:
+        held.close()
+    print(f"no runner on {qdir}; set {said} for --resume")
+    return EXIT_OK
+
+
+def cmd_queue_stop(where: str, wait: float = 60) -> int:
+    """``--stop DIR``: SIGTERM the queue's runner, found by the pid it
+    wrote into its lock (checked against the process's start time and
+    the host), and wait for it to let the lock go.  The runner stops as
+    on Ctrl-C: runs in the guests go on and --resume follows them."""
+    qdir = _qdir_of(where)
+    if not runner_alive(qdir):
+        print(f"no runner is working on {qdir}")
+        return EXIT_OK
+    info = runner_info(qdir) or {}
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        die(
+            f"the runner of {qdir} did not record its pid (an older ltvm); "
+            "stop it with Ctrl-C or kill it by its pid"
+        )
+    host = os.uname().nodename
+    if info.get("host") and info["host"] != host:
+        die(f"the runner of {qdir} runs on {info['host']}, not here")
+    if info.get("start") is None or proc_start(pid) != info["start"]:
+        die(
+            f"pid {pid} is no longer the runner of {qdir} (or its start "
+            "time cannot be read); not signalling it"
+        )
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print(f"the runner of {qdir} has just ended")
+        return EXIT_OK
+    except PermissionError:
+        die(f"not allowed to signal the runner of {qdir} (pid {pid})")
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if not runner_alive(qdir):
+            print(
+                f"stopped the runner of {qdir} (pid {pid}).  Runs in the "
+                f"guests go on; continue with: ltvm suite queue --resume "
+                f"{qdir}"
+            )
+            return EXIT_OK
+        time.sleep(0.2)
+    print(
+        f"sent SIGTERM to the runner of {qdir} (pid {pid}); it still holds "
+        f"its lock after {wait:.0f}s",
+        file=sys.stderr,
+    )
+    return EXIT_ERROR
 
 
 # -- ltvm suite timings ----------------------------------------------------

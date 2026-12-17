@@ -2051,6 +2051,13 @@ def cmd_create(args: argparse.Namespace) -> None:
         )
         return
 
+    wait = getattr(args, "wait", 0) or 0
+    waited = _wait_for_disk(
+        args, disk_size, 0 if shared_owner is not None else None, wait
+    )
+    if waited:
+        args.wait = max(1, int(wait - waited))
+
     vm = _allocate_and_persist_vm(
         args,
         info_path,
@@ -2083,6 +2090,57 @@ def cmd_create(args: argparse.Namespace) -> None:
         raise
 
     _print_create_report(vm, args)
+
+
+_DISK_POLL_SECONDS = 10
+
+
+def _wait_for_disk(
+    args: argparse.Namespace,
+    disk_size: int,
+    data_disks: int | None,
+    wait_seconds: int,
+) -> float:
+    """Refuse a new VM, or wait up to *wait_seconds* for room, while a
+    filesystem its disks go on would keep less than the disk floor
+    (disk_floor) once it has grown: its root overlay, and half of its
+    data disks (*data_disks*, else --mdt-disks plus --ost-disks).  The
+    seconds spent waiting."""
+    from . import disk_floor
+
+    try:
+        floor = disk_floor.floor_of(
+            {"disk_floor": getattr(args, "disk_floor", None)}
+        )
+    except disk_floor.SizeError as e:
+        die(f"--disk-floor: {e}")
+    if data_disks is None:
+        data_disks = int(getattr(args, "mdt_disks", 0) or 0) + int(
+            getattr(args, "ost_disks", 0) or 0
+        )
+    nvme = sum(getattr(args, "nvme_sizes", None) or [])
+    data = int((data_disks * disk_size + nvme) * disk_floor.DATA_FILL)
+    data_dir = Path(getattr(args, "disk_dir", "") or disk_floor.overlays_dir())
+    start = time.monotonic()
+    said = False
+    while True:
+        short = disk_floor.create_shortfall(
+            floor, data_dir, disk_floor.ROOT_GROWTH, data
+        )
+        if short is None:
+            return time.monotonic() - start if said else 0.0
+        left = wait_seconds - (time.monotonic() - start)
+        if left <= 0:
+            if said:
+                die(f"{short}\n\ngave up after waiting {wait_seconds}s")
+            die(short)
+        if not said:
+            print(
+                f"{args.name}: waiting up to {wait_seconds}s for disk space",
+                file=sys.stderr,
+            )
+            said = True
+        time.sleep(min(_DISK_POLL_SECONDS, left))
 
 
 def _require_manageable(vm: VMInfo, verb: str) -> None:

@@ -1,0 +1,354 @@
+"""Free disk space for new VMs: how much a machine is expected to
+write, and whether the filesystems holding the VM disks have room for
+one more.  `ltvm create` refuses (or with --wait waits) when one would
+keep less than the floor; `ltvm suite queue` also counts what its
+running machines have yet to write.
+
+A queue at --max-vms 36 on Sookie filled the 295G filesystem holding
+/opt/qemu-vms/overlays to 0 bytes on 2026-12-17.  QEMU then paused every
+guest on the host in its io-error state, other users' included.  The
+queue now creates a machine only while each filesystem its disks go on
+keeps a floor free after the new machine and the queue's running ones
+have grown to what they are expected to hold (`Room`), and its
+watcher sends QMP cont to its own guests QEMU paused on a write error
+once the space is back.
+
+Nothing here assumes where the VM directory is: the filesystems are
+whatever holds vm_state.OVERLAYS (LTVM_VM_DIR moves it) and a
+`--disk-dir` given through --create-opt or --cluster-create-opt.
+"""
+
+from __future__ import annotations
+
+import configparser
+import os
+import re
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import site_config, suite_shape
+
+GIB = 1 << 30
+MIB = 1 << 20
+# What create and the queue keep free on each filesystem holding VM
+# disks, unless --disk-floor or `[storage] vm_free_floor` says otherwise.
+# 0 turns the check off.
+DEFAULT_FLOOR = 15 * GIB
+SITE_SECTION = "storage"
+SITE_KEY = "vm_free_floor"
+# What a node's root overlay is expected to grow to: the deployed
+# Lustre (about 400 MB of staging, more with ZFS), the test framework's
+# logs and crash dumps.  wb10-dne, a DNE VM used for weeks, holds 3.4G.
+ROOT_GROWTH = 3 * GIB
+# The share of a data disk's size a test run is expected to write.  The
+# disks are sparse (truncate) and mkfs discards them, so a disk holds
+# what the tests wrote and nothing more; sanity fills OSTs in places.
+DATA_FILL = 0.5
+# `ltvm create`'s own default data disk size (vm_state.DISK_SIZE_BYTES).
+CREATE_DISK = 500 * MIB
+
+_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*$", re.IGNORECASE)
+_UNITS = {"": GIB, "K": 1 << 10, "M": MIB, "G": GIB, "T": 1 << 40}
+
+
+class SizeError(ValueError):
+    pass
+
+
+def parse_size(text: str | int | float) -> int:
+    """Bytes from `15G`, `500M`, `1T`; a bare number is GiB."""
+    if isinstance(text, (int, float)):
+        return int(text)
+    m = _SIZE.match(str(text))
+    if not m:
+        raise SizeError(
+            f"{text!r} is not a size (a number with M, G or T, e.g. 15G)"
+        )
+    return int(float(m[1]) * _UNITS[m[2].upper()])
+
+
+def fmt(nbytes: float) -> str:
+    if abs(nbytes) >= GIB:
+        return f"{nbytes / GIB:.1f}G"
+    return f"{nbytes / MIB:.0f}M"
+
+
+_warned: set[str] = set()
+
+
+def site_floor() -> int | None:
+    """`[storage] vm_free_floor` from /etc/ltvm.conf, or None.  A bad
+    value warns once and is ignored, as the other site settings are."""
+    site = site_config.path()
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(site)
+        raw = parser.get(SITE_SECTION, SITE_KEY, fallback="").strip()
+    except configparser.Error as e:
+        _warn(f"ignoring [{SITE_SECTION}] in {site}: {e}")
+        return None
+    if not raw:
+        return None
+    try:
+        return parse_size(raw)
+    except SizeError as e:
+        _warn(f"ignoring [{SITE_SECTION}] {SITE_KEY} in {site}: {e}")
+        return None
+
+
+def _warn(problem: str) -> None:
+    if problem not in _warned:
+        _warned.add(problem)
+        print(f"warning: {problem}", file=sys.stderr)
+
+
+def floor_of(cfg: dict[str, Any]) -> int:
+    """The floor: --disk-floor (cfg["disk_floor"]), else the site's,
+    else 15G."""
+    if cfg.get("disk_floor") is not None:
+        return parse_size(cfg["disk_floor"])
+    site = site_floor()
+    return DEFAULT_FLOOR if site is None else site
+
+
+def create_shortfall(
+    floor: int,
+    data_dir: Path,
+    root: int,
+    data: int,
+    statvfs: Callable[[str], Any] | None = None,
+) -> str | None:
+    """Why `ltvm create` should not make a VM expected to write *root*
+    bytes of overlay and *data* bytes of data disks now, or None."""
+    if floor <= 0:
+        return None
+    root_dir = overlays_dir()
+    r = room(
+        floor,
+        [(root_dir, root), (data_dir, data)],
+        [],
+        statvfs=statvfs,
+    )
+    if r.ok:
+        return None
+    return (
+        f"not enough free disk space for a new VM: {r.reason}.  Running "
+        f"VMs' disks grow as their tests write; free space, pass "
+        f"--disk-floor SIZE (0 turns the check off), or --wait SECONDS"
+    )
+
+
+def disk_dir_of(opts: Iterable[str]) -> Path | None:
+    """The `--disk-dir` among create options, if any."""
+    opts = list(opts)
+    out: Path | None = None
+    for i, o in enumerate(opts):
+        if o == "--disk-dir" and i + 1 < len(opts):
+            out = Path(opts[i + 1])
+        elif o.startswith("--disk-dir="):
+            out = Path(o.partition("=")[2])
+    return out
+
+
+def overlays_dir() -> Path:
+    from .vm_state import OVERLAYS
+
+    return OVERLAYS
+
+
+def data_disks(spec: dict[str, Any]) -> int:
+    """How many data disks a machine of shape *spec* is made with."""
+    if spec["kind"] == suite_shape.SINGLE:
+        mdt, ost = suite_shape.single_disks(spec)
+        return int(mdt) + int(ost)
+    # Node specs are roles:vm[:disks[:osts]] (cluster create's form): a
+    # node with both mds and oss takes `disks` of each, or `osts` OSTs.
+    n = 0
+    for s in suite_shape.node_specs("x", spec):
+        parts = s.split(":")
+        roles = set(parts[0].split("+"))
+        counts = [int(p) for p in parts[2:] if p.isdigit()]
+        if roles == {"client"}:
+            continue
+        if not counts:
+            n += 1
+        elif {"mds", "oss"} <= roles:
+            n += counts[0] + (counts[1] if len(counts) > 1 else counts[0])
+        else:
+            n += counts[0]
+    return n
+
+
+def disk_size(spec: dict[str, Any]) -> int:
+    d = spec.get("disk")
+    if not d:
+        return CREATE_DISK
+    try:
+        return parse_size(d)
+    except SizeError:
+        return CREATE_DISK
+
+
+@dataclass(frozen=True)
+class Growth:
+    """What a machine is expected to hold once its jobs have run: its
+    root overlays, and its data disks (on --disk-dir when given)."""
+
+    root: int
+    data: int
+
+    @classmethod
+    def of(cls, spec: dict[str, Any]) -> Growth:
+        nodes = len(suite_shape.node_names("x", spec))
+        return cls(
+            root=nodes * ROOT_GROWTH,
+            data=int(data_disks(spec) * disk_size(spec) * DATA_FILL),
+        )
+
+    def where(self, root_dir: Path, data_dir: Path) -> list[tuple[Path, int]]:
+        return [(root_dir, self.root), (data_dir, self.data)]
+
+
+def allocated(paths: Iterable[Path]) -> int:
+    """Bytes the files hold on disk (sparse holes not counted)."""
+    total = 0
+    for p in paths:
+        try:
+            total += os.stat(p).st_blocks * 512
+        except OSError:
+            continue
+    return total
+
+
+@dataclass
+class Fs:
+    """One filesystem the queue's disks go on."""
+
+    path: Path
+    free: int
+    # Still to come from the queue's running machines.
+    owed: int = 0
+    paths: list[Path] = field(default_factory=list)
+
+
+@dataclass
+class Room:
+    """Whether one more machine fits, and the numbers behind it."""
+
+    ok: bool
+    floor: int
+    filesystems: list[Fs]
+    need: dict[str, int]
+    # Filesystems below the floor now, before anything new.
+    low: list[Fs]
+    reason: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "floor": self.floor,
+            "ok": self.ok,
+            "reason": self.reason,
+            "filesystems": [
+                {
+                    "path": str(f.path),
+                    "free": f.free,
+                    "owed": f.owed,
+                    "low": f in self.low,
+                }
+                for f in self.filesystems
+            ],
+        }
+
+
+# The host's statvfs; tests/conftest.py replaces it, so no test depends
+# on the free space of the machine it runs on.
+_statvfs: Callable[[str], Any] = os.statvfs
+
+
+def free_bytes(path: Path, statvfs: Callable[[str], Any] | None = None) -> int:
+    st = (statvfs or _statvfs)(str(path))
+    return int(st.f_bavail) * int(st.f_frsize)
+
+
+def _existing(path: Path) -> Path:
+    """The nearest directory that exists at or above *path*."""
+    p = path
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return p
+
+
+def device_of(path: Path) -> int | None:
+    try:
+        return os.stat(_existing(path)).st_dev
+    except OSError:
+        return None
+
+
+def room(
+    floor: int,
+    new: list[tuple[Path, int]],
+    running: list[tuple[Path, int, list[Path]]],
+    watch: Iterable[Path] = (),
+    statvfs: Callable[[str], Any] | None = None,
+    device: Callable[[Path], int | None] = device_of,
+) -> Room:
+    """Whether a new machine fits: *new* is what it will write, per
+    directory; *running* what each running machine is expected to hold
+    in a directory and the files it holds there now.  Each filesystem
+    must keep *floor* free after the new machine's growth and what the
+    running ones still owe (expected less allocated).  *watch* names
+    more directories to measure.  A filesystem that cannot be measured
+    is not counted: the check never holds a queue on a guess."""
+    fss: dict[int | Path, Fs] = {}
+    need: dict[int, int] = {}
+
+    def fs_for(d: Path) -> Fs | None:
+        key: int | Path = device(d) or d
+        if key not in fss:
+            try:
+                free = free_bytes(_existing(d), statvfs)
+            except OSError:
+                return None
+            fss[key] = Fs(d, free)
+        f = fss[key]
+        if d not in f.paths:
+            f.paths.append(d)
+        return f
+
+    for d in watch:
+        fs_for(d)
+    for d, grow, files in running:
+        f = fs_for(d)
+        if f is not None:
+            f.owed += max(0, grow - allocated(files))
+    for d, grow in new:
+        f = fs_for(d)
+        if f is not None:
+            need[id(f)] = need.get(id(f), 0) + grow
+    filesystems = list(fss.values())
+    low = [f for f in filesystems if f.free < floor]
+    short = []
+    for f in filesystems:
+        want = floor + f.owed + need.get(id(f), 0)
+        if f.free < want:
+            parts = [f"floor {fmt(floor)}"]
+            if f.owed:
+                parts.append(f"running machines' growth {fmt(f.owed)}")
+            if need.get(id(f)):
+                parts.append(f"the new one's {fmt(need[id(f)])}")
+            short.append(
+                f"{f.path}: {fmt(f.free)} free, wants {fmt(want)} "
+                f"({', '.join(parts)})"
+            )
+    return Room(
+        ok=not short,
+        floor=floor,
+        filesystems=filesystems,
+        need={str(f.path): need.get(id(f), 0) for f in filesystems},
+        low=low,
+        reason="; ".join(short),
+    )
