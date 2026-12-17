@@ -34,10 +34,12 @@ names from outside the shipped target and variant lists, which are
 replaced with "other" -- a target someone added themselves identifies
 their site far better than an install ID does.
 
-Who ran each command is sent as one of three words -- human, agent,
-script -- worked out from whether a terminal is attached and whether
-an AI agent's marker variables are set.  Only their presence is read;
-no environment value is sent.
+Who ran each command is sent as one of four words -- human, agent,
+ci, script -- worked out from whether a terminal is attached and
+whether an AI agent's or a CI system's marker variables are set.  CI
+runs also count under the CI system's name, from a fixed list (github,
+gitlab, jenkins and so on, or "other").  Only the variables' presence
+is read; no environment value is sent.
 
 Nothing here may ever fail a user's command.  Every entry point
 swallows its own exceptions, and the ltvm hook wraps the lot again.
@@ -69,7 +71,7 @@ log = logging.getLogger("ltvm.telemetry")
 ENDPOINT = os.environ.get(
     "LTVM_TELEMETRY_URL", "https://ltvm.mulberrytree.cc/v1/checkin"
 )
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Every counter key is drawn from a closed set already (our own command
 # function names, the shipped target list, a fixed option list), so this
 # is a backstop against a bug rather than against a user.
@@ -86,6 +88,20 @@ AGENT_ENV_VARS = (
     "CODEX_THREAD_ID",
     "CODEX_CI",
     "GEMINI_CLI",
+)
+# Set by CI systems in every job's environment, checked in order: the
+# generic CI variable last, since most of the named systems set it too.
+CI_ENV_VARS = (
+    ("GITHUB_ACTIONS", "github"),
+    ("GITLAB_CI", "gitlab"),
+    ("JENKINS_URL", "jenkins"),
+    ("BUILDKITE", "buildkite"),
+    ("CIRCLECI", "circleci"),
+    ("TF_BUILD", "azure"),
+    ("TEAMCITY_VERSION", "teamcity"),
+    ("BITBUCKET_BUILD_NUMBER", "bitbucket"),
+    ("TRAVIS", "travis"),
+    ("CI", "other"),
 )
 SEND_INTERVAL = timedelta(days=7)
 # Long enough that a stalled network never delays the child past the
@@ -524,6 +540,7 @@ def _empty_counters() -> dict[str, Any]:
         "commands": {},
         "options": {},
         "callers": {},
+        "ci": {},
     }
 
 
@@ -535,7 +552,7 @@ def _load_counters() -> dict[str, Any]:
         return out
     if not isinstance(data, dict):
         return out
-    for key in ("targets", "commands", "options", "callers"):
+    for key in ("targets", "commands", "options", "callers", "ci"):
         if isinstance(data.get(key), dict):
             out[key] = data[key]
     if isinstance(data.get("since"), str):
@@ -577,6 +594,14 @@ def _agent_env(env: Mapping[str, str]) -> bool:
     return any(env.get(name) for name in AGENT_ENV_VARS)
 
 
+def _ci_system(env: Mapping[str, str]) -> str | None:
+    """The CI system running us, by name from CI_ENV_VARS, or None."""
+    for name, system in CI_ENV_VARS:
+        if env.get(name, "").strip().lower() not in ("", "0", "false", "no"):
+            return system
+    return None
+
+
 def _agent_above_sudo(depth: int = 3) -> bool:
     """True if the sudo that started us was run by an agent.
 
@@ -609,13 +634,16 @@ def _agent_above_sudo(depth: int = 3) -> bool:
 
 
 def _caller() -> str:
-    """Who most likely ran this command: "agent", "human" or "script".
+    """Who most likely ran this command: "agent", "ci", "human" or "script".
 
     Agents are checked first: Codex and Gemini CLI run commands in a
-    pty, so a terminal alone does not mean a person is at it.
+    pty, so a terminal alone does not mean a person is at it, and an
+    agent run inside a CI job is still an agent.
     """
     if _agent_env(os.environ) or _agent_above_sudo():
         return "agent"
+    if _ci_system(os.environ):
+        return "ci"
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             if stream is not None and stream.isatty():
@@ -674,7 +702,10 @@ def record(args: Any, rc: int) -> None:
         name = variant if variant in KNOWN_VARIANTS else "other"
         _bump(counters["options"], f"variant:{name}")
 
-    _bump(counters["callers"], _caller())
+    caller = _caller()
+    _bump(counters["callers"], caller)
+    if caller == "ci":
+        _bump(counters["ci"], _ci_system(os.environ) or "other")
 
     _save_counters(counters)
 
@@ -704,6 +735,7 @@ def _payload() -> dict[str, Any]:
         "commands": counters["commands"],
         "options": counters["options"],
         "callers": counters["callers"],
+        "ci": counters["ci"],
     }
 
 

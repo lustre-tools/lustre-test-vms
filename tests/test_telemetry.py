@@ -193,6 +193,7 @@ def test_payload_is_a_closed_list(_home: Path) -> None:
         "commands",
         "options",
         "callers",
+        "ci",
     }
     assert set(t._payload()["host"]) == {
         "os",
@@ -582,6 +583,8 @@ def _no_agent(monkeypatch: pytest.MonkeyPatch) -> None:
 
     for name in t.AGENT_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    for name, _ in t.CI_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(t, "_agent_above_sudo", lambda: False)
 
 
@@ -622,6 +625,57 @@ def test_agent_wins_over_a_terminal(
     _streams(monkeypatch, True)
     monkeypatch.setenv("CODEX_CI", "1")
     assert t._caller() == "agent"
+
+
+@pytest.mark.parametrize(
+    ("env", "system"),
+    [
+        ({"GITHUB_ACTIONS": "true", "CI": "true"}, "github"),
+        ({"GITLAB_CI": "true", "CI": "true"}, "gitlab"),
+        ({"JENKINS_URL": "https://ci.example.com/"}, "jenkins"),
+        ({"CI": "1"}, "other"),
+    ],
+)
+def test_ci_job_is_ci(
+    _home: Path,
+    _no_agent: None,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    system: str,
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    _streams(monkeypatch, True)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert t._caller() == "ci"
+    t.record(_Args("cmd_list"), 0)
+    assert t._payload()["callers"] == {"ci": 1}
+    assert t._payload()["ci"] == {system: 1}
+    assert "ci.example.com" not in json.dumps(t._payload())
+
+
+@pytest.mark.parametrize("value", ["", "false", "0"])
+def test_ci_turned_off_is_not_ci(
+    _home: Path, _no_agent: None, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    _streams(monkeypatch, False)
+    monkeypatch.setenv("CI", value)
+    assert t._caller() == "script"
+
+
+def test_agent_wins_over_ci(
+    _home: Path, _no_agent: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert t._caller() == "agent"
+    t.record(_Args("cmd_list"), 0)
+    assert t._payload()["ci"] == {}
 
 
 def test_empty_agent_marker_is_not_an_agent(
