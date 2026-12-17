@@ -863,6 +863,7 @@ class TestReserve:
         site.write_text("[memory]\npacking = pooled\n")
         with (
             patch.object(qemu_run, "_read_meminfo_mb", return_value=102400),
+            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),

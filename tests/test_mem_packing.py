@@ -196,7 +196,10 @@ class TestAdmission:
         )
 
     def test_budget_takes_the_cap(self, measured: Path) -> None:
-        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
+        with (
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=16384),
+            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
+        ):
             budget = qemu_run.memory_budget()
         assert budget is not None
         assert budget.packing == mem_packing.Packing(0.5, 3.0, 5.0)
