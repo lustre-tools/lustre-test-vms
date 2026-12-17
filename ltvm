@@ -9,8 +9,8 @@ Command implementations live in ltvm_pkg/cli.py; this file owns
 argparse setup and dispatch only.
 """
 
-# NOTE: this guard must use only syntax valid in Python 2.7 and 3.6,
-# because it runs before any 3.10+ syntax below is parsed.  macOS and
+# NOTE: this guard must use only syntax valid in Python 3.6, because
+# it runs before any 3.10+ syntax below is evaluated.  macOS and
 # Rocky/RHEL 9 ship a 3.9 system Python; Rocky/RHEL 8 ships 3.6;
 # without this check users see a cryptic SyntaxError / TypeError at
 # import time.
@@ -19,22 +19,107 @@ argparse setup and dispatch only.
 # would not defer it -- 3.10 is a hard floor.
 import sys
 
+# The two helpers below run on that old Python too, so they keep to
+# 3.6 syntax: no walrus, no `X | Y` outside a string annotation.
+_PROBE = "import sys, yaml; sys.exit(sys.version_info < (3, 10))"
+_PY_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+
+
+def _find_python(root: str) -> "str | None":
+    """Return a Python 3.10+ that can import PyYAML: the checkout's
+    .venv first, then the newest python3.N on PATH or in the usual
+    Homebrew and system directories (sudo strips PATH)."""
+    import os
+    import subprocess
+
+    dirs = os.environ.get("PATH", "").split(os.pathsep)
+    dirs += _PY_DIRS
+    cands = [os.path.join(root, ".venv", "bin", "python")]
+    for minor in range(14, 9, -1):
+        cands += [os.path.join(d, f"python3.{minor}") for d in dirs if d]
+    seen = set()
+    for c in cands:
+        if c in seen or not os.access(c, os.X_OK):
+            continue
+        seen.add(c)
+        try:
+            rc = subprocess.call(
+                [c, "-c", _PROBE],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            continue
+        if rc == 0:
+            return c
+    return None
+
+
+def _install_python(root: str) -> "str | None":
+    """For `ltvm install` with no usable Python: on macOS let uv build
+    the checkout's .venv (uv fetches a Python itself), installing uv
+    from Homebrew first if needed; on Rocky/RHEL as root, install
+    python3.11 and its PyYAML.  Return the new interpreter, or None."""
+    import os
+    import shutil
+    import subprocess
+
+    if sys.platform == "darwin":
+
+        def uv() -> "str | None":
+            return shutil.which("uv") or next(
+                (
+                    p
+                    for p in ("/opt/homebrew/bin/uv", "/usr/local/bin/uv")
+                    if os.access(p, os.X_OK)
+                ),
+                None,
+            )
+
+        if not uv() and shutil.which("brew"):
+            sys.stderr.write("ltvm: installing uv from Homebrew\n")
+            subprocess.call(["brew", "install", "uv"])
+        path = uv()
+        if not path:
+            return None
+        sys.stderr.write("ltvm: uv sync (Python and deps into .venv/)\n")
+        if subprocess.call([path, "sync", "--no-dev"], cwd=root) != 0:
+            return None
+        return os.path.join(root, ".venv", "bin", "python")
+    if os.geteuid() == 0 and shutil.which("dnf"):
+        sys.stderr.write("ltvm: installing python3.11 and its PyYAML\n")
+        rc = subprocess.call(
+            ["dnf", "install", "-y", "python3.11", "python3.11-pyyaml"]
+        )
+        return shutil.which("python3.11") if rc == 0 else None
+    return None
+
+
 # noqa: UP036 -- ruff sees requires-python >=3.10 and calls this
 # block dead, but it exists precisely to run on the interpreters
-# below that floor and print the hint above instead of a
-# SyntaxError.  Deleting it defeats its whole purpose.
+# below that floor and restart ltvm under a newer one, or print the
+# hint instead of a SyntaxError.  Deleting it defeats its whole purpose.
 if sys.version_info < (3, 10):  # noqa: UP036
+    import os
+
+    _root = os.path.dirname(os.path.realpath(__file__))
+    _py = _find_python(_root)
+    if not _py and sys.argv[1:2] == ["install"]:
+        _py = _install_python(_root)
+    if _py:
+        _me = os.path.realpath(__file__)
+        os.execv(_py, [_py, _me, *sys.argv[1:]])
     sys.stderr.write(
         "error: ltvm requires Python 3.10+; this is Python %d.%d.%d\n"  # noqa: UP031
-        "hint (macOS):             brew install python@3.13  "
-        "(or use pyenv)\n"
-        "hint (Rocky/RHEL 8 or 9): dnf install -y python3.11 "
-        "python3.11-pyyaml && python3.11 ./ltvm <args>\n" % sys.version_info[:3]
+        "hint (macOS):             ./ltvm install  "
+        "(installs uv, which sets up .venv/)\n"
+        "hint (Rocky/RHEL 8 or 9): sudo ./ltvm install  "
+        "(installs python3.11 and python3.11-pyyaml)\n" % sys.version_info[:3]
     )
     sys.exit(1)
 
-import os
-from pathlib import Path
+import os  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 # Self-bootstrap into the project venv when invoked via system Python
 # (e.g. `sudo ltvm`, which strips PATH and bypasses any active venv).
@@ -214,6 +299,7 @@ try:
         cmd_doctor,
         cmd_exec,
         cmd_fetch,
+        cmd_host_capacity,
         cmd_list,
         cmd_llmount,
         cmd_make_install,
@@ -230,6 +316,7 @@ try:
         cmd_snapshot,
         cmd_status,
         cmd_suite_collect,
+        cmd_suite_dial,
         cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
@@ -280,6 +367,7 @@ try:
         DEFAULT_TARGET,
         DISK_CACHE_MODES,
         DISK_PREALLOC_MODES,
+        MDT_PLACEMENTS,
     )
 except ModuleNotFoundError as e:  # noqa: E402
     if e.name not in ("yaml", "argcomplete"):
@@ -364,6 +452,7 @@ _COMPLETERS_BY_OPTION: dict[str, Any] = {
     "--node-nvme": complete_node_nvme,
     "--nvme": complete_nvme_sizes,
     "--outdir": complete_directories,
+    "--server-tree": complete_directories,
     "--variant": complete_variants,
     "--zfs-version": complete_zfs_versions,
 }
@@ -384,6 +473,17 @@ def _add_disk_option_args(
         "instead of the overlays directory, e.g. on another filesystem" + each,
     )
     disk_dir.completer = complete_directories  # type: ignore[attr-defined]
+    parser.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Refuse (or with --wait, wait) while the filesystem for the "
+        "VM's overlay or data disks would keep less than SIZE free once "
+        "the VM has grown (its root overlay and half its data disks); 0 "
+        "turns the check off (default [storage] vm_free_floor in "
+        "/etc/ltvm.conf, else 15G)" + each,
+    )
     parser.add_argument(
         "--disk-cache",
         dest="disk_cache",
@@ -1919,6 +2019,35 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Have the guest give back the memory it has free: free page "
+            "reporting down to 32 KiB blocks, and freed pages zeroed for "
+            "KSM (guest kernel arguments; --kernel-args can override "
+            "each).  On by "
+            "default; --no-guest-reclaim overrides [memory] guest_reclaim "
+            "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
+            "--guest-reclaim` changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Give the guest a virtio-balloon that reports the memory it "
+            "frees, which the host then takes back (free page reporting); "
+            "the guest keeps all of --mem.  On by default; "
+            "--no-page-reporting overrides [memory] page_reporting in "
+            "/etc/ltvm.conf.  Linux only; `ltvm vm set --page-reporting` "
+            "changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--pin",
         dest="pin",
         action=argparse.BooleanOptionalAction,
@@ -2318,6 +2447,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bind to host NUMA node N (-1 for none)",
     )
     vsetp.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Guest memory reclaim ('default' for [memory] guest_reclaim "
+        "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
+    )
+    vsetp.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Free page reporting ('default' for [memory] page_reporting "
+        "in /etc/ltvm.conf), as `ltvm create --page-reporting`",
+    )
+    vsetp.add_argument(
         "--pin",
         dest="pin",
         choices=["on", "off", "default"],
@@ -2484,6 +2629,47 @@ def build_parser() -> argparse.ArgumentParser:
         "(for SMC) takes its patches from",
     )
     sp.set_defaults(func=cmd_doctor)
+
+    # -- host: what this host would admit now, for a scheduler --
+    host_parser = sub.add_parser(
+        "host",
+        help="What this host would admit now",
+    )
+    host_sub = host_parser.add_subparsers(
+        dest="host_command", metavar="<subcommand>"
+    )
+    hcp = host_sub.add_parser(
+        "capacity",
+        parents=[common],
+        help="Admittable memory and CPU now, and the running suite "
+        "queues' shares",
+        description=(
+            "Read the host the way pooled admission does and report the "
+            "memory it would admit now (and what holds the rest), KSM, "
+            "CPU headroom, how many more VMs of --mem and --vcpus it "
+            "would admit, and each running suite queue's weight, share "
+            "and use.  --json gives stable keys for a scheduler."
+        ),
+    )
+    hcp.add_argument(
+        "--mem",
+        type=int,
+        default=2048,
+        help="MiB per VM for the admit counts (default 2048)",
+    )
+    hcp.add_argument(
+        "--vcpus",
+        type=int,
+        default=4,
+        help="vCPUs per VM for the admit counts (default 4)",
+    )
+    hcp.set_defaults(func=cmd_host_capacity)
+
+    def _host_no_action(args: argparse.Namespace) -> int:
+        host_parser.print_help()
+        return EXIT_ERROR
+
+    host_parser.set_defaults(func=_host_no_action)
 
     # -- clean (smart prune of stale per-target artifacts) --
     # Distinct from `target clean`, which wipes a single target's whole
@@ -2897,9 +3083,11 @@ def build_parser() -> argparse.ArgumentParser:
     _ccp_specs = ccp.add_argument(
         "specs",
         nargs="+",
-        metavar="[TARGET] ROLES:VM[:DISKS]",
+        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]]",
         help="Optional OS target, then one or more node specs "
-        "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3)",
+        "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3); a node with "
+        "both mds and oss takes DISKS MDTs and OSTS OSTs "
+        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each",
     )
     _ccp_specs.completer = complete_cluster_specs  # type: ignore[attr-defined]
     _ccp_target = ccp.add_argument(
@@ -2940,6 +3128,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Kernel one node boots instead of --kernel, one of its own "
         "target's, e.g. co8-c=6.4-sles15sp6 with --node-target "
         "co8-c=opensuse156. Repeat for more nodes.",
+    )
+    ccp.add_argument(
+        "--node-variant",
+        dest="node_variant",
+        action="append",
+        default=None,
+        metavar="VM=VARIANT",
+        help="Variant one node boots instead of --variant, one of its own "
+        "target's, e.g. co9-c1=selinux for an SELinux-enforcing client "
+        "with servers on the base image. Repeat for more nodes.",
     )
     ccp.add_argument(
         "--kernel",
@@ -3023,6 +3221,22 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Bind every node to host NUMA node N, as "
         "`ltvm create --host-node`",
+    )
+    ccp.add_argument(
+        "--guest-reclaim",
+        dest="guest_reclaim",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Guest memory reclaim on every node, as "
+        "`ltvm create --guest-reclaim`",
+    )
+    ccp.add_argument(
+        "--page-reporting",
+        dest="page_reporting",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Free page reporting on every node, as "
+        "`ltvm create --page-reporting`",
     )
     ccp.add_argument(
         "--pin",
@@ -3240,6 +3454,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run N OSTs; those past the OSS disks are file-backed, "
         "spread over the OSS nodes.  Kept by later deploys; 0 goes back "
         "to one OST per disk.",
+    )
+    cdpl.add_argument(
+        "--mdt-placement",
+        dest="mdt_placement",
+        choices=list(MDT_PLACEMENTS),
+        default=None,
+        help="How MDTs go across MDS hosts: round-robin as Autotest does "
+        "(mds1 and mds3 on the first of two hosts, mds2 and mds4 on the "
+        "second), or consecutive (each host's MDTs in a run).  Kept by "
+        "later deploys; default round-robin.",
     )
     cdpl.set_defaults(func=cmd_cluster_deploy)
 
@@ -3514,6 +3738,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
     srp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="Patch-level timeouts: ldlm_enqueue_min=20 on every node and "
+        "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
+    )
+    srp.add_argument(
         "--no-reformat",
         dest="no_reformat",
         action="store_true",
@@ -3599,7 +3830,7 @@ def build_parser() -> argparse.ArgumentParser:
             "for the purpose: each worker makes a machine of the shape the "
             "longest pending job wants, runs the jobs of that shape, and "
             "destroys it when none is left.  A machine that crashes or "
-            "hangs is remade and its job's remainder retried once."
+            "hangs is remade and its job's remaining subtests are requeued."
         ),
     )
     sqp.add_argument(
@@ -3608,6 +3839,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SUITE[@SHAPE][:VAR=VAL,...]",
         help="Suites, each with optional shape and environment "
         "(sanity-krb5@cluster, sanity-sec:SHARED_KEY=true)",
+    )
+    sqp.add_argument(
+        "--full",
+        action="store_true",
+        help="Also queue every suite Autotest's full groups run for the "
+        "backend (bundled suite-data/full-suites.json)",
+    )
+    sqp.add_argument(
+        "--review",
+        action="store_true",
+        help="Also queue every suite Autotest's review testing runs on a "
+        "patch for the backend: the full groups less the optional "
+        "performance and scale suites (bundled suite-data/full-suites.json)",
     )
     sqp.add_argument(
         "--lustre-tree",
@@ -3625,15 +3869,59 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
-    sqp.add_argument("--vcpus", type=int, default=2, help="Per VM (default 2)")
     sqp.add_argument(
-        "--mem", type=int, default=3072, help="MB per VM (default 3072)"
+        "--server-tree",
+        dest="server_tree",
+        default=None,
+        metavar="DIR",
+        help="Interop run: the servers run this tree's Lustre and the "
+        "clients --lustre-tree's, whose test scripts run the suites; every "
+        "job runs on a cluster (default shape interop: one server, one "
+        "client), and --max-clusters defaults to --max-vms",
+    )
+    _sqp_server_target = sqp.add_argument(
+        "--server-target",
+        dest="server_target",
+        default=None,
+        help="OS target for an interop run's servers (default: --target)",
+    )
+    _sqp_server_target.completer = complete_targets  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--server-kernel",
+        dest="server_kernel",
+        default=None,
+        help="Kernel for an interop run's servers, one of --server-target's",
     )
     sqp.add_argument(
-        "--mdt-disks", dest="mdt_disks", type=int, default=1, help="Default 1"
+        "--vcpus",
+        type=int,
+        default=None,
+        help="Per VM, single or cluster node (default 4: fewer hide races; "
+        "a shape's vcpus= overrides it)",
     )
     sqp.add_argument(
-        "--ost-disks", dest="ost_disks", type=int, default=2, help="Default 2"
+        "--mem",
+        type=int,
+        default=None,
+        help="MiB per single VM (default 2048, 2560 with --zfs; some "
+        "subtests have a higher floor; a cluster node takes its shape's "
+        "mem=, default 2048)",
+    )
+    sqp.add_argument(
+        "--mdt-disks",
+        dest="mdt_disks",
+        type=int,
+        default=None,
+        help="MDTs per single VM (default 2; subtests that need more, or "
+        "1, get their own jobs)",
+    )
+    sqp.add_argument(
+        "--ost-disks",
+        dest="ost_disks",
+        type=int,
+        default=None,
+        help="OSTs per single VM (default 4; subtests that need more get "
+        "their own jobs)",
     )
     sqp.add_argument("--disk-size", dest="disk_size", default=None)
     sqp.add_argument("--root-size", dest="root_size", default=None)
@@ -3670,7 +3958,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="VMs at once (default 4; never more than there are jobs)",
+        help="VMs at once (default 4; never more than there are jobs); "
+        "with --set, the new limit for a queue that is running",
     )
     sqp.add_argument(
         "--max-clusters",
@@ -3679,7 +3968,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Clusters at once (default 1; never more than there are "
-        "cluster jobs)",
+        "cluster jobs); with --set, the new limit",
+    )
+    sqp.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Free space to keep on the filesystems holding the VMs' disks "
+        "(the VM directory's overlays/ and any --disk-dir): a machine is "
+        "made only while each keeps SIZE after it and the running machines "
+        "have grown to what they are expected to hold (default [storage] "
+        "vm_free_floor in /etc/ltvm.conf, else 15G)",
     )
     sqp.add_argument(
         "--shape",
@@ -3690,9 +3990,13 @@ def build_parser() -> argparse.ArgumentParser:
         "or cluster[:k=v,...], e.g. c3=cluster:clients=3, "
         "mgt=single:mgs=1,mdts=4, fs2=single:fs2=1 (conf-sanity's second "
         "file system on disks), nis2=single:nics=2 (two LNet NICs), "
-        "fo=cluster:failover=mds+oss or slow=single:slow=1 (SLOW=yes); "
+        "fo=cluster:failover=mds+oss, slow=single:slow=1 (SLOW=yes) or "
+        "v6=cluster:ipv6=1 (NIDs on IPv6); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 2 vCPU and 2048 MB per node",
+        "(4 OSTs), 2 clients, 4 vCPU and 2048 MB per node; ipv6 and "
+        "dne-selinux-ssk are defined already, as Autotest's "
+        "review-dne-ipv6 and review-dne-selinux-ssk.  With "
+        "--subtests-key split the subtests file's _shapes come first",
     )
     sqp.add_argument(
         "--default-shape",
@@ -3721,9 +4025,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-minutes",
         dest="chunk_minutes",
         type=float,
-        default=20.0,
+        default=None,
         metavar="M",
-        help="Target length of one job (default 20)",
+        help="Target length of one job (default 40)",
+    )
+    sqp.add_argument(
+        "--target-minutes",
+        dest="target_minutes",
+        type=float,
+        default=None,
+        metavar="M",
+        help="Aim to finish in M minutes: jobs as long as that allows on "
+        "--max-vms VMs and --max-clusters clusters, so fewer jobs pay the "
+        "setup (instead of --chunk-minutes)",
     )
     sqp.add_argument(
         "--prefix",
@@ -3767,6 +4081,15 @@ def build_parser() -> argparse.ArgumentParser:
         "bundled suite-data/cluster-subsets.json",
     )
     sqp.add_argument(
+        "--placed-skips-fail",
+        dest="placed_skips_fail",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Count a skip of a subtest the --subtests-file's shapes "
+        "lists put on a shape as an error, listed in the summary "
+        "(default: on with --subtests-key split)",
+    )
+    sqp.add_argument(
         "--subtests-except",
         dest="subtests_except",
         action="store_true",
@@ -3774,6 +4097,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sqp.add_argument(
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
+    )
+    sqp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="Patch-level timeouts for every job (see `suite run "
+        "--short-timeouts`); --resume keeps it",
+    )
+    sqp.add_argument(
+        "--no-keep-mounted",
+        dest="no_keep_mounted",
+        action="store_true",
+        help="Clean up and reformat before every job, rather than run the "
+        "next job of a suite on the Lustre its last one left mounted",
     )
     sqp.add_argument(
         "--debug-logs",
@@ -3804,6 +4141,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not use the bundled CI timings (suite-data/ci-timings.json)",
     )
+    sqp.add_argument(
+        "--dial",
+        type=int,
+        default=None,
+        metavar="PCT",
+        help="Run the subtests with the most bugs caught per GB-hour of VM "
+        "RAM, by Autotest's last year of review testing "
+        "(suite-data/dial-values.json), up to PCT%% (1 to 100) of the "
+        "run's GB-hours; the rest are left out of this run (Autotest still "
+        "runs them on the pushed patch).  Subtests with no data always run",
+    )
+    sqp.add_argument(
+        "--dial-rotate",
+        dest="dial_rotate",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --dial, also run 1 in N of the subtests it leaves out, "
+        "picked by the Lustre tree's HEAD commit, so each commit runs "
+        "another slice",
+    )
+    sqp.add_argument(
+        "--dial-key",
+        dest="dial_key",
+        default=None,
+        metavar="TEXT",
+        help="Pick --dial-rotate's slice by TEXT instead of the HEAD commit",
+    )
+    sqp.add_argument(
+        "--dial-table",
+        dest="dial_table",
+        default=None,
+        metavar="FILE",
+        help="With --dial, also write the per-subtest table (rank, cost, "
+        "value, decision) to FILE as TSV and beside it as JSON; a queue "
+        "always writes it to dial-table.tsv in its directory",
+    )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",
         dest="queue_dir",
@@ -3827,7 +4201,61 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the jobs and their estimates; make no VM",
     )
+    sqp.add_argument(
+        "--weight",
+        type=float,
+        default=None,
+        metavar="W",
+        help="This queue's weight in sharing the host with other running "
+        "queues: each gets W over the sum of their weights (default 1)",
+    )
+    _sqp_status = sqp.add_argument(
+        "--status",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DIR",
+        help="Print where the queue in DIR stands (jobs, machines, work "
+        "left, finish estimate), or with no DIR every queue running on "
+        "this host; --json for the scheduler's form",
+    )
+    _sqp_status.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_set = sqp.add_argument(
+        "--set",
+        dest="set_dir",
+        default=None,
+        metavar="DIR",
+        help="Change --max-vms, --max-clusters or --disk-floor of the queue "
+        "in DIR while it runs.  A raised limit makes machines at once; a "
+        "lowered one makes no new machine, lets running jobs finish and "
+        "then destroys the machines over it.  With no runner, the values "
+        "are saved for --resume",
+    )
+    _sqp_set.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_stop = sqp.add_argument(
+        "--stop",
+        default=None,
+        metavar="DIR",
+        help="Stop the runner of the queue in DIR, as Ctrl-C would: runs "
+        "in the guests and ltvm children making or removing machines go "
+        "on, and --resume DIR follows them.  Signals only the process "
+        "recorded in DIR's lock, so no pkill is needed",
+    )
+    _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(func=cmd_suite_queue)
+
+    sdp = suite_sub.add_parser(
+        "dial",
+        parents=[common],
+        help="Explain how suite queue --dial picks subtests and where its "
+        "numbers come from",
+    )
+    sdp.add_argument(
+        "--zfs",
+        action="store_true",
+        help="Explain the ZFS values (default ldiskfs)",
+    )
+    sdp.set_defaults(func=cmd_suite_dial)
 
     stp = suite_sub.add_parser(
         "timings",

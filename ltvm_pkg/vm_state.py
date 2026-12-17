@@ -672,6 +672,13 @@ class VMInfo:
     # Guest RAM is kept out of the host's page merging (--no-ksm): QEMU
     # gets mem-merge=off.  Older .info files load as False.
     no_ksm: bool = False
+    # --page-reporting / --no-page-reporting: True or False as the VM
+    # asked, None for the host's default ([memory] page_reporting in
+    # /etc/ltvm.conf).  See page_reporting.py.
+    page_reporting: bool | None = None
+    # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
+    # guest_reclaim).  See guest_reclaim.py.
+    guest_reclaim: bool | None = None
 
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
@@ -856,6 +863,8 @@ class VMInfo:
             f"NUMA_NODES={self.numa_nodes}\n"
             f"NUMA_DIST={self.numa_dist}\n"
             f"NO_KSM={int(self.no_ksm)}\n"
+            f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
+            f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
@@ -1062,6 +1071,16 @@ class VMInfo:
             numa_nodes=int(vals.get("NUMA_NODES") or 0),
             numa_dist=vals.get("NUMA_DIST", ""),
             no_ksm=vals.get("NO_KSM") == "1",
+            page_reporting=(
+                vals["PAGE_REPORTING"] == "1"
+                if vals.get("PAGE_REPORTING")
+                else None
+            ),
+            guest_reclaim=(
+                vals["GUEST_RECLAIM"] == "1"
+                if vals.get("GUEST_RECLAIM")
+                else None
+            ),
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
                 vals["SHMRDMA_KMOD"] == "1"
@@ -1118,6 +1137,28 @@ class ClusterNotFound(Exception):
 # ── Cluster data ─────────────────────────────────────────
 
 
+# Where a cluster's MDTs go across its MDS hosts.  round-robin is
+# Autotest's: with 2 hosts and 4 MDTs, mds1 and mds3 on the first host,
+# mds2 and mds4 on the second.  consecutive fills each host in turn.
+MDT_PLACEMENTS = ("round-robin", "consecutive")
+
+
+def mdt_layout(mds: list[Any], placement: str) -> list[tuple[Any, int]]:
+    """Each MDT in index order (mds1 first) as (MDS node, which of that
+    node's MDT disks).
+
+    Round-robin deals one MDT to each host that has a disk left, in node
+    order, then starts again, so hosts with fewer disks drop out and the
+    rest carry on.  Any placement but "consecutive" is round-robin.
+    """
+    if placement == "consecutive":
+        return [(n, d) for n in mds for d in range(n.mdt_disks)]
+    out = []
+    for d in range(max((n.mdt_disks for n in mds), default=0)):
+        out += [(n, d) for n in mds if d < n.mdt_disks]
+    return out
+
+
 @dataclass
 class ClusterNode:
     name: str
@@ -1171,6 +1212,10 @@ class ClusterInfo:
     # The backend the last `cluster deploy` ran it on; "" before that
     # was recorded.
     fstype: str = ""
+    # How the last `cluster deploy` placed MDTs on the MDS hosts: ""
+    # for round-robin (Autotest's), "consecutive" for each host's MDTs
+    # in a run.
+    mdt_placement: str = ""
 
     @property
     def path(self) -> Path:
@@ -1195,6 +1240,8 @@ class ClusterInfo:
             data["ost_count"] = self.ost_count
         if self.fstype:
             data["fstype"] = self.fstype
+        if self.mdt_placement:
+            data["mdt_placement"] = self.mdt_placement
         text = json.dumps(data, indent=2) + "\n"
         _atomic_write(self.path, text)
 
@@ -1229,6 +1276,7 @@ class ClusterInfo:
             ip_family=data.get("ip_family", ""),
             ost_count=int(data.get("ost_count", 0) or 0),
             fstype=str(data.get("fstype", "") or ""),
+            mdt_placement=str(data.get("mdt_placement", "") or ""),
         )
 
     @staticmethod
@@ -1289,6 +1337,10 @@ class ClusterInfo:
 
     def mds_nodes(self) -> list[ClusterNode]:
         return [n for n in self.get_nodes() if n.is_mds]
+
+    def mdt_hosts(self) -> list[tuple[ClusterNode, int]]:
+        """Each MDT in index order, placed as ``mdt_placement`` says."""
+        return mdt_layout(self.mds_nodes(), self.mdt_placement)
 
     def oss_nodes(self) -> list[ClusterNode]:
         return [n for n in self.get_nodes() if n.is_oss]

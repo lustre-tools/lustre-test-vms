@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import guest_reclaim as _reclaim
 from . import numa_dist, shmrdma_req, vm_claim
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
@@ -42,6 +43,7 @@ from .vm_state import (
     DEFAULT_TARGET,
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
+    MDT_PLACEMENTS,
     SOCKETS,
     ClusterInfo,
     ClusterNode,
@@ -50,6 +52,7 @@ from .vm_state import (
     VMNotFound,
     cluster_ssh_timeout,
     lustre_libdir,
+    mdt_layout,
 )
 
 # Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
@@ -91,11 +94,13 @@ def _ltvm() -> list[str]:
 def parse_node_spec(spec: str) -> ClusterNode:
     """Parse a node spec like 'mgs+mds:myvm:1' or 'oss:myoss:3'.
 
-    Format: roles:vmname[:diskcount]
+    Format: roles:vmname[:diskcount[:ostcount]].  A node with both the
+    mds and oss roles takes diskcount MDTs and diskcount OSTs, or
+    ostcount OSTs when that is given ('mgs+mds+oss:srv:2:4').
     """
     parts = spec.split(":")
-    if len(parts) < 2:
-        die(f"invalid node spec '{spec}': need roles:name[:disks]")
+    if len(parts) < 2 or len(parts) > 4:
+        die(f"invalid node spec '{spec}': need roles:name[:disks[:osts]]")
 
     roles_str = parts[0]
     name = parts[1]
@@ -111,7 +116,8 @@ def parse_node_spec(spec: str) -> ClusterNode:
         except ValueError:
             die(
                 f"invalid disk count '{parts[2]}' in spec '{spec}': "
-                f"must be a non-negative integer (format: roles:name[:disks])"
+                f"must be a non-negative integer "
+                f"(format: roles:name[:disks[:osts]])"
             )
     else:
         disk_count = 0
@@ -121,12 +127,26 @@ def parse_node_spec(spec: str) -> ClusterNode:
         if r not in ("mgs", "mds", "oss", "client"):
             die(f"unknown role '{r}' in spec '{spec}'")
 
+    ost_count = disk_count
+    if len(parts) > 3:
+        if "mds" not in roles or "oss" not in roles:
+            die(
+                f"node spec '{spec}': a separate OST count is for a node "
+                f"with both the mds and oss roles (mgs+mds+oss:name:2:4)"
+            )
+        if not re.fullmatch(r"[0-9]+", parts[3]) or int(parts[3]) < 1:
+            die(
+                f"invalid OST count '{parts[3]}' in spec '{spec}': must be "
+                f"a positive integer"
+            )
+        ost_count = int(parts[3])
+
     mdt_disks = 0
     ost_disks = 0
     if "mds" in roles:
         mdt_disks = max(disk_count, 1)
     if "oss" in roles:
-        ost_disks = max(disk_count, 1)
+        ost_disks = max(ost_count, 1)
 
     return ClusterNode(
         name=name,
@@ -203,6 +223,11 @@ LNET_PROBE = (
 # The first net of a networks= value: its type ("o2ib" holds a digit,
 # so the index is the digits that end the name), then the interfaces.
 _NET_RE = re.compile(r"\s*([a-z][a-z0-9]*?)(\d*)\s*(?:\(([^)]*)\)|(?=,)|$)")
+
+
+def mdt_placement_name(cluster: ClusterInfo) -> str:
+    """The cluster's MDT placement as `--mdt-placement` spells it."""
+    return cluster.mdt_placement or MDT_PLACEMENTS[0]
 
 
 # The address families a cluster's NIDs can use.  The extra NICs hold
@@ -462,26 +487,19 @@ def generate_local_sh(
         if mds_kb:
             lines.append(f"MDSSIZE={mds_kb}")
 
-        mdt_idx = 1
-        for mds_node in mds_list:
-            # MDS disks always start at /dev/vdb on the MDS node.  If
-            # MGS+MDS share a node (`combined`), no separate MGS disk
-            # exists.  If they don't share, the MGS disk lives on the
-            # MGS node, not on this MDS node, so no offset is needed
-            # here either.
-            disk_offset = 1
-
-            for d in range(mds_node.mdt_disks):
-                letter = chr(ord("a") + disk_offset + d)
-                lines.append(f"MDSDEV{mdt_idx}=/dev/vd{letter}")
-                # Per target even with one MDS node: all_mdts_nodes()
-                # reads these directly, before facet_host() fills them.
-                lines.append(f"mds{mdt_idx}_HOST={mds_node.name}")
-                if mds_node.name in partner_of:
-                    lines.append(
-                        f"mds{mdt_idx}failover_HOST={partner_of[mds_node.name]}"
-                    )
-                mdt_idx += 1
+        # MDS disks always start at /dev/vdb on the MDS node: a
+        # combined MGS uses the first MDT, and a separate one has its
+        # disk on its own node.
+        layout = mdt_layout(mds_list, cluster.mdt_placement)
+        for mdt_idx, (mds_node, d) in enumerate(layout, 1):
+            lines.append(f"MDSDEV{mdt_idx}=/dev/vd{chr(ord('b') + d)}")
+            # Per target even with one MDS node: all_mdts_nodes()
+            # reads these directly, before facet_host() fills them.
+            lines.append(f"mds{mdt_idx}_HOST={mds_node.name}")
+            if mds_node.name in partner_of:
+                lines.append(
+                    f"mds{mdt_idx}failover_HOST={partner_of[mds_node.name]}"
+                )
         lines.append("")
 
     if oss_list:
@@ -571,7 +589,15 @@ def generate_local_sh(
     lines.append("")
 
     lines.append('PDSH="pdsh -S -Rssh -w"')
+    # The stock file has already set this false when the environment did
+    # not set it, so go back to the environment's value first.
+    lines.append("LOAD_MODULES_REMOTE=${_ltvm_env_LOAD_MODULES_REMOTE-}")
     lines.append("LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}")
+    if lnet.force_large_nid:
+        # As the stock local.sh does for FORCE_LARGE_NID, which it reads
+        # before this block sets it: a node that loads its modules on
+        # mount configures LNet without --large, on IPv4.
+        lines.append("LOAD_MODULES_REMOTE=true")
     lines.append("MOUNT=/mnt/lustre")
     lines.append("MOUNT1=${MOUNT1:-$MOUNT}")
     lines.append("MOUNT2=/mnt/lustre2")
@@ -613,11 +639,14 @@ def _create_one_node(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     eth0_speed: int | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
     pin: bool | None = None,
+    page_reporting: bool | None = None,
+    guest_reclaim: bool | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -685,6 +714,8 @@ def _create_one_node(
         cmd += ["--share-disks"]
     if node.failover_for:
         cmd += ["--disks-from", node.failover_for]
+    if disk_floor is not None:
+        cmd += ["--disk-floor", str(disk_floor)]
     if not node.failover_for or nvme_sizes:
         if disk_dir:
             cmd += ["--disk-dir", disk_dir]
@@ -709,6 +740,12 @@ def _create_one_node(
         cmd += ["--host-node", str(host_node)]
     if pin is not None:
         cmd.append("--pin" if pin else "--no-pin")
+    if page_reporting is not None:
+        cmd.append(
+            "--page-reporting" if page_reporting else "--no-page-reporting"
+        )
+    if guest_reclaim is not None:
+        cmd.append("--guest-reclaim" if guest_reclaim else "--no-guest-reclaim")
     if p2pmem and node.is_client:
         cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
@@ -879,6 +916,36 @@ def _node_kernels(
     return result
 
 
+def _node_variants(
+    node_specs: list[ClusterNode],
+    variants: list[str | None] | None,
+    node_targets: dict[str, str | None],
+    os_target: str | None,
+) -> dict[str, str | None]:
+    """Map each node name to its own variant, or None.
+
+    A node variant is one its own target declares, checked here before
+    any node is created.
+    """
+    from .target_config import TargetConfig
+
+    if variants is None:
+        variants = [None] * len(node_specs)
+    if len(variants) != len(node_specs):
+        die("internal error: node_variants does not match node specs")
+    result: dict[str, str | None] = {}
+    for node, v in zip(node_specs, variants):
+        result[node.name] = v
+        if v is None:
+            continue
+        target = node_targets.get(node.name) or os_target or DEFAULT_TARGET
+        try:
+            TargetConfig(target).variant(v)
+        except ValueError as e:
+            die(f"node {node.name!r}: {e}")
+    return result
+
+
 def _node_nvme_sizes(
     nodes: list[ClusterNode], client_flags: list[str], node_flags: list[str]
 ) -> dict[str, list[int]]:
@@ -909,6 +976,7 @@ def _print_cluster_plan(
     node_targets: dict[str, str | None],
     node_kernels: dict[str, str | None],
     node_nvme: dict[str, list[int]],
+    node_variants: dict[str, str | None] | None = None,
     arch: str | None,
     kernel: str | None,
     variant: str,
@@ -920,6 +988,7 @@ def _print_cluster_plan(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
 ) -> None:
@@ -943,6 +1012,7 @@ def _print_cluster_plan(
             disks.append(f"those of {node.failover_for}")
         own = node_targets.get(node.name)
         own_kernel = node_kernels.get(node.name)
+        own_variant = (node_variants or {}).get(node.name)
         nvme = nvme_summary(node_nvme[node.name])
         print(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
@@ -950,6 +1020,7 @@ def _print_cluster_plan(
             + (f"  nvme={nvme}" if nvme else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
+            + (f"  variant={own_variant}" if own_variant else "")
         )
     mem_desc = f"{mem} MB" if mem is not None else "target default"
     arch_desc = f" arch={arch}" if arch else ""
@@ -972,6 +1043,8 @@ def _print_cluster_plan(
         print(f"  cache:   {disk_cache}")
     if disk_prealloc:
         print(f"  prealloc: {disk_prealloc}")
+    if disk_floor is not None:
+        print(f"  floor:   {disk_floor} kept free")
     if nics:
         print(f"  nics:    eth0 (mgmt) + {', '.join(nics)}")
     if kernel_args:
@@ -991,6 +1064,8 @@ def _require_cluster_memory(
     os_target: str | None,
     wait_seconds: int,
     unmerged_ram: bool = False,
+    owner_id: str | None = None,
+    reclaim: bool = False,
 ) -> None:
     """Refuse a cluster whose nodes cannot all start, before any does.
 
@@ -1001,10 +1076,9 @@ def _require_cluster_memory(
     """
     from .qemu_run import (
         PODMAN_LABEL,
-        REFUSING_PRESSURE,
         charged_mb,
         guest_memory_budget,
-        live_headroom,
+        live_admits,
         podman_machine_memory,
         running_vm_memory,
     )
@@ -1038,12 +1112,21 @@ def _require_cluster_memory(
         # Each node's create checks live memory for itself only, so
         # without --wait the last nodes found no room and rolled the
         # first back.
-        room = None if wait_seconds else live_headroom()
-        if room is None:
+        verdict = (
+            None
+            if wait_seconds
+            else live_admits(
+                list(sizes.values()),
+                unmerged_ram,
+                kind="node",
+                owner=owner_id,
+                reclaim=reclaim,
+            )
+        )
+        if verdict is None:
             return
-        headroom, live = room
-        total = sum(sizes.values())
-        if live.pressure != REFUSING_PRESSURE and total <= headroom:
+        fits, total, headroom, live = verdict
+        if fits:
             return
         die(
             f"not enough free host memory for the cluster's "
@@ -1051,7 +1134,11 @@ def _require_cluster_memory(
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
             f"{live.available_mb} MiB available"
-            + (f"\n  memory pressure: {live.pressure}" if live.pressure else "")
+            + (
+                f"\n  memory pressure: {live.describe_pressure()}"
+                if live.pressure
+                else ""
+            )
             + "\n  running VMs and other programs hold this memory; close "
             "programs, stop VMs, or --wait SECONDS"
         )
@@ -1200,10 +1287,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         node_targets,
         os_target,
     )
+    node_variants = _node_variants(
+        spec_nodes,
+        getattr(args, "node_variants", None),
+        node_targets,
+        os_target,
+    )
     # A partner boots what its primary boots: it mounts the same targets.
     for p in partners:
         node_targets[p.name] = node_targets[p.failover_for]
         node_kernels[p.name] = node_kernels[p.failover_for]
+        node_variants[p.name] = node_variants[p.failover_for]
     shared = {p.failover_for for p in partners}
     disk_size = getattr(args, "disk_size", None)
     root_size = getattr(args, "root_size", None)
@@ -1218,6 +1312,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         "disk_dir": args.disk_dir,
         "disk_cache": args.disk_cache,
         "disk_prealloc": args.disk_prealloc,
+        "disk_floor": getattr(args, "disk_floor", None),
     }
     # Multi-NIC: same list of --nic specs applies to every node in the
     # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into
@@ -1292,6 +1387,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             node_targets=node_targets,
             node_kernels=node_kernels,
             node_nvme=node_nvme,
+            node_variants=node_variants,
             arch=arch,
             kernel=kernel,
             variant=variant,
@@ -1313,6 +1409,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         os_target,
         wait_seconds,
         unmerged_ram=shared_ram or no_ksm,
+        owner_id=owner_id,
+        reclaim=_reclaim.expected(
+            VMInfo(
+                name=cluster_name,
+                ip="",
+                kernel_args=kernel_args or "",
+                no_ksm=no_ksm or shared_ram,
+                page_reporting=getattr(args, "page_reporting", None),
+                guest_reclaim=getattr(args, "guest_reclaim", None),
+            )
+        ),
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
@@ -1328,6 +1435,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for name, k in node_kernels.items():
         if k:
             print(f"    Kernel: {k} for {name}")
+    for name, v in node_variants.items():
+        if v:
+            print(f"    Variant: {v} for {name}")
     print(f"    Creating {len(spec_nodes)} nodes in parallel...")
 
     def create_wave(wave: list[ClusterNode]) -> list[str]:
@@ -1354,13 +1464,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     p2pmem=getattr(args, "p2pmem", "") or "",
                     kernel=node_kernels[node.name]
                     or (None if node_targets[node.name] else kernel),
-                    variant="base" if node_targets[node.name] else variant,
+                    variant=node_variants[node.name]
+                    or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
                     pin=getattr(args, "pin", None),
+                    page_reporting=getattr(args, "page_reporting", None),
+                    guest_reclaim=getattr(args, "guest_reclaim", None),
                     **disk_opts,
                 ): node
                 for node in wave
@@ -1949,6 +2062,72 @@ def _validate_lustre_source(path: Path) -> None:
         )
 
 
+def _refresh_fresh_staging(staging: Path, src: Path) -> None:
+    """Bring a staging the build is skipped for in line with the tree's
+    scripts and test files, as single-node deploy does."""
+    from .cli.deploy import _refresh_staged_sources
+    from .lustre_build import staging_lock
+    from .staging_sources import needs_refresh
+
+    with staging_lock(staging, exclusive=False):
+        try:
+            copies = needs_refresh(staging, src)
+        except OSError:
+            copies = True
+    if not copies:
+        return
+    with staging_lock(staging, exclusive=True):
+        err = _refresh_staged_sources(
+            staging, src, userspace_only=False, quiet=False
+        )
+    if err is not None:
+        die(err)
+
+
+def _cluster_staging_fresh(
+    staging: Path,
+    src: Path,
+    *,
+    target: str,
+    kernel_name: str,
+    arch: str,
+    variant: str,
+    want_zfs: bool,
+    zfs_version: str | None,
+    zfs_source: str | None,
+    configure: str | None,
+) -> bool:
+    """Can cluster deploy ship this staging without a build?
+
+    The same test as deploy-lustre's.  Without it every cluster deploy
+    rebuilt, and one without ZFS reconfigured a shared tree that a ZFS
+    deploy had just built, so the next ZFS deploy rebuilt in turn.
+    """
+    if configure or not (staging / ".ltvm-staging-stamp").is_file():
+        return False
+    from .cli.deploy import staging_is_fresh
+    from .target_config import TargetConfig
+
+    if zfs_source:
+        from .zfs_build import ZfsBuildError, source_label
+
+        try:
+            zfs_version = source_label(Path(zfs_source))
+        except ZfsBuildError:
+            return False
+    tc = TargetConfig(target, arch=arch, variant=variant)
+    return staging_is_fresh(
+        staging,
+        src,
+        tc=tc,
+        target=target,
+        kernel=tc.resolve_kernel(kernel_name),
+        want_zfs=want_zfs,
+        zfs_version=zfs_version,
+        quiet=False,
+    )
+
+
 def _staged_zfs(
     build: str,
     target: str,
@@ -2132,8 +2311,15 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    # Kept by later deploys, as --ip-family and --ost-count are.
+    recorded_placement = cluster.mdt_placement
+    placement_arg = getattr(args, "mdt_placement", None)
+    if placement_arg is not None:
+        cluster.mdt_placement = (
+            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
+        )
 
-    from .lustre_build import staging_lock
+    from .lustre_build import build_turn, staging_lock
     from .lustre_build import staging_path as _staging_path
 
     if userspace_only:
@@ -2164,49 +2350,82 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 die(err)
             continue
 
-        build_cmd = [
-            *_ltvm(),
-            "build",
-            "lustre",
-            target,
-            "--lustre-tree",
-            build,
-        ]
-        if kernel_name:
-            build_cmd += ["--kernel", kernel_name]
-        # Forward --arch unconditionally.  Comparing against the literal
-        # "x86_64" is wrong for a target whose default arch is something
-        # else -- see the matching cmd_deploy comment.
-        build_cmd += ["--arch", arch]
-        # Each node deploys from its variant's staging dir, which a base
-        # build does not write.
-        if variant != "base":
-            build_cmd += ["--variant", variant]
-        if getattr(args, "force_compat", False):
-            build_cmd += ["--force-compat"]
-        # Without this a tree last built with `build lustre --configure`
-        # is reconfigured with the defaults by every deploy.
-        configure = getattr(args, "configure", None)
-        if configure:
-            build_cmd += [f"--configure={configure}"]
-        if want_zfs:
-            build_cmd += ["--zfs"]
-            if zfs_source:
-                build_cmd += ["--zfs-source", zfs_source]
-            elif zfs_version_arg:
-                build_cmd += ["--zfs-version", zfs_version_arg]
-        sudo_user = os.environ.get("SUDO_USER")
-        if sudo_user:
-            build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-        # Flush first: with stdout not a terminal, this and the deploy
-        # header above would otherwise land after the build's own output.
-        print(
-            f"--- Building Lustre against {target} kernel tree{which}...",
-            flush=True,
+        # The staging another deploy built since needs no build of its own.
+        built = (
+            _staging_path(
+                build, target, arch=arch, kernel=kernel_name, variant=variant
+            )
+            if kernel_name
+            else None
         )
-        rb = subprocess.run(build_cmd)
-        if rb.returncode != 0:
-            die(f"Lustre build failed (rc={rb.returncode})")
+        with (
+            build_turn(built) if built is not None else contextlib.nullcontext()
+        ):
+            if (
+                built is not None
+                and kernel_name
+                and _cluster_staging_fresh(
+                    built,
+                    src,
+                    target=target,
+                    kernel_name=kernel_name,
+                    arch=arch,
+                    variant=variant,
+                    want_zfs=want_zfs,
+                    zfs_version=zfs_version_arg,
+                    zfs_source=zfs_source,
+                    configure=getattr(args, "configure", None),
+                )
+            ):
+                print(
+                    f"--- Staging up to date{which}, skipping build",
+                    flush=True,
+                )
+                _refresh_fresh_staging(built, src)
+                continue
+            build_cmd = [
+                *_ltvm(),
+                "build",
+                "lustre",
+                target,
+                "--lustre-tree",
+                build,
+            ]
+            if kernel_name:
+                build_cmd += ["--kernel", kernel_name]
+            # Forward --arch unconditionally.  Comparing against the literal
+            # "x86_64" is wrong for a target whose default arch is something
+            # else -- see the matching cmd_deploy comment.
+            build_cmd += ["--arch", arch]
+            # Each node deploys from its variant's staging dir, which a base
+            # build does not write.
+            if variant != "base":
+                build_cmd += ["--variant", variant]
+            if getattr(args, "force_compat", False):
+                build_cmd += ["--force-compat"]
+            # Without this a tree last built with `build lustre --configure`
+            # is reconfigured with the defaults by every deploy.
+            configure = getattr(args, "configure", None)
+            if configure:
+                build_cmd += [f"--configure={configure}"]
+            if want_zfs:
+                build_cmd += ["--zfs"]
+                if zfs_source:
+                    build_cmd += ["--zfs-source", zfs_source]
+                elif zfs_version_arg:
+                    build_cmd += ["--zfs-version", zfs_version_arg]
+            sudo_user = os.environ.get("SUDO_USER")
+            if sudo_user:
+                build_cmd = ["sudo", "-u", sudo_user] + build_cmd
+            # Flush first: with stdout not a terminal, this and the deploy
+            # header above would otherwise land after the build's own output.
+            print(
+                f"--- Building Lustre against {target} kernel tree{which}...",
+                flush=True,
+            )
+            rb = subprocess.run(build_cmd)
+            if rb.returncode != 0:
+                die(f"Lustre build failed (rc={rb.returncode})")
 
     # Shared from here to the end of the streams: they may run beside
     # another deploy's, but no other build or refresh may rewrite these
@@ -2374,6 +2593,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         cluster.ip_family != ip_family
         or cluster.ost_count != ost_count
         or cluster.fstype != fstype
+        or cluster.mdt_placement != recorded_placement
     ):
         cluster.ip_family = ip_family
         cluster.ost_count = ost_count
@@ -2383,7 +2603,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         except OSError as e:
             print(
                 f"    warning: cannot record ip_family={ip_family} "
-                f"ost_count={ost_count} fstype={fstype}: {e}"
+                f"ost_count={ost_count} fstype={fstype} "
+                f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 
     if args.mount:
@@ -2744,6 +2965,9 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         lustre, recovered = wait_recovery(cluster, wait)
 
     states = [_node_status(node.name) for node in nodes]
+    facets: dict[str, list[str]] = {}
+    for i, (node, _) in enumerate(cluster.mdt_hosts(), 1):
+        facets.setdefault(node.name, []).append(f"mds{i}")
     if use_json:
         print(
             json.dumps(
@@ -2752,6 +2976,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                     "owner_id": cluster.owner_id,
                     "ip_family": cluster.ip_family or "ipv4",
                     "ost_count": cluster.ost_count or None,
+                    "mdt_placement": mdt_placement_name(cluster),
                     "nodes": [
                         {
                             "name": node.name,
@@ -2759,6 +2984,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "state": state,
                             "roles": list(node.roles),
                             "mdt_disks": node.mdt_disks,
+                            "mdt_facets": facets.get(node.name, []),
                             "ost_disks": node.ost_disks,
                             "nvme_sizes": sizes,
                             "mgs_disk": bool(node.is_mgs and not node.is_mds),
@@ -2781,6 +3007,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"family:  {cluster.ip_family or 'ipv4'}")
     if cluster.ost_count:
         print(f"osts:    {cluster.ost_count} (--ost-count)")
+    if len(cluster.mds_nodes()) > 1:
+        print(f"mdts:    {mdt_placement_name(cluster)}")
     print(f"nodes:   {len(nodes)}")
     print()
 
@@ -2789,6 +3017,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
+            if node.name in facets:
+                disks += f" ({','.join(facets[node.name])})"
         if node.ost_disks:
             disks += f" ost={node.ost_disks}"
         if sizes:

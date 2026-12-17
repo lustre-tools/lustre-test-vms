@@ -129,7 +129,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
                 "cluster create requires at least one node spec",
                 use_json,
                 hint="ltvm cluster create <name> [TARGET] "
-                "<roles:vm[:disks]> ...",
+                "<roles:vm[:disks[:osts]]> ...",
             )
 
     nodes = specs
@@ -139,18 +139,20 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             f"not a node spec: {bad[0]!r}; give per-node targets with "
             f"--node-target VM=TARGET",
             use_json,
-            hint="ltvm cluster create <name> [TARGET] <roles:vm[:disks]> "
-            "... [--node-target VM=TARGET]",
+            hint="ltvm cluster create <name> [TARGET] "
+            "<roles:vm[:disks[:osts]]> ... [--node-target VM=TARGET]",
         )
 
     # --node-target VM=TARGET gives one node its own target, so a cluster
     # can mix them, e.g. 4 KiB-page servers with a 16 KiB-page client;
-    # --node-kernel VM=KERNEL its own kernel.  None means the cluster's.
+    # --node-kernel VM=KERNEL its own kernel, --node-variant VM=VARIANT
+    # its own variant.  None means the cluster's.
     names = [s.split(":")[1] for s in nodes]
     per_node: dict[str, dict[str, str]] = {}
     for flag, what, items in (
         ("--node-target", "TARGET", args.node_target),
         ("--node-kernel", "KERNEL", args.node_kernel),
+        ("--node-variant", "VARIANT", getattr(args, "node_variant", None)),
     ):
         given: dict[str, str] = {}
         for item in items or []:
@@ -175,6 +177,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
     ]
     node_kernels: list[str | None] = [
         per_node["--node-kernel"].get(n) for n in names
+    ]
+    node_variants: list[str | None] = [
+        per_node["--node-variant"].get(n) for n in names
     ]
 
     # --failover PARTNER=PRIMARY: PARTNER is a new node, so it is not
@@ -209,6 +214,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             nodes=nodes,
             node_targets=node_targets,
             node_kernels=node_kernels,
+            node_variants=node_variants,
             failover=failover,
             vcpus=args.vcpus,
             # mem=None means "let cmd_create resolve the target's
@@ -238,6 +244,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             shmrdma=args.shmrdma,
             host_node=args.host_node,
             pin=getattr(args, "pin", None),
+            page_reporting=getattr(args, "page_reporting", None),
+            guest_reclaim=getattr(args, "guest_reclaim", None),
             p2pmem=args.p2pmem,
             owner_id=args.owner_id,
             dry_run=args.dry_run,
@@ -323,6 +331,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
             fstype=args.fstype,
             ip_family=args.ip_family,
             ost_count=args.ost_count,
+            mdt_placement=args.mdt_placement,
         ),
         use_json,
     )

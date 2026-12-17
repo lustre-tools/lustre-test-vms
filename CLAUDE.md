@@ -431,11 +431,27 @@ Built as a container via podman, exported to ext4 with
 `mke2fs -d` under fakeroot (rootless).  Installs
 `packages-{base,server,test,debug}.txt` +
 `packages-os.txt`, source-built tools (IOR, mdtest,
-iozone, pjdfstest, FlameGraph, drgn, Lustre-patched
-e2fsprogs), passwordless root SSH, serial console
+iozone, pjdfstest, FlameGraph, drgn), Whamcloud's
+e2fsprogs, passwordless root SSH, serial console
 autologin, kdump pre-configured (vmlinuz + initramfs
 baked in at build time).  No kernel inside the image --
 QEMU passes it via `-kernel`.
+
+e2fsprogs is the Whamcloud ("-wc") release CI runs, at the one tag
+`DEFAULT_E2FS_TAG` in `targets/common/build-e2fsprogs.sh` pins for the
+build containers and images alike.  EL and SUSE images install
+Whamcloud's own packages for it from downloads.whamcloud.com
+(`install-e2fsprogs-wc.sh`), the ones Autotest installs, so `rpm -q
+e2fsprogs` names it and a distro update cannot put the distro's back.
+Whamcloud publishes them for EL 8, 9 and 10 (x86_64, aarch64) and SLES
+15 SP4 to SP7 and 16 (x86_64; Leap 15.N takes SLES 15 SPN's); an image
+with none (Debian, Ubuntu, Leap on aarch64) builds the same tag from
+source.  Build containers still build it from source, for the
+headers Lustre's ldiskfs build compiles against.  Bumping the tag
+moves every container and image hash, not the kernels'.  Its MMP wait matters: 1.47.3-wc3
+and later wait about 2 s on a cleanly unmounted target where earlier
+ones waited about 11 s (LU-19784), which every test that remounts an
+MMP target pays.
 
 The shmrdma guest driver (`shmrdma/kmod/`) is built per kernel in the
 build container (`ltvm_pkg/shmrdma.py`; for a cross-arch image it is
@@ -926,6 +942,20 @@ finished first.  Tests: `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 
+**Disk floor:** a new VM (`create`, and each node of `cluster
+create`) is refused, or under `--wait` waited on, while the filesystem
+for its overlay or its data disks (`--disk-dir`) would keep less than
+the floor free once it has grown: 3 GiB of root overlay and half its
+data disks (`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`;
+a failover partner counts no data disks).  The floor is `--disk-floor
+SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
+/etc/ltvm.conf, else 15G.  It runs after the dry run and before
+anything is written, and the time it waits comes off the memory
+`--wait`.  Converging an existing VM is not checked.  On 2026-12-17 a
+full overlays filesystem paused every guest on Sookie in QEMU's
+io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
+petabyte free.
+
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
 sizes the VM's own OS disk (default 8G, floor 1G, and never smaller than
 the base image it overlays).  The guest's rc.local grows the root
@@ -985,8 +1015,11 @@ installed state.  It refuses a running VM, whose QEMU would keep the
 old size while `list` showed the new one.  The host memory check runs
 at the next `start`, as for any VM.
 
-**Host memory:** `create` and `start` admit a VM only when the running
-VMs' `-m` plus its own fit MemTotal less a reserve
+**Host memory:** on Linux the default is pooled packing (below;
+`mem_packing.DEFAULT_MODE`); `[memory] packing = reserved` or
+`measured` chooses another, and macOS always uses the reserved count.
+Under the reserved count, `create` and `start` admit a VM only when the
+running VMs' `-m` plus its own fit MemTotal less a reserve
 (`qemu_run._memory_shortfall`): 25%, at least 1 GiB and at most 8 GiB
 (`_memory_reserve`).  It was 1 GiB or 10%, which let a 24 GiB Mac admit
 22 GiB of guests beside its podman machine and desktop apps and swap
@@ -1029,6 +1062,232 @@ podman machine with it.  Linux PSI is not read.  Nothing acts after
 a launch: a guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
+**Measured packing:** `[memory] packing = measured` in
+`/etc/ltvm.conf` (`mem_packing.py`; `reserved` is the count above) is
+for hosts that only run guests.  `settings()` returns
+None (reserved count, with a note) unless host KSM is running, because
+the hold below is what KSM leaves.  `memory_budget()` then takes the
+larger of `packing_cap` (3) and `overcommit` as the overcommit, so the
+`-m` sum is a hard cap, and `live_headroom` becomes
+`_measured_headroom`: MemAvailable less the reserve (not the 1 GiB
+floor) less what each running guest may still grow into,
+`packing_hold` (0.5) of its `-m` less its PSS from
+`/proc/<pid>/smaps_rollup` (PSS, not RSS, because KSM's shared pages
+are divided among the guests that map them; another user's QEMU, whose
+smaps_rollup is unreadable, falls back to its RSS from `statm`).  The
+new guest needs room for its expected hold (`admitted_mb`).
+`live_admits()` decides for `create` and `cluster create` alike, and
+also admits whatever `_reserved_room` (the reserved count's live check)
+would, so measured never packs tighter than reserved; on Sookie, with
+KSM off and other users' guests, it once admitted 3 of 40.  An
+unmerged guest (`unmerged_ram`) is expected to hold all of its `-m`.
+Memory PSI `some avg10` above `packing_psi` (5) makes the pressure
+critical, which refuses every launch until it falls.  CPU too, in
+`_cpu_shortfall`, called after the memory check in the launch loop:
+running vCPUs plus the new guest's at most `packing_vcpu_ratio` (1)
+times the CPUs in this process's affinity, and CPU PSI `some avg10` at
+most `packing_cpu_psi` (5).  The reserved mode checks no CPU.  Linux
+only.  The defaults come from the design docs'
+`plans/ltvm-test-time/research/free-page-reporting.md`: rocky9 guests
+running sanity, sanityn and recovery-small with KSM, where tests slowed
+past about one vCPU per host thread.
+
+**Pooled packing:** `[memory] packing = pooled`, the default on Linux
+(`mem_pool.py` for admission, `mem_watch.py` for the watcher's state
+machine and the evictability file, `suite_queue.QueueWatch` for its
+actions).  Guests are counted by whether a queue may evict them
+(`mem_watch.evictable(owner, name)`): the owner is
+`suite-queue:<qdir>` and `<qdir>/memory-watch.json` (WATCH_FILE,
+written by `QueueWatch.heartbeat` at start and every tick, removed by
+`stop`) names a live pid whose start time matches, is under FRESH_S
+(30 s) old, and does not list the VM among `protected` (the machines
+and nodes of `no_evict` jobs).  Anything else, an unreadable file
+included, is not evictable.  `live_admits(..., owner=)` takes the new
+guests' owner (`_live_shortfall` passes `vm.owner_id`,
+`_require_cluster_memory` the cluster's).  `qemu_run.pooled_room`
+builds `mem_pool.Guest`s from `_running_vms` (`evictable` as above,
+`node` when the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
+not in ltvm's VM dir, at their RSS plus `packing_foreign` (0.25) of the
+rest of their `-m`; `builds`: `libpod-*.scope` cgroups whose
+processes include make, cc1, ld or rpmbuild, at `memory.current` plus
+room to `memory.max` or `packing_build_mb`), then `plan()`, whose new
+guests are `(mem, kind, unmerged, evictable)`: each evictable guest
+counts at the larger of what it holds now (`held_mb`: RSS less its
+KSM-merged pages times the share of merged pages that are copies,
+within about 10% of PSS and without the 17 ms smaps_rollup read) and
+its kind's share of `-m`, and adds its variance to the margin; every
+other guest counts alone at the larger of its hold and
+`fixed_share()` of its `-m`: the worst case (`PEAKS`, 0.86 single and
+0.79 node, with KSM merging; 1.0 without) divided by `[memory]
+overcommit`, but not below its kind's evictable share; or for a
+running one `packing_others` of it when set; an unmerged one at its
+`-m`.  A new non-evictable guest always counts at `fixed_share`
+(`Room.fixed`).  Without the overcommit division the setting did
+nothing under pooled packing: on Sookie, 28 such guests with 110 GB of
+`-m` and 31 GB held left 3 GB of room out of 70 GB available.  The share is the
+larger of the `PRIORS` mean and what the settled evictable guests
+(SETTLED_S) hold now.  A guest booted with guest reclaim's arguments
+(`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
+QEMU's `-append`; a new guest's from `guest_reclaim.expected()`, passed
+as `plan(..., reclaim)`) takes `RECLAIM_PRIORS` (0.27 single, 0.22
+node) while KSM merges, and its observed share is kept apart
+("single reclaim"); its worst case stays `PEAKS`.  `ksm_merging()` decides which priors and worst
+case apply: `run` is 1 and either `pages_sharing + ksm_zero_pages` is
+at least KSM_SAVES (15%) of the QEMUs' RSS (`host_ksm.guest_pages`),
+or `host_ksm.scan_estimate` of that memory (of `host_pages()` with no
+guests) is within `host_ksm.SLOW_SCAN_S`, the doctor's line.  The
+margin is `packing_k` (3) times the square root of the evictable
+guests' summed variance plus `RISE_MB_S` times `packing_react` (4 s)
+times the square root of their count.  On 100 GB of room, 78
+evictable 2.5 GB guests fit with KSM merging (135 with guest reclaim,
+52 without KSM); 46 non-evictable ones (40 without, the reserved
+count's figure).  Pooled
+admission's default reserve is 25% capped at 4 GiB
+(`_memory_reserve(total, pooled=True)`, `_POOLED_RESERVE_CAP_MB`; an
+explicit `[memory] reserve` wins), held back from MemAvailable where the
+reserved count's live check held 1 GiB, so a desktop whose other
+programs hold memory admits up to 3 GiB fewer; the tests that pin the
+reserved count use the `reserved_packing` fixture in conftest.  The priors are in mem_pool's
+docstring with their data (the design docs'
+`plans/ltvm-test-time/scripts/ksm_compare.py` and `pack_priors.py`).
+`cap` defaults to 4, KSM is not required, and there is no
+reserved-count fallback, which would admit under the watcher's lines.
+
+CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU
+count.  For an evictable guest the launch loop reads
+`mem_packing.cpu_busy()` (the busy share of `/proc/stat` over
+CPU_WINDOW_S, 2 s, taken before the launch lock), and busy times the
+CPUs plus `mem_pool.CPU_PRIORS` for the new guest
+(0.72 single, 0.62 cluster node: mean host CPUs burned by a 4 vCPU
+guest's QEMU while testing on Sookie) must stay within
+`packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10
+must be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat
+at 7 to 13 at 70 to 100% busy), and the vCPU sum under
+`packing_vcpu_ratio`, 8 by default in pooled, a ceiling only
+(256 guests of 4 vCPUs on 128 threads, past the CPU target).  An
+unreadable `/proc/stat` leaves the PSI and ceiling checks.  Any other
+guest skips the busy sample and the PSI check, as the reserved count
+checks no CPU, and is held only to the ceiling.
+`tests/conftest.py` stubs `cpu_busy` to None.
+
+The watcher (`QueueWatch`, a thread `Queue._run` starts when the mode
+is pooled) reads `mem_watch.read_host` every POLL_S (2 s) and
+`Watch.step` returns actions: pause (QMP `stop` on every node of the
+machine; `cgroup.freeze` for a build), resume (`cont`, `thaw`) and kill
+(SIGKILL each node's QEMU; `cgroup.kill`).  Candidates are only the
+queue's own running jobs' machines and the build containers its own
+deploys started: `build_budget.container_command` passes a
+`suite-queue:` `LTVM_OWNER_ID` into the container's environment, and
+`mem_pool.build_owner` reads it back from `/proc/<pid>/environ`.  Other
+builds count at their limit and are never frozen or killed.  When the
+host is hard or kill and there is no candidate, `QueueWatch.tick` logs
+it once per spell and records a `hold` event; `admitting()` stays false,
+so creates wait, and nothing else is touched.  Lines: soft (`packing_soft`,
+default `qemu_run.watch_reserve()`, the reserved count's reserve with
+its 8 GiB cap, not pooled admission's 4 GiB, so Sookie keeps 8, 4 and
+2 GiB), hard (half), kill (a quarter), resume halfway
+between hard and soft.  Under soft, or swap-out over `packing_swap_soft`
+MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
+`Queue.gate` holds every create; creates are also spaced
+`packing_stagger` (5 s) apart.  Under hard (or PSI full over
+`packing_psi_hard`) it pauses a build, else the queue job with the
+least work; a further pause needs another FALL_MB fall.  Under kill,
+or a pause held `packing_pause` (60 s) while still hard, it kills the
+paused candidate with the least work.  Jobs at `no_evict`, ending
+(collecting) or with a verdict are not candidates.  QMP stop pauses the
+guest clock too, so a resumed suite sees no lost time; the follow loop
+adds paused time to the deadline and does not count a paused guest as
+unreachable.
+
+**Fair share between queues** (`queue_share.py`).  Under pooled
+packing the running suite queues share the host by weighted max-min
+fairness.  A queue's use is its dominant share: the larger of its
+guests' pooled count (`mem_pool.Room.owners[owner].mem_mb`, from
+`plan()`, which now keeps per-owner `Usage` and a `breakdown` of
+evictable, fixed, build and foreign-QEMU holds) over the memory the
+queues share, and their `CPU_PRIORS` sum over the CPU the queues share.
+What they share (`queue_share.capacity`) is pooled admission's room now
+plus what the queues' own guests count at, and `packing_cpu_target`
+of the CPUs less the host's busy CPUs beyond the queues' expected burn,
+so ordinary VMs, builds and other QEMUs (admitted as before) leave the
+queues less.  A queue's create waits (`yield_to`) while another
+queue that is waiting for room has less use per unit of weight and the
+room left after this create would not take that queue's next machine;
+a machine that could never fit in the shared capacity is not waited
+for, and equal use never waits, so two queues cannot hold each other.
+The check runs twice: `Queue.share_hold` (from `gate`, polling
+`Ops.share_yield` every POLL_S), so a held queue does not spend
+create's `--wait`, and `qemu_run._share_shortfall` under the launch
+lock, so the room a stopping VM frees goes to the queue furthest below
+its share whichever launch looks first.  A queue reuses its machines,
+so it would never create again; when a job ends and jobs of the shape
+remain, `Queue.machine_yields` asks `Ops.share_release`
+(`queue_share.release_to`: `yield_to` with this queue's use taken
+without the machine, so two queues at their shares do not hand one
+back and forth) and destroys the machine instead of taking the next
+job.  A node of a cluster whose
+other nodes already run is never held (`_cluster_started`: the queue
+sets `LTVM_QUEUE_MACHINE` on its children, and the node's siblings are
+running VMs of the same owner named `<machine>-*`).  Nothing is evicted
+for fairness: a new queue reaches its share as the others' jobs end.
+`queue_share.fair_shares` (water filling, a queue not waiting asking
+only what it uses) is for reporting.
+
+Queues find each other in a registry beside the build slots:
+`/var/tmp/ltvm-queues` (`[memory] queue_registry`,
+`LTVM_QUEUE_REGISTRY`; a per-user directory when it cannot be used,
+as for build slots).  `_run` registers the queue (`q-*.json`: owner,
+queue dir, weight, pid, user, start, `target_minutes`) once its watcher
+starts and holds an flock on it for the run; a create waiting for room
+(at the gate, or in `launch_qemu` after its first refusal, for a queue
+guest only) holds one on a `w-*.json` (owner, `want_mb`, `want_cpus`:
+`qemu_run.queue_want`, the KSM prior share of `-m` and `CPU_PRIORS`).
+Files are opened `O_NOFOLLOW`, written 0644 and closed on exec.  A
+file whose lock can be taken is a dead holder's: skipped and removed
+when this user may.  One that cannot be opened or parsed is skipped,
+so that queue gets no share and its guests count as load outside the
+queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
+`--resume --weight` changes it.  `tests/conftest.py` points
+`LTVM_QUEUE_REGISTRY` at the test's scratch directory.
+
+**Outputs for a scheduler.**  `ltvm host capacity [--json] [--mem MB]
+[--vcpus N]` (`host_capacity.py`, version 1): `memory` (total,
+available, reserve, margin, the four classes' count, `held_mb` and
+`counted_mb`, `free_to_admit_mb` = pooled room with nothing new,
+`admittable_mb` = that plus everything counted, pressure), `ksm`,
+`cpu` (busy share over 2 s, target, `free_cpus`, CPU PSI, vCPUs and
+ceiling), `admit_now` (how many more guests of `--mem`/`--vcpus`,
+default 2048 and 4, by binary search over `plan()`: `queue_single`,
+`queue_node` as evictable guests also held to the CPU target,
+`single`, `node` as ordinary ones; all under the vCPU ceiling),
+`queue_capacity` and `queues` (`queue_share.describe`: weight, `share`
+= weight over the sum, `fair_share` now, `use`, guests, memory, CPUs,
+`waiting`, queue dir, pid, user, start, target).  Without pooled
+packing it prints only `error`.  `ltvm suite queue --status [DIR]
+[--json]` (`suite_queue.queue_status`) reads `queue.json` without the
+runner's lock: `running` (the runner holds `.runner.lock`), weight,
+target, `jobs` (done, running = assigned or running, waiting, failed),
+`subtests` from the last attempts' counts, `machines` up now (single,
+cluster, VMs in all), `work_left` from the job estimates less a running
+attempt's unpaused time (`vm_minutes` counts a cluster job once per
+node), `eta_s`/`eta` (per kind, the larger of the longest job left and
+the work over the machines of that kind; null with no machine of a
+kind that has work, or the runner stopped) and, with a target,
+`machines_for_target` per kind (null when the longest job does not fit
+the time left).  With no DIR it lists every queue in the registry.
+
+An eviction is the `evicted` verdict: `evict_attempt` requeues the
+attempt's whole subtest list (nothing is collected from the killed
+machine), `job["evictions"]` counts it, `tries()` leaves it out of
+MAX_ATTEMPTS, and at `packing_evictions` (2) the job is `no_evict`.
+Attempt dirs are `jobs/<job>`, `.retry`, then `.<n>`.  A setup that
+fails within a build kill the watcher made is not counted against the
+worker.  `summary.json` gains `memory_watch` (evictions, pauses,
+evicted work and its share of test time, actions by kind) and each
+attempt `paused_s` and `lost_s`.  The worker's ssh to a killed guest
+returns only when its keepalives give up (about 45 s), so the requeue
+comes that long after the kill.
+
 **No KSM for one VM:** `--no-ksm` (`create`, `cluster create`; `vm set
 --ksm on|off` on a stopped VM) is `NO_KSM` in the `.info` file, and
 `qemu_run.mem_merge_arg()` adds `mem-merge=off` to `-machine`, so QEMU
@@ -1045,6 +1304,52 @@ Nothing is added on macOS, which has no KSM; create and `vm set` say so.
 under `-machine <type>,help`.  Live, `/proc/<pid>/ksm_stat` of a
 `--no-ksm` guest says `ksm_mergeable: no` and its RAM mapping has no
 `mg` in VmFlags.
+
+**Free page reporting:** every VM gets `-device
+virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on`
+(`page_reporting.py`), last of the devices so nothing else changes PCI
+slot.  The guest kernel reports free blocks of pageblock_order (2 MiB on
+x86_64) and QEMU discards them with MADV_DONTNEED, so memory a guest
+frees goes back to the host instead of waiting for KSM to find it as
+zero pages, which it never does for stale data.  The balloon is never
+inflated.  The rocky9 and rocky10 kernels have `PAGE_REPORTING=y` and
+`VIRTIO_BALLOON=m`; udev loads the module from the device's modalias,
+so the image needs nothing.  The driver turns reporting off if the
+guest poisons freed pages with a nonzero value and QEMU cannot be told
+(it can: `page-poison` is on by default); `init_on_free=1` is
+compatible.  `PAGE_REPORTING` in the `.info` file: `1`/`0` as
+`--page-reporting`/`--no-page-reporting` asked (`create`, `cluster
+create`; `vm set --page-reporting on|off|default` on a stopped VM),
+empty for the host's default, `[memory] page_reporting` in
+`/etc/ltvm.conf`, which is on unless set.  macOS gets nothing: it has
+not been measured there.  On test queues it saved nothing with host
+KSM on (KSM already merges freed guest memory as zero pages) and cut a
+guest's hold from 72% to 63% of `-m` with KSM off; it cost no test
+time either way.  A test guest frees little, because it keeps its
+page cache.  Design docs:
+`plans/ltvm-test-time/research/free-page-reporting.md`.
+
+**Guest reclaim:** `guest_reclaim.kernel_args()` adds, after `quiet` and
+before the user's `--kernel-args` (so they can override it),
+`page_reporting.page_reporting_order=3` when the VM has the reporting
+balloon and the kernel's `modules.builtin.modinfo` names that parameter
+(or the kernel has no such file, as rocky8's 4.18 does not), and
+`init_on_free=1` unless `unmerged_ram` or the host neither runs KSM nor
+has ksmtuned to start it (checked at each start). About half of a test
+guest's free memory sits in blocks under 2 MiB, because Lustre slab
+fragments it, so order 9 reporting never hands it back. A freed page
+also keeps its stale contents, which KSM cannot merge; zeroed, KSM's
+zero page merging takes it. `GUEST_RECLAIM` in the `.info` file works
+like `PAGE_REPORTING` (`--guest-reclaim`/`--no-guest-reclaim`, `vm set
+--guest-reclaim on|off|default`, `[memory] guest_reclaim`, on unless
+set; nothing on macOS). Measured on Sookie with KSM on, 2 GiB guests,
+the review suites (`plans/ltvm-test-time/data/sookie-reclaim-1214`): a
+single VM's PSS fell from 0.47 to 0.27 of `-m` (sd 0.11 to 0.07, p95
+0.67 to 0.38) and a cluster node's from 0.28 to 0.22, with the same test
+time and QEMU CPU. Order 3 alone gave 0.35 and `init_on_free` alone
+0.41. DAMON_RECLAIM (`damon_reclaim.*`, paging out page cache idle for
+30 s) made the hold worse alone and in every combination, so it is not
+used.
 
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
@@ -1088,6 +1393,12 @@ fixed sanity subset in
 CPU-seconds.  The price is idle: a 4-vCPU guest doing nothing takes
 0.15 of a host CPU instead of 0.01.  `--kernel-args nohz=on` undoes it (the last
 `nohz=` wins).  Not under TCG or HVF, where it was not measured.
+Nor on a host that is itself a VM (`qemu_run.host_is_vm`: the
+`hypervisor` flag in /proc/cpuinfo, so WSL2 and any cloud or nested
+host): there each tick is a nested exit, and an idle guest's tick cost
+grows with the host's load, to a whole host CPU on a busy WSL2 desktop
+(docs/VM_EXIT_OVERHEAD.md).  `[host] tick = periodic|tickless|auto` in
+/etc/ltvm.conf forces either way (`qemu_run.periodic_tick`).
 
 **Host cpufreq:** `ltvm doctor` reports a load-following governor
 (schedutil, ondemand, conservative, powersave) and `--fix` sets
@@ -1100,17 +1411,35 @@ opts out of both.  intel_pstate
 and amd-pstate-epp (active mode) are not touched.  `tests/conftest.py`
 points the module at an empty sysfs.
 
-**Host KSM:** `ltvm doctor` reports KSM off on a Linux host and `--fix`
-turns it on, now and at boot, scanning 1000 pages a pass
-(`/etc/tmpfiles.d/ltvm-ksm.conf`;
-[ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)); `ltvm install` does too,
-and `[host] ksm = leave` opts out of both.  A host where ksmtuned is
-active is left to it, and both suggest installing ksmtuned where it is
-missing.  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
+**Host KSM:** KSM merges only what it has scanned, so ltvm sets it up to
+keep up with dense guests, not just on
+([ltvm_pkg/host_ksm.py](ltvm_pkg/host_ksm.py)).  `ltvm install` and
+`ltvm doctor --fix` write, now and at boot
+(`/etc/tmpfiles.d/ltvm-ksm.conf`), `advisor_mode=scan-time` where the
+kernel has it (6.9+, Ubuntu's 6.8) or else a `pages_to_scan` that scans
+the host's memory in 200 s at the current `sleep_millisecs`, then
+`use_zero_pages=1`, then `run=1` last.  The advisor refuses writes to
+`pages_to_scan`, so ltvm writes one or the other.  The boot file holds only
+what no other tmpfiles.d file already sets the same way (two lines for
+one path make systemd-tmpfiles log an error; a file sorting first that
+sets a different value is named in the fix message) and is not rewritten
+when it already says the same, hand-written or not.  `ltvm doctor`
+reports KSM off; on, whoever started it (Ubuntu's qemu-kvm turns it on
+at 100 pages every 200 ms, which on Sookie on 2026-12-14 merged nothing
+for 16 2 GiB guests), it reports a full scan of the QEMU processes'
+resident memory (the host's MemTotal when none runs) taking over 300 s,
+`use_zero_pages=0`, and settings not kept at boot.  `[host] ksm = leave`
+turns all of these into notes.  A host where ksmtuned is active is left
+to it (it writes `run` and `pages_to_scan` itself) with a note of what
+ltvm would set, and both suggest installing ksmtuned where it is
+missing.  ksmtuned finds guests with `pgrep -f '^qemu-system.*-enable-kvm'`,
+so under KVM ltvm execs QEMU with its bare name as argv[0] and passes
+`-enable-kvm` (`qemu_run.ksmtuned_visible`); before that ksmtuned saw no
+ltvm guests and kept KSM off (Sookie, 2026-12-14).  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
 free.  The memory check still counts each guest at its `-m`, so when
 `[memory] overcommit` is unset a refusal says whether KSM is on and
 suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
-at a directory with no KSM.
+at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
 
 **vCPU pinning:** `--pin` (`create`, `cluster create`; `vm set --pin
 on|off|default` on a stopped VM) is `PIN` in the `.info` (1, 0, or empty
@@ -1378,12 +1707,12 @@ toolchain), so the node needs podman plus a
 `ltvm target fetch <target>` first.
 
 On an EL8/EL9 image the distro `python3` (3.6 / 3.9) is
-below ltvm's 3.10 floor, so run ltvm with the 3.11 the
-image now ships:
+below ltvm's 3.10 floor, and ltvm restarts itself under
+the 3.11 the image now ships:
 
 ```bash
 dnf install -y podman            # not in the image
-python3.11 /path/to/ltvm make-install --lustre-tree .
+/path/to/ltvm make-install --lustre-tree .
 ```
 
 Images built before this was added need
@@ -1437,8 +1766,16 @@ lustre`, then unloading it again), and
 
 ### Clusters
 
+A node spec is `roles:vm[:disks[:osts]]`.  The disk count is the
+node's MDTs or OSTs; a node with both the mds and oss roles takes that
+many of each, or with a fourth field that many OSTs
+(`mgs+mds+oss:co3-srv:2:4`: 2 MDTs, then 4 OSTs, which local.sh names
+after the MDTs).
+
 A cluster may mix targets (`--node-target VM=TARGET`, and
-`--node-kernel VM=KERNEL` for one of that node's own target's kernels).
+`--node-kernel VM=KERNEL` for one of that node's own target's kernels,
+`--node-variant VM=VARIANT` for one of its variants, checked against
+the node's target before any node is made: `_node_variants`).
 Its nodes share one cluster block naming Lustre's directory (LUSTRE,
 RLUSTRE, RPWD), which the framework also uses on the other nodes, and
 Debian-family targets install under /usr/lib/lustre while the rest use
@@ -1449,6 +1786,7 @@ each node is still deployed with its own family's paths.
 
 ```bash
 sudo ltvm cluster create co2 mgs+mds:co2-mds:1 oss:co2-oss:3
+sudo ltvm cluster create co3 mgs+mds+oss:co3-srv:2:4 client:co3-c1
 ltvm cluster deploy co2 --mount
 ltvm cluster exec co2 oss 'lctl dl'    # runs on EVERY oss node
 ltvm cluster exec co2 co2-oss2 'lctl dl'   # or one node by name
@@ -1474,6 +1812,18 @@ clients' management addresses and mounts it at `/mnt/shared` via
 that path only after every client mounts it. This lets sanity-pcc and
 sanity-hsm pass their shared directory check.
 
+The generated local.sh defaults `LOAD_MODULES_REMOTE` to true, so the
+framework loads the modules on every node with its own options, and
+unloads them and checks for leaks at cleanup.  The stock file has set it
+false by the time the cluster block runs, so the block first goes back
+to the value the environment gave (`ENV_SAVED`); `LOAD_MODULES_REMOTE=false`
+in the environment still turns it off, except on an IPv6 cluster
+(`FORCE_LARGE_NID=true`), where the block sets it true after the
+default, as the stock file does for `FORCE_LARGE_NID`: a node that
+loads its modules on mount configures LNet without `--large` and comes
+up on IPv4.  Autotest leaves it false outside its IPv6 sessions, where
+the servers load their modules on mount.
+
 A servers-only mount (`cluster deploy --server-only --mount`, `cluster
 llmount --server-only`) runs on the MGS node with the servers' own test
 scripts, since the clients may hold another tree or none
@@ -1489,12 +1839,38 @@ on must have a client, or the command fails.  llmount.sh's exit status
 alone proves nothing: master's prints its usage and exits 0 on an
 option it does not know.
 
+**MDT placement.**  With more than one MDS node, `generate_local_sh`
+writes the MDTs round-robin across them (`vm_state.mdt_layout`), as
+Autotest does: its review-dne sessions (2 MDS hosts, 4 MDTs) put mds1
+and mds3 on the first host and mds2 and mds4 on the second.  Each
+node's MDTs still use its own disks from /dev/vdb in order; a node
+with fewer disks drops out of the rotation when they run out.  Until
+2026-12 ltvm filled each node in turn, so MDT0 and MDT1 shared the
+first host and sanity 48f skipped ("needs different host for mdt1
+mdt2").  `cluster deploy --mdt-placement consecutive` gives that
+layout back; it is kept in the cluster record (`mdt_placement`, absent
+for round-robin) like `--ost-count`, and `cluster_failover.node_facets`
+reads the facets from the same block, so a failover moves the right
+MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
+(passed to deploy, and in the timing tag only when set).
+
 `ltvm cluster krb5 <name>` sets up Kerberos for sanity-krb5
 ([ltvm_pkg/cluster_krb5.py](ltvm_pkg/cluster_krb5.py)): a KDC on the
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
 its own /etc/krb5.keytab, password principals for the test users.  The
 guest-side work is `krb5-node.sh` and `krb5-kdc.sh` beside it, piped to
-`bash -s`.  rhel-family targets only (dnf, sssd-kcm's drop-in).
+`bash -s`.  Every node, the KDC included, may be rhel- or debian-family
+(Ubuntu, Debian), and `family_problem` checks them all before anything
+runs; suse is refused.  On Debian the KDC is `krb5-kdc` (kdc.conf in
+/etc/krb5kdc, database in /var/lib/krb5kdc), and the images keep it and
+kadmind disabled until `cluster krb5` enables the KDC.  An Ubuntu server
+needs Lustre's `lsvcgss.service`, which `l_getauth` restarts lsvcgssd
+through: configure installs systemd units only when `pkg-config systemd`
+answers, and Debian moved systemd.pc into `systemd-dev`, which the
+package maps add to the build containers.  VM-proven 2026-12-16 on
+aarch64: sanity-krb5 from an ubuntu2404 client on a rocky9 server, and
+on ubuntu2604-server with MGS, MDS, OSS and client on their own nodes
+(22 pass; test_102 is a known flake).
 
 The framework runs every remote command through pdsh.  The rocky10
 and mainline images take it from the epel-10 branch (their 10.1 base
@@ -1643,6 +2019,21 @@ flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
 
+**Short timeouts: `--short-timeouts`** on `suite run` and `suite queue`
+(the queue keeps it in its config, so `--resume` does too) is the
+profile for patch-level runs; branch and batch runs keep the default.
+`start` writes `options ptlrpc ldlm_enqueue_min=20` to
+`/etc/modprobe.d/ltvm-short-timeouts.conf` on every node, in the ssh
+that reads its boot_id, and llmountcleanup's module reload applies it.
+It adds `RECOVERY_TIMEOUT=5` to auster's environment unless `--env` sets
+one, which `set_recovery_timeout()` makes obd_timeout in the recovery
+suites (10 by default).  A run without it removes the file, so a VM never
+carries the profile into a default run.  Measured side by side:
+recovery-small 10a to 22 took 679 s against 1,047 s, replay-vbr 1a to
+7a 734 s against 915 s, replay-single 0a to 34 588 s against 605 s, with
+the same passes.  Its runs stay out of the timing store (run.sh carries
+`# ltvm short timeouts`), which keeps the default profile's durations.
+
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
 [ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than
@@ -1653,27 +2044,103 @@ estimates that are 0.2x to 0.9x off locally.
 ```bash
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix sk2q \
-    --vcpus 2 --mem 3072 --chunk-minutes 20 [--zfs] [--dry-run]
+    --chunk-minutes 40 [--zfs] [--dry-run]
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
-ltvm suite queue --subtests-key split \
-    --max-vms 6 --max-clusters 2 --shape c3=cluster:clients=3
+ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
+
+Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
+shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
+default even though most suites run as fast on fewer; a lower count is
+allowed but loses that coverage.
+
+Single VMs default to 2048 MiB on ldiskfs and 2560 MiB on ZFS
+(`SINGLE_MEM_ZFS`), and cluster nodes to 2048 MiB.  On Sookie the ZFS
+review set at 2560 MiB had no OOM kills or memory failures and took
+0.6% longer than at 3072 MiB, with about 230 MiB less QEMU RSS per VM
+(17% fewer GB-hours); at 2048 MiB it had four OOM kills and three
+crashes (`lustre_design_docs` plans/ltvm-test-time,
+`data/sookie-zfs2560-1215`).  `--mem` sets a
+single VM's memory and a shape's `mem=` sets its memory.  Admission
+and the summary's GB-hours use each VM's actual size.
+
+A single VM has 2 MDTs and 4 OSTs unless `--mdt-disks` and
+`--ost-disks` say otherwise.  Autotest runs nearly every review suite
+in its DNE groups, with 4 MDTs on 2 MDS hosts and 8 OSTs, and a single
+VM with 1 MDT and 2 OSTs skipped about 300 subtests per backend that
+those groups run.  Running sanity, 2 MDTs and 4 OSTs used about 70 MB
+more guest memory on average than 1 and 2 (65 MB ldiskfs, 80 MB ZFS)
+and each subtest took about 13% longer; 4 MDTs and 8 OSTs on every VM
+would cost about 200 MB (ldiskfs) and 240 MB (ZFS) and 30% longer
+(`lustre_design_docs` plans/ltvm-test-time,
+`research/right-sizing-audit.md`).
+
+The few subtests that need more than that, or less, are in
+`suite_shape.SUBTEST_NEEDS`: per suite and subtest, either bounds
+(`mem>=MIB`, `mdts>=N`, `osts>=N`, `disk>=SIZE`, or `<=` of any:
+sanity 300m and 300ui want one MDT) or a cluster SPEC.  `remote` is a
+combined server and one client (sanity 27T, 78, 100: a client apart
+from the servers; with `disk>=5G` for sanity 300k, whose client
+fail_loc must not reach the MDS), and `MDS2` two MDS hosts (sanity
+24H, 48f: MDT1 on another host).  A cluster need takes the settings it does not name,
+MDTs and OSTs per host among them, from the single VM.  After subtest
+selection the planner copies the job's single shape with the need
+applied (`fit_need`), reusing a shape of the same settings when the
+queue has one, so `osts>=8` lands on sanity-ec's `single-osts8` and
+`remote` on the subtests file's `c2`.  A suite's subtests moved to
+one shape run there together in their order, cut at the job length
+like any run, and the rest of the suite runs as if they had been left
+out.  Those jobs are placed, so a skip there is reported in the
+summary.  A subtest whose shape already meets its need stays where it
+is, except that a memory floor at or above the shape's memory still
+gets a job of its own on that shape.  For example, a queue at the
+default memory, ldiskfs or ZFS, runs sanity 51f and 398c in one
+`single-mem3072` job, and a queue at `--mem 3072` in one `single`
+job.  A placed job holding a subtest with a memory floor is marked
+`fresh` (`mark_fresh`) and runs only on a VM that has run no other
+job (`ran` in its machine record): a VM that has run one leaves it to
+a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB on
+ZFS sanity 51f ran out of memory after 470 other subtests on one VM,
+and on a later run after a passing sanity job whose mount the floor
+job reused; on a fresh VM it passed.  sanity 857 has no floor although
+its LBUG, LU-21428, is more likely with less memory (on ZFS 2 of 5
+runs at 2560 MiB, none of 5 at 3072, 2 of 2 at 2048): the crash
+depends on what the lu_site cache holds, and on a fresh 3072 MiB VM it
+crashed in all 12 runs after 51f and in none of 9 without it, on both
+backends.  Cluster jobs ignore the table.  Single-VM sanity-compr jobs
+get 3072 MiB (`SUITE_MEM`) because that suite invokes sanity.
+
+Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
+minute of setup and teardown, so 40-minute jobs halve what 20-minute
+ones paid, at the price of coarser packing at the end of a queue, which
+longest-first dealing mostly absorbs.
 
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
-without splitting a subtest number's group (ONLY=56 runs every 56*),
-and estimates each subtest from the store, else CI's mean time
-from `ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI
-ratio (0.5 without one; skipped with `--no-ci`), else 10 s.  That file
+(or, with `--target-minutes T`, `chunk_for_target`'s length: T less
+`BRING_UP_SECONDS` less each machine's share of the estimated work,
+since longest first ends within that share plus the longest job; it
+cuts again until the length settles, and when T cannot be met it keeps
+the default length and says how many machines T needs)
+without splitting a bare number from its lettered subtests (ONLY=56
+runs every 56*; 32a and 32b with no bare 32 split like any others),
+and estimates each subtest from CI's mean time in
+`ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI ratio
+(0.5 without one; skipped with `--no-ci`), else from the store (new
+subtests, suites Autotest does not run), else 10 s.  CI comes first
+because it rests on a month of runs, where the store holds a few local
+ones; the store does not record skips.  That file
 is a snapshot that ships with ltvm; ltvm never asks a CI service at
 run time.  `suite-data/cluster-subsets.json` is the subtests file for
 `--subtests-key split` (each suite's `single` and `cluster` lists and
-its extra `shapes`), used when `--subtests-key` is given without
-`--subtests-file`.  A suite whose
-script names a subtest through a variable runs whole.  `--subtests`,
+its extra `shapes`, and a top-level `_shapes` with the spec of each
+shape those name, such as `"c2": "cluster:servers=combined,clients=1"`),
+used when `--subtests-key` is given without `--subtests-file`.  A suite whose
+subtests cannot be listed runs whole unless the caller supplies their
+names.  The planner needs those names to apply subtest needs.  `--subtests`,
 `--except-subtests` and `--subtests-file` (`{suite: [...]}`, or with
 `--subtests-key` `{suite: {key: [...]}}`) select per suite, and so do
 a spec's `ONLY=`, `EXCEPT=`, `START_AT=` and `STOP_AT=`
@@ -1698,10 +2165,15 @@ its VM as soon as no job is left.  A crash (died with a new boot_id), a
 VM that does not answer for 10 minutes, a run that dies, or one past
 its limit (`--job-timeout`, default 4x the estimate and at least an hour
 over it) saves the crash dmesg, /var/crash and the console tail, remakes
-the VM and retries the job once from the subtest it stopped in (after
-it, for a hang); a job that ran no subtest is retried whole, unless the
-suite skipped itself (lnet-selftest without `lst`), which counts as
-done.  Each queue makes its VMs as its own owner (`suite-queue:<dir>`,
+the VM.  After a crash that reboots the guest, it retries from the
+interrupted subtest once.  After a hang, it retries once from the next
+subtest.  When the guest stops answering or the run dies, it requeues
+the suffix after the last subtest seen starting, even if an earlier
+attempt also died.  That subtest still counts as unfinished if the
+queue could not collect a result.  When no progress is known, it
+retries the same selection once.  A suite that skips itself
+(lnet-selftest without `lst`) counts as done.  Each queue makes its VMs
+as its own owner (`suite-queue:<dir>`,
 whatever `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of
 that owner: `ltvm create` on a name that exists converges on that VM.
 A VM it cannot destroy stays in the state and its worker stops.
@@ -1710,13 +2182,162 @@ in their own sessions) and stops the workers changing the state.  The
 queue dir holds `queue.json` (rewritten on every change; `--resume`
 follows runs still going on its VMs that are up, or that do not answer
 (they may be in kdump), and destroys its other VMs the dead runner
-left), `queue.log`, `jobs/<job>[.retry]/` in `suite collect`'s layout
-and `summary.json`: per suite pass/fail/skip, unfinished and planned
+left), `queue.log`, job results in `suite collect`'s layout under
+`jobs/<job>/`, `jobs/<job>.retry/` or `jobs/.attempts/<job>/<attempt>/`, and
+`summary.json` with per suite pass/fail/skip, unfinished and planned
 subtests with no result (`not run`, which fail the queue), per job wall
 time,
 and VM-hours, vCPU-hours and GB-hours from each VM's QEMU start
 (`last_boot`; create's wait for host memory is reported apart) to its
 destroy, with the busy share.
+Under `[memory] packing = pooled` (the default) the queue also runs
+the memory watcher (Pooled packing, above): it holds creates while the
+host is short and may pause or evict the queue's own machines, never
+anything else.  An evicted
+job reruns whole and its retry is untouched.  It also shares the host
+with the other queues running there by `--weight` (Fair share between
+queues, above), and `--status` reports its progress.
+
+**Limits while it runs: `--set DIR`.**  `ltvm suite queue --set DIR
+--max-vms N [--max-clusters M] [--disk-floor SIZE]` writes
+`control.json` in the queue dir (`CONTROL`); the runner's main loop
+(`Queue.run`, which looks once a second) renames it aside, checks it
+(`control_values`), applies it to the config, saves and logs `--set:
+max_vms 36 -> 20`.  Worker slots are tracked per kind in `Queue.slots`:
+a raised limit starts slots at once (`fill_slots`, never more than the
+pending jobs of the kind); a lowered one starts nothing, lets running
+jobs finish, and a slot over the limit (`retire`) destroys its machine
+when its job ends instead of taking the next, or gives up a machine it
+is still waiting to make (`Retire`, raised from the gate's waits).
+With no runner, `--set` writes queue.json itself under the runner lock,
+for `--resume`, which still takes `--max-vms` too.  `--status` shows
+`limits` and `pending_set` (asked, not yet taken).
+
+**Free disk: the floor** ([ltvm_pkg/disk_floor.py](ltvm_pkg/disk_floor.py),
+`DiskWatch`; `ltvm create`'s own check is under VM Management).  On 2026-12-17 a queue at `--max-vms 36` filled Sookie's
+295G root filesystem, which held `/opt/qemu-vms/overlays`, to 0 bytes:
+QEMU paused every guest on the host, other users' included, in its
+io-error state, and the workers died with ENOSPC tracebacks.  Every
+create now waits (`Queue.disk_hold`, ahead of the memory gate, whatever
+the packing mode) until each filesystem its disks go on -- the one
+holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
+`--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
+new machine and the queue's running ones have grown to what they are
+expected to hold (`Growth`: 3 GiB of root overlay per node, half the
+size of each data disk), less what their files hold now (st_blocks).
+A machine let through is marked `disk_admitted` and counts from then,
+so two creates never take the same room.  The floor is `--disk-floor`,
+else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
+assumes where the VM dir is.  The watcher's thread looks every 10 s
+(`DISK_POLL_S`): it logs once when a filesystem falls below the floor
+and once when it is back, and asks each of the queue's running guests
+for QEMU's run state (`vm_commands.run_state`).  A guest paused on a
+write error (`io-error`) is logged, kept in `state["disk"]` for
+`--status`, counted as paused by the job's follow loop (no lost-node
+or timeout clock), and sent QMP cont once the filesystem is above the
+floor; one the memory watcher paused is left to it.  Only the queue's
+own guests: other users' VMs are never asked or resumed.  The queue
+passes its `--disk-floor` on to `create` and `cluster create`.
+
+A full filesystem no longer kills a worker: `Queue.save` keeps the state
+in memory and writes it on the next save, `Queue.log` drops the file
+line with one notice, an ltvm child whose log cannot be opened runs
+without it (a destroy is what frees the space), and ENOSPC in a worker
+puts its job back to pending without the attempt (not counted, as after
+an eviction) and destroys the machine, which is made again when the
+disk gate lets it.
+
+**Stopping the runner: `--stop DIR`.**  `_lock` writes the runner's pid,
+start time (`proc_start`) and host into `.runner.lock`; `--stop` checks
+all three and that the lock is held, sends SIGTERM, and waits up to a
+minute for the lock to go.  `_run` turns SIGTERM into the Ctrl-C path
+(`_Stopped`, a KeyboardInterrupt): the state is saved, runs in the
+guests and ltvm children go on, and `--resume DIR` follows them.  It
+replaces `pkill -f`, whose pattern matched the caller's own ssh command
+line and killed it.
+
+**A patch's run: `--review`.**  It adds the suites Autotest's review
+testing runs on a patch for the backend (`suite_plan.review_suites`,
+the `review` lists in full-suites.json): the full groups' suites less
+the optional review-dne-part-9 group (performance-sanity,
+sanity-benchmark, parallel-scale and its NFS variants, racer,
+obdfilter-survey), which runs on about 12% of review builds.  Use it to
+test one patch as Autotest does; `--full` is the batch run.
+
+**A full run: `--full`.**  It adds every suite Autotest's full groups
+ran to the suites given (`suite_queue.with_full`), the ZFS groups'
+(`full-zfs-part-N`) with `--zfs` and the ldiskfs groups'
+(`full-part-N`) without; a suite already given plainly, or with a
+shape, is not added twice, while one given only with its own
+environment (`sanity-sec:SHARED_KEY=true`) still gets its plain run.
+The list is `ltvm_pkg/suite-data/full-suites.json`
+(`suite_plan.full_suites`), seeded offline from a session export like
+the CI timings: ltvm does not ask CI at run time.  It is the only way
+the queue reaches suites nobody names, such as sanity-lsnapshot, which
+is ZFS only (it skips itself on ldiskfs, counted as done), runs on the
+default single VM, and skips its test 4 there and on any cluster with
+the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
+(`single:mgs=1`), where it fails today (LU-17209).
+
+**Interop: `--server-tree DIR`.**  Servers run DIR's Lustre and
+clients `--lustre-tree`'s, whose test scripts drive every suite, as in
+Autotest's interop testing: the suite lists, `merge_ltsh` listing,
+estimates and dial key all read the client tree, as they read the
+queue's one tree otherwise.  `interop_from_args` keeps the pair in
+`cfg["interop"]` (server tree, `--server-target`, `--server-kernel`, both
+trees' versions from `lustre_version.tree_version`, which writes
+nothing, and a `label` of their releases, `s2.17.60-c2.15.8`).  Every
+job runs on a cluster: the default shape is the `interop` preset
+(`servers=combined,clients=1`, one server holding the 2 MDTs and 4
+OSTs, and a client), a split's `single` list goes to it, and a job left
+on a single shape is refused; `--max-clusters` defaults to `--max-vms`.
+`cluster_default` puts the label in every cluster shape as `interop`, a
+setting no SPEC may give, which keys the timings
+(`ldiskfs@cluster:clients=1,servers=combined,interop=s2.17.60-c2.15.8`),
+so the store's same-version durations stay clean.  A machine is made
+with `--node-target`/`--node-kernel` for its server nodes
+(`suite_shape.server_nodes`; failover partners follow their primary)
+and deployed twice (`Ops.deploy_argvs`): `cluster deploy --server-only`
+from the server tree with `--zfs`, which records the backend in the
+cluster, then `--client-only` from the client tree, which takes it from
+there.  Each tree is built once for all the clusters, by the deploy
+build turn.  The plan and summary name both sides, and summary.json's
+`interop` records both trees, targets and versions.  Mounting stays
+with the run's llmountcleanup and auster, from the client.
+
+**The next job of a suite runs on the Lustre its last one left
+mounted**, as Autotest runs a whole suite on one setup.  Cleanup,
+format and mount were most of the time outside subtests on Sookie
+(about 35 s of a single VM job's 53, 75 s of a cluster job's 105).  A
+queue run's run.sh (`keep_mounted`) runs a copy of auster whose last
+`cleanup_if_needed` is a no-op, so a suite that passes leaves Lustre
+mounted.  When a machine's last job was the same suite and environment
+and ended with rc 0 and no failure (`run_key`, kept as the machine
+record's `mounted`), the next job of it runs with `reuse`: run.sh skips
+llmountcleanup.sh when `REUSE_CHECK` finds the client mounted and
+`lfs check servers` clean, and sources the exports auster's setup
+would have left (each ldiskfs target's `<facet>_dev` is its dm-flakey
+mapper, `export_dm_dev`), which a suite finding Lustre mounted
+otherwise takes as the raw disk (sanity 39r).  The facet device
+variables a suite sees were checked identical either way.  A check that
+fails cleans up and formats, as every job did before; `reused` in the
+run dir says which.  `take` prefers a pending job of that suite when it
+is at least half as long as the longest pending job of the shape, so
+long jobs still go first.  Failover shapes always clean up, and
+`--no-keep-mounted` turns it off.  The cleanup a job no longer does at
+its end is done by the next job of another suite, before it starts.
+Module state that tests change and a reload resets comes along too.
+The one found so far is the debug buffer: sanity 63c sets it to 512
+MB, and its cleanup (`set_default_debug`) puts the size back only from
+`DEBUG_SIZE`.  On a 2 GiB ZFS VM that filled buffer failed sanity
+101c, 101g and 103b in the next job on the mount every time.  On 2 GiB
+ldiskfs VMs running sanity 56rf to 64i, the buffer filling in the 64
+grant tests left about 30 MiB available, and two of three runs ran
+out of memory in 64i or the cleanup after it; with `DEBUG_SIZE` set,
+three runs kept at least 233 MiB available and none did.  So every run exports `DEBUG_SIZE` as libcfs's default, 5 MB
+per possible CPU (`DEBUG_SIZE_EXPORT`), which test-framework applies
+to every node as it loads the modules or finds Lustre mounted; a
+`DEBUG_SIZE` in the suite's environment wins.
 
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
@@ -1724,12 +2345,15 @@ setting (`config.shapes`, kept in queue.json so `--resume` makes the
 same machines), and the shape's `kind`, single or cluster.  `single` is
 the `--vcpus`/`--mem`/`--mdt-disks` VM; `cluster` is the October
 burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
-client:<c>-c2` at 2 vCPU, 2048 MB and 3G disks a node.  `--shape
+client:<c>-c2` at 4 vCPU (`--vcpus`), 2048 MB and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
-`single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`, `nics=2`
-and `slow=1` on either); `SUITE@NAME` puts a suite on it,
-`--default-shape` the suites given none.  A single VM's `disk` is its
+`cluster:mds=2,mdt_placement=consecutive`,
+`cluster:servers=combined,clients=1`,
+`single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
+`cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`,
+`selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
+on it, `--default-shape` the suites given none.  A single VM's `disk` is its
 disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the
 job names as `MGSDEV` with `MDSCOUNT` one lower (`single_env`): deploy
 writes no MGSDEV, so the environment's value stands.  `fs2=1` is one
@@ -1743,7 +2367,45 @@ on tcp0, and eth0 carries only ssh (setup-lnet-config.sh takes LNet
 off eth0 once a node has an extra NIC, so one extra NIC alone still
 gives LNet one interface).  `slow=1` runs the shape's jobs with
 `SLOW=yes` (auster `-s`), for subtests a suite leaves out without it;
-it and `fs2` key their own timings.
+it and `fs2` key their own timings.  `ipv6=1` (clusters only) puts the
+NIDs on IPv6: every node gets the `nics=N` tcp NICs, at least one
+(eth0 has no IPv6 address), and `cluster deploy` runs with
+`--ip-family ipv6` (`suite_shape.deploy_args`), which writes
+`FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh
+([docs/IPV6.md](docs/IPV6.md)).  `selinux=1` boots a cluster's
+clients with `--node-variant <client>=selinux` and leaves its servers on
+the base image, as Autotest's review-dne-selinux-ssk clients are
+enforcing and its servers have SELinux disabled; on a single VM it is
+`--variant selinux`.  `ssk=1` (cluster only) puts `SHARED_KEY=true`
+ahead of the job's own environment (`suite_shape.env`).  `target=NAME`
+makes the shape's machines on that target instead of the queue's
+`--target`, and then leaves out the queue's `--kernel`, which names a
+kernel of the queue's target.  `ipv6`, `selinux`, `ssk` and `target`
+key their own timings.
+`suite_shape.PRESETS` names shapes a suite may use without `--shape`,
+added to `config.shapes` only when a suite or `--default-shape` names
+them, and a `--shape` of the same name replaces one.  `ipv6` is
+Autotest's review-dne-ipv6 layout (`cluster:mds=2,mdts=2,osts=8,ipv6=1`:
+2 MDS hosts with 2 MDTs each, an OSS with 8 OSTs, 2 clients), so `ltvm
+suite queue sanity@ipv6 sanity-lnet@ipv6` runs that group.
+`dne-selinux-ssk` is
+`cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8`,
+Autotest's review-dne-selinux-ssk-part-1 and -part-2 layout.  Before
+it makes anything, a queue with a selinux shape checks that the
+target declares the variant and that its image is built
+(`check_variants`), naming the `ltvm build image` to run.
+`servers=combined` puts the MDS
+and OSS roles on one host, `mgs+mds+oss:<c>-srv:<mdts>:<osts>` (or
+`mds+oss` beside `mgs=separate`): with `clients=1` that is two VMs, a
+server node holding every target and a client, for the subtests that
+need only the client apart from the servers (nodemap, SSK, client and
+server fail_locs kept apart), and with `clients=2` three.  It takes one
+MDS and one OSS and no failover; the targets keep their counts, so
+MDSCOUNT and OSTCOUNT are the same as on the 4-node cluster.  It keys
+its own timings (`cluster:clients=1,servers=combined`).  SOFT failover
+(ltvm's) stops and starts one target on the shared host and leaves the
+others up; HARD failover powers the host off, so subtests that use it
+stay on separate hosts.
 
 Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
 1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
@@ -1788,6 +2450,14 @@ A cluster shape estimates from its own, then CI's (which come from
 clusters), then the single VM's.  `ltvm suite timings --shape cluster`
 shows them.
 
+A suite that needs more OSTs than its shape has runs on a copy of the
+shape with them (`suite_shape.SUITE_OSTS`, `suite_queue.fit_shapes`):
+sanity-ec, which skips most subtests below 8, goes from `single` to
+`single-osts8` and from `cluster` to `cluster-osts8` (a cluster's OSTs
+spread over its OSS hosts).  The copy is added to the queue's shapes
+and keys its own timings (`single:osts=8`).  `sanity-ec:OSTCOUNT=7`
+still runs fewer, as Autotest's full groups do.
+
 `--subtests-key split` reads the cluster subsets file
 (`{suite: {single, cluster, unsure, whole_suite_on_cluster, shapes}}`,
 keys may carry the suite's environment, `sanity-sec:SHARED_KEY=true`)
@@ -1795,7 +2465,8 @@ and, after reading each list against the suite's subtests (a group
 number stands for its lettered subtests, so overlaps are between
 subtests, not spellings), makes a spec per shape: `Selection(only=single)` on `single`,
 `Selection(only=list)` for each `shapes: {NAME: [...]}` list on that
-queue shape (it must be defined with `--shape`), and
+queue shape (defined by the file's `_shapes` or by `--shape`, which
+wins for the same name), and
 `Selection(exclude=single + those lists)` on `cluster`.  The last is the
 complement of the others by construction, so no subtest is dropped or
 run twice.  A `shapes` list wins over the other lists and a name may be
@@ -1803,9 +2474,57 @@ in only one of them; a name in the single list and the cluster or
 unsure list counts as cluster; subtests in no list go to the cluster
 with a note (`unclassified`).  `whole_suite_on_cluster`, or an empty
 single list, runs the rest whole on the cluster, without `--only`
-unless a `shapes` list takes some out.  The sibling `--except` still applies per job, so `75` on a
+unless a `shapes` list takes some out.  A suite script that only runs
+another (parallel-scale-nfsv3.sh runs parallel-scale-nfs.sh) lists that
+one's subtests, so when the `shapes` lists take all of them there is no
+rest job; a suite whose subtests cannot be listed keeps its rest, run
+whole with the placed ones excepted.
+
+A subtest the file put on a shape that skips there usually means the
+shape is too small for it (a second client it lacks, MDS and OSS on one
+host), and a skip is not a failure.  So with `--subtests-key split` the
+queue counts such a skip as an error (`--placed-skips-fail`, default on
+for split runs; `--no-placed-skips-fail` turns it off): the summary
+lists them (`placed_skips` in summary.json, `SKIP@<shape>` lines) and
+the queue exits non-zero.  Only the `shapes` lists count, not `single`
+or the cluster's rest, and skips by the run's own exclusions
+("skipping excluded test", ALWAYS_EXCEPT, SLOW) do not.  A placed job
+whose suite skips itself before any subtest counts too.  The sibling
+`--except` still applies per job, so `75` on a
 single VM excludes the cluster's `75a`.  A suite given `@NAME`, or with
 no entry, runs on its shape whole.
+
+**The dial** (`--dial PCT`, off unless given).  `suite_plan.plan` works
+in two passes: `_resolve_specs` settles every spec's subtests and
+estimates, then the jobs are cut.  Between them `apply_dial` acts on all
+the specs at once, whatever selections, splits or shapes made them.
+Each subtest the bundled `suite-data/dial-values.json` has a value for
+(estimated bugs caught per run, by backend, from a year of Autotest
+review testing; made in lustre_design_docs
+`plans/test-selection-dials/`) costs its estimated seconds times its
+shape's GB of RAM over all nodes (`suite_shape.size`).  They are taken
+by value over cost until PCT% of their total GB-hours is spent; one
+that does not fit is left out and the next tried.  Subtests the file
+lacks, suites it lacks and suites run whole always run, outside the
+budget.  A left-out subtest leaves its spec limited, so its jobs get
+`--only`, and the bare-number rule above puts a left-out `185a` in the
+job's `--except` when `185` runs.  `--dial-rotate N` runs a left-out
+subtest anyway when sha1 of `key\tsuite\tsubtest` is 0 mod N, the key
+being the tree's HEAD commit or `--dial-key`, so each commit runs a
+fixed slice of the rest.  The record (`Dial.record`: shares of GB-hours
+and of estimated catches kept, the always-run counts, `left_out_by`
+spec tag, and a `curve` of the GB-hour and catch shares `--dial` 10 to
+100 would give the same selection, from the same budget rule) goes in
+queue.json as `dial`, into the `--json` dry run and summary.json, and is
+printed with the plan; `--resume` reads it and the jobs from the state,
+so it neither replans nor takes `--dial`.  One row per subtest of the
+plan (`Dial.rows`, `DIAL_TABLE_COLUMNS`: estimate and its source, cost,
+value, rank, cumulative shares in rank order, decision) goes to
+`dial-table.tsv` and `.json` in the queue dir, not into queue.json,
+which is rewritten on every change; a dry run writes them with
+`--dial-table FILE` or prints them under `--json`.  `ltvm suite dial`
+(`dial_explanation`) explains all of this in plain words, with the
+values file's window, alpha and date.
 
 ## Target Configuration
 
@@ -1887,6 +2606,26 @@ that layer on top of the base container/image, pinned
 to a specific kernel.  See rocky9's `mofed-24` for the
 canonical example: an overlay container/image pair plus
 a kernel pin and `params:` consumed by the Dockerfile.
+
+rocky8's and rocky9's `selinux` variant is image only, one overlay for
+both (`targets/common/selinux.image.Dockerfile`): the targeted policy,
+setools-console and `SELINUX=enforcing`.  An image whose
+`/etc/selinux/config` turns SELinux on is labelled when it is built
+(`image_build._selinux_labels`): a `podman run` of the finished image
+looks up every path's label in its own policy, as restorecon would,
+and a script under the extract's fakeroot sets them (fakeroot keeps
+`security.selinux` for mke2fs -d to write) and removes `/.autorelabel`.
+A relabel at first boot took 8 minutes on a loaded host, on every VM.
+Images without SELinux get an empty map and are built as before.  The
+macOS build runs in a container and is not labelled, so it keeps
+`/.autorelabel` and its first boot relabels and reboots, with a
+drop-in that prints to the console every 20 s so create's ssh wait
+sees it still booting.  The overlay adds no
+policy module: the stock policy does not let unconfined_r change to
+user_r or guest_r, so sanity-selinux test_4 skips, as in Autotest.  An
+image-only variant builds Lustre in the base container and shares its
+staging (`container_variant_for`), so a cluster that mixes it with base
+nodes builds Lustre once.
 
 ## Development
 
@@ -2059,6 +2798,44 @@ that failed after running for the limit names it and both settings
 instead of dumping config.log.  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
+**Host build budget** ([ltvm_pkg/build_budget.py](ltvm_pkg/build_budget.py)):
+every Lustre, ZFS and kernel build container takes a slot before it
+starts, shared by every ltvm process and every user on the host.  A
+build used to size itself from the whole host (one job per CPU, capped
+by MemAvailable at 512 MB a job), so fifty builds started together each
+took the same large -j and nothing bounded their memory; one -j128
+build hung Sookie for six hours.  A slot is a JSON file in `[build]
+slots` (default `/var/tmp/ltvm-build-slots`, created 1777;
+`LTVM_BUILD_SLOTS` moves it, and `tests/conftest.py` points it at
+scratch), flocked by its holder for the life of the build, so a dead
+holder frees it: a file whose lock can be taken is skipped and removed.
+Admission runs under `.admit` in the same directory.  A directory this
+user cannot use falls back, with a warning, to a per-user one in the
+cache dir.  A build registers as waiting, waits `SETTLE_SECONDS` so
+builds started together see each other, then asks `plan` for jobs: its
+fair share of `[build] max_jobs` (default the usable CPUs) among the
+builds running and waiting, at least `min_jobs` (4), at most
+`max_jobs_per_build` (default all) and the jobs free; and memory, where
+MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
+N%) less the charges of the running builds must hold `base +
+jobs * job_mb` (`job_mb` 512; base 1 GiB, 3 GiB for a kernel).  Running
+builds count at their whole charge although part of it is already out
+of MemAvailable, which errs towards fewer builds, never more.  A build
+alone always runs, at -j1 at worst; otherwise one that cannot get
+`min_jobs` waits, printing who holds what every ten minutes.  `--jobs`
+and `LTVM_KERNEL_JOBS` are granted as given and wait until they fit.
+`container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
+follows it, which keeps Lustre configure's `TEST_JOBS` probes inside
+the grant), `--memory`/`--memory-swap` at the charge (`[build]
+memory_limit = off` drops them; so does a podman without the memory
+cgroup controller), and an `--entrypoint` that runs the build under a
+bash that turns a failure after an OOM kill in its own cgroup into exit
+137: the kernel usually kills one cc1 and make then exits 2.
+`Slot.run` runs a 137 once more at half the jobs under the same limit.
+Not covered: a holder killed with SIGKILL frees its slot while its
+container runs on, and a local user can hold `.admit` or plant slots to
+stall others' builds.
+
 Uncompiled installs -- test scripts, cfg files, man pages,
 headers -- are also kept in step without a rebuild: the build
 records which source each verbatim-installed staged file came
@@ -2079,12 +2856,33 @@ mtime-preserving copy slips past the `find -newer` fast path.
 counts only files git tracks.
 
 Each staging dir has a flock beside it (`.<kernel>[__<variant>].lock`,
-`lustre_build.staging_lock`): `build lustre` and the refresh take it
-exclusive, and streaming into VMs (`deploy-lustre`, `cluster deploy`)
-takes it shared, so deploys of one tree stream side by side but never
-while another rewrites the staging.  A deploy holds no lock while its
+`lustre_build.staging_lock`): `build lustre` and a refresh that copies
+take it exclusive, and streaming into VMs (`deploy-lustre`, `cluster
+deploy`) takes it shared, so deploys of one tree stream side by side but
+never while another rewrites the staging.  A deploy looks for stale
+staged sources (`staging_sources.stale_sources`) under the shared lock
+and takes it exclusive only if it finds some: otherwise each deploy that
+starts while others stream waited for all of them to finish.  A deploy holds no lock while its
 child `build lustre` runs -- that child's exclusive request would wait
 on it forever.
+
+What a deploy holds instead is its build turn (`lustre_build.build_turn`,
+`.<kernel>[__<variant>].build.lock`), across the freshness check
+(`cli.deploy.staging_is_fresh`) and the build.  Deploys that start
+together then build a stale staging once: the rest wait and find it
+fresh.  Before, a suite queue's fourteen deploys each found it stale
+and built in turn.  `cluster deploy` makes the same check per build
+group and skips a fresh staging; it used to build every time, and
+without ZFS, which on a tree a ZFS queue shared reconfigured away the
+ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
+ZFS takes a staging built with it (it has ldiskfs too).
+
+Copying a staging tree into a VM only adds and replaces.  Beyond the
+modules and the wildcard-installed test files, each deploy records what
+it installed in the guest's `/var/lib/ltvm/deployed-files`
+(`deploy.DEPLOYED_FILES`), and the next removes what that record names
+and the new staging lacks, never a file a package owns.  A VM with no
+record yet has nothing removed by it.
 
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
 `ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
@@ -2234,7 +3032,9 @@ How many build at once (`build_check.plan_slots`): one per 4 CPUs,
 at most the number of targets, or `--jobs`, and one at a time where
 there is no MemAvailable (macOS, whose podman machine's memory this
 cannot see, as `build release` does); the CPUs are shared out
-as make -j (`--make-jobs` overrides), and fewer run when MemAvailable
+as make -j, no more than the host build budget's `max_jobs_per_build`
+(`--make-jobs` overrides both), and each build also waits for a slot
+in that budget.  Fewer run when MemAvailable
 (or the headroom under a cgroup v2 memory limit on this process's
 cgroup or a parent, if lower) cannot hold each at 1 GiB plus 256 MiB
 per make job (measured: three builds at -j7 took about 4.5 GiB
@@ -2469,7 +3269,8 @@ gh issue list / view <n> / create --title ... --body ...
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) --
   first-time setup walkthrough.
 - [docs/IPV6.md](docs/IPV6.md) -- a cluster's NIDs on IPv6,
-  with `cluster deploy --ip-family`.
+  with `cluster deploy --ip-family`, and the suite queue's `ipv6`
+  shape for Autotest's review-dne-ipv6.
 - [docs/RELEASING.md](docs/RELEASING.md) -- rebuilding the
   pre-built QEMU tarballs.
 - [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md)

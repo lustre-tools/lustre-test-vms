@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from ltvm_pkg import deploy, vm_cluster
-from ltvm_pkg.deploy import ENV_SAVE_BEGIN
+from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
 from tests.host_marks import needs_gnu_sed
+from tests.test_failover_pair import vm_dirs  # noqa: F401
 
 # ── parse_node_spec ──────────────────────────────────────
 
@@ -84,6 +87,30 @@ class TestParseNodeSpec:
         err = capsys.readouterr().err
         assert "abc" in err
         assert "integer" in err.lower() or "disk" in err.lower()
+
+    def test_a_combined_server_takes_its_own_ost_count(self) -> None:
+        """mgs+mds+oss:name:MDTS:OSTS gives the two roles their own
+        disk counts; without the fourth field both take the third."""
+        n = vm_cluster.parse_node_spec("mgs+mds+oss:co1-srv:2:4")
+        assert (n.mdt_disks, n.ost_disks) == (2, 4)
+        n = vm_cluster.parse_node_spec("mds+oss:co1-srv:3")
+        assert (n.mdt_disks, n.ost_disks) == (3, 3)
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "oss:co1-oss:2:4",
+            "mds:co1-mds:1:2",
+            "mds+oss:co1-srv:2:x",
+            "mds+oss:co1-srv:2:4:1",
+            "mds+oss:co1-srv:2:0",
+            "mds+oss:co1-srv:2:\u00b2",
+        ],
+    )
+    def test_an_ost_count_needs_both_server_roles(self, spec: str) -> None:
+        """And a count of 1 or more in ASCII digits."""
+        with pytest.raises(SystemExit):
+            vm_cluster.parse_node_spec(spec)
 
     def test_role_case_insensitive(self) -> None:
         """Roles are lowercased before comparison."""
@@ -204,6 +231,95 @@ class TestGenerateLocalSh:
         assert "mds1_HOST=co-mds1" in text
         assert "mds2_HOST=co-mds2" in text
 
+    @staticmethod
+    def _mdts(text: str) -> list[tuple[str, str]]:
+        """(host, device) of mds1, mds2, ... in index order."""
+        hosts = dict(re.findall(r"^mds(\d+)_HOST=(\S+)$", text, re.M))
+        devs = dict(re.findall(r"^MDSDEV(\d+)=(\S+)$", text, re.M))
+        assert hosts.keys() == devs.keys()
+        return [(hosts[i], devs[i]) for i in sorted(hosts, key=int)]
+
+    def test_mdts_alternate_across_mds_hosts(self) -> None:
+        """Autotest's layout: 2 MDS hosts with 2 MDTs each put mds1 and
+        mds3 on the first and mds2 and mds4 on the second, so MDT0 and
+        MDT1 are on different hosts (sanity 48f needs that)."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 2, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 2, 0, "10.0.0.2"),
+            ("co-oss", ["oss"], 0, 1, "10.0.0.3"),
+        )
+        text = vm_cluster.generate_local_sh(c)
+        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT:-4}" in text
+        assert "mds_HOST=co-mds1" in text
+        assert self._mdts(text) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds1", "/dev/vdc"),
+            ("co-mds2", "/dev/vdc"),
+        ]
+
+    def test_uneven_mds_hosts_drop_out_when_full(self) -> None:
+        """A host out of MDT disks is skipped; the others go on in turn."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 1, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 3, 0, "10.0.0.2"),
+            ("co-mds3", ["mds"], 2, 0, "10.0.0.3"),
+        )
+        assert self._mdts(vm_cluster.generate_local_sh(c)) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds3", "/dev/vdb"),
+            ("co-mds2", "/dev/vdc"),
+            ("co-mds3", "/dev/vdc"),
+            ("co-mds2", "/dev/vdd"),
+        ]
+
+    def test_consecutive_placement_fills_each_host(self) -> None:
+        """--mdt-placement consecutive keeps the old layout."""
+        c = _cluster(
+            ("co-mds1", ["mgs", "mds"], 2, 0, "10.0.0.1"),
+            ("co-mds2", ["mds"], 2, 0, "10.0.0.2"),
+        )
+        c.mdt_placement = "consecutive"
+        assert self._mdts(vm_cluster.generate_local_sh(c)) == [
+            ("co-mds1", "/dev/vdb"),
+            ("co-mds1", "/dev/vdc"),
+            ("co-mds2", "/dev/vdb"),
+            ("co-mds2", "/dev/vdc"),
+        ]
+
+    def test_cluster_records_its_placement(self, tmp_path: Path) -> None:
+        with patch("ltvm_pkg.vm_state.SOCKETS", tmp_path):
+            ClusterInfo(name="cc", nodes=[], mdt_placement="consecutive").save()
+            assert ClusterInfo.load("cc").mdt_placement == "consecutive"
+            ClusterInfo(name="rr", nodes=[]).save()
+            assert "mdt_placement" not in (tmp_path / "rr.cluster").read_text()
+            assert ClusterInfo.load("rr").mdt_placement == ""
+
+    def test_one_mds_host_is_the_same_either_way(self) -> None:
+        c = _cluster(("co-mds", ["mgs", "mds"], 3, 0, "10.0.0.1"))
+        rr = vm_cluster.generate_local_sh(c)
+        c.mdt_placement = "consecutive"
+        assert vm_cluster.generate_local_sh(c) == rr
+
+    def test_failover_partner_follows_each_mdt(self) -> None:
+        """Each MDT's failover host is the partner of the host it is on."""
+        c = ClusterInfo(
+            name="fo",
+            nodes=[
+                {"name": "fo-mds1", "roles": ["mgs", "mds"], "mdt_disks": 2},
+                {"name": "fo-mds2", "roles": ["mds"], "mdt_disks": 2},
+                {
+                    "name": "fo-mds1f",
+                    "roles": ["failover"],
+                    "failover_for": "fo-mds1",
+                },
+            ],
+        )
+        text = vm_cluster.generate_local_sh(c)
+        fo = dict(re.findall(r"^mds(\d+)failover_HOST=(\S+)$", text, re.M))
+        assert fo == {"1": "fo-mds1f", "3": "fo-mds1f"}
+
     def test_multi_oss_numbers_hosts(self) -> None:
         """Multiple OSS nodes get per-index OSTDEV + ostN_HOST entries."""
         c = _cluster(
@@ -232,6 +348,22 @@ class TestGenerateLocalSh:
         assert "MDSDEV2=/dev/vdc" in text
         assert "OSTDEV1=/dev/vdd" in text
         assert "OSTDEV2=/dev/vde" in text
+
+    def test_combined_server_with_more_osts_than_mdts(self) -> None:
+        """A combined server, 2 MDTs and 4 OSTs on one node, with a
+        client of its own."""
+        node = vm_cluster.parse_node_spec("mgs+mds+oss:co-srv:2:4")
+        c = _cluster(
+            ("co-srv", node.roles, node.mdt_disks, node.ost_disks, "10.0.0.1"),
+            ("co-c1", ["client"], 0, 0, "10.0.0.2"),
+        )
+        text = vm_cluster.generate_local_sh(c)
+        assert "MDSDEV2=/dev/vdc" in text
+        assert "OSTDEV1=/dev/vdd" in text
+        assert "OSTDEV4=/dev/vdg" in text
+        assert "ost4_HOST=co-srv" in text
+        assert "mds2_HOST=co-srv" in text
+        assert "MGSDEV" not in text
 
     def test_clients_listed(self) -> None:
         """Client nodes are available to mounting and test-framework setup."""
@@ -295,16 +427,6 @@ class TestGenerateLocalSh:
         assert "DIR=${DIR:-$MOUNT}" in text
         assert "DIR1=${DIR1:-$MOUNT1}" in text
         assert "DIR2=${DIR2:-$MOUNT2}" in text
-        # Defaults to true, but a LOAD_MODULES_REMOTE in the environment wins.
-        assert "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}" in text
-
-    def test_load_modules_remote_env_overridable(self) -> None:
-        """LOAD_MODULES_REMOTE is a default assignment, so the environment
-        can override it (e.g. a single-node run wanting it off)."""
-        c = _cluster(("n", ["mgs", "mds"], 1, 0, "10.0.0.1"))
-        text = vm_cluster.generate_local_sh(c)
-        # Not a hard assignment that the environment cannot change.
-        assert "LOAD_MODULES_REMOTE=true" not in text
         assert "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}" in text
 
 
@@ -520,6 +642,22 @@ class TestLnetFromProbe:
         )
         # An explicit false, so a true from an earlier deploy cannot stay.
         assert "FORCE_LARGE_NID=false" in vm_cluster.generate_local_sh(c)
+
+    def test_ipv6_loads_every_nodes_modules_from_the_framework(self) -> None:
+        """A server that loads its modules on mount configures LNet
+        without --large and comes up on IPv4.  The stock local.sh turns
+        LOAD_MODULES_REMOTE on for FORCE_LARGE_NID, but reads it before
+        the cluster block sets it, so the block does it again."""
+        c = _cluster(("n-mds", ["mgs", "mds"], 1, 0, "192.168.122.10"))
+        v6 = vm_cluster.lnet_from_probe(_probe("tcp0(eth1)"), "ipv6")
+        lines = vm_cluster.generate_local_sh(c, lnet=v6).splitlines()
+        default = lines.index(
+            "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}"
+        )
+        assert lines[default + 1] == "LOAD_MODULES_REMOTE=true"
+        assert "LOAD_MODULES_REMOTE=true" not in (
+            vm_cluster.generate_local_sh(c).splitlines()
+        )
 
     def test_cluster_records_its_family(self, tmp_path: Path) -> None:
         with patch("ltvm_pkg.vm_state.SOCKETS", tmp_path):
@@ -742,6 +880,63 @@ class TestClusterBlockKeepsTheStockLocalSh:
         )
         assert out.stdout.split() == ["1"]
 
+    def test_remote_module_loading_defaults_on(self, tmp_path: Path) -> None:
+        """Regression: the stock file sets LOAD_MODULES_REMOTE false before
+        the cluster block runs, so a default the block took from the
+        variable never applied, and the framework loaded no node's modules
+        but its own."""
+        cfg = tmp_path / "cfg" / "local.sh"
+        cfg.parent.mkdir()
+        cfg.write_text(
+            self.STOCK
+            + "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-false}\n"
+            + self.DISK_BLOCK
+        )
+        self._write(cfg, vm_cluster.generate_local_sh(self._cluster()))
+
+        assert self._source(cfg, "LOAD_MODULES_REMOTE") == ["true"]
+        off = {"LOAD_MODULES_REMOTE": "false"}
+        assert self._source(cfg, "LOAD_MODULES_REMOTE", env=off) == ["false"]
+        # The framework exports it and sources the file again.
+        out = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f". {cfg}; export LOAD_MODULES_REMOTE; . {cfg}; "
+                'echo "$LOAD_MODULES_REMOTE"',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert out.stdout.split() == ["true"]
+
+    def test_an_older_environment_block_gains_load_modules_remote(
+        self, tmp_path: Path
+    ) -> None:
+        """A node deployed by an older ltvm saved the environment without
+        LOAD_MODULES_REMOTE; the next deploy saves it too."""
+        cfg = tmp_path / "cfg" / "local.sh"
+        cfg.parent.mkdir()
+        cfg.write_text(
+            f"{ENV_SAVE_BEGIN} ---\n"
+            "_ltvm_env_MDSCOUNT=${MDSCOUNT-}\n"
+            "_ltvm_env_OSTCOUNT=${OSTCOUNT-}\n"
+            "_ltvm_env_FSTYPE=${FSTYPE-}\n"
+            "_ltvm_env_SHARED_DIRECTORY=${SHARED_DIRECTORY-}\n"
+            f"{ENV_SAVE_END} ---\n"
+            + self.STOCK
+            + "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-false}\n"
+        )
+        self._write(cfg, vm_cluster.generate_local_sh(self._cluster()))
+
+        body = cfg.read_text()
+        assert body.count(ENV_SAVE_BEGIN) == 1
+        assert "_ltvm_env_LOAD_MODULES_REMOTE=" in body
+        off = {"LOAD_MODULES_REMOTE": "false"}
+        assert self._source(cfg, "LOAD_MODULES_REMOTE", env=off) == ["false"]
+
     def test_shared_nfs_overrides_the_stock_directory(
         self, tmp_path: Path
     ) -> None:
@@ -881,6 +1076,32 @@ class TestClusterJsonOutput:
         assert "mgs+mds" in out
         assert "mdt=1" in out
         assert "nvme=1x8G" in out
+
+    def test_status_names_each_hosts_mdts(
+        self, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        c = _cluster(
+            ("testc-mds1", ["mgs", "mds"], 2, 0, "192.168.100.11"),
+            ("testc-mds2", ["mds"], 2, 0, "192.168.100.12"),
+        )
+        monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
+        monkeypatch.setattr(vm_cluster, "_node_status", lambda n: ("up", []))
+
+        vm_cluster.cmd_cluster_status(self._args(json=False))
+        out = capsys.readouterr().out
+        assert "mdts:    round-robin" in out
+        assert "mdt=2 (mds1,mds3)" in out
+        assert "mdt=2 (mds2,mds4)" in out
+
+        vm_cluster.cmd_cluster_status(self._args())
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["mdt_placement"] == "round-robin"
+        assert [n["mdt_facets"] for n in doc["nodes"]] == [
+            ["mds1", "mds3"],
+            ["mds2", "mds4"],
+        ]
 
     def test_list_emits_a_document(
         self, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -1144,6 +1365,70 @@ class TestMixedFamilies:
         families = {"co3-mds": "rhel", "co3-c1": "debian", "co3-c2": "suse"}
         assert vm_cluster._cluster_os_family(families) == "debian"
         assert vm_cluster._cluster_os_family({}) == "rhel"
+
+
+class TestNodeVariants:
+    def _nodes(self) -> list[ClusterNode]:
+        return [
+            ClusterNode(name="co9-srv", roles=["mgs", "mds", "oss"]),
+            ClusterNode(name="co9-c", roles=["client"]),
+        ]
+
+    def test_a_variant_of_the_nodes_own_target(self) -> None:
+        got = vm_cluster._node_variants(
+            self._nodes(), [None, "selinux"], {}, "rocky8"
+        )
+        assert got == {"co9-srv": None, "co9-c": "selinux"}
+        assert vm_cluster._node_variants(self._nodes(), None, {}, None) == {
+            "co9-srv": None,
+            "co9-c": None,
+        }
+
+    @pytest.mark.usefixtures("vm_dirs")
+    def test_create_boots_only_the_named_nodes_on_it(self) -> None:
+        import argparse
+
+        from ltvm_pkg.vm_state import VMInfo
+
+        got: dict[str, str] = {}
+
+        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
+            got[node.name] = kw["variant"]
+            VMInfo(name=node.name, ip="192.0.2.30").save()
+            return node.name, 0, ""
+
+        args = argparse.Namespace(
+            name="g",
+            nodes=["mgs+mds:g-mds1:1", "client:g-c1", "client:g-c2"],
+            node_variants=[None, "selinux", "selinux"],
+            vcpus=2,
+            mem=2048,
+            os="rocky8",
+            arch=None,
+            disk_size=None,
+            nic=[],
+            owner_id=None,
+        )
+        with (
+            patch.object(
+                vm_cluster, "_create_one_node", side_effect=fake_create
+            ),
+            patch.object(
+                vm_cluster, "_distribute_cluster_hosts", return_value=[]
+            ),
+        ):
+            vm_cluster.cmd_cluster_create(args)
+        assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
+
+    def test_an_undeclared_variant_is_refused_up_front(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            vm_cluster._node_variants(
+                self._nodes(), [None, "selinux"], {"co9-c": "rocky10"}, "rocky8"
+            )
+        err = capsys.readouterr().err
+        assert "co9-c" in err and "unknown variant 'selinux'" in err
 
 
 class TestNodeKernels:

@@ -26,49 +26,49 @@ from ltvm_pkg.target_config import TargetConfig
 
 # (target, artifact, kernel, variant, expected)
 GOLDEN = [
-    ("rocky8", "container", None, None, "dfa0fc93d2774ebf"),
+    ("rocky8", "container", None, None, "f4c47eb9eaee15b0"),
     ("rocky8", "kernel", None, None, "e62e0946be2d3db1"),
-    ("rocky8", "image", None, None, "3293836c0334dcc5"),
-    ("rocky9", "container", None, None, "74078a347fa114db"),
-    ("rocky9", "kernel", None, None, "e3b0c2b2722bbc13"),
-    ("rocky9", "image", None, None, "8991c35106deb001"),
-    ("rocky9-64k", "container", None, None, "feadf4dfdb439205"),
+    ("rocky8", "image", None, None, "6e4b5a7c565b6a96"),
+    ("rocky9", "container", None, None, "cfe920273a757480"),
+    ("rocky9", "kernel", None, None, "4beb2d0ec0f70610"),
+    ("rocky9", "image", None, None, "6e6bd4f78d622477"),
+    ("rocky9-64k", "container", None, None, "3f77b553f13af02e"),
     ("rocky9-64k", "kernel", None, None, "786e9391c88aceba"),
-    ("rocky9-64k", "image", None, None, "924563036b08ba0e"),
-    ("rocky10", "container", None, None, "5772bc2ecab8edab"),
-    ("rocky10", "kernel", None, None, "5b2896dd9a4139a0"),
-    ("rocky10", "image", None, None, "f7e9534c053ed1dc"),
-    ("rocky10-kasan", "container", None, None, "50983d9938573d4c"),
+    ("rocky9-64k", "image", None, None, "03ebf9ebccf69568"),
+    ("rocky10", "container", None, None, "2f29f43e435a0ce3"),
+    ("rocky10", "kernel", None, None, "e6384b12a794ccea"),
+    ("rocky10", "image", None, None, "53a9d328ae6f508b"),
+    ("rocky10-kasan", "container", None, None, "f760157a5903ed34"),
     ("rocky10-kasan", "kernel", None, None, "4848f25cde52c2d9"),
-    ("rocky10-kasan", "image", None, None, "8213cae9e4d219c1"),
-    ("rocky10-16k", "container", None, None, "b7cd3d5327b9ffbf"),
+    ("rocky10-kasan", "image", None, None, "c8659ccc93efa37a"),
+    ("rocky10-16k", "container", None, None, "f4a37bda25aa22fe"),
     ("rocky10-16k", "kernel", None, None, "3a6a533a067d32fa"),
-    ("rocky10-16k", "image", None, None, "fd1cae13a004863d"),
-    ("mainline", "container", None, None, "25200742cd8b4055"),
+    ("rocky10-16k", "image", None, None, "333a0d7a8175fb90"),
+    ("mainline", "container", None, None, "ee2b86e050178019"),
     ("mainline", "kernel", None, None, "b2761f096a61d976"),
-    ("mainline", "image", None, None, "efc07565d297c6f1"),
-    ("ubuntu2404", "container", None, None, "2c7f220aea11959f"),
+    ("mainline", "image", None, None, "b6ea17b287d400e8"),
+    ("ubuntu2404", "container", None, None, "9bfc6a0f162c9e27"),
     ("ubuntu2404", "kernel", None, None, "5933c5ef6b054fd9"),
-    ("ubuntu2404", "image", None, None, "0b6072c990d83f2b"),
-    ("ubuntu2604", "container", None, None, "533fa0e4688c385a"),
+    ("ubuntu2404", "image", None, None, "a8429028305f80fa"),
+    ("ubuntu2604", "container", None, None, "0d839710510a28b2"),
     ("ubuntu2604", "kernel", None, None, "48ef4e87db44825d"),
-    ("ubuntu2604", "image", None, None, "094279c24cb23c78"),
-    ("ubuntu2604-server", "container", None, None, "476391a9d1630693"),
+    ("ubuntu2604", "image", None, None, "33d981c49e819c8f"),
+    ("ubuntu2604-server", "container", None, None, "d6c71fe309a8242c"),
     ("ubuntu2604-server", "kernel", None, None, "94a49afd65d80d93"),
-    ("ubuntu2604-server", "image", None, None, "6353e76345b09835"),
-    ("debian13", "container", None, None, "8bc7587fe4a5bc3f"),
+    ("ubuntu2604-server", "image", None, None, "918971a631866a22"),
+    ("debian13", "container", None, None, "f83f37725812a50b"),
     ("debian13", "kernel", None, None, "4b83d73a29d20d07"),
-    ("debian13", "image", None, None, "f8283219356ed608"),
-    ("opensuse156", "container", None, None, "d9f755295c83a19c"),
+    ("debian13", "image", None, None, "77a1b4d88d43af2d"),
+    ("opensuse156", "container", None, None, "139c2d5c7c1ab41d"),
     ("opensuse156", "kernel", None, None, "930ab71dd34683ef"),
-    ("opensuse156", "image", None, None, "9212c20c4a8bcdc4"),
+    ("opensuse156", "image", None, None, "9fa721c3713e39d3"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
-    ("rocky9", "container", None, "mofed-24", "897e73ef429e7a75"),
-    ("rocky9", "image", None, "mofed-24", "ff46759202346bbf"),
+    ("rocky9", "container", None, "mofed-24", "043403c837b1857e"),
+    ("rocky9", "image", None, "mofed-24", "735f7e0e38877256"),
     # An explicitly named kernel.
-    ("rocky9", "kernel", "5.14-rhel9.5", None, "4b8cb32cd59e3ec8"),
-    ("rocky9", "image", "5.14-rhel9.5", None, "615ec184fff4dab4"),
+    ("rocky9", "kernel", "5.14-rhel9.5", None, "9eb49d596d8e63eb"),
+    ("rocky9", "image", "5.14-rhel9.5", None, "44892155ae854997"),
 ]
 
 
@@ -114,7 +114,7 @@ def test_extra_bytes_still_fold_in() -> None:
     vmlinuz -- the exact workflow ltvm exists for.
     """
     tc = TargetConfig("rocky9")
-    assert tc.input_hash("kernel", extra=b"patchbytes") == "46805f93902a4dd5"
+    assert tc.input_hash("kernel", extra=b"patchbytes") == "95528dd0d12650ab"
     assert tc.input_hash("kernel", extra=b"patchbytes") != tc.input_hash(
         "kernel"
     )

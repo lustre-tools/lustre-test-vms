@@ -300,6 +300,13 @@ class TestPlanSlots:
         assert slots.jobs == 1
         assert bc.build_bytes(slots.make_jobs) <= 2 * GIB
 
+    def test_budget_caps_only_the_default_make_jobs(self) -> None:
+        big = 1024 * GIB
+        assert bc.plan_slots(1, 32, big, max_make_jobs=8) == bc.Slots(1, 8)
+        assert bc.plan_slots(
+            1, 32, big, make_jobs=20, max_make_jobs=8
+        ) == bc.Slots(1, 20)
+
     def test_no_builds(self) -> None:
         assert bc.plan_slots(0, 8, None).jobs == 0
 
@@ -854,7 +861,7 @@ class TestCompileOnly:
         tree, got = _compile_only(tmp_path)
         cmd = got["cmd"]
         script = cmd[-1]
-        assert "make -j4" in script
+        assert 'make -j"$JOBS"' in script
         assert "make install" not in script
         assert "/staging" not in script
         assert not any(a.endswith(":/staging") for a in cmd)
@@ -874,7 +881,7 @@ class TestCompileOnly:
         _, got = _compile_only(tmp_path)
         script = got["cmd"][-1]
         rm = script.index(f"rm -f {COMPILED_MARKER}")
-        make = script.index("make -j4")
+        make = script.index('make -j"$JOBS"')
         touch = script.index(f"> {COMPILED_MARKER}")
         assert rm < make < touch
 

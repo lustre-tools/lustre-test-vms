@@ -131,6 +131,15 @@ class TestWrapper:
 CPP = TARGETS_DIR / "common" / "genksyms-cpp.sh"
 
 
+def _bash_has_mapfile() -> bool:
+    return (
+        subprocess.run(["bash", "-c", "mapfile -t x </dev/null"]).returncode
+        == 0
+    )
+
+
+# It runs in the build container; macOS's bash 3.2 has no mapfile.
+@pytest.mark.skipif(not _bash_has_mapfile(), reason="bash without mapfile")
 class TestPreprocessorSkip:
     """genksyms-cpp.sh names a file's genksyms output by its dependencies."""
 

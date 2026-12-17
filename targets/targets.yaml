@@ -47,6 +47,13 @@ targets:
     # dropped support for the 4.18 EL8 kernel.
     zfs:
       version: 2.3.4
+    variants:
+      # SELinux enforcing (targeted policy), for sanity-selinux and
+      # Autotest's review-dne-selinux-ssk groups, which run on EL8.
+      # Image only; the first boot relabels the root filesystem and
+      # reboots.
+      selinux:
+        image_overlay: common/selinux.image.Dockerfile
   rocky9:
     # No configure_args: the build container has no Kerberos v5, so
     # --enable-gss makes configure fail with "Kerberos v5 with GSS
@@ -66,7 +73,7 @@ targets:
       - 5.14-rhel9.1
       config:
         CONFIG_XEN_PVH: y
-      default: 5.14-rhel9.7
+      default: 5.14-rhel9.9
     lustre:
       mode: server_ldiskfs
     os_name: rocky
@@ -95,7 +102,7 @@ targets:
       # SELinux enforcing (targeted policy), for sanity-selinux.  Image
       # only; the first boot relabels the root filesystem and reboots.
       selinux:
-        image_overlay: rocky9/variants/selinux.image.Dockerfile
+        image_overlay: common/selinux.image.Dockerfile
   # 64 KiB-page aarch64 client, to reproduce the customer ARM config
   rocky9-64k:
     # Explicit: CONFIG_ARM64_64K_PAGES is the whole point of this
@@ -159,7 +166,7 @@ targets:
         # unavailable on this target.  The driver is upstream in 6.12;
         # Red Hat disabled it by policy, not because it is broken.
         CONFIG_RDMA_RXE: m
-      default: 6.12-rhel10.0
+      default: 6.12-rhel10.3
     lustre:
       mode: server_ldiskfs
     os_name: rocky

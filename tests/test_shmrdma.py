@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import signal
 import socket
@@ -2893,7 +2894,9 @@ class TestKmodCache:
         # the cache is Lustre's, keyed the same way
         from ltvm_pkg.lustre_build import cross_host_tools_dir
 
-        tools = cross_host_tools_dir(tree, "rocky10", tc.arch, _host_arch())
+        # keyed by platform.machine() as is, as Lustre's builds key it
+        host = platform.machine()
+        tools = cross_host_tools_dir(tree, "rocky10", tc.arch, host)
         assert f"/hosttools/{tools.name} " in script
         assert f"{tools.parent}:/hosttools" in cmd
 

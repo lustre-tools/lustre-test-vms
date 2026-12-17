@@ -1,7 +1,8 @@
-"""host_ksm: report and turn on kernel same-page merging."""
+"""host_ksm: report and set up kernel same-page merging."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,19 +10,51 @@ import pytest
 
 from ltvm_pkg import host_ksm
 
+GIB_KB = 1024 * 1024
+
 
 @pytest.fixture
 def ksm(tmp_path: Path) -> Path:
+    """A kernel without the advisor, KSM off, defaults as the kernel boots."""
     root = tmp_path / "ksm"
     root.mkdir()
-    (root / "run").write_text("0\n")
-    (root / "pages_to_scan").write_text("100\n")
-    (root / "pages_sharing").write_text("0\n")
+    for name, value in {
+        "run": "0",
+        "pages_to_scan": "100",
+        "sleep_millisecs": "20",
+        "pages_sharing": "0",
+        "use_zero_pages": "0",
+    }.items():
+        (root / name).write_text(f"{value}\n")
+    etc = tmp_path / "etc-tmpfiles"
+    lib = tmp_path / "lib-tmpfiles"
+    etc.mkdir()
+    lib.mkdir()
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "meminfo").write_text(f"MemTotal:       {100 * GIB_KB} kB\n")
     with (
         patch.object(host_ksm, "KSM_DIR", root),
-        patch.object(host_ksm, "TMPFILES", tmp_path / "ltvm-ksm.conf"),
+        patch.object(host_ksm, "TMPFILES", etc / "ltvm-ksm.conf"),
+        patch.object(host_ksm, "TMPFILES_DIRS", (etc, lib)),
+        patch.object(host_ksm, "PROC", proc),
     ):
         yield root
+
+
+@pytest.fixture
+def advisor(ksm: Path) -> Path:
+    """A kernel with the scan-time advisor (6.9+, Ubuntu's 6.8), not on."""
+    (ksm / "advisor_mode").write_text("[none] scan-time\n")
+    (ksm / "advisor_max_pages_to_scan").write_text("30000\n")
+    (ksm / "advisor_target_scan_time").write_text("200\n")
+    return ksm
+
+
+@pytest.fixture
+def root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write sysfs directly rather than through sudo tee."""
+    monkeypatch.setattr(host_ksm.os, "geteuid", lambda: 0)
 
 
 @pytest.fixture
@@ -29,6 +62,35 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     conf = tmp_path / "ltvm.conf"
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
     return conf
+
+
+def _guest(ksm: Path, pid: int, rss_gib: float) -> None:
+    d = host_ksm.PROC / str(pid)
+    d.mkdir()
+    (d / "comm").write_text("qemu-system-x86\n")
+    (d / "status").write_text(
+        f"Name:\tqemu\nVmRSS:\t{int(rss_gib * GIB_KB)} kB\n"
+    )
+
+
+def _ours() -> dict[str, str]:
+    return host_ksm._tmpfiles_settings(host_ksm.TMPFILES)
+
+
+def _tmpfile(directory: Path, name: str, settings: dict[str, str]) -> Path:
+    path = directory / name
+    path.write_text(
+        "# by hand\n"
+        + "".join(
+            f"w {host_ksm.KSM_DIR}/{k} - - - - {v}\n"
+            for k, v in settings.items()
+        )
+    )
+    return path
+
+
+def _value(ksm: Path, name: str) -> str:
+    return (ksm / name).read_text().strip()
 
 
 def test_no_ksm_is_no_issue() -> None:
@@ -42,7 +104,7 @@ def test_no_ksm_is_no_issue() -> None:
 def test_off_is_an_issue(ksm: Path) -> None:
     issues, notes, failures = host_ksm.doctor_report(fix=False)
     assert len(issues) == 1 and "KSM is off" in issues[0]
-    assert "--fix" in issues[0]
+    assert "--fix turns it on" in issues[0]
     assert notes == [] and failures == 0
     assert host_ksm.wanted()
 
@@ -53,44 +115,220 @@ def test_off_suggests_ksmtuned_when_missing(ksm: Path) -> None:
     assert len(notes) == 1 and "ksmtuned" in notes[0]
 
 
-def test_on_reports_what_it_shares(ksm: Path) -> None:
-    (ksm / "run").write_text("1\n")
-    (ksm / "pages_sharing").write_text("262144\n")
-    issues, notes, failures = host_ksm.doctor_report(fix=False)
-    assert issues == [] and failures == 0
-    mb = 262144 * host_ksm.os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
-    assert notes == [f"KSM: on, sharing {mb} MiB of guest memory"]
+def test_fix_with_advisor(advisor: Path, root: None) -> None:
+    """The advisor and zero pages go in before run=1, now and at boot."""
+    issues, notes, failures = host_ksm.doctor_report(fix=True)
+    assert len(issues) == 1 and failures == 0
+    assert notes[0].startswith("  fixed: set advisor_mode=scan-time")
+    assert _value(advisor, "advisor_mode") == "scan-time"
+    assert _value(advisor, "use_zero_pages") == "1"
+    assert _value(advisor, "run") == "1"
+    # pages_to_scan cannot be written while the advisor runs.
+    assert _value(advisor, "pages_to_scan") == "100"
+    assert list(_ours().items()) == [
+        ("advisor_mode", "scan-time"),
+        ("use_zero_pages", "1"),
+        ("run", "1"),
+    ]
     assert not host_ksm.wanted()
 
 
-def test_ksmtuned_is_left_to_manage_it(ksm: Path) -> None:
+def test_fix_without_advisor_sizes_pages_to_scan(ksm: Path, root: None) -> None:
+    """100 GiB at 20 ms a pass in 200 s: 2622 pages a pass."""
+    want = host_ksm.desired()
+    assert list(want) == ["pages_to_scan", "use_zero_pages", "run"]
+    pages = 100 * GIB_KB * 1024 // os.sysconf("SC_PAGE_SIZE")
+    expect = host_ksm.pages_to_scan_for(pages, 20)
+    if os.sysconf("SC_PAGE_SIZE") == 4096:
+        assert expect == 2622
+    assert want["pages_to_scan"] == str(expect)
+    ok, _ = host_ksm.apply()
+    assert ok
+    assert _value(ksm, "pages_to_scan") == str(expect)
+    assert _value(ksm, "use_zero_pages") == "1"
+    assert _value(ksm, "run") == "1"
+    assert _ours() == want
+    assert host_ksm.problems() == []
+
+
+def test_pages_to_scan_bounds() -> None:
+    assert host_ksm.pages_to_scan_for(0, 20) == host_ksm.MIN_PAGES_TO_SCAN
+    assert host_ksm.pages_to_scan_for(10**9, 200) == host_ksm.MAX_PAGES_TO_SCAN
+    # Ubuntu's 200 ms passes need ten times the pages of the 20 ms default.
+    assert host_ksm.pages_to_scan_for(26214400, 200) == 26215
+
+
+def test_higher_pages_to_scan_is_kept(ksm: Path, root: None) -> None:
+    (ksm / "pages_to_scan").write_text("20000\n")
+    host_ksm.apply()
+    assert _value(ksm, "pages_to_scan") == "20000"
+
+
+def test_ubuntu_started_ksm_is_reported_slow(
+    advisor: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sookie before the hand fix: on, 100 pages every 200 ms, 16 guests."""
+    # The scan time depends on the page size; macOS arm64 has 16 KiB.
+    monkeypatch.setattr(host_ksm, "_page_size", lambda: 4096)
+    (advisor / "run").write_text("1\n")
+    (advisor / "sleep_millisecs").write_text("200\n")
+    for pid in range(100, 116):
+        _guest(advisor, pid, 1.5)
+    issues, notes, failures = host_ksm.doctor_report(fix=False)
+    assert failures == 0 and notes == []
+    slow, zero, boot = issues
+    assert slow.startswith(
+        "KSM is too slow to keep up: at 100 pages every 200 ms"
+    )
+    assert "guests' resident 24.0 GiB" in slow and "h;" in slow
+    assert "use_zero_pages=0" in zero
+    assert "not kept at boot" in boot and "advisor_mode=scan-time" in boot
+    assert all(line.endswith("; --fix corrects it") for line in issues)
+    assert host_ksm.wanted()
+
+
+def test_fix_of_ubuntu_started_ksm(advisor: Path, root: None) -> None:
+    (advisor / "run").write_text("1\n")
+    (advisor / "sleep_millisecs").write_text("200\n")
+    issues, notes, failures = host_ksm.doctor_report(fix=True)
+    assert len(issues) == 3 and failures == 0
+    assert notes[0].startswith("  fixed:")
+    assert _value(advisor, "advisor_mode") == "scan-time"
+    assert _value(advisor, "use_zero_pages") == "1"
+    assert host_ksm.problems() == []
+
+
+def test_slow_scan_judged_against_guests_or_host(
+    ksm: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1000 pages every 20 ms: 100 GiB is too much, 8 GiB of guests is not."""
+    monkeypatch.setattr(host_ksm, "_page_size", lambda: 4096)
+    (ksm / "run").write_text("1\n")
+    (ksm / "pages_to_scan").write_text("1000\n")
+    (ksm / "use_zero_pages").write_text("1\n")
+    slow = [p for p in host_ksm.problems() if "too slow" in p]
+    assert len(slow) == 1 and "no guests running" in slow[0]
+    _guest(ksm, 200, 8)
+    assert not [p for p in host_ksm.problems() if "too slow" in p]
+
+
+def test_advisor_estimate(advisor: Path) -> None:
+    (advisor / "advisor_mode").write_text("none [scan-time]\n")
+    secs, how = host_ksm.scan_estimate(1000)
+    assert secs == 200 and "scan-time advisor" in how
+    # 30000 pages every 200 ms is 150000 a second.
+    (advisor / "sleep_millisecs").write_text("200\n")
+    secs, _ = host_ksm.scan_estimate(150000 * 1000)
+    assert secs == 1000
+
+
+def test_hand_written_config_is_not_churned(advisor: Path, root: None) -> None:
+    """Sookie after the hand fix: ksm.conf sets run, ltvm-ksm.conf the rest
+    (and run again)."""
+    etc = host_ksm.TMPFILES.parent
+    _tmpfile(etc, "ksm.conf", {"run": "1"})
+    hand = _tmpfile(
+        etc,
+        "ltvm-ksm.conf",
+        {"advisor_mode": "scan-time", "use_zero_pages": "1", "run": "1"},
+    )
+    text = hand.read_text()
+    for name, value in host_ksm.desired().items():
+        (advisor / name).write_text(f"{value}\n")
+    issues, notes, failures = host_ksm.doctor_report(fix=True)
+    assert issues == [] and failures == 0
+    assert notes[0].startswith("KSM: on, sharing 0 MiB")
+    assert not host_ksm.wanted()
+    host_ksm.apply()
+    assert hand.read_text() == text
+
+
+def test_other_file_covers_boot(advisor: Path, root: None) -> None:
+    """A host's own ksm.conf already sets everything: no ltvm file, and
+    only the live settings that differ are written."""
+    _tmpfile(
+        host_ksm.TMPFILES.parent,
+        "ksm.conf",
+        {"advisor_mode": "scan-time", "use_zero_pages": "1", "run": "1"},
+    )
+    assert host_ksm.boot_gaps(host_ksm.desired()) == {}
+    ok, _ = host_ksm.apply()
+    assert ok and not host_ksm.TMPFILES.exists()
+    assert _value(advisor, "run") == "1"
+
+
+def test_partial_other_file(advisor: Path, root: None) -> None:
+    """ltvm's file takes only what the other file does not set."""
+    _tmpfile(host_ksm.TMPFILES.parent, "ksm.conf", {"run": "1"})
+    host_ksm.apply()
+    assert _ours() == {"advisor_mode": "scan-time", "use_zero_pages": "1"}
+
+
+def test_conflicting_file_that_sorts_first(advisor: Path, root: None) -> None:
+    other = _tmpfile(
+        host_ksm.TMPFILES.parent, "00-ksm.conf", {"use_zero_pages": "0"}
+    )
+    ok, done = host_ksm.apply()
+    assert ok and f"{other} sets use_zero_pages=0 at boot" in done
+    assert "use_zero_pages" not in _ours()
+
+
+def test_conflicting_file_that_sorts_after(advisor: Path, root: None) -> None:
+    _tmpfile(host_ksm.TMPFILES.parent, "zz-ksm.conf", {"use_zero_pages": "0"})
+    ok, done = host_ksm.apply()
+    assert ok and "but" not in done
+    assert _ours()["use_zero_pages"] == "1"
+
+
+def test_etc_masks_lib(advisor: Path) -> None:
+    etc, lib = host_ksm.TMPFILES_DIRS
+    _tmpfile(lib, "ksm.conf", {"advisor_mode": "scan-time"})
+    assert "advisor_mode" in host_ksm._other_boot_settings()
+    _tmpfile(etc, "ksm.conf", {"run": "1"})
+    assert list(host_ksm._other_boot_settings()) == ["run"]
+
+
+def test_ksmtuned_gets_a_note_not_writes(advisor: Path, root: None) -> None:
     with patch.object(host_ksm, "ksmtuned_active", return_value=True):
-        assert host_ksm.doctor_report(fix=True) == ([], [], 0)
+        issues, notes, failures = host_ksm.doctor_report(fix=True)
+        assert issues == [] and failures == 0
+        assert notes == [
+            "note: KSM is run by ksmtuned, so ltvm leaves it; it would set "
+            "advisor_mode=scan-time, use_zero_pages=1"
+        ]
         assert not host_ksm.wanted()
-    assert (ksm / "run").read_text() == "0\n"
+        (advisor / "advisor_mode").write_text("scan-time\n")
+        (advisor / "use_zero_pages").write_text("1\n")
+        assert host_ksm.doctor_report(fix=True) == ([], [], 0)
+    assert _value(advisor, "run") == "0"
+    assert not host_ksm.TMPFILES.exists()
 
 
-def test_leave_turns_the_issue_into_a_note(ksm: Path, site: Path) -> None:
+def test_leave_turns_issues_into_notes(ksm: Path, site: Path) -> None:
     site.write_text("[host]\nksm = leave\n")
     issues, notes, failures = host_ksm.doctor_report(fix=True)
     assert issues == [] and failures == 0
     assert len(notes) == 1 and "[host] ksm = leave" in notes[0]
-    assert (ksm / "run").read_text() == "0\n"
+    assert _value(ksm, "run") == "0"
     assert not host_ksm.wanted()
+    (ksm / "run").write_text("1\n")
+    issues, notes, _ = host_ksm.doctor_report(fix=True)
+    assert issues == [] and len(notes) == 3
+    assert all("left as is" in n for n in notes)
+    assert _value(ksm, "use_zero_pages") == "0"
+    assert not host_ksm.TMPFILES.exists()
 
 
-def test_fix_turns_it_on_now_and_at_boot(
-    ksm: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(host_ksm.os, "geteuid", lambda: 0)
-    issues, notes, failures = host_ksm.doctor_report(fix=True)
-    assert len(issues) == 1 and failures == 0
-    assert notes[0].startswith("  fixed: KSM on")
-    assert (ksm / "run").read_text() == "1\n"
-    assert (ksm / "pages_to_scan").read_text() == f"{host_ksm.PAGES_TO_SCAN}\n"
-    text = host_ksm.TMPFILES.read_text()
-    assert "w /sys/kernel/mm/ksm/run - - - - 1\n" in text
-    assert f"pages_to_scan - - - - {host_ksm.PAGES_TO_SCAN}\n" in text
+def test_on_and_keeping_up(advisor: Path, root: None) -> None:
+    host_ksm.apply()
+    (advisor / "pages_sharing").write_text("262144\n")
+    issues, notes, failures = host_ksm.doctor_report(fix=False)
+    assert issues == [] and failures == 0
+    mb = 262144 * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    assert notes == [
+        f"KSM: on, sharing {mb} MiB of guest memory; a full scan of the "
+        "host's (no guests running) 100.0 GiB takes about 3 min"
+    ]
 
 
 def test_failed_fix_is_counted(ksm: Path) -> None:

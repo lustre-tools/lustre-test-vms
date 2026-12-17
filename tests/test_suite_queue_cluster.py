@@ -38,8 +38,8 @@ def _cjob(jid: str, tests: list[str], est: int, shape: str = "cluster"):
     return j
 
 
-def _shapes(*defs: str) -> dict[str, Any]:
-    return ss.shapes_from_args(list(defs), CFG)
+def _shapes(*defs: str, wanted: tuple[str, ...] = ()) -> dict[str, Any]:
+    return ss.shapes_from_args(list(defs), CFG, wanted)
 
 
 class TestShapes:
@@ -72,6 +72,25 @@ class TestShapes:
         assert ss.tag(c) == "cluster:mds=2,clients=3,mgs=separate,failover=mds"
         c = ss.parse("cluster:mgs=oss", CFG)
         assert ss.node_specs("x", c)[1] == "mgs+oss:x-oss1:4"
+
+    def test_mdt_placement_defaults_to_round_robin(self) -> None:
+        """Autotest's placement needs no option and keys no timings;
+        the old one is asked for, passed to deploy and kept apart."""
+        c = ss.parse("cluster:mds=2", CFG)
+        assert c["mdt_placement"] == "round-robin"
+        assert ss.deploy_args(c) == []
+        assert ss.tag(c) == "cluster:mds=2"
+        assert "consecutive" not in ss.describe(c)
+        c = ss.parse("cluster:mds=2,mdt_placement=consecutive", CFG)
+        assert ss.deploy_args(c) == ["--mdt-placement", "consecutive"]
+        assert ss.tag(c) == "cluster:mds=2,mdt_placement=consecutive"
+        assert "MDTs consecutive" in ss.describe(c)
+        with pytest.raises(ss.ShapeError):
+            ss.parse("cluster:mdt_placement=striped", CFG)
+        # A queue.json written before the setting existed.
+        old = {k: v for k, v in c.items() if k != "mdt_placement"}
+        assert ss.deploy_args(old) == []
+        assert ss.tag(old) == "cluster:mds=2"
 
     def test_a_separate_mgt_on_a_single_vm(self) -> None:
         s = ss.parse("single:mgs=1,mdts=4", CFG)
@@ -155,6 +174,38 @@ class TestShapes:
         del old["fs2"], old["slow"]
         assert ss.tag(old, CFG) == "single:mdts=4"
 
+    def test_an_ipv6_cluster_gets_a_nic_and_deploys_on_ipv6(self) -> None:
+        c = ss.parse("cluster:ipv6=1", CFG)
+        # eth0 has no IPv6 address, so one NIC beside it carries LNet.
+        assert ss.nic_args(c) == ["--nic", "tcp:net=tcp0"]
+        assert ss.deploy_args(c) == ["--ip-family", "ipv6"]
+        assert ss.tag(c) == "cluster:ipv6=1"
+        assert "IPv6 NIDs" in ss.describe(c)
+        c = ss.parse("cluster:ipv6=1,nics=2", CFG)
+        assert ss.nic_args(c) == ["--nic", "tcp:net=tcp0"] * 2
+        plain = ss.parse("cluster", CFG)
+        assert ss.nic_args(plain) == [] and ss.deploy_args(plain) == []
+        # A shape kept in an older queue.json has no ipv6 key.
+        old = dict(plain)
+        del old["ipv6"]
+        assert ss.deploy_args(old) == [] and ss.tag(old) == "cluster"
+
+    def test_the_ipv6_preset_is_review_dne_ipv6(self) -> None:
+        c = _shapes(wanted=("ipv6",))["ipv6"]
+        # Autotest: 2 MDS nodes with 4 MDTs, 1 OSS with 8 OSTs, 2 clients.
+        assert ss.node_specs("x", c) == [
+            "mgs+mds:x-mds1:2",
+            "mds:x-mds2:2",
+            "oss:x-oss1:8",
+            "client:x-c1",
+            "client:x-c2",
+        ]
+        assert c["ipv6"] == 1
+        assert ss.tag(c) == "cluster:mds=2,osts=8,ipv6=1"
+        # --shape replaces a preset of the same name.
+        shapes = _shapes("ipv6=cluster:clients=3", wanted=("ipv6",))
+        assert shapes["ipv6"]["ipv6"] == 0
+
     @pytest.mark.parametrize(
         "spec",
         [
@@ -169,6 +220,8 @@ class TestShapes:
             "cluster:clients=0",
             "single:mgs=2",
             "single:clients=2",
+            "single:ipv6=1",
+            "cluster:ipv6=2",
         ],
     )
     def test_refused(self, spec: str) -> None:
@@ -194,7 +247,9 @@ class TestClusterOps:
             "zfs": False,
         }
         base.update(cfg)
-        base["shapes"] = ss.shapes_from_args(list(cfg.get("defs", [])), base)
+        base["shapes"] = ss.shapes_from_args(
+            list(cfg.get("defs", [])), base, cfg.get("wanted", ())
+        )
         return sq.Ops(base, Path("/q"))
 
     def test_create_and_deploy_argv(self) -> None:
@@ -227,12 +282,40 @@ class TestClusterOps:
             "/t",
             "--zfs",
         ]
+        ops = self._ops(defs=["seq=cluster:mds=2,mdt_placement=consecutive"])
+        assert ops.deploy_argv("q-cl1", "seq")[-2:] == [
+            "--mdt-placement",
+            "consecutive",
+        ]
         ops = self._ops(defs=["fo=cluster:failover=mds,nics=2"])
         argv = ops.create_argv("q-cl1", "fo")
         assert argv[-2:] == ["--failover", "q-cl1-mds1f=q-cl1-mds1"]
         # Two LNet NICs: two beside eth0, both on tcp0.
         assert argv.count("--nic") == 2
         assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
+
+    def test_an_ipv6_shape_creates_nics_and_deploys_on_ipv6(self) -> None:
+        ops = self._ops(wanted=["ipv6"])
+        argv = ops.create_argv("q-cl1", "ipv6")
+        assert argv.count("--nic") == 1
+        assert argv[argv.index("--nic") + 1] == "tcp:net=tcp0"
+        assert argv[-5:] == [
+            "mgs+mds:q-cl1-mds1:2",
+            "mds:q-cl1-mds2:2",
+            "oss:q-cl1-oss1:8",
+            "client:q-cl1-c1",
+            "client:q-cl1-c2",
+        ]
+        assert ops.deploy_argv("q-cl1", "ipv6") == [
+            "cluster",
+            "deploy",
+            "q-cl1",
+            "--lustre-tree",
+            "/t",
+            "--ip-family",
+            "ipv6",
+        ]
+        assert "--ip-family" not in ops.deploy_argv("q-cl1", "cluster")
 
     def _fake_state(
         self,
@@ -323,6 +406,182 @@ class TestClusterOps:
         ops.start("tt-q1", _job("conf-sanity.1of1", ["1"], 60), "c")
         assert [g["slow"] for g in got] == [True, True, False]
         assert got[0]["env"] == []
+
+
+class TestSelinuxShapes:
+    """selinux=1 boots a cluster's clients (a single VM whole) on the
+    target's selinux variant, ssk=1 runs the jobs with SHARED_KEY=true,
+    and target= gives the shape its own OS target; dne-selinux-ssk is
+    Autotest's review-dne-selinux-ssk layout under one name."""
+
+    def _ops(self, *defs: str, wanted: tuple[str, ...] = (), **cfg: Any):
+        base = {
+            **CFG,
+            "owner": "suite-queue:/q",
+            "target": "rocky9",
+            "kernel": "5.14-rhel9.7",
+            "lustre_tree": "/t",
+            "create_wait": 60,
+            "zfs": False,
+            **cfg,
+        }
+        base["shapes"] = ss.shapes_from_args(list(defs), base, wanted)
+        return sq.Ops(base, Path("/q"))
+
+    def test_the_preset_is_autotests_layout(self) -> None:
+        s = ss.shapes_from_args([], CFG, ["dne-selinux-ssk"])["dne-selinux-ssk"]
+        assert ss.node_specs("x", s) == [
+            "mgs+mds:x-mds1:2",
+            "mds:x-mds2:2",
+            "oss:x-oss1:8",
+            "client:x-c1",
+            "client:x-c2",
+        ]
+        assert s["target"] == "rocky8"
+        assert ss.env(s) == ["SHARED_KEY=true"]
+        assert ss.tag(s) == (
+            "cluster:mds=2,osts=8,selinux=1,ssk=1,target=rocky8"
+        )
+        d = ss.describe(s)
+        assert "SELinux-enforcing clients" in d
+        assert "SHARED_KEY=true" in d and "rocky8" in d
+
+    def test_a_preset_is_made_only_when_named(self) -> None:
+        assert set(ss.shapes_from_args([], CFG)) == {"single", "cluster"}
+        shapes = ss.shapes_from_args(
+            ["dne-selinux-ssk=cluster:selinux=1"], CFG, ["dne-selinux-ssk"]
+        )
+        # --shape redefines a preset.
+        assert shapes["dne-selinux-ssk"]["mds"] == 1
+        assert shapes["dne-selinux-ssk"]["ssk"] == 0
+
+    def test_config_adds_the_presets_its_suites_name(self) -> None:
+        args = argparse.Namespace(
+            lustre_tree="/t",
+            prefix=None,
+            max_vms=None,
+            max_clusters=None,
+            chunk_minutes=20,
+            os_target=None,
+            kernel=None,
+            vcpus=2,
+            mem=3072,
+            mdt_disks=1,
+            ost_disks=2,
+            disk_size=None,
+            root_size=None,
+            disk_cache=None,
+            no_ksm=False,
+            create_opt=[],
+            deploy_opt=[],
+            zfs=False,
+            slow=False,
+            debug_logs=False,
+            job_timeout=None,
+            create_wait=1800,
+            shape=[],
+            default_shape=None,
+            suites=["sanity-selinux@dne-selinux-ssk", "sanity"],
+        )
+        cfg = sq.config_from_args(args)
+        assert set(cfg["shapes"]) == {"single", "cluster", "dne-selinux-ssk"}
+        args.suites = ["sanity"]
+        assert set(sq.config_from_args(args)["shapes"]) == {
+            "single",
+            "cluster",
+        }
+        args.default_shape = "dne-selinux-ssk"
+        assert "dne-selinux-ssk" in sq.config_from_args(args)["shapes"]
+
+    def test_clients_boot_selinux_on_the_shapes_target(self) -> None:
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        argv = ops.create_argv("q-cl1", "dne-selinux-ssk")
+        assert argv[argv.index("--target") + 1] == "rocky8"
+        # The queue's kernel is a rocky9 one: not for rocky8 nodes.
+        assert "--kernel" not in argv
+        pairs = [
+            argv[i + 1] for i, a in enumerate(argv) if a == "--node-variant"
+        ]
+        assert pairs == ["q-cl1-c1=selinux", "q-cl1-c2=selinux"]
+        assert "--variant" not in argv
+        # The queue's own shapes are as before.
+        argv = ops.create_argv("q-cl1", "cluster")
+        assert "--node-variant" not in argv
+        assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.7"
+
+    def test_a_single_vm_boots_selinux_whole(self) -> None:
+        ops = self._ops("se=single:selinux=1")
+        argv = ops.create_argv("q1", "se")
+        assert argv[argv.index("--variant") + 1] == "selinux"
+        assert argv[2] == "rocky9"
+        assert ss.tag(ops.spec("se"), CFG) == "single:selinux=1"
+        assert ss.env(ops.spec("se")) == []
+        assert ss.variant_args("q1", ops.spec("single")) == []
+
+    def test_a_shape_on_the_queues_own_target_keeps_its_kernel(self) -> None:
+        ops = self._ops("se=cluster:selinux=1,target=rocky9")
+        argv = ops.create_argv("q-cl1", "se")
+        assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.7"
+
+    def test_ssk_jobs_run_with_shared_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+        )
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        job = _cjob("sanity-sec+dne", ["0"], 60, shape="dne-selinux-ssk")
+        job["env"] = ["SK_FLAVOR=ski"]
+        ops.start("q-cl1", job, "a")
+        assert got[0]["env"] == ["SHARED_KEY=true", "SK_FLAVOR=ski"]
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "single:ssk=1",
+            "cluster:selinux=2",
+            "cluster:ssk=yes",
+            "cluster:target=rocky 8",
+        ],
+    )
+    def test_refused(self, spec: str) -> None:
+        with pytest.raises(ss.ShapeError):
+            ss.parse(spec, CFG)
+
+    def test_a_missing_variant_image_stops_the_queue_early(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import vm_state
+
+        seen: list[tuple[str, Any, str]] = []
+
+        def resolve(
+            target: str,
+            arch: str = "",
+            kernel: Any = None,
+            variant: str = "base",
+        ) -> Any:
+            seen.append((target, kernel, variant))
+            raise FileNotFoundError("no image")
+
+        monkeypatch.setattr(vm_state, "resolve_os_artifacts", resolve)
+        ops = self._ops(wanted=("dne-selinux-ssk",))
+        jobs = [
+            _cjob("a", ["1"], 60, shape="dne-selinux-ssk"),
+            _cjob("b", ["2"], 60),
+        ]
+        with pytest.raises(SystemExit):
+            sq.check_variants(ops.cfg, jobs)
+        assert seen == [("rocky8", None, "selinux")]
+        err = capsys.readouterr().err
+        assert "ltvm build image rocky8 --variant selinux" in err
+        # Nothing to check without a selinux shape.
+        seen.clear()
+        sq.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
+        assert seen == []
 
 
 class TestMixedQueue:
@@ -842,6 +1101,162 @@ class TestTimingsPerShape:
 
 
 class TestCommandWithShapes:
+    def test_nested_sanity_gets_memory_without_a_wrapper_filter(
+        self, tmp_path: Path
+    ) -> None:
+        script = tmp_path / "lustre" / "tests" / "sanity-compr.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("run_test sanity example\nrun_test sanityn example\n")
+        cfg = {"shapes": ss.shapes_from_args([], {}), "default_shape": "single"}
+        specs = sq.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
+        [job] = sp.plan(specs, tmp_path, 2400, ci=None)
+        assert job["only"] is None
+        assert cfg["shapes"][job["shape"]]["mem"] == 3072
+
+    @pytest.mark.parametrize("option", ["--mem", "--me"])
+    def test_floor_respects_suite_only_and_overrides_low_create_memory(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            "run_test 51e example\nrun_test 51f example\nrun_test 398d example\n"
+        )
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity:SANITY_ONLY=51f+398d",
+                "--lustre-tree",
+                str(tmp_path),
+                "--shape",
+                "single-mem3072=single:osts=4",
+                "--mem",
+                "4096",
+                f"--create-opt={option}=2048",
+                "--dial",
+                "100",
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        jobs = out["jobs"]
+        assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
+            (["398d"], "single", []),
+            (["51f"], "single-mem3072-2", []),
+        ]
+        assert {
+            row["subtest"]: row["shape_gb"] for row in out["dial_table"]
+        } == {
+            "51f": 3.0,
+            "398d": 2.0,
+        }
+        ops = sq.Ops(out["config"], tmp_path)
+        for job, mem in zip(jobs, (2048, 3072), strict=True):
+            argv = ops.create_argv("test-q1", job["shape"])
+            assert argv[argv.index("--mem") + 1] == str(mem)
+            assert not any(a.startswith(f"{option}=") for a in argv)
+
+    @pytest.mark.parametrize(
+        ("layout", "big_shape", "mem"),
+        [
+            ("single:mem=2048,mgs=1", "chosen-mem3072", 3072),
+            ("single:mem=4096,mgs=1", "chosen", 4096),
+            ("cluster:mem=2048", "chosen", 2048),
+        ],
+    )
+    def test_memory_floor_for_selected_single_vm_subtests(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        layout: str,
+        big_shape: str,
+        mem: int,
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        runs = ["50", "51e", "51f", "51g", "398c", "398d", "400"]
+        script.write_text("".join(f"run_test {t} example\n" for t in runs))
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity@chosen",
+                "--lustre-tree",
+                str(tmp_path),
+                "--shape",
+                f"chosen={layout}",
+                "--subtests",
+                "sanity=51e..398d",
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        jobs = out["jobs"]
+        if big_shape == "chosen":
+            assert [(j["tests"], j["shape"]) for j in jobs] == [
+                (runs[1:-1], "chosen")
+            ]
+            return
+        assert [(j["only"], j["shape"], j["placed"]) for j in jobs] == [
+            (["51e", "51g", "398d"], "chosen", False),
+            (["51f", "398c"], big_shape, True),
+        ]
+        cfg = out["config"]
+        assert cfg["shapes"][big_shape] == {
+            **cfg["shapes"]["chosen"],
+            "mem": mem,
+        }
+        argv = sq.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
+        assert argv[argv.index("--mem") + 1] == str(mem)
+
+    @pytest.mark.parametrize("zfs", [True, False])
+    def test_memory_floor_above_the_default_gets_a_fresh_vm(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        zfs: bool,
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        script = tmp_path / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir(parents=True)
+        runs = ["50", "51f", "51g", "398c", "400"]
+        script.write_text("".join(f"run_test {t} example\n" for t in runs))
+        args = ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "--lustre-tree",
+                str(tmp_path),
+                *(["--zfs"] if zfs else []),
+                "--dry-run",
+                "--no-ci",
+                "--json",
+            ]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
+            (["50", "51g", "400"], "single", False),
+            (["51f", "398c"], "single-mem3072", True),
+        ]
+        assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
+        shapes = out["config"]["shapes"]
+        assert shapes["single"]["mem"] == (2560 if zfs else 2048)
+        assert shapes["single-mem3072"]["mem"] == 3072
+
     def test_dry_run_split(
         self,
         tmp_path: Path,
@@ -1080,7 +1495,7 @@ class TestReviewFixes2:
         assert (s["pass"], s["skip"]) == (1, 0)
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {"75": [5]}
 
-    def test_ci_is_asked_for_a_shape_whose_own_times_fall_short(
+    def test_ci_is_asked_once_for_a_suite_on_two_shapes(
         self, tmp_path: Path
     ) -> None:
         tree = _tree(tmp_path, {"rs.sh": _script(["1", "2"])})
@@ -1115,7 +1530,7 @@ class TestReviewFixes2:
             specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
         )
         assert asked == ["rs"]
-        assert jobs[0]["sources"] == {"local": 1}
+        assert jobs[0]["sources"] == {"ci": 1}
         assert jobs[1]["sources"] == {"ci": 1}
 
     def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:
@@ -1124,6 +1539,8 @@ class TestReviewFixes2:
         ]
         ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
         ops.create_seconds = 0.05
+        # Two single VMs are made at once however the threads are run.
+        ops.overlap = {"single": 2}
         q = _queue(tmp_path, jobs, ops, max_vms=3, max_clusters=3)
         q.run()
         assert all(j["state"] == "done" for j in jobs)
@@ -1217,3 +1634,502 @@ class TestChildren:
         assert saved["vms"][0]["child"] == {"pid": 5, "start": "9"}
         q.ops.on_child("tt-q1", None)  # type: ignore[misc]
         assert "child" not in q.state["vms"][0]
+
+
+class TestCombinedServers:
+    """servers=combined: the MDS and OSS roles on one host, for subtests
+    that need only the client apart from the servers."""
+
+    def test_two_and_three_node_shapes(self) -> None:
+        c2 = ss.parse("cluster:servers=combined,clients=1", CFG)
+        assert ss.node_specs("x", c2) == [
+            "mgs+mds+oss:x-srv:2:4",
+            "client:x-c1",
+        ]
+        assert ss.node_names("x", c2) == ["x-srv", "x-c1"]
+        assert ss.size(c2) == (2, 4, 4096)
+        assert ss.tag(c2) == "cluster:clients=1,servers=combined"
+        assert "1 server x 2 MDT + 4 OST, 1 client" in ss.describe(c2)
+        c3 = ss.parse("cluster:servers=combined", CFG)
+        assert ss.node_specs("x", c3)[1:] == ["client:x-c1", "client:x-c2"]
+        assert ss.size(c3)[0] == 3
+
+    def test_the_node_spec_is_one_cluster_create_takes(self) -> None:
+        from ltvm_pkg import vm_cluster
+
+        c2 = ss.parse("cluster:servers=combined,clients=1,mdts=1,osts=3", CFG)
+        node = vm_cluster.parse_node_spec(ss.node_specs("x", c2)[0])
+        assert node.roles == ["mgs", "mds", "oss"]
+        assert (node.mdt_disks, node.ost_disks) == (1, 3)
+
+    def test_a_separate_mgs(self) -> None:
+        c = ss.parse("cluster:servers=combined,mgs=separate", CFG)
+        assert ss.node_specs("x", c)[:2] == ["mgs:x-mgs", "mds+oss:x-srv:2:4"]
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "cluster:servers=both",
+            "cluster:servers=combined,mds=2",
+            "cluster:servers=combined,oss=2",
+            "cluster:servers=combined,mgs=oss",
+            "cluster:servers=combined,failover=mds",
+            "single:servers=combined",
+        ],
+    )
+    def test_refused(self, spec: str) -> None:
+        with pytest.raises(ss.ShapeError):
+            ss.parse(spec, CFG)
+
+    def test_an_older_shape_without_the_key_is_separate(self) -> None:
+        old = dict(ss.parse("cluster", CFG))
+        del old["servers"]
+        assert ss.tag(old) == "cluster"
+        assert ss.node_specs("x", old)[0] == "mgs+mds:x-mds1:2"
+
+    def test_cluster_create_gets_the_combined_node(self) -> None:
+        c2 = ss.parse("cluster:servers=combined,clients=1", CFG)
+        ops = sq.Ops({**CFG, "shapes": {"c2": c2}}, Path("/q"))
+        argv = ops.create_argv("q-cl1", "c2")
+        assert "mgs+mds+oss:q-cl1-srv:2:4" in argv
+        assert "client:q-cl1-c1" in argv
+        assert "oss:q-cl1-oss1:4" not in argv
+
+
+class TestQueueDefaults:
+    def _parse(self, *extra: str) -> argparse.Namespace:
+        from tests.test_parser_coverage import ltvm
+
+        return ltvm.build_parser().parse_args(["suite", "queue", "x", *extra])
+
+    def test_four_vcpus_and_forty_minute_chunks(self) -> None:
+        args = self._parse()
+        assert args.vcpus is None
+        # unset, so --target-minutes can tell it was not given
+        assert args.chunk_minutes is None
+        assert sq.DEFAULT_CHUNK_MINUTES == 40.0
+        assert args.placed_skips_fail is None
+        cfg = {**CFG, "vcpus": args.vcpus}
+        shapes = ss.shapes_from_args(
+            ["c2=cluster:servers=combined,clients=1"], cfg
+        )
+        assert shapes["single"]["vcpus"] == 4
+        assert shapes["cluster"]["vcpus"] == 4
+        assert shapes["c2"]["vcpus"] == 4
+        assert ss.size(shapes["cluster"])[1] == 16
+
+    def test_vcpus_queue_wide_and_per_shape(self) -> None:
+        args = self._parse(
+            "--vcpus",
+            "2",
+            "--shape",
+            "cpu8=single:vcpus=8",
+            "--shape",
+            "c3=cluster:servers=combined,vcpus=6",
+        )
+        cfg = {**CFG, "vcpus": args.vcpus}
+        shapes = ss.shapes_from_args(args.shape, cfg)
+        # An explicit lower count is allowed, for single and cluster.
+        assert shapes["single"]["vcpus"] == 2
+        assert shapes["cluster"]["vcpus"] == 2
+        assert shapes["cpu8"]["vcpus"] == 8
+        assert shapes["c3"]["vcpus"] == 6
+        # A vCPU count does not key timings.
+        assert ss.tag(shapes["cpu8"], cfg) == ""
+        assert ss.tag(shapes["cluster"], cfg) == "cluster"
+
+    def test_memory_defaults(self) -> None:
+        assert ss.single_default({})["mem"] == 2048
+        assert ss.single_default({"zfs": False})["mem"] == 2048
+        assert ss.single_default({"zfs": True})["mem"] == 2560
+        assert ss.cluster_default({})["mem"] == 2048
+        assert ss.cluster_default({"zfs": True})["mem"] == 2048
+        for spec in (
+            "cluster:clients=3",
+            "cluster:servers=combined,clients=1",
+            "cluster:servers=combined,clients=2,mgs=separate",
+        ):
+            assert ss.parse(spec, {})["mem"] == 2048
+        # 1536 passed the memory trial, but is not a default.
+        assert ss.parse("cluster:mem=1536", {})["mem"] == 1536
+
+    def test_explicit_memory_wins(self) -> None:
+        args = self._parse("--mem", "4096", "--zfs")
+        cfg = {"mem": args.mem, "zfs": args.zfs}
+        assert ss.single_default(cfg)["mem"] == 4096
+        # --mem is per single VM; a cluster node takes its shape's mem=.
+        assert ss.cluster_default(cfg)["mem"] == 2048
+        assert ss.parse("cluster:mem=1536", cfg)["mem"] == 1536
+        assert ss.parse("single:mem=2048", cfg)["mem"] == 2048
+        assert self._parse().mem is None
+
+    def test_accounting_falls_back_to_the_shape_size(self) -> None:
+        cfg = {"zfs": True}
+        cfg["shapes"] = ss.shapes_from_args(
+            ["c2=cluster:servers=combined,clients=1"], cfg
+        )
+        assert sq._default_size(cfg, "single") == (1, 4, 2560)
+        assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
+        assert sq._default_size(cfg, "c2") == (2, 8, 4096)
+        assert sq._default_size({}, "cluster") == (4, 16, 8192)
+        assert sq._default_size({}, "single") == (1, 4, 2048)
+
+    def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
+        assert ss.DEFAULT_VCPUS == 4
+        assert ss.cluster_default({})["vcpus"] == 4
+        assert ss.cluster_default({"vcpus": 1})["vcpus"] == 1
+
+    def test_placed_skips_default_on_with_split(self, tmp_path: Path) -> None:
+        def cfg(**kw: Any) -> dict[str, Any]:
+            return _config(tmp_path, **kw)
+
+        assert cfg(subtests_key="split")["placed_skips_fail"] is True
+        assert cfg(subtests_key="single")["placed_skips_fail"] is False
+        assert cfg()["placed_skips_fail"] is False
+        assert (
+            cfg(subtests_key="split", placed_skips_fail=False)[
+                "placed_skips_fail"
+            ]
+            is False
+        )
+        assert cfg(placed_skips_fail=True)["placed_skips_fail"] is True
+
+
+def _config(tmp_path: Path, **kw: Any) -> dict[str, Any]:
+    """config_from_args on the queue's arguments, defaults and *kw*."""
+    base = dict(
+        lustre_tree=str(tmp_path),
+        prefix=None,
+        max_vms=None,
+        max_clusters=None,
+        chunk_minutes=40.0,
+        os_target=None,
+        kernel=None,
+        vcpus=None,
+        mem=None,
+        mdt_disks=1,
+        ost_disks=2,
+        disk_size=None,
+        root_size=None,
+        disk_cache=None,
+        no_ksm=False,
+        create_opt=None,
+        deploy_opt=None,
+        zfs=False,
+        slow=False,
+        debug_logs=False,
+        job_timeout=None,
+        create_wait=1800,
+    )
+    base.update(kw)
+    return sq.config_from_args(argparse.Namespace(**base))
+
+
+class TestPlacedSubtests:
+    def _jobs(
+        self, tmp_path: Path, scripts: dict[str, str], entry: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        tree = _tree(tmp_path, scripts)
+        f = tmp_path / "subsets.json"
+        f.write_text(json.dumps(entry))
+        cfg = {
+            **CFG,
+            "shapes": _shapes(
+                "c2=cluster:servers=combined,clients=1",
+                "c3=cluster:servers=combined",
+            ),
+            "default_shape": "single",
+            "lustre_tree": str(tree),
+        }
+        args = _args(subtests_file=str(f), subtests_key="split")
+        specs, sel = sq.selections_from_args(args, cfg)
+        return sp.plan(specs, tree, 3600, selections=sel, ci=None)
+
+    def test_shapes_lists_mark_their_jobs(self, tmp_path: Path) -> None:
+        jobs = self._jobs(
+            tmp_path,
+            {"rs.sh": _script(["1", "2", "3", "4"])},
+            {
+                "rs": {
+                    "single": ["1"],
+                    "cluster": ["2", "3", "4"],
+                    "shapes": {"c2": ["2"], "c3": ["3"]},
+                }
+            },
+        )
+        got = {j["shape"]: (j["only"], j["placed"]) for j in jobs}
+        assert got == {
+            "single": (["1"], False),
+            "c2": (["2"], True),
+            "c3": (["3"], True),
+            "cluster": (["4"], False),
+        }
+
+    def test_a_whole_suite_all_on_shapes_leaves_no_rest(
+        self, tmp_path: Path
+    ) -> None:
+        """When the suite's subtests can be listed; one whose list
+        cannot be read keeps a rest job, since the file may not name
+        them all."""
+        jobs = self._jobs(
+            tmp_path,
+            {
+                "nfs.sh": 'for t in 1 2; do run_test $t "x"; done\n',
+                "ssk.sh": _script(["1", "2"]),
+            },
+            {
+                "nfs": {
+                    "cluster": ["1", "2"],
+                    "whole_suite_on_cluster": True,
+                    "shapes": {"c3": ["1", "2"]},
+                },
+                "ssk": {
+                    "cluster": ["1", "2"],
+                    "whole_suite_on_cluster": True,
+                    "shapes": {"c2": ["1", "2"]},
+                },
+            },
+        )
+        assert sorted((j["id"], j["only"]) for j in jobs) == [
+            ("nfs+c3", ["1", "2"]),
+            ("nfs+cluster", None),
+            ("ssk+c2", ["1", "2"]),
+        ]
+        rest = next(j for j in jobs if j["id"] == "nfs+cluster")
+        assert "EXCEPT=1 2" in rest["env"]
+
+    def test_a_wrapper_suite_lists_what_it_runs(self, tmp_path: Path) -> None:
+        jobs = self._jobs(
+            tmp_path,
+            {
+                "nfs.sh": _script(["1", "2"]),
+                "nfsv3.sh": ". $LUSTRE/tests/test-framework.sh\n"
+                "$LUSTRE/tests/nfs.sh 3\n",
+            },
+            {
+                "nfsv3": {
+                    "cluster": ["1", "2"],
+                    "whole_suite_on_cluster": True,
+                    "shapes": {"c3": ["1", "2"]},
+                },
+            },
+        )
+        assert [(j["id"], j["only"]) for j in jobs] == [
+            ("nfsv3+c3", ["1", "2"])
+        ]
+
+    def test_an_unlistable_whole_suite_with_names_left_keeps_its_rest(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = self._jobs(
+            tmp_path,
+            {"nfs.sh": 'for t in 1 2; do run_test $t "x"; done\n'},
+            {
+                "nfs": {
+                    "cluster": ["1", "2"],
+                    "whole_suite_on_cluster": True,
+                    "shapes": {"c3": ["1"]},
+                },
+            },
+        )
+        rest = [j for j in jobs if j["shape"] == "cluster"]
+        assert len(rest) == 1 and rest[0]["only"] is None
+        assert "EXCEPT=1" in rest[0]["env"]
+
+
+def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
+    rows = [
+        ("1", "PASS", "", ""),
+        ("2", "SKIP", "Need two or more clients, have 1", ""),
+        ("3", "SKIP", "skipping ALWAYS excluded test 3", ""),
+        ("4", "SKIP", "skipping SLOW test 4", ""),
+    ]
+    dest = tmp_path / "jobs" / "rs+c2" / "logs"
+    dest.mkdir(parents=True)
+    out = ["Tests:", "-", "        name: rs", "        SubTests:"]
+    for name, status, err, _ in rows:
+        out += [
+            "        -",
+            f"            name: test_{name}",
+            f"            status: {status}",
+            "            duration: 1",
+            f"            error: '{err}'",
+        ]
+    (dest / "results.yml").write_text("\n".join(out) + "\n")
+    placed = _cjob("rs+c2", ["1", "2", "3", "4"], 60, shape="c2")
+    placed["placed"] = True
+    placed["suite"] = "rs"
+    placed["state"] = "done"
+    placed["attempts"] = [
+        {
+            "vm": "q-cl1",
+            "verdict": "done",
+            "dest": "jobs/rs+c2",
+            "started": 1.0,
+            "ended": 2.0,
+        }
+    ]
+    rest = json.loads(json.dumps(placed))
+    rest["id"] = "rs+cluster"
+    rest["tag"] = "rs+cluster"
+    rest["shape"] = "cluster"
+    rest["placed"] = False
+    return {
+        "config": {**CFG, "placed_skips_fail": check},
+        "jobs": [placed, rest],
+        "vms": [],
+        "started": 0.0,
+        "finished": 3.0,
+    }
+
+
+class TestPlacedSkips:
+    def test_a_skip_on_its_shape_is_an_error(self, tmp_path: Path) -> None:
+        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
+        # The excluded subtest is the run's choice; the rest job's own
+        # skips are not placed ones.
+        assert [(p["name"], p["shape"]) for p in s["placed_skips"]] == [
+            ("2", "c2"),
+        ]
+        assert s["placed_skips"][0]["error"].startswith("Need two")
+        # Still counted as skips in the suite's row.
+        assert s["suites"][0]["skip"] == 3
+
+    def test_a_suite_skipping_itself_on_its_shape_is_an_error(
+        self, tmp_path: Path
+    ) -> None:
+        state = _skips_state(tmp_path, True)
+        state["jobs"][0]["attempts"][0]["verdict"] = "skip"
+        state["jobs"][0]["attempts"][0]["dest"] = "jobs/none"
+        state["jobs"] = state["jobs"][:1]
+        s = sq.summarize(tmp_path, state)
+        assert [(p["name"], p["error"]) for p in s["placed_skips"]] == [
+            ("1 2 3 4", "the suite skipped itself")
+        ]
+
+    def test_off_reports_none(self, tmp_path: Path) -> None:
+        s = sq.summarize(tmp_path, _skips_state(tmp_path, False))
+        assert s["placed_skips"] == []
+
+    def test_printed_and_the_queue_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
+        sq.print_summary(s)
+        out = capsys.readouterr().out
+        assert "1 subtests skipped on the shape" in out
+        assert "SKIP@c2 rs 2 (rs+c2): Need two or more clients" in out
+        state = _skips_state(tmp_path / "again", True)
+        ops = FakeOps({})
+        q = sq.Queue(tmp_path / "again", state, ops)
+        q.run = lambda: None  # type: ignore[method-assign]
+        held = open(tmp_path / "lock", "a")
+        assert sq._run(q, held) == sq.EXIT_ERROR
+        state = _skips_state(tmp_path / "third", False)
+        q = sq.Queue(tmp_path / "third", state, FakeOps({}))
+        q.run = lambda: None  # type: ignore[method-assign]
+        assert sq._run(q, open(tmp_path / "lock2", "a")) == sq.EXIT_OK
+
+
+class TestFileShapes:
+    """A subtests file's `_shapes` define the shapes its lists name."""
+
+    def _file(self, tmp_path: Path, shapes: Any) -> Path:
+        f = tmp_path / "subsets.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "_shapes": shapes,
+                    "rs": {"single": ["1"], "shapes": {"c2": ["2"]}},
+                }
+            )
+        )
+        return f
+
+    def test_the_file_defines_its_shapes(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
+        assert cfg["shapes"]["c2"]["servers"] == "combined"
+        assert cfg["shapes"]["c2"]["clients"] == 1
+        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 4096)
+
+    def test_a_shape_flag_of_the_same_name_wins(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            shape=["c2=cluster:clients=1"],
+        )
+        assert cfg["shapes"]["c2"]["servers"] == "separate"
+
+    def test_only_a_split_reads_them(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="single")
+        assert "c2" not in cfg["shapes"]
+
+    def test_a_shape_flag_replaces_a_bad_file_spec(
+        self, tmp_path: Path
+    ) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=many"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            shape=["c2=cluster:clients=1"],
+        )
+        assert cfg["shapes"]["c2"]["clients"] == 1
+
+    @pytest.mark.parametrize(
+        "bad", [["c2"], None, False, {"c2=cluster:clients": "1"}, {"c2": 1}]
+    )
+    def test_bad_shapes_are_refused(self, tmp_path: Path, bad: Any) -> None:
+        f = self._file(tmp_path, bad)
+        with pytest.raises(sp.PlanError, match="_shapes wants"):
+            sp.load_file_shapes(f)
+
+    def test_a_bad_spec_is_refused(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=many"})
+        with pytest.raises(SystemExit):
+            _config(tmp_path, subtests_file=str(f), subtests_key="split")
+
+    def test_a_disk_size_with_spaces_is_taken(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        cfg = _config(
+            tmp_path,
+            subtests_file=str(f),
+            subtests_key="split",
+            disk_size="3g ",
+        )
+        assert cfg["shapes"]["c2"]["disk"] == "3G"
+        assert cfg["shapes"]["single"]["disk"] == "3G"
+
+    def test_the_loaders_skip_it(self, tmp_path: Path) -> None:
+        f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
+        assert list(sp.load_split_file(f)) == ["rs"]
+        assert list(sp.load_selection_file(f, "single")) == ["rs"]
+        assert sp.load_file_shapes(tmp_path / "subsets.json") == {
+            "c2": "cluster:servers=combined,clients=1"
+        }
+
+    def test_the_bundled_file_needs_no_shape_flags(
+        self, tmp_path: Path
+    ) -> None:
+        f = sp.SUITE_DATA / "cluster-subsets.json"
+        data = json.loads(f.read_text())
+        named = {
+            n
+            for k, v in data.items()
+            if not k.startswith("_")
+            for n in (v.get("shapes") or {})
+        }
+        assert named == set(sp.load_file_shapes(f))
+        assert {"c2", "c3"} <= named
+        cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
+        assert cfg["shapes"]["c2"]["servers"] == "combined"
+        assert cfg["shapes"]["c3"]["clients"] == 2
+        # Every suite the file names plans onto shapes the queue knows.
+        args = _args(subtests_file=str(f), subtests_key="split")
+        specs, _ = sq.selections_from_args(args, cfg)
+        assert {x.shape for x in specs} == named | {"single", "cluster"}
+        assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)

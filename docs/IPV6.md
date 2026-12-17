@@ -4,6 +4,23 @@ Every extra (`--nic`) NIC holds an IPv4 address and an IPv6 address.
 The management NIC (`eth0`) holds IPv4 only. A cluster's NIDs use one
 family at a time, and `cluster deploy --ip-family` picks it.
 
+## Run Autotest's IPv6 tests
+
+Autotest's review-dne-ipv6 group runs sanity and sanity-lnet on a
+cluster whose NIDs are IPv6.  `ltvm suite queue` has a shape for it,
+`ipv6`, that needs no `--shape`:
+
+```bash
+ltvm suite queue sanity@ipv6 sanity-lnet@ipv6 \
+    --lustre-tree ~/lustre-release --max-clusters 1
+```
+
+The shape is Autotest's layout: two MDS hosts with two MDTs each, an
+OSS with eight OSTs and two clients, 2 vCPU and 2 GB a node.  Each node
+gets one tcp NIC beside eth0, and the cluster is deployed with
+`--ip-family ipv6`.  `ipv6=1` does the same for any cluster shape:
+`--shape v6c3=cluster:clients=3,ipv6=1`.
+
 ## Run a cluster on IPv6
 
 IPv6 needs tcp on an extra NIC:
@@ -20,7 +37,13 @@ ltvm cluster deploy co6 --build ~/lustre-release --ip-family ipv6
 NETTYPE=tcp
 FORCE_LARGE_NID=true
 MGSNID=fd17:2016:1000:f100:f172:f016:f100:f023@tcp
+LOAD_MODULES_REMOTE=true
 ```
+
+`LOAD_MODULES_REMOTE=true` makes the test framework load the modules
+on every node, with `lnetctl lnet configure --all --large`.  A server
+that loads them itself when a target mounts configures LNet without
+`--large`, and its NID is IPv4.
 
 The cluster records the family, so a bare `cluster deploy` keeps it.
 `--ip-family ipv4` writes `FORCE_LARGE_NID=false` and returns to IPv4.
@@ -76,20 +99,41 @@ character for character. An IPv4 NID means that LNet did not take the
 IPv6 address. A compressed IPv6 NID means that the prefix breaks the
 width rule.
 
-## Known limit: no mount over an IPv6 NID
+## Mounting needs Lustre 2.17.60 or later
 
-LNet runs over IPv6, but Lustre master cannot mount over it yet
-(LU-18041). The limit is 40 for `UUID_MAX`, so an `obd_uuid` holds a
-NID of 39 characters at most. The MDT mount fails with `-EINVAL`:
+A full-width IPv6 NID is longer than a UUID can hold (`UUID_MAX` is
+40), so older Lustre fails the MGC setup and the mount:
 
 ```
 LustreError: (ldlm_lib.c:369:client_obd_setup()) target UUID must be 40 characters or less
 ```
 
-Gerrit change 65491 shortens the string, and it has not landed. Until
-then, `cluster llmount` fails on an IPv6 cluster. The filesystem suites
-fail too. An LNet suite runs if auster skips its own format and mount:
+LU-18041 (Gerrit change 65491, in 2.17.60) builds a shorter UUID from
+such a NID.  On an older tree LNet still runs over IPv6, and an LNet
+suite runs if auster skips its own format and mount:
 
 ```bash
 ssh co6-cli 'cd /usr/lib64/lustre/tests && ./auster -N -v sanity-lnet'
 ```
+
+## How this compares with Autotest
+
+Autotest's review-dne-ipv6 nodes have one interface, eth0, with an
+IPv4 address and an IPv6 address from a ULA prefix, and its config sets
+`NETTYPE=tcp`, `FORCE_LARGE_NID=true` and `LOAD_MODULES_REMOTE=true`.
+The MGS NID comes from `h2nettype`, which takes the IPv6 address under
+`FORCE_LARGE_NID`.  ltvm keeps eth0 IPv4 only and puts LNet on a second
+NIC, so the NIDs differ in form and the guests' network is otherwise
+the one every ltvm cluster has: the extra NICs are on the host bridge
+already, and the addresses are static, so the host needs no IPv6
+address, router advertisements or DHCPv6.
+
+Autotest's addresses are compressed (`fd33:3981:3213:f020:0:5254:6c:9d5e`,
+30 characters).  ltvm's are 39 characters, the longest an IPv6 address
+prints, so they also test the UUID fix above.
+
+Both place MDT indexes on the two MDS hosts in turn (MDT0 and MDT2 on
+the first, MDT1 and MDT3 on the second), so a sanity test working
+across MDT0 and MDT1 crosses the network in both, and sanity 48f runs.
+`cluster deploy --mdt-placement consecutive` puts MDT0 and MDT1 on the
+first host instead, and 48f then skips.

@@ -727,10 +727,11 @@ def _detect_platform_hint() -> str:
     """Return a short hint about how to enable KVM on this platform."""
     if is_wsl2():
         return (
-            "WSL2 detected. From elevated PowerShell on the Windows host:\n"
-            "  Set-VMProcessor -VMName WSL "
-            "-ExposeVirtualizationExtensions $true\n"
-            "  wsl --shutdown"
+            "WSL2 detected. Needs Windows 11. In %UserProfile%\\.wslconfig "
+            "on Windows:\n"
+            "  [wsl2]\n"
+            "  nestedVirtualization=true\n"
+            "then run 'wsl --shutdown' and reopen the distribution."
         )
     # Check if we're inside a VM
     product = Path("/sys/class/dmi/id/product_name")
@@ -4189,6 +4190,10 @@ def run_setup(
             )
         else:
             log.warning("KSM: %s", done)
+    elif host_ksm.running() is not None and host_ksm.ksmtuned_active():
+        note = host_ksm.ksmtuned_note()
+        if note:
+            log.info("%s", note)
     if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
         log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
 

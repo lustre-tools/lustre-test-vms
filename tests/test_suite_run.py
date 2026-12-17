@@ -54,6 +54,148 @@ class TestRunScript:
         assert "CLEANUP_DM_DEV=false" in lines_l[sed]
         assert "cfg/local.sh" in lines_l[sed]
 
+    def test_keep_mounted_drops_only_austers_last_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", keep_mounted=True
+        )
+        d = f"/root/ltvm-suite/{RID}"
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        assert sed.endswith(f"auster > {d}/auster")
+        last = s.splitlines()[-2]
+        assert last.startswith(f"bash {d}/auster -k -v -r -H")
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        out = (tmp_path / "out").read_text()
+        assert "cleanup_if_needed" not in out
+        assert "setup_if_needed" in out
+        subprocess.run(["bash", "-n", str(tmp_path / "out")], check=True)
+
+    def test_reuse_checks_then_falls_back_to_the_cleanup(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            env=["SHARED_KEY=true"],
+            keep_mounted=True,
+            reuse=True,
+        )
+        lines = s.splitlines()
+        check = next(i for i, x in enumerate(lines) if "init_test_env" in x)
+        cleanup = next(
+            i for i, x in enumerate(lines) if "llmountcleanup.sh" in x
+        )
+        auster = next(i for i, x in enumerate(lines) if "auster -k" in x)
+        assert check < cleanup < auster
+        assert lines[cleanup].lstrip().startswith("{ echo no >")
+        # the check sees the suite's environment
+        assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
+
+    @pytest.mark.parametrize(
+        "kw",
+        [{}, {"keep_mounted": True}, {"keep_mounted": True, "reuse": True}],
+    )
+    def test_every_run_exports_the_default_debug_buffer(
+        self, tmp_path: Path, kw: dict[str, bool]
+    ) -> None:
+        """DEBUG_SIZE is libcfs's default, 5 MB per possible CPU, on
+        every run, so test-framework puts back a buffer a test resized
+        (sanity 63c: 512 MB) instead of leaving it."""
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", **kw)
+        lines = s.splitlines()
+        export = suite_run.DEBUG_SIZE_EXPORT.splitlines()
+        i = lines.index(export[0])
+        assert lines[i : i + len(export)] == export
+        auster = next(j for j, x in enumerate(lines) if "auster -k" in x)
+        assert i < auster
+        possible = tmp_path / "possible"
+        script = suite_run.DEBUG_SIZE_EXPORT.replace(
+            "/sys/devices/system/cpu/possible", str(possible)
+        )
+        for text, size in (
+            ("0-3\n", "20"),
+            ("0\n", "5"),
+            ("0-1,4-5\n", "20"),
+            (None, ""),
+        ):
+            if text is None:
+                possible.unlink()
+            else:
+                possible.write_text(text)
+            r = subprocess.run(
+                ["bash", "-c", script + '\necho "${DEBUG_SIZE-}"'],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": "/usr/bin:/bin"},
+            )
+            assert r.stdout.strip() == size
+
+    def test_a_given_debug_size_wins(self) -> None:
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", env=["DEBUG_SIZE=64"]
+        )
+        assert any(
+            x.startswith("DEBUG_SIZE=64 ") and "auster -k" in x
+            for x in s.splitlines()
+        )
+
+    def test_reuse_check_exports_the_mapper_devices(
+        self, tmp_path: Path
+    ) -> None:
+        """The exports auster's own setup leaves (export_dm_dev),
+        checked against a stand-in for the framework."""
+        (tmp_path / "test-framework.sh").write_text(
+            "init_test_env() { MOUNT=/mnt/lustre; LFS=true; }\n"
+            "is_mounted() { [[ $1 == /mnt/lustre ]]; }\n"
+            "combined_mgs_mds() { true; }\n"
+            "get_facets() { echo ost1,ost2,mds1; }\n"
+            "dm_facet_devpath() { echo /dev/mapper/${1}_flakey; }\n"
+            "is_dm_dev() { [[ $1 != ost2 ]]; }\n"
+            "facet_device_alias() { echo $1; }\n"
+            "facet_device() { echo /dev/raw-$1; }\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", suite_run.REUSE_CHECK],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "mds1failover_dev": "/dev/raw-mds1"},
+        )
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.splitlines() == [
+            "export mgsfailover_dev=/dev/raw-mds1",
+            "export ost1_dev_saved=/dev/raw-ost1 ost1_dev=/dev/mapper/ost1_flakey",
+            "export ost1failover_dev_saved=/dev/raw-ost1"
+            " ost1failover_dev=/dev/mapper/ost1_flakey",
+            "export mds1_dev_saved=/dev/raw-mds1 mds1_dev=/dev/mapper/mds1_flakey",
+            "export mds1failover_dev_saved=/dev/raw-mds1"
+            " mds1failover_dev=/dev/mapper/mds1_flakey",
+        ]
+
+    def test_reuse_check_fails_when_unmounted(self, tmp_path: Path) -> None:
+        (tmp_path / "test-framework.sh").write_text(
+            "init_test_env() { MOUNT=/mnt/lustre; LFS=true; }\n"
+            "is_mounted() { false; }\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", suite_run.REUSE_CHECK],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 1
+        assert r.stdout == ""
+
     def test_no_reformat_keeps_h(self) -> None:
         s = suite_run.run_script(
             RID, "/usr/lib64/lustre", "sanity", reformat=False
@@ -575,6 +717,30 @@ class TestClassify:
         assert [x["id"] for x in suite_run.parse_probe(single.stdout)[2]] == [
             "c-died"
         ]
+
+    def test_probe_rereads_done_once_run_sh_is_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # run.sh writes done and exits between the probe's two looks: the
+        # first read of done finds nothing, then run.sh is not alive.
+        root = tmp_path / "suite"
+        monkeypatch.setattr(suite_run, "SUITE_ROOT", str(root))
+        (root / "r").mkdir(parents=True)
+        (root / "r" / "done").write_text("rc=0\n")
+        (root / "r" / "pid").write_text("1\n")
+        late = (
+            "cat() { if [[ $1 == */done && ! -e $1.seen ]]; then "
+            ': > "$1.seen"; return 1; fi; command cat "$@"; }\n'
+        )
+        r = subprocess.run(
+            ["bash", "-c", late + suite_run.probe_script("r")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert r.returncode == 0, r.stderr
+        now, _, runs = suite_run.parse_probe(r.stdout)
+        assert suite_run.classify(runs[0], now, {}).label() == "done rc=0"
 
     def test_probe_with_no_runs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1176,6 +1342,39 @@ class TestWaitFor:
         )
         with pytest.raises(suite_run.Unreachable):
             suite_run.wait_for(t, RID, 5)
+
+    def test_failed_wait_preserves_guest_progress(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = suite_run.SuiteTarget("v", "vm", "v", ["v"])
+        line = "== sanity test 51f: started\n"
+
+        def ssh(
+            node: str, cmd: str, timeout: int
+        ) -> subprocess.CompletedProcess:
+            assert "tail --pid" in cmd
+            return subprocess.CompletedProcess([], 255, line, "connection lost")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        with pytest.raises(suite_run.Unreachable) as exc:
+            suite_run.wait_for(target, RID, 5, progress=True)
+        assert exc.value.stdout == line
+
+    @pytest.mark.skipif(
+        sys.platform == "darwin", reason="guest wait uses GNU tail"
+    )
+    def test_wait_script_reports_the_test_marker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(suite_run, "run_dir", lambda _: str(tmp_path))
+        marker = "== sanity test 51f: started\n"
+        (tmp_path / "out").write_text(marker + "test output\n" * 10000)
+        (tmp_path / "pid").write_text("2147483647\n")
+        cmd = suite_run.wait_command(RID, 5, progress=True)
+        r = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, check=True
+        )
+        assert r.stdout == marker
 
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")

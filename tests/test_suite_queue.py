@@ -60,6 +60,12 @@ class FakeOps(sq.Ops):
         self.in_create: dict[str, int] = {}
         self.most_in_create: dict[str, int] = {}
         self.create_seconds = 0.0
+        self.cond = threading.Condition(self.lock)
+        # A create of a shape waits until this many of it are in create.
+        self.overlap: dict[str, int] = {}
+        # The first hold_starts job starts wait until that many began.
+        self.hold_starts = 0
+        self.n_started = 0
 
     def _call(self, what: str, vm: str) -> None:
         with self.lock:
@@ -68,10 +74,17 @@ class FakeOps(sq.Ops):
     def create(self, vm: str, shape: str = "single") -> bool:
         self._call("create", vm)
         self.made.append((vm, shape))
-        with self.lock:
+        with self.cond:
             self.in_create[shape] = self.in_create.get(shape, 0) + 1
             self.most_in_create[shape] = max(
                 self.most_in_create.get(shape, 0), self.in_create[shape]
+            )
+            self.cond.notify_all()
+            assert self.cond.wait_for(
+                lambda: (
+                    self.most_in_create[shape] >= self.overlap.get(shape, 0)
+                ),
+                10,
             )
         time.sleep(self.create_seconds)
         with self.lock:
@@ -115,17 +128,30 @@ class FakeOps(sq.Ops):
             return 8, 8192, None, 4
         return 2, 3072, None, 1
 
-    def start(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+    def start(
+        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+    ) -> None:
         self._call(f"start {job['id']}", vm)
+        if reuse:
+            self._call(f"reuse {job['id']}", vm)
         self.started.set()
+        with self.cond:
+            self.n_started += 1
+            self.cond.notify_all()
+            assert self.cond.wait_for(
+                lambda: self.n_started >= self.hold_starts, 10
+            )
         script = self.scripts[job["id"]].pop(0)
         if script.get("raise"):
             raise ValueError("a bug in the worker")
         script["only"] = job.get("only")
         self.runs[run_id] = (vm, script)
 
-    def wait(self, vm: str, run_id: str, seconds: int) -> None:
-        pass
+    def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
+        _, s = self.runs[run_id]
+        if s["verdict"] == "lost" and "current" in s:
+            raise Unreachable("ssh disconnected", stdout=s["current"] + "\n")
+        return None
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
         if vm in self.unreachable:
@@ -201,6 +227,175 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
 
 
+class TestKeepMounted:
+    """The next job of a suite runs on the Lustre its last one left."""
+
+    def _run(
+        self, tmp_path: Path, jobs: list[dict[str, Any]], **cfg: Any
+    ) -> tuple[list[str], list[str]]:
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        for j in jobs:
+            if j["id"].endswith("fail"):
+                ops.scripts[j["id"]] = [
+                    {"verdict": "done", "results": [("1", "FAIL", 3)]}
+                ]
+        _queue(tmp_path, jobs, ops, max_vms=1, **cfg).run()
+        starts = [w.split()[1] for w, _ in ops.calls if w.startswith("start")]
+        reused = [w.split()[1] for w, _ in ops.calls if w.startswith("reuse")]
+        return starts, reused
+
+    def test_the_suites_next_job_reuses_it(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+            _job("sanityn.1of1", ["1"], 550),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        # sanity.2of2 goes before the longer sanityn: half as long is
+        # enough to keep the mount.
+        assert starts == ["sanity.1of2", "sanity.2of2", "sanityn.1of1"]
+        assert reused == ["sanity.2of2"]
+        att = jobs[1]["attempts"][0]
+        assert att["reuse"] is True
+
+    def test_a_far_shorter_job_waits(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 100),
+            _job("sanityn.1of1", ["1"], 550),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        assert starts == ["sanity.1of2", "sanityn.1of1", "sanity.2of2"]
+        assert reused == []
+
+    def test_not_after_a_failure(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.fail", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        starts, reused = self._run(tmp_path, jobs)
+        assert starts == ["sanity.fail", "sanity.2of2"]
+        assert reused == []
+
+    def test_not_with_another_environment(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        jobs[1]["env"] = ["SHARED_KEY=true"]
+        assert self._run(tmp_path, jobs)[1] == []
+
+    def test_off(self, tmp_path: Path) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
+
+
+class TestFreshJobs:
+    """A job SUBTEST_NEEDS isolated for a memory floor runs on a VM that
+    has run no other job."""
+
+    @staticmethod
+    def _fresh(jid: str, tests: list[str], est: int) -> dict[str, Any]:
+        j = _job(jid, tests, est)
+        j["placed"] = j["fresh"] = True
+        return j
+
+    @staticmethod
+    def _firsts(calls: list[tuple[str, str]]) -> dict[str, bool]:
+        """Each job started: whether it was its VM's first start."""
+        out, used = {}, set()
+        for what, vm in calls:
+            if what == "create":
+                used.discard(vm)
+            elif what.startswith("start "):
+                out[what.split()[1]] = vm not in used
+                used.add(vm)
+        return out
+
+    def test_zfs_floor_job_on_the_default_shape_gets_a_fresh_vm(
+        self, tmp_path: Path
+    ) -> None:
+        """On ZFS the floor job is a sanity job on single, the main
+        jobs' shape, with their run_key: it must not follow them on a
+        VM, mount kept or not."""
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanity.2of2", ["2"], 500),
+            self._fresh("sanity.3of3", ["51f", "398c"], 450),
+        ]
+        jobs[2]["tag"] = "sanity"
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        assert self._firsts(ops.calls)["sanity.3of3"]
+        assert not jobs[2]["attempts"][0].get("reuse")
+
+    def test_a_vm_that_ran_a_job_leaves_fresh_ones_to_a_new_vm(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            self._fresh("sanity+m3.1of1", ["51f"], 300),
+            self._fresh("sanityn+m3.1of1", ["16k"], 200),
+            _job("sanity.1of1", ["1"], 100),
+        ]
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.vm_record("tt-q1", 1)
+        assert q.take("tt-q1")["id"] == "sanity+m3.1of1"  # type: ignore[index]
+        q.release(jobs[0])
+        q.live_record("tt-q1")["ran"] = True  # type: ignore[index]
+        assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
+        assert q.take("tt-q1") is None
+        q.release(jobs[2])
+        q.live_record("tt-q1")["destroyed"] = sq.now()  # type: ignore[index]
+
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        firsts = self._firsts(ops.calls)
+        assert firsts["sanity+m3.1of1"] and firsts["sanityn+m3.1of1"]
+        assert [w for w, _ in ops.calls].count("create") == 2
+
+
+class TestChunkForTarget:
+    def _jobs(self, n: int, est: float) -> list[dict[str, Any]]:
+        return [_job(f"s.{i}", ["1"], int(est)) for i in range(n)]
+
+    def test_spare_machines_get_long_jobs(self) -> None:
+        # 2 h of work on 12 VMs is 10 min each: a 60 min target leaves
+        # 47 min for the longest job.
+        jobs = self._jobs(24, 300)
+        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 12}, 3600)
+        assert chunk == 3600 - sq.BRING_UP_SECONDS - 600
+        assert notes == []
+
+    def test_a_tight_target_cuts_short_and_says_what_it_needs(self) -> None:
+        jobs = self._jobs(40, 600)  # 400 min of work
+        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 4}, 2400)
+        assert chunk is None
+        assert len(notes) == 1
+        # 24000 s over (2400 - 180 - 300) s per VM
+        assert notes[0].endswith("that needs about 13")
+
+    def test_clusters_count_against_their_own_slots(self) -> None:
+        jobs = self._jobs(2, 600)
+        c = _job("c.1", ["1"], 3000)
+        c["shape"] = "cl"
+        cfg = {
+            "max_vms": 2,
+            "max_clusters": 1,
+            "shapes": {
+                "single": {"kind": "single"},
+                "cl": {"kind": "cluster"},
+            },
+        }
+        chunk, _ = sq.chunk_for_target(jobs + [c], cfg, 3600)
+        assert chunk == 3600 - sq.BRING_UP_SECONDS - 3000
+
+
 class TestWorkers:
     def test_all_pass_and_every_vm_is_destroyed(self, tmp_path: Path) -> None:
         jobs = [
@@ -211,15 +406,19 @@ class TestWorkers:
         ops = FakeOps(
             {j["id"]: [_pass(j["tests"])] for j in jobs},
         )
+        # Neither job ends before both VMs have taken one, as when each
+        # runs for minutes; FakeOps jobs end at once.
+        ops.hold_starts = 2
         q = _queue(tmp_path, jobs, ops)
         q.run()
         assert all(j["state"] == "done" for j in jobs)
         assert ops.vms == set()
         made = [vm for what, vm in ops.calls if what == "create"]
         assert sorted(made) == ["tt-q1", "tt-q2"]
-        # Longest first: the two first starts are the 900 s and 600 s jobs.
+        # Longest first: the 900 s and 600 s jobs, then the 300 s one.
         starts = [w.split()[1] for w, _ in ops.calls if w.startswith("start")]
         assert set(starts[:2]) == {"sanity.2of3", "sanity.3of3"}
+        assert starts[2:] == ["sanity.1of3"]
         assert all(r["destroyed"] for r in q.state["vms"])
         # Each run's durations went into the timing store.
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
@@ -274,9 +473,11 @@ class TestWorkers:
         assert s["jobs"][0]["result"] == "pass"
 
     def test_second_crash_fails_the_job(self, tmp_path: Path) -> None:
-        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
-        jobs = [_job("sanity", ["1", "2"], 60)]
-        ops = FakeOps({"sanity": [dict(crash), dict(crash)]})
+        crash = {"verdict": "crash", "results": [], "unfinished": "2"}
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        ops = FakeOps(
+            {"sanity": [{**crash, "results": [("1", "PASS", 1)]}, dict(crash)]}
+        )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["state"] == "failed"
@@ -317,6 +518,174 @@ class TestWorkers:
         assert [a["verdict"] for a in jobs[0]["attempts"]] == ["lost", "done"]
         assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
         assert ("save_console", "tt-q1") in ops.calls
+
+    def test_two_losses_requeue_the_suffix_and_keep_both_failures(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3", "4"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "lost",
+                        "current": "== sanity test 2: started\n== nested test 3: started",
+                    },
+                    {"verdict": "lost", "current": "== sanity test 3: started"},
+                    _pass(["4"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        atts = jobs[0]["attempts"]
+        assert [a["only"] for a in atts] == [
+            ["1", "2", "3", "4"],
+            ["3", "4"],
+            ["4"],
+        ]
+        assert [a["verdict"] for a in atts] == ["lost", "lost", "done"]
+        assert atts[2]["dest"] == "jobs/.attempts/sanity/3"
+        s = sq.summarize(tmp_path, q.state)
+        assert s["suites"][0]["pass"] == 1
+        assert s["jobs"][0]["result"] == "fail"
+        assert {f["name"]: f["status"] for f in s["failures"]} == {
+            "test_1": "not run",
+            "test_2": "unfinished",
+            "test_3": "unfinished",
+        }
+
+    @pytest.mark.parametrize("killed", [False, True])
+    def test_died_run_requeues_after_the_unfinished_subtest(
+        self, tmp_path: Path, killed: bool
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        dead = {
+            "verdict": "done" if killed else "died",
+            "rc": 137 if killed else None,
+            "results": [("1", "PASS", 3)],
+            "unfinished": "2",
+        }
+        ops = FakeOps({"sanity": [dead, _pass(["3"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        atts = jobs[0]["attempts"]
+        assert [a["verdict"] for a in atts] == ["died", "done"]
+        assert atts[1]["only"] == ["3"]
+        s = sq.summarize(tmp_path, q.state)
+        assert s["suites"][0]["pass"] == 2
+        assert s["jobs"][0]["result"] == "fail"
+        assert [(f["name"], f["status"]) for f in s["failures"]] == [
+            ("test_2", "unfinished")
+        ]
+
+    def test_new_suffix_can_retry_after_a_loss_without_progress(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "lost", "current": "== sanity test 1: started"},
+                    {"verdict": "lost"},
+                    _pass(["2"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        assert [a["only"] for a in jobs[0]["attempts"]] == [
+            ["1", "2"],
+            ["2"],
+            ["2"],
+        ]
+
+    def test_a_passed_iteration_cannot_hide_a_later_interruption(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "died",
+                        "results": [("1", "PASS", 1)],
+                        "unfinished": "1",
+                    },
+                    _pass(["2"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert jobs[0]["only"] == ["2"]
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert [(f["name"], f["status"]) for f in s["failures"]] == [
+            ("test_1", "unfinished")
+        ]
+
+    def test_killed_after_all_results_keeps_completed_result(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        ops = FakeOps({"sanity": [{**_pass(["1"]), "rc": 137}]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pass"
+
+    def test_skipped_suffix_keeps_the_interruption_as_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2", "3"], 60)]
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "lost", "current": "== sanity test 2: started"},
+                    {"verdict": "done", "suite_status": "SKIP"},
+                ]
+            }
+        )
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        q.run()
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert {f["name"]: f["status"] for f in s["failures"]} == {
+            "test_1": "not run",
+            "test_2": "unfinished",
+        }
+
+    def test_retry_of_bare_number_does_not_run_the_interrupted_sibling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _job("sanity", ["2a", "2"], 60)
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {"verdict": "died", "unfinished": "2a"},
+                    {
+                        "verdict": "done",
+                        "results": [("2", "PASS", 1), ("2a", "SKIP", 0)],
+                    },
+                ]
+            }
+        )
+        q = _queue(tmp_path, [job], ops, max_vms=1)
+        q.run()
+        assert job["only"] == ["2"]
+        assert sq.job_results(tmp_path, job)["2a"].get("status") is None
+
+        actual = sq.Ops(q.cfg, tmp_path)
+        monkeypatch.setattr(actual, "_t", lambda vm: vm)
+        calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "start", lambda *a, **kw: calls.append(kw)
+        )
+        actual.start("tt-q1", job, "sanity.2")
+        assert calls[0]["only"] == "2"
+        assert calls[0]["except_"] == "2a"
 
     def test_no_subtest_ran_retries_whole(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60, only=False)]
@@ -579,6 +948,82 @@ class TestSelectionsFromArgs:
     def test_nothing_to_queue(self) -> None:
         with pytest.raises(sp.PlanError):
             sq.selections_from_args(_args())
+
+
+class TestFull:
+    def _groups(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        f = tmp_path / "full.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "groups": {
+                        "full-part-1": ["sanity-lsnapshot", "sanity-sec"],
+                        "full-part-2": ["sanity", "sanity-sec"],
+                        "full-zfs-part-1": ["sanity-lsnapshot"],
+                        "full-dne-part-1": ["sanity-ec"],
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(sp, "FULL_SUITES", f)
+
+    def test_suites_by_backend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._groups(tmp_path, monkeypatch)
+        assert sp.full_suites() == ["sanity-lsnapshot", "sanity-sec", "sanity"]
+        assert sp.full_suites(zfs=True) == ["sanity-lsnapshot"]
+
+    def test_given_suites_come_first_and_count_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._groups(tmp_path, monkeypatch)
+        given = ["sanity@cluster", "sanity-sec:SHARED_KEY=true"]
+        assert sq.with_full(given, False) == given + [
+            "sanity-lsnapshot",
+            "sanity-sec",
+        ]
+
+    def test_review_list_by_backend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        f = tmp_path / "full.json"
+        f.write_text(
+            json.dumps(
+                {
+                    "review": {
+                        "ldiskfs": ["sanity", "sanityn"],
+                        "zfs": ["sanity"],
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(sp, "FULL_SUITES", f)
+        assert sp.review_suites() == ["sanity", "sanityn"]
+        assert sp.review_suites(zfs=True) == ["sanity"]
+        assert sq.with_full(["sanityn@cluster"], False, review=True) == [
+            "sanityn@cluster",
+            "sanity",
+        ]
+
+    def test_bundled_review_list_leaves_out_part_9(self) -> None:
+        for zfs in (False, True):
+            names = set(sp.review_suites(zfs))
+            assert {"sanity", "conf-sanity", "sanity-ec"} <= names
+            assert not names & {
+                "performance-sanity",
+                "sanity-benchmark",
+                "parallel-scale",
+                "racer",
+                "obdfilter-survey",
+            }
+            assert names <= set(sp.full_suites(zfs)) | {"sanity-selinux"}
+
+    def test_bundled_list_has_both_backends(self) -> None:
+        for zfs in (False, True):
+            names = sp.full_suites(zfs)
+            assert {"sanity", "conf-sanity", "sanity-lsnapshot"} <= set(names)
+            assert "node-provisioning" not in names
 
 
 class TestCommand:
@@ -871,3 +1316,295 @@ class TestReviewFixes:
         assert jobs[0]["state"] == "running"
         assert ops.calls == []
         assert q.state["vms"][1]["result"] == "not ours"
+
+
+class TestDial:
+    """--dial on the command: off unless given, its record in the
+    state, and the same selection on --resume."""
+
+    VALUES = {"sanity": {"1": 10.0, "2": 0.01, "3": 5.0, "4": 0.02}}
+
+    def _setup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[Path, Any]:
+        from tests.test_parser_coverage import ltvm
+        from tests.test_suite_plan import _script, _tree
+
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3", "4"])})
+        monkeypatch.setattr(
+            sp, "dial_values", lambda fs: (self.VALUES, "2026-12-13")
+        )
+        return tree, ltvm
+
+    def _args(self, ltvm: Any, tree: Path, *extra: str) -> argparse.Namespace:
+        return ltvm.build_parser().parse_args(
+            [
+                "suite",
+                "queue",
+                "sanity",
+                "--lustre-tree",
+                str(tree),
+                "--no-ci",
+                *extra,
+            ]
+        )
+
+    def _dry(
+        self,
+        ltvm: Any,
+        tree: Path,
+        capsys: pytest.CaptureFixture[str],
+        *extra: str,
+    ) -> dict[str, Any]:
+        args = self._args(ltvm, tree, "--dry-run", "--json", *extra)
+        assert sq.cmd_suite_queue(args) == 0
+        out: dict[str, Any] = json.loads(capsys.readouterr().out)
+        return out
+
+    def test_off_unless_given(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        off = self._dry(ltvm, tree, capsys)
+        assert "dial" not in off
+        direct = sp.plan(
+            [sp.SuiteSpec("sanity", [], "single", "single")],
+            tree,
+            20 * 60,
+            ci=None,
+            shape_tags={"single": "", "cluster": "cluster"},
+        )
+        assert off["jobs"] == direct
+        full = self._dry(ltvm, tree, capsys, "--dial", "100")
+        assert full["jobs"] == off["jobs"]
+        assert full["dial"]["left_out"] == 0
+
+    def test_dry_run_prints_the_dial(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        got = self._dry(ltvm, tree, capsys, "--dial", "50")
+        assert got["jobs"][0]["only"] == ["1", "3"]
+        assert got["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
+        args = self._args(ltvm, tree, "--dry-run", "--dial", "50")
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert "dial 50%: keeps 50% of the GB-hours" in out
+        assert "2 of 4 subtests left out: sanity 2" in out
+
+    def test_cost_takes_each_shapes_nodes_and_memory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        args = self._args(
+            ltvm,
+            tree,
+            "--dial",
+            "50",
+            "--mem",
+            "3072",
+            "--shape",
+            "c3=cluster:clients=3",
+        )
+        cfg = sq.config_from_args(args)
+        dial = sq.dial_from_args(args, cfg)
+        assert dial is not None
+        # A 3072 MB VM; 4 and 5 nodes of 2048 MB.
+        assert dial.shape_gb == {"single": 3.0, "cluster": 8.0, "c3": 10.0}
+
+    def test_rotation_key_and_refusals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        ran: list[list[str]] = []
+
+        def run(argv: list[str], **kw: Any) -> Any:
+            ran.append(argv)
+            return argparse.Namespace(stdout="abc123\n")
+
+        monkeypatch.setattr(sq.subprocess, "run", run)
+
+        def dial(*extra: str) -> Any:
+            args = self._args(ltvm, tree, *extra)
+            return sq.dial_from_args(args, sq.config_from_args(args))
+
+        d = dial("--dial", "40", "--dial-rotate", "3")
+        assert (d.rotate, d.key) == (3, "abc123")
+        assert ran == [["git", "-C", str(tree), "rev-parse", "HEAD"]]
+        d = dial("--dial", "40", "--dial-rotate", "3", "--dial-key", "x")
+        assert d.key == "x" and len(ran) == 1
+        assert dial("--dial", "40").rotate == 0
+        assert dial() is None
+        for bad in (
+            ["--dial-rotate", "3"],
+            ["--dial-key", "x"],
+            ["--dial", "0"],
+            ["--dial", "101"],
+            ["--dial", "40", "--dial-rotate", "1"],
+            ["--dial", "40", "--dial-key", "x"],
+        ):
+            with pytest.raises(SystemExit):
+                dial(*bad)
+
+    def test_the_record_is_kept_and_survives_resume(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree, ltvm = self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        monkeypatch.setattr(sq, "prepare_resume", lambda q: None)
+        seen: list[sq.Queue] = []
+
+        def run(q: sq.Queue, held: Any) -> int:
+            seen.append(q)
+            held.close()
+            return 0
+
+        monkeypatch.setattr(sq, "_run", run)
+        qdir = tmp_path / "q"
+        args = self._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
+        assert sq.cmd_suite_queue(args) == 0
+        assert "dial 50%" in capsys.readouterr().out
+        saved = json.loads((qdir / sq.STATE).read_text())
+        assert saved["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
+        assert saved["jobs"][0]["only"] == ["1", "3"]
+
+        resume = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(qdir)]
+        )
+        assert sq.cmd_suite_queue(resume) == 0
+        q = seen[-1]
+        assert q.state["dial"] == saved["dial"]
+        assert q.state["jobs"] == saved["jobs"]
+        summary = sq.summarize(qdir, q.state)
+        assert summary["dial"] == saved["dial"]
+        sq.print_summary(summary)
+        assert "dial 50%: 2 subtests left out" in capsys.readouterr().out
+
+        again = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(qdir), "--dial", "20"]
+        )
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(again)
+
+    def test_no_dial_no_summary_line(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
+        q.run()
+        summary = sq.summarize(tmp_path, q.state)
+        assert "dial" not in summary
+
+
+class TestDialOutputs:
+    """The per-subtest table, the curve in the plan, and suite dial."""
+
+    def test_dry_run_table_file_and_json(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        tsv = tmp_path / "out" / "sel.tsv"
+        args = t._args(
+            ltvm, tree, "--dry-run", "--dial", "50", "--dial-table", str(tsv)
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert f"per subtest: {tsv} (and .json)" in out
+        assert "--dial        10   20" in out
+        assert "catches" in out
+        lines = tsv.read_text().splitlines()
+        assert lines[0].split("\t") == list(sp.DIAL_TABLE_COLUMNS)
+        assert [ln.split("\t")[2] for ln in lines[1:]] == ["1", "3", "4", "2"]
+        assert lines[1].split("\t")[-1] == "kept"
+        assert lines[-1].split("\t")[-1] == "left out"
+        data = json.loads(tsv.with_suffix(".json").read_text())
+        assert data["columns"] == list(sp.DIAL_TABLE_COLUMNS)
+        assert [r["subtest"] for r in data["rows"]] == ["1", "3", "4", "2"]
+        got = t._dry(ltvm, tree, capsys, "--dial", "50")
+        assert [r["rank"] for r in got["dial_table"]] == [1, 2, 3, 4]
+        assert len(got["dial"]["curve"]) == 10
+
+    def test_table_options_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        for bad in (
+            ["--dial-table", "x.tsv"],
+            ["--dial", "50", "--dial-table", "x.json"],
+        ):
+            args = t._args(ltvm, tree, *bad)
+            with pytest.raises(SystemExit):
+                sq.dial_from_args(args, sq.config_from_args(args))
+
+    def test_a_queue_writes_its_table_and_points_to_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        t = TestDial()
+        tree, ltvm = t._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        seen: list[sq.Queue] = []
+
+        def run(q: sq.Queue, held: Any) -> int:
+            seen.append(q)
+            held.close()
+            return 0
+
+        monkeypatch.setattr(sq, "_run", run)
+        qdir = tmp_path / "q"
+        args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
+        assert sq.cmd_suite_queue(args) == 0
+        table = qdir / sq.DIAL_TABLE
+        assert table.is_file() and table.with_suffix(".json").is_file()
+        assert str(table) in capsys.readouterr().out
+        saved = json.loads((qdir / sq.STATE).read_text())
+        assert saved["dial"]["table"] == str(table)
+        # The rows stay out of queue.json, which is rewritten often.
+        assert "rows" not in saved["dial"]
+        summary = sq.summarize(qdir, seen[0].state)
+        assert summary["dial"]["table"] == str(table)
+        sq.print_summary(summary)
+        assert f"listed in {table}" in capsys.readouterr().out
+
+    def test_explanation(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        args = ltvm.build_parser().parse_args(["suite", "dial"])
+        assert sq.cmd_suite_dial(args) == 0
+        out = capsys.readouterr().out
+        meta = sp.dial_meta()
+        for want in (
+            "(catches + alpha x suite rate) / (runs + alpha)",
+            f"from {meta['bugs_from']} to {meta['bugs_to']}",
+            "alpha is 10,000 runs",
+            f"made {meta['generated']}",
+            "(local)",
+            "(default)",
+            "--dial-rotate N",
+            "not a guarantee",
+            "Autotest still runs every subtest",
+        ):
+            assert want in " ".join(out.split()), want
+        assert out.isascii()
+        assert " - " not in out and " -- " not in out
+        args = ltvm.build_parser().parse_args(
+            ["suite", "dial", "--zfs", "--json"]
+        )
+        assert sq.cmd_suite_dial(args) == 0
+        got = json.loads(capsys.readouterr().out)
+        assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
+        assert "(zfs)" in " ".join(got["explanation"])

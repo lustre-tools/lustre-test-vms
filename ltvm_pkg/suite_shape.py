@@ -4,10 +4,14 @@ A shape is a single VM or a cluster, with its layout.  The queue keeps
 its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
-    single                    one VM, from --vcpus, --mem, --mdt-disks ...
+    single                    one VM, from --vcpus (default 4), --mem
+                              (default 2048 MiB, 2560 with --zfs),
+                              --mdt-disks (default 2), --ost-disks
+                              (default 4) ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
-                              2 vCPU and 2 GB per node, 3 GB disks
+                              --vcpus (default 4) and 2048 MB per node,
+                              3 GB disks
 
 `--shape NAME=SPEC` defines another, or redefines one of those two.  A
 SPEC is the kind, then settings:
@@ -18,49 +22,126 @@ SPEC is the kind, then settings:
     single:fs2=1              block devices for conf-sanity's second
                               file system
     cluster:slow=1            SLOW=yes
+    cluster:ipv6=1            LNet on IPv6 NIDs
+    cluster:selinux=1,ssk=1   SELinux-enforcing clients, SHARED_KEY=true
+    cluster:servers=combined,clients=1
+                              2 VMs: one server with the MGS, MDTs and
+                              OSTs, and one client
 
 Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
 extra disk the job names as MGSDEV), fs2 (1: three more disks, one
 MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
-fs3ost_DEV), nics, slow.  Cluster settings: mds, oss, clients (hosts of
-each), mdts and osts (disks per MDS or OSS host), vcpus, mem, disk (per
-node), mgs (combined: on the first MDS host; oss: on the first OSS host,
-with its own disk; separate: a node of its own), failover (mds, oss or
-mds+oss: a partner for the first host of each), nics, slow.
+fs3ost_DEV), nics, slow, selinux, target.  Cluster settings: mds, oss,
+clients (hosts of each), mdts and osts (disks per MDS or OSS host),
+vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
+on the first OSS host, with its own disk; separate: a node of its own),
+failover (mds, oss or mds+oss: a partner for the first host of each),
+mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
+deploy --mdt-placement`), servers (separate, or combined: the MDS and
+OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
+and one OSS, the MGS combined or separate, no failover), nics, slow,
+ipv6, selinux, ssk, target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
 carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
 shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
+
+ipv6=1 (clusters only) puts the NIDs on IPv6, as Autotest's
+review-dne-ipv6 does: each node gets the tcp NICs of nics=N, at least
+one, and the cluster is deployed with `--ip-family ipv6`, which writes
+FORCE_LARGE_NID=true and the MGS's IPv6 NID into local.sh.  eth0 has
+no IPv6 address, so LNet needs a NIC beside it.
+
+selinux=1 boots the clients on the target's `selinux` variant (SELinux
+enforcing, targeted policy) and leaves the servers on the base image,
+as Autotest's review-dne-selinux-ssk groups do; a single VM boots on it
+whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
+Lustre gives 0@lo no flavor).  target names the OS target of the
+shape's machines, in place of the queue's --target (and --kernel).
+
+An interop queue (`suite queue --server-tree`) gives every cluster
+shape an `interop` setting naming its server and client releases, which
+keys the timings apart from same-version runs; no SPEC sets it.
+
+A few shapes are named in PRESETS and need no --shape:
+
+    ipv6                      Autotest's review-dne-ipv6: 2 MDS hosts
+                              with 2 MDTs each, an OSS with 8 OSTs,
+                              2 clients, NIDs on IPv6
+    dne-selinux-ssk           Autotest's review-dne-selinux-ssk: RHEL
+                              8.10, 2 MDS hosts with 4 MDTs, an OSS with
+                              8 OSTs, 2 SELinux-enforcing clients, SSK
+    interop                   the smallest cluster: one server with every
+                              MDT and OST, and one client; an interop
+                              queue's default
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
+
+from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
 SINGLE = "single"
 CLUSTER = "cluster"
 KINDS = (SINGLE, CLUSTER)
 
+# vCPUs per VM, single or cluster node, unless --vcpus or the shape
+# says otherwise.  Fewer hide races.
+DEFAULT_VCPUS = 4
+# MiB per VM unless --mem or the shape says otherwise.
+SINGLE_MEM = 2048
+SINGLE_MEM_ZFS = 2560
+# MDTs and OSTs on a single VM unless --mdt-disks, --ost-disks or the
+# shape says otherwise.  Fewer skip hundreds of subtests Autotest's DNE
+# groups (4 MDTs, 8 OSTs) run; the few that want more are in
+# SUBTEST_NEEDS.
+SINGLE_MDTS = 2
+SINGLE_OSTS = 4
+CLUSTER_MEM = 2048
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
     "oss": 1,
     "clients": 2,
     "mdts": 2,
     "osts": 4,
-    "vcpus": 2,
-    "mem": 2048,
+    "vcpus": DEFAULT_VCPUS,
+    "mem": CLUSTER_MEM,
     "disk": "3G",
     "mgs": "combined",
     "failover": "",
+    "mdt_placement": "round-robin",
+    "servers": "separate",
     "nics": 1,
     "slow": 0,
+    "ipv6": 0,
+    "selinux": 0,
+    "ssk": 0,
+    "target": "",
+    # An interop queue's server/client pair (--server-tree), set from
+    # the queue's config, never by a SPEC: it keys the timings.
+    "interop": "",
+}
+# The smallest cluster: one server with every target, and one client.
+REMOTE_SPEC = "cluster:servers=combined,clients=1"
+# The default shape of an interop queue.
+INTEROP = "interop"
+# Shapes a suite may name without --shape, as SPECs; a --shape of the
+# same name replaces one.  Each is the layout of an Autotest test group.
+PRESETS: dict[str, str] = {
+    "ipv6": "cluster:mds=2,mdts=2,oss=1,osts=8,clients=2,ipv6=1",
+    "dne-selinux-ssk": (
+        "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
+    ),
+    INTEROP: REMOTE_SPEC,
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
-    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow"),
+    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow", "selinux", "target"),
     CLUSTER: (
         "mds",
         "oss",
@@ -69,8 +150,15 @@ _LAYOUT = {
         "osts",
         "mgs",
         "failover",
+        "mdt_placement",
+        "servers",
         "nics",
         "slow",
+        "ipv6",
+        "selinux",
+        "ssk",
+        "target",
+        "interop",
     ),
 }
 _INT = {
@@ -84,9 +172,12 @@ _INT = {
     "nics",
     "fs2",
     "slow",
+    "ipv6",
+    "selinux",
+    "ssk",
 }
 # Settings that are 0 or 1.
-_FLAG = {"fs2", "slow"}
+_FLAG = {"fs2", "slow", "ipv6", "selinux", "ssk"}
 _KEYS = {
     SINGLE: {
         "vcpus",
@@ -98,10 +189,64 @@ _KEYS = {
         "fs2",
         "nics",
         "slow",
+        "selinux",
+        "target",
     },
-    CLUSTER: set(CLUSTER_DEFAULT),
+    CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# The fewest OSTs a suite needs, raised on any shape it runs on (fit).
+# sanity-ec skips nearly every subtest below 3 OSTs and 58 below 8;
+# Autotest's DNE groups run it with 8.
+SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
+REMOTE = "remote"
+# MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
+MDS2 = "cluster:mds=2,clients=1"
+# What single-VM subtests need beyond the queue's single VM: a comma
+# list of mem>=MIB, mdts>=N, osts>=N, disk>=SIZE (or <= of any), each
+# set on a copy of the job's shape; or a cluster SPEC, whose unnamed
+# settings, MDTs and OSTs per host among them, come from the single VM;
+# remote, alone or with bounds, is a combined server and one client.  The entries are subtests
+# Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
+# DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  A
+# subtest that needs 3 MDTs gets 4, and one that needs a bigger disk
+# gets 5G, so each group shares a VM.
+SUBTEST_NEEDS: dict[str, dict[str, str]] = {
+    "replay-single": {"112m": "mdts>=4", "112n": "mdts>=4"},
+    "sanity": {
+        "24E": "mdts>=4",
+        "24H": MDS2,
+        "27T": REMOTE,
+        "31q": "mdts>=4",
+        "48f": MDS2,
+        "51b": "disk>=5G",
+        "51c": "disk>=5G",
+        "51f": "mem>=3072",
+        "51k": "mdts>=4",
+        "56xc": "disk>=5G",
+        "78": REMOTE,
+        "100": REMOTE,
+        "230k": "mdts>=4",
+        "230u": "mdts>=4",
+        "230v": "mdts>=4",
+        "300k": "remote,disk>=5G",
+        "300m": "mdts<=1",
+        "300ui": "mdts<=1",
+        "310a": "mdts>=4",
+        "310b": "mdts>=4",
+        "310c": "mdts>=4",
+        "398c": "mem>=3072",
+        # No floor for 857: after 51f it hits LU-21428's LBUG every time.
+    },
+    "sanity-flr": {"50e": "osts>=8"},
+    "sanity-pfl": {"13": "osts>=8"},
+    "sanity-quota": {"16b": "mdts>=4", "96": "disk>=5G"},
+    # Five fsx processes at once, OOM-killed at 2048 MiB on both backends.
+    "sanityn": {"16k": "mem>=3072"},
+}
+# A wrapper inherits ONLY into its child suites, so size the whole wrapper.
+SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
 _SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
 
 
@@ -112,22 +257,32 @@ class ShapeError(ValueError):
 def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
-        "vcpus": int(cfg.get("vcpus") or 2),
-        "mem": int(cfg.get("mem") or 3072),
-        "mdts": int(cfg.get("mdt_disks") or 1),
-        "osts": int(cfg.get("ost_disks") or 2),
+        "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
+        "mem": int(
+            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
+        ),
+        "mdts": int(cfg.get("mdt_disks") or SINGLE_MDTS),
+        "osts": int(cfg.get("ost_disks") or SINGLE_OSTS),
         "mgs": 0,
         "fs2": 0,
         "nics": 1,
         "slow": 0,
-        "disk": str(cfg["disk_size"]).upper() if cfg.get("disk_size") else "",
+        "selinux": 0,
+        "target": "",
+        "disk": str(cfg["disk_size"]).strip().upper()
+        if cfg.get("disk_size")
+        else "",
     }
 
 
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
+    if cfg.get("interop"):
+        d["interop"] = str(cfg["interop"]["label"])
+    if cfg.get("vcpus"):
+        d["vcpus"] = int(cfg["vcpus"])
     if cfg.get("disk_size"):
-        d["disk"] = str(cfg["disk_size"]).upper()
+        d["disk"] = str(cfg["disk_size"]).strip().upper()
     return d
 
 
@@ -152,6 +307,8 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 raise ShapeError(f"shape {spec!r}: {k} is 0 or 1")
         else:
             out[k] = v.upper() if k == "disk" else v
+    if out["target"] and not _TARGET_RE.match(str(out["target"])):
+        raise ShapeError(f"shape {spec!r}: target wants a target name")
     if kind == SINGLE:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")
@@ -165,6 +322,22 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
     if out["failover"] not in ("", "mds", "oss", "mds+oss"):
         raise ShapeError(f"shape {spec!r}: failover is mds, oss or mds+oss")
+    if out["mdt_placement"] not in MDT_PLACEMENTS:
+        raise ShapeError(
+            f"shape {spec!r}: mdt_placement is {' or '.join(MDT_PLACEMENTS)}"
+        )
+    if out["servers"] not in ("separate", "combined"):
+        raise ShapeError(f"shape {spec!r}: servers is separate or combined")
+    if out["servers"] == "combined" and (
+        out["mds"] != 1
+        or out["oss"] != 1
+        or out["mgs"] == "oss"
+        or out["failover"]
+    ):
+        raise ShapeError(
+            f"shape {spec!r}: servers=combined is one MDS and one OSS on "
+            f"one host, with the MGS combined or separate and no failover"
+        )
     if not _SIZE_RE.match(str(out["disk"])):
         raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
@@ -175,10 +348,14 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def shapes_from_args(
-    defs: list[str], cfg: dict[str, Any]
+    defs: list[str], cfg: dict[str, Any], wanted: Iterable[str] = ()
 ) -> dict[str, dict[str, Any]]:
-    """The queue's shapes: single and cluster, then --shape NAME=SPEC."""
+    """The queue's shapes: single and cluster, the PRESETS named in
+    *wanted*, then --shape NAME=SPEC."""
     out = {SINGLE: single_default(cfg), CLUSTER: cluster_default(cfg)}
+    for name in sorted(set(wanted)):
+        if name in PRESETS:
+            out[name] = parse(PRESETS[name], cfg)
     for d in defs:
         name, sep, spec = d.partition("=")
         if not sep or not _NAME_RE.match(name):
@@ -187,6 +364,153 @@ def shapes_from_args(
             )
         out[name] = parse(spec, cfg)
     return out
+
+
+def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
+    """The shape *suite* runs on in place of shape *name*: *name* if it
+    has the OSTs SUITE_OSTS asks, else a copy with them (a cluster's
+    spread over its OSS hosts), added to *shapes* as `<name>-osts<N>`.
+    A single-VM suite may also ask for a memory floor in SUITE_MEM."""
+    want = SUITE_OSTS.get(suite, 0)
+    shape = shapes[name]
+    hosts = int(shape.get("oss") or 1) if shape["kind"] == CLUSTER else 1
+    per = -(-want // hosts)
+    if int(shape["osts"]) < per:
+        name = f"{name}-osts{per}"
+        larger = {**shape, "osts": per}
+        if shapes.setdefault(name, larger) != larger:
+            raise ShapeError(f"shape {name} is defined, as something else")
+    return _fit_memory(name, SUITE_MEM.get(suite, 0), shapes)
+
+
+_NEED_RE = re.compile(r"^(mem|mdts|osts|disk)(>=|<=)([0-9]+[MG]?)$")
+
+
+def _disk_bytes(size: str) -> int:
+    """A disk size (500M, 3G; a bare number is bytes), '' for create's
+    default."""
+    if not size:
+        return DISK_SIZE_BYTES
+    size = size.upper()
+    scale = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    if size[-1] in scale:
+        return int(size[:-1]) * scale[size[-1]]
+    return int(size)
+
+
+def _need_value(key: str, value: Any) -> int:
+    return _disk_bytes(str(value)) if key == "disk" else int(value)
+
+
+def parse_need(text: str) -> list[tuple[str, str, str]]:
+    """A SUBTEST_NEEDS entry as (setting, '>=' or '<=', value) items,
+    with a ('cluster', '=', SETTINGS) item for remote or a cluster SPEC."""
+    text = text.strip()
+    if text == REMOTE:
+        text = REMOTE_SPEC
+    if text.startswith(f"{CLUSTER}:") or text == CLUSTER:
+        settings = text.partition(":")[2]
+        parse(f"{CLUSTER}:{settings}", {})
+        return [(CLUSTER, "=", settings)]
+    out = []
+    for item in [w.strip() for w in text.split(",") if w.strip()]:
+        if item == REMOTE:
+            out.append((CLUSTER, "=", REMOTE_SPEC.partition(":")[2]))
+            continue
+        m = _NEED_RE.match(item)
+        if not m or (m.group(1) != "disk" and not m.group(3).isdigit()):
+            raise ShapeError(
+                f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, "
+                f"disk>=SIZE (or <= for any of them), remote or a "
+                f"cluster SPEC"
+            )
+        out.append((m.group(1), m.group(2), m.group(3)))
+    return out
+
+
+def subtest_shape(
+    suite: str, test: str, name: str, shapes: dict[str, dict[str, Any]]
+) -> str | None:
+    """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
+    added to *shapes* when new; None when it has none, its shape is a
+    cluster, or its shape already meets it.  A memory floor at or above
+    the shape's memory still gives *name* back, so the subtest runs in
+    a job of its own on a fresh VM."""
+    need = SUBTEST_NEEDS.get(suite, {}).get(test)
+    if need is None or shapes[name]["kind"] != SINGLE:
+        return None
+    items = parse_need(need)
+    fit = fit_need(name, items, shapes)
+    if fit is None and any(
+        k == "mem" and op == ">=" and int(v) >= int(shapes[name]["mem"])
+        for k, op, v in items
+    ):
+        return name
+    return fit
+
+
+def memory_floor(suite: str, test: str) -> bool:
+    """Does SUBTEST_NEEDS give the subtest a memory floor (mem>=)?"""
+    need = SUBTEST_NEEDS.get(suite, {}).get(test)
+    return need is not None and any(
+        k == "mem" and op == ">=" for k, op, _ in parse_need(need)
+    )
+
+
+def fit_need(
+    name: str,
+    need: list[tuple[str, str, str]],
+    shapes: dict[str, dict[str, Any]],
+) -> str | None:
+    """A copy of single shape *name* that meets *need*, by the name of a
+    shape in *shapes* with the same settings if there is one; None when
+    *name* meets it already."""
+    shape = shapes[name]
+    want = dict(shape)
+    parts = []
+    for key, op, value in need:
+        if key == CLUSTER:
+            continue
+        have = _need_value(key, want[key])
+        bound = _need_value(key, value)
+        if (op == ">=" and have < bound) or (op == "<=" and have > bound):
+            want[key] = int(value) if key in _INT else value.upper()
+            parts.append(f"{key}{value.lower()}")
+    for key, _, settings in need:
+        if key != CLUSTER:
+            continue
+        # Settings the spec leaves out come from the single VM: its
+        # MDTs and OSTs go on each MDS and OSS host.
+        named = {w.partition("=")[0] for w in settings.split(",") if w}
+        cluster = parse(f"{CLUSTER}:{settings}", {})
+        for k in ("vcpus", "mdts", "osts", "nics", "target", "disk"):
+            if k not in named and (k != "disk" or want.get("disk")):
+                cluster[k] = want[k]
+        want = cluster
+        if settings == REMOTE_SPEC.partition(":")[2]:
+            parts.append(REMOTE)
+        else:
+            slug = re.sub(r"[^a-z0-9-]+", "", settings.replace(",", "-"))
+            parts.append(slug or CLUSTER)
+    if not parts:
+        return None
+    for other, spec in shapes.items():
+        if spec == want:
+            return other
+    stem = out = f"{name}-{'-'.join(parts)}"
+    n = 1
+    while shapes.setdefault(out, want) != want:
+        n += 1
+        out = f"{stem}-{n}"
+    return out
+
+
+def _fit_memory(
+    name: str, floor: int, shapes: dict[str, dict[str, Any]]
+) -> str:
+    if shapes[name]["kind"] != SINGLE:
+        return name
+    return fit_need(name, [("mem", ">=", str(floor))], shapes) or name
 
 
 def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
@@ -215,6 +539,11 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     specs = []
     if shape["mgs"] == "separate":
         specs.append(f"mgs:{name}-mgs")
+    if shape.get("servers") == "combined":
+        roles = "mds+oss" if shape["mgs"] == "separate" else "mgs+mds+oss"
+        specs.append(f"{roles}:{name}-srv:{shape['mdts']}:{shape['osts']}")
+        specs += [f"client:{name}-c{i}" for i in range(1, shape["clients"] + 1)]
+        return specs
     for i in range(1, shape["mds"] + 1):
         roles = "mgs+mds" if i == 1 and shape["mgs"] == "combined" else "mds"
         specs.append(f"{roles}:{name}-mds{i}:{shape['mdts']}")
@@ -224,6 +553,27 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     for i in range(1, shape["clients"] + 1):
         specs.append(f"client:{name}-c{i}")
     return specs
+
+
+def server_nodes(name: str, shape: dict[str, Any]) -> list[str]:
+    """The nodes of cluster *name* that hold a server role (failover
+    partners take their primary's target, so they are left out)."""
+    return [
+        s.split(":")[1]
+        for s in node_specs(name, shape)
+        if s.split(":")[0] != "client"
+    ]
+
+
+def deploy_args(shape: dict[str, Any]) -> list[str]:
+    """`ltvm cluster deploy` options for a cluster of *shape*."""
+    out: list[str] = []
+    placement = shape.get("mdt_placement") or CLUSTER_DEFAULT["mdt_placement"]
+    if placement != CLUSTER_DEFAULT["mdt_placement"]:
+        out += ["--mdt-placement", str(placement)]
+    if shape.get("ipv6"):
+        out += ["--ip-family", "ipv6"]
+    return out
 
 
 def failover_pairs(name: str, shape: dict[str, Any]) -> list[str]:
@@ -250,9 +600,39 @@ def size(shape: dict[str, Any]) -> tuple[int, int, int]:
 
 def nic_args(shape: dict[str, Any]) -> list[str]:
     """`--nic` options for each node of *shape*: none for one LNet
-    interface (eth0), else that many tcp NICs on tcp0."""
+    interface (eth0), else that many tcp NICs on tcp0.  An ipv6 shape
+    always has one: eth0 carries no IPv6 address."""
     n = int(shape.get("nics") or 1)
-    return ["--nic", "tcp:net=tcp0"] * n if n > 1 else []
+    if n > 1 or shape.get("ipv6"):
+        return ["--nic", "tcp:net=tcp0"] * n
+    return []
+
+
+SELINUX_VARIANT = "selinux"
+
+
+def variant_args(name: str, shape: dict[str, Any]) -> list[str]:
+    """`--variant`/`--node-variant` options for a machine of *shape*
+    named *name*: with selinux=1, the clients of a cluster (its servers
+    stay on the base image, as in Autotest) or the whole single VM."""
+    if not shape.get("selinux"):
+        return []
+    if shape["kind"] == SINGLE:
+        return ["--variant", SELINUX_VARIANT]
+    out: list[str] = []
+    for spec in node_specs(name, shape):
+        roles, node = spec.split(":")[:2]
+        if roles == "client":
+            out += ["--node-variant", f"{node}={SELINUX_VARIANT}"]
+    return out
+
+
+def env(shape: dict[str, Any]) -> list[str]:
+    """What a job on *shape* adds to auster's environment."""
+    out = single_env(shape)
+    if shape.get("ssk"):
+        out.append("SHARED_KEY=true")
+    return out
 
 
 def single_disks(shape: dict[str, Any]) -> tuple[int, int]:
@@ -302,6 +682,20 @@ def describe(shape: dict[str, Any]) -> str:
         extra += f", {shape['nics']} LNet NICs"
     if shape.get("slow"):
         extra += ", SLOW=yes"
+    if shape.get("ipv6"):
+        extra += ", IPv6 NIDs"
+    if shape.get("selinux"):
+        extra += (
+            ", SELinux enforcing"
+            if shape["kind"] == SINGLE
+            else ", SELinux-enforcing clients"
+        )
+    if shape.get("ssk"):
+        extra += ", SHARED_KEY=true"
+    if shape.get("target"):
+        extra += f", {shape['target']}"
+    if shape.get("interop"):
+        extra += f", interop {shape['interop']}"
     if shape["kind"] == SINGLE:
         mgt = " + MGT" if shape.get("mgs") else ""
         fs2 = " + fs2 disks" if shape.get("fs2") else ""
@@ -309,13 +703,21 @@ def describe(shape: dict[str, Any]) -> str:
             f"1 VM, {vcpus} vCPU, {mem} MB, {shape['mdts']} MDT{mgt}, "
             f"{shape['osts']} OST{fs2}{extra}"
         )
-    parts = [
-        f"{shape['mds']} MDS x {shape['mdts']} MDT",
-        f"{shape['oss']} OSS x {shape['osts']} OST",
-        f"{shape['clients']} clients",
-    ]
+    if shape.get("servers") == "combined":
+        parts = [
+            f"1 server x {shape['mdts']} MDT + {shape['osts']} OST",
+            f"{shape['clients']} client{'s' if shape['clients'] > 1 else ''}",
+        ]
+    else:
+        parts = [
+            f"{shape['mds']} MDS x {shape['mdts']} MDT",
+            f"{shape['oss']} OSS x {shape['osts']} OST",
+            f"{shape['clients']} clients",
+        ]
     if shape["mgs"] != "combined":
         parts.append(f"MGS {shape['mgs']}")
     if shape.get("failover"):
         parts.append(f"failover {shape['failover']}")
+    if shape["mds"] > 1 and shape.get("mdt_placement") == "consecutive":
+        parts.append("MDTs consecutive")
     return f"{n} VMs ({', '.join(parts)}), {vcpus} vCPU, {mem} MB{extra}"

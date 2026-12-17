@@ -17,6 +17,7 @@ Multiple kernel versions per target are supported (e.g., Rocky 9.5 and 9.7).
 
 ```bash
 sudo ./ltvm install                              # one-time host setup; macOS: no sudo
+                                                 # (Windows: see "Running on Windows")
 ./ltvm target fetch rocky9                       # container + kernel + image + Lustre
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single                          # mount Lustre inside the VM
@@ -53,8 +54,11 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   service is not in -- and a launchd job reloads ltvm's dnsmasq when a VM
   name is added. `ltvm doctor` reports anything missing; an install from
   before 2026-10-21 needs `./ltvm install` once more for the socket.
-- **Install Python deps first** with [uv](https://docs.astral.sh/uv/);
-  the system Python lacks PyYAML. `./ltvm` auto-uses `.venv/` when present.
+- **Python comes from [uv](https://docs.astral.sh/uv/).** The system
+  Python (3.9) is below ltvm's floor and lacks PyYAML, so `./ltvm
+  install` installs uv from Homebrew if needed and runs `uv sync`, which
+  puts a Python and the deps in `.venv/`. `./ltvm` uses `.venv/` from
+  then on.
 - **podman backend is pinned to `applehv`** (Apple's Hypervisor.framework).
   `./ltvm install` forces the applehv machine provider; ltvm has no use for
   the GPU-only libkrun backend.
@@ -78,11 +82,44 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   with nested virtualization enabled on the Apple Virtualization backend. See
   [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#apple-silicon----aarch64).
 
+## Running on Windows (WSL2)
+
+ltvm runs inside a WSL2 Linux distribution (Ubuntu 24.04 is the one we
+use) on Windows 11, with the same commands as on Linux, `sudo ./ltvm
+install` included. WSL2 needs a few settings first:
+
+- **systemd on.** ltvm's bridge and dnsmasq are systemd units. Recent
+  Ubuntu images for WSL turn it on; if `ps -p 1 -o comm=` does not print
+  `systemd`, add this to `/etc/wsl.conf`:
+
+  ```ini
+  [boot]
+  systemd=true
+  ```
+
+- **`/dev/kvm` present.** WSL2 on Windows 11 exposes nested
+  virtualization by default. If `/dev/kvm` is missing, set
+  `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`
+  (see [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#wsl2-windows)).
+  Windows 10's WSL2 has no nested virtualization, so VMs there would run
+  without KVM and are too slow to use.
+- **Enough memory.** WSL2 gets half of Windows' RAM by default, and every
+  VM's memory comes out of that. Raise it with `memory=` under `[wsl2]`
+  in `.wslconfig`.
+- **Work on the Linux file system.** Keep the Lustre tree and ltvm's
+  artifacts on the distribution's own disk (under `~`), not under
+  `/mnt/c`: Windows drives are much slower from WSL2 and are
+  case-insensitive.
+
+After changing `.wslconfig` or `/etc/wsl.conf`, run `wsl --shutdown` from
+Windows and open the distribution again. `ltvm install` switches WSL2 to
+`iptables-legacy` itself, and `ltvm doctor` checks the rest. vCPU pinning
+(`--pin`) does nothing on WSL2, whose CPUs are virtual processors.
+
 ```bash
 git clone git@github.com:lustre-tools/lustre-test-vms.git
 cd lustre-test-vms
 
-brew install uv && uv sync              # Python deps into .venv/
 ./ltvm install                          # NO sudo -- prompts internally
 ltvm doctor                             # sanity-check the host
 
@@ -354,7 +391,7 @@ Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
 `cluster` sub-actions (each takes `--help`):
 
 ```
-ltvm cluster create <name> [TARGET] <roles:vm[:disks]> ...   (needs root)
+ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ... (needs root)
 ltvm cluster destroy <name>...  Destroy clusters and every node (root)
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node
@@ -378,6 +415,12 @@ and accepts `--force`/`--yes` anyway. `cluster llmount` and `cluster
 deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
+
+With more than one MDS node, `cluster deploy` places the MDTs
+round-robin across them, as Autotest does: with two MDS nodes of two
+MDTs each, mds1 and mds3 are on the first and mds2 and mds4 on the
+second. `--mdt-placement consecutive` puts each node's MDTs in a run
+instead (mds1 and mds2 on the first node); later deploys keep it.
 
 For clusters with at least two clients, `cluster deploy` exports
 `/export/shared` from the MGS, mounts it at `/mnt/shared` on every
@@ -536,10 +579,41 @@ be unused on that host.  Never bare names like `testvm`.
 
 ### Host memory
 
-`create` and `start` refuse a VM when the running guests' memory (each
-one's `--mem`) plus the new one would exceed the host's RAM less a
-reserve of 25%, at least 1 GiB and at most 8 GiB. `--wait SECONDS`
-waits for room instead.
+On Linux, ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
+chooses another mode (`[memory] packing = reserved` or `measured`,
+under [Packing modes](#packing-modes)). It counts each guest by whether
+a suite queue can evict it:
+
+- A VM a person or agent makes (`ltvm create`, `ltvm cluster create`,
+  the clusters of `ltvm suite run`, other sessions' VMs) counts alone
+  at its worst case: 0.86 of its `--mem` (0.79 for a cluster node)
+  while KSM is merging, which is the most a test guest was seen to
+  hold, and all of its `--mem` when KSM is not. Nothing ever pauses or
+  destroys such a VM to make room.
+- The guests of a running `ltvm suite queue` count at what a test
+  guest holds on average, with one shared margin, because the queue
+  pauses or evicts its own guests if the host runs short.
+
+A VM starts when the host's available memory, less the reserve (25%
+of RAM, at least 1 GiB and at most 4 GiB unless `[memory] reserve`
+says), holds what the running guests may still grow to and the new
+one. `--wait SECONDS` waits for
+room instead. On 100 GB after the reserve that is 46 VMs of 2.5 GB
+with KSM merging and 40 without, where the reserved count admits 40;
+a queue fits 78 and 52 there.
+
+Pooled packing holds the reserve back from the memory available now.
+The reserved count held it back from the host's RAM (up to 8 GiB),
+and only 1 GiB from what is available. So where other programs
+already use memory (a desktop's browser and apps) and available
+memory is what limits, pooled admits up to the reserve less 1 GiB
+fewer: at most 3 GiB, about one VM of 2 GB on a host of 16 GB or more.
+`packing = reserved` in `[memory]` brings the old count back.
+
+The rest of this section, up to Packing modes, is the reserved count,
+which macOS always uses. `create` and `start` refuse a VM when the
+running guests' memory (each one's `--mem`) plus the new one would
+exceed the host's RAM less the reserve.
 
 On macOS the podman machine counts too, at its configured memory,
 whether it runs or not.  A build can start it after the guests are up.
@@ -584,10 +658,13 @@ start: 30+ 3 GB rocky9 guests each used 2-2.5 GB, and KSM shared enough
 of that to leave Sookie about 40 GB free.
 
 The kernel boots with KSM off.  `ltvm install` and `ltvm doctor --fix`
-turn it on, now and at boot (`/etc/tmpfiles.d/ltvm-ksm.conf`), and
-`ltvm doctor` reports it off and shows how much memory it shares when
-on.  `[host] ksm = leave` in `/etc/ltvm.conf` keeps the host's own
-setting.  Installing ksmtuned as well is recommended: it runs the
+turn it on, now and at boot (`/etc/tmpfiles.d/ltvm-ksm.conf`), with a
+scan rate that keeps up with a host full of guests: the kernel's
+scan-time advisor where it has one (6.9+, Ubuntu's 6.8), and zero pages
+merged.  `ltvm doctor` reports it off, or on but too slow to scan the
+guests' memory in a few minutes (as Ubuntu's own settings are), and
+shows how much memory it shares.  `[host] ksm = leave` in
+`/etc/ltvm.conf` keeps the host's own setting.  Installing ksmtuned as well is recommended: it runs the
 scanner only when memory is short, so it costs no CPU otherwise, and
 ltvm leaves a host where it is active to it.
 
@@ -615,6 +692,202 @@ so nobody has to pause KSM on the host. It costs host memory: like a
 shared-memory VM it counts at overcommit times its size. `ltvm list`
 marks it `no-ksm` (`no_ksm` in `--json`). On macOS, which has no page
 merging, the flag is accepted and does nothing.
+
+Memory a guest frees (page cache it drops, test files it deletes,
+processes that exit) goes back to the host. Each VM has a
+virtio-balloon device with free page reporting: the guest kernel tells
+QEMU which 2 MiB blocks it has free, and QEMU gives them back to the
+host. The balloon is never inflated, so the guest keeps all of
+`--mem`. Without it, a guest that wrote 1 GB to tmpfs and deleted it
+kept that 1 GB on the host; with it, the host had about 750 MB of it
+back within ten seconds. On a host with KSM on, a queue of sanity,
+sanityn and recovery-small held the same with it or without, because
+KSM already merges most freed guest memory as zero pages; with KSM off,
+a guest running sanity held 63% of its `--mem` with it against 72%
+without. It did not slow the tests.
+`--no-page-reporting` leaves the device off
+(`create` and `cluster create`), and an admin can turn it off for
+every VM that does not ask for it:
+
+```ini
+# /etc/ltvm.conf
+[memory]
+page_reporting = off
+```
+
+```bash
+ltvm vm set co1-single --page-reporting off   # on, off or default
+```
+
+About half of a test guest's free memory is in blocks smaller than 2
+MiB, because Lustre's slab objects are spread across it, so reporting
+alone leaves that half with the host. Guest reclaim, on by default, adds
+two guest kernel arguments: `page_reporting.page_reporting_order=3`,
+which reports free blocks down to 32 KiB, and `init_on_free=1`, which
+zeroes pages as they are freed so KSM can merge what is left. On Sookie,
+with KSM on, a 2 GiB guest running the review suites held 27% of its
+`--mem` with them against 47% without (a cluster node 22% against 28%),
+and the tests took the same time. `--no-guest-reclaim` leaves them out
+for one VM (`create`, `cluster create`), `[memory] guest_reclaim = off`
+for the host, and `--kernel-args` can override either argument
+(`init_on_free=0`):
+
+```bash
+ltvm vm set co1-single --guest-reclaim off    # on, off or default
+```
+
+#### Packing modes
+
+`[memory] packing` is `pooled` by default on Linux; `reserved` is the
+count above. The reserved count keeps a developer's machine safe, and
+it leaves a host that runs nothing but test VMs (a CI host, a shared
+build box) mostly empty: with KSM merging, a guest running the review
+suites holds a little under half of its `--mem` on average. Such a host
+can admit guests by what they hold instead:
+
+```ini
+# /etc/ltvm.conf -- only on a host that does nothing but run VMs
+[memory]
+packing = measured
+```
+
+Then a VM starts when the host's available memory holds, after the
+reserve, both what the new VM is expected to take at its peak
+(`packing_hold` of its `--mem`, 0.5 unless set) and what the running
+VMs may still grow into (each one's expected peak less what it holds
+now: its PSS, or its RSS when another user's PSS cannot be read). A
+VM with `--no-ksm` or shared memory is expected to take all of its
+`--mem`. Nothing starts while the kernel reports memory pressure (PSI
+`some avg10` above `packing_psi`, 5% unless set), and the running VMs'
+`--mem` together never passes `packing_cap` times the budget (3 unless
+set, or `overcommit` if that is larger), whatever they hold. A VM the
+reserved count would admit is always admitted, short of memory
+pressure, so the mode never packs tighter than the default.
+
+The hold only holds with KSM merging, so the mode needs KSM running on
+the host; without it ltvm says so and uses the reserved count.
+
+Packed by memory, a host runs more guests than its CPUs keep up with,
+so CPU is checked too: the running VMs' vCPUs together stay within
+`packing_vcpu_ratio` times the host's CPUs (1 unless set), and nothing
+starts while CPU PSI `some avg10` is above `packing_cpu_psi` (5% unless
+set). On a 28-thread host, tests ran at full speed with 0.8 vCPUs per
+thread; at 1.0 to 1.3 the same tests took 1.6 to 2.4 times as long and
+burned two to three times the CPU. `--wait` waits for all of it, and
+`ltvm list` shows the mode next to the budget. It is not for a
+desktop: the guests then hold most of the host's memory, and a burst
+in one can push the host into swap.
+
+`packing = pooled`, the default, sizes a suite queue's room from how
+much its guests' holds vary rather than from a fixed share, and adds a
+way out when that goes wrong. Guests do not all reach their peak at
+once, so it counts each queue guest at what a guest of its kind holds
+on average while tests run, and keeps one margin for all of them:
+three standard deviations of their summed hold, plus what they may
+grow in the few seconds before anything can react. On 100 GB, that is
+about 78 queue guests of 2.5 GB, 98 of 2 GB or 104 cluster nodes of
+2 GB with KSM merging, and 52 of 2.5 GB without KSM, where measured
+would fall back to 40. Guests booted with guest reclaim (see below)
+hold less, so a queue of them fits about 135 of 2.5 GB, 170 of 2 GB or
+209 cluster nodes of 2 GB with KSM merging. Every other guest counts
+at its worst case, as above, reclaim or not: 46 of 2.5 GB, 58 of 2 GB
+or 63 cluster nodes of 2 GB with KSM merging, and 40 of 2.5 GB without.
+
+It does not need KSM: it reads whether KSM is merging and takes the
+shares to match. KSM counts as merging when it is on and either the
+memory it saves (`pages_sharing` plus `ksm_zero_pages`) is at least
+15% of the QEMUs' resident memory, or it scans fast enough to cover
+that memory within 300 seconds, the line `ltvm doctor` reports past.
+With no guests yet, the scan settings decide: whether a scan of the
+host's memory takes at most 300 seconds. Other QEMUs are counted at
+what they hold plus a quarter of the rest of their `-m`
+(`packing_foreign`). A running guest nobody evicts can be counted at
+a share of its `-m` instead of its worst case (`packing_others`, 0 for
+what it holds now). Build containers (`ltvm build`, a deploy that
+rebuilds) count at what they hold plus room to grow to their memory
+limit, or `packing_build_mb` (8 GiB) without one.
+
+What it adds over measured is a watcher in `ltvm suite queue`, which
+reads MemAvailable, memory PSI and swap-out every 2 seconds:
+
+The watcher's lines come from the reserved count's reserve (25%, at
+most 8 GiB), not pooled admission's 4 GiB, so a 100 GB host keeps its
+8, 4 and 2 GiB lines.
+
+- Under the soft line (that reserve, unless `packing_soft` says), or
+  swapping out faster than `packing_swap_soft` MB/s, the queue starts
+  nothing.
+- Under the hard line (half the reserve), it pauses a build container
+  the queue's own deploy started, or the queue's guest with the least
+  work to lose (QMP `stop`; a cluster pauses whole). It resumes it when
+  memory comes back.
+- Under the kill line (a quarter of the reserve), or after a pause of
+  `packing_pause` seconds (60) that did not help, it destroys that
+  guest and runs the job again from the start. That is an eviction: it
+  is not a failure and does not use up the job's retry, and a job
+  evicted `packing_evictions` times (2) is not evicted again. The
+  summary counts evictions and the test time they threw away.
+
+Only the queue's own guests and build containers are paused or
+evicted. A developer's VM, another session's VM or build, and a queue
+job already evicted `packing_evictions` times are never touched. When
+the host is short and the queue has nothing left it may pause or
+evict, it starts nothing more and says so in its log. Each setting is in
+`[memory]` (`packing_k`, `packing_soft`, `packing_hard`, `packing_kill`
+as MiB, `NG` or `N%`, and the rest in `CLAUDE.md`), and
+`LTVM_SITE_CONFIG` points one run at its own file.
+
+A queue's guests are admitted on the CPU the host burns, not on the
+vCPUs handed out: a guest running tests burns about 0.7 of a host CPU
+whatever its vCPU count. A queue VM starts when the host's busy share over the last 2 seconds,
+plus the 0.72 CPU a single VM is expected to use (0.62 for a cluster
+node), stays within `packing_cpu_target` (85%) of the CPUs, and CPU
+PSI `some avg10` is under `packing_cpu_psi` (20% in this mode). The
+running VMs' vCPUs only have a loose ceiling, `packing_vcpu_ratio`
+times the CPUs (8 in this mode). On a 128-thread host with 100 GB that
+does nothing else, memory binds first: about 71 single VMs of 2.5 GB
+with KSM merging, where the CPU rule would allow about 150. Any other
+VM is held only to that vCPU ceiling, so a busy host does not stop a
+person's `ltvm create`, as under the reserved count.
+
+### Several suite queues on one host
+
+Suite queues running on the same host share it by weight. Each running
+queue is entitled to its weight over the sum of the weights
+(`ltvm suite queue --weight W`, default 1) of what the queues may use:
+the memory pooled packing would still admit plus what the queues' own
+guests count at, and the CPU under `packing_cpu_target`. A queue's use
+is the larger of its share of that memory and its share of that CPU.
+VMs that are not a queue's (`ltvm create`, clusters, builds, other
+users' QEMUs) are admitted as before and leave the queues less.
+
+A queue that needs less than its share leaves the rest to the others.
+When room frees, the queue furthest below its share gets it: a
+queue's new VM waits while another queue that is waiting for room
+uses less per unit of weight, unless there is room for both. A queue
+over its share also gives up a VM when its job ends, instead of
+running its next job there. So a second queue started on a host the
+first has filled reaches its share as the first queue's jobs finish.
+Nothing is evicted to make room for it.
+
+Queues find each other in `/var/tmp/ltvm-queues`, shared by every user
+like the build slots (`[memory] queue_registry` moves it). A queue that
+has died drops out on its own, and one whose entry cannot be read
+counts as ordinary load.
+
+Two commands report what a scheduler above ltvm needs. Both take
+`--json`, with stable keys documented in `CLAUDE.md`:
+
+```bash
+ltvm host capacity            # memory free to admit and what holds the
+                              # rest, KSM, CPU headroom, how many more
+                              # 2 GiB VMs or cluster nodes fit now, and
+                              # each running queue's weight, share and use
+ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
+                              # left in VM-minutes; estimated finish at
+                              # its current machines; target if set
+ltvm suite queue --status     # every queue running on this host
+```
 
 ### Fast networking between VMs: shmrdma
 

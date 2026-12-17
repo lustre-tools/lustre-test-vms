@@ -24,7 +24,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import numa_dist, rootless, shmrdma, site_config, vcpu_pin, vm_state
+from . import (
+    guest_reclaim,
+    host_ksm,
+    mem_packing,
+    mem_pool,
+    mem_watch,
+    numa_dist,
+    page_reporting,
+    queue_share,
+    rootless,
+    shmrdma,
+    site_config,
+    vcpu_pin,
+    vm_state,
+)
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
 from .nic_spec import speed_device_opts
@@ -33,6 +47,8 @@ from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
     GATEWAY,
+    ClusterInfo,
+    ClusterNotFound,
     VMInfo,
     VMNotFound,
     qemu_binary_for_arch,
@@ -167,6 +183,10 @@ def _cgroup_memory_limit_mb(
 # rest.
 _HOST_MEM_RESERVE_FLOOR_MB = 1024
 _HOST_MEM_RESERVE_CAP_MB = 8192
+# Pooled packing's admission reserve: it is held back from MemAvailable,
+# not MemTotal, so the reserved count's 8 GiB would cost a desktop that
+# much on top of what its other programs already hold.
+_POOLED_RESERVE_CAP_MB = 4096
 _HOST_MEM_RESERVE_PERCENT = 25
 
 # ``[memory] reserve``: MiB, or with a M/G suffix, or a percentage.
@@ -213,9 +233,11 @@ def _warn_site_config(problem: str) -> None:
         )
 
 
-def _memory_reserve(total_mb: int) -> int:
+def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
     """/etc/ltvm.conf's ``[memory] reserve`` for a host of ``total_mb``,
-    or the default: 25%, at least 1 GiB and at most 8 GiB.
+    or the default: 25%, at least 1 GiB and at most 8 GiB, or at most
+    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled).
+    The pooled watcher's lines take the 8 GiB default (watch_reserve).
 
     A desktop host -- a Mac running a podman machine, a browser and the
     agents' apps beside its VMs -- needs a good share for itself;
@@ -223,8 +245,11 @@ def _memory_reserve(total_mb: int) -> int:
     everything else crawl.  The default's 25% covers a 24 GiB Mac; the
     setting is for a host that needs more, or less.
     """
+    if pooled is None:
+        packing = mem_packing.settings()
+        pooled = packing is not None and packing.pooled
     default = min(
-        _HOST_MEM_RESERVE_CAP_MB,
+        _POOLED_RESERVE_CAP_MB if pooled else _HOST_MEM_RESERVE_CAP_MB,
         max(
             _HOST_MEM_RESERVE_FLOOR_MB,
             total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
@@ -260,6 +285,13 @@ def _memory_reserve(total_mb: int) -> int:
     return reserve_mb
 
 
+def watch_reserve(total_mb: int) -> int:
+    """The reserve the pooled watcher's lines come from: ``[memory]
+    reserve``, or the default without pooled admission's 4 GiB cap, so
+    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines."""
+    return _memory_reserve(total_mb, pooled=False)
+
+
 @dataclass(frozen=True)
 class MemoryBudget:
     """What the VMs on this host may commit, as create and start count it."""
@@ -268,6 +300,8 @@ class MemoryBudget:
     source: str  # which of the two
     reserve_mb: int
     overcommit: float
+    # [memory] packing = measured; overcommit is then its packing_cap.
+    packing: mem_packing.Packing | None = None
 
     @property
     def budget_mb(self) -> int:
@@ -280,9 +314,20 @@ class MemoryBudget:
         return int(self.budget_mb * self.overcommit)
 
     def describe(self) -> str:
-        return (
+        text = (
             f"{self.source} {self.total_mb} MiB - {self.reserve_mb} MiB reserve"
         )
+        if self.packing is not None and self.packing.pooled:
+            text += (
+                f", packing pooled (k {self.packing.k:g}, "
+                f"cap {self.packing.cap:g})"
+            )
+        elif self.packing is not None:
+            text += (
+                f", packing measured (hold {self.packing.hold:g}, "
+                f"cap {self.packing.cap:g})"
+            )
+        return text
 
 
 def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
@@ -295,8 +340,15 @@ def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
     cgroup_mb = _cgroup_memory_limit_mb(relative=cgroup)
     if 0 < cgroup_mb < total_mb:
         total_mb, source = cgroup_mb, "cgroup memory.max"
+    packing = mem_packing.settings()
     return MemoryBudget(
-        total_mb, source, _memory_reserve(total_mb), _memory_overcommit()
+        total_mb,
+        source,
+        _memory_reserve(total_mb, packing is not None and packing.pooled),
+        max(packing.cap, _memory_overcommit())
+        if packing
+        else _memory_overcommit(),
+        packing,
     )
 
 
@@ -502,6 +554,13 @@ class LiveMemory:
     available_mb: int
     # The kernel's own pressure level when it is not normal, else "".
     pressure: str = ""
+    # Memory PSI's some avg10 when it made the pressure critical.
+    psi: float | None = None
+
+    def describe_pressure(self) -> str:
+        if self.psi is None:
+            return self.pressure
+        return f"{self.pressure} (PSI some avg10 {self.psi:g}%)"
 
 
 def live_memory() -> LiveMemory | None:
@@ -551,6 +610,17 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     live = live_memory()
     if live is None:
         return None
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        found = pooled_room([], False, skip, packing, live)
+        return found[0].room, found[1]
+    if packing is not None:
+        return _measured_headroom(live, packing, skip)
+    return _reserved_room(live, skip), live
+
+
+def _reserved_room(live: LiveMemory, skip: str) -> int:
+    """live_headroom's room under the reserved count."""
     untouched = 0.0
     overcommit = _memory_overcommit()
     for other in _running_vms(skip=skip):
@@ -559,8 +629,292 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
         resident = resident_mb(other.pid) or 0
         left = max(0, other.mem - resident)
         untouched += left if other.unmerged_ram else left / overcommit
-    room = live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+    return live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+
+
+def live_admits(
+    mems: list[int],
+    unmerged: bool,
+    skip: str = "",
+    kind: str = "single",
+    owner: str | None = None,
+    reclaim: bool = False,
+) -> tuple[bool, int, int, LiveMemory] | None:
+    """Whether guests of *mems* MiB fit the host's live numbers now,
+    with what they must find room for, the room and those numbers; None
+    when the host cannot say.  Measured packing admits whatever the
+    reserved count would, unless memory pressure stops everything.
+    Under pooled packing *owner* (the new guests' owner id) says
+    whether a suite queue may evict them (mem_watch.evictable)."""
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        live = live_memory()
+        if live is None:
+            return None
+        pool, live = pooled_room(
+            mems, unmerged, skip, packing, live, kind, owner, reclaim
+        )
+        headroom, need = pool.room, pool.need
+    else:
+        room = live_headroom(skip=skip)
+        if room is None:
+            return None
+        headroom, live = room
+        need = sum(admitted_mb(m, unmerged) for m in mems)
+    if live.pressure == REFUSING_PRESSURE:
+        return False, need, headroom, live
+    if need <= headroom:
+        return True, need, headroom, live
+    # Not under pooled packing: the reserved count admits down to 1 GiB
+    # available, under the watcher's lines, and the watcher would then
+    # evict what it let in.
+    fits = (
+        packing is not None
+        and not packing.pooled
+        and sum(mems) <= _reserved_room(live, skip)
+    )
+    return fits, need, headroom, live
+
+
+def _measured_headroom(
+    live: LiveMemory, packing: mem_packing.Packing, skip: str
+) -> tuple[int, LiveMemory]:
+    """live_headroom under ``[memory] packing = measured``: what is
+    available, less what the running guests may yet grow into and the
+    reserve; critical pressure when memory PSI is over packing_psi."""
+    psi = mem_packing.psi_some_avg10()
+    if psi is not None and psi > packing.psi:
+        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+    growth = sum(
+        mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
+        for o in _running_vms(skip=skip)
+    )
+    reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
+    return live.available_mb - growth - reserve, live
+
+
+def pooled_room(
+    mems: list[int],
+    unmerged: bool,
+    skip: str,
+    packing: mem_packing.Packing,
+    live: LiveMemory,
+    kind: str = "single",
+    owner: str | None = None,
+    reclaim: bool = False,
+) -> tuple[mem_pool.Room, LiveMemory]:
+    """The pooled count (mem_pool) for new guests of *mems* MiB owned by
+    *owner* (*skip* names the new guest), booted with guest reclaim when
+    *reclaim*, with the live numbers;
+    critical pressure when memory PSI is over packing_psi.  Guests a
+    suite queue may evict pool; the rest count at their worst case, and
+    other QEMUs and build containers at what they may grow."""
+    psi = mem_packing.psi_some_avg10()
+    if psi is not None and psi > packing.psi:
+        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+    guests, tenants, ksm = pooled_inputs(packing, skip)
+    evict = mem_watch.evictable(owner, skip)
+    room = mem_pool.plan(
+        live.available_mb,
+        _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
+        guests,
+        tenants,
+        [(m, kind, unmerged, evict) for m in mems],
+        packing,
+        ksm,
+        reclaim,
+    )
     return room, live
+
+
+def pooled_inputs(
+    packing: mem_packing.Packing, skip: str = ""
+) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
+    """What pooled packing counts: every running ltvm guest but *skip*,
+    the other QEMUs and build containers, and whether KSM merges."""
+    counters = mem_pool.ksm_counters()
+    nodes = _cluster_nodes()
+    guests = []
+    pids = {os.getpid()}
+    now = time.time()
+    seen: dict[Path, dict[str, object] | None] = {}
+    for o in _running_vms(skip=skip):
+        pids.add(o.pid)
+        guests.append(
+            mem_pool.Guest(
+                o.name,
+                o.mem,
+                mem_pool.held_mb(o.pid, counters),
+                mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
+                mem_watch.evictable(o.owner_id, o.name, now, seen),
+                o.unmerged_ram,
+                now - float(o.last_boot or now),
+                o.owner_id or "",
+                reclaim=guest_reclaim.booted_with(o.pid),
+            )
+        )
+    tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
+        packing.build_mb
+    )
+    guests_mb = host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") >> 20
+    return guests, tenants, mem_pool.ksm_merging(counters, guests_mb)
+
+
+@dataclass
+class ShareView:
+    """The host as the queues' fair share sees it (queue_share)."""
+
+    pool: mem_pool.Room
+    live: LiveMemory
+    cap: queue_share.Capacity
+    queues: list[queue_share.QueueUse]
+    room_cpus: float  # CPU admission's room for queue guests, before new
+
+
+def share_view(
+    mems: list[int],
+    kind: str,
+    owner: str | None,
+    skip: str = "",
+    busy: float | None = None,
+    queues: list[queue_share.QueueUse] | None = None,
+    reclaim: bool = False,
+) -> ShareView | None:
+    """The pooled count for new guests *mems* of *owner*, with the
+    running queues (from the registry unless given), what each uses and
+    what they share; None when packing is not pooled or the host cannot
+    say.  *busy* is the host's busy CPU share (None: CPU unknown);
+    *reclaim* says the new guests boot with guest reclaim."""
+    packing = mem_packing.settings()
+    if packing is None or not packing.pooled:
+        return None
+    live = live_memory()
+    if live is None:
+        return None
+    if queues is None:
+        queues = queue_share.running()
+    pool, live = pooled_room(
+        mems, False, skip, packing, live, kind, owner, reclaim
+    )
+    cap, room_cpus = fill_queues(pool, queues, packing, busy)
+    return ShareView(pool, live, cap, queues, room_cpus)
+
+
+def fill_queues(
+    pool: mem_pool.Room,
+    queues: list[queue_share.QueueUse],
+    packing: mem_packing.Packing,
+    busy: float | None,
+) -> tuple[queue_share.Capacity, float]:
+    """Fill in each queue's use from *pool*'s count of its guests, and
+    return what the queues share and CPU admission's room (inf when
+    *busy* is unknown)."""
+    for q in queues:
+        u = pool.owners.get(q.owner)
+        if u is not None:
+            q.mem_mb, q.cpus, q.guests = u.mem_mb, u.cpus, u.guests
+    cpus = mem_packing.host_cpus()
+    cap = queue_share.capacity(
+        pool.room, queues, cpus, packing.cpu_target, busy
+    )
+    room_cpus = (
+        math.inf if busy is None else packing.cpu_target * cpus - busy * cpus
+    )
+    return cap, room_cpus
+
+
+def _cluster_started(vm: VMInfo) -> bool:
+    """Whether another node of the queue machine *vm* is part of (named
+    by queue_share.MACHINE_ENV) already runs."""
+    machine = os.environ.get(queue_share.MACHINE_ENV, "")
+    if not machine or machine == vm.name:
+        return False
+    return any(
+        o.owner_id == vm.owner_id and o.name.startswith(f"{machine}-")
+        for o in _running_vms(skip=vm.name)
+    )
+
+
+def _share_shortfall(
+    vm: VMInfo, busy: float | None, evictable: bool
+) -> _Shortfall | None:
+    """Under pooled packing, hold a suite queue's guest while another
+    queue waiting for room is further below its fair share and the room
+    would not take both (queue_share)."""
+    if not evictable or not vm.owner_id:
+        return None
+    queues = queue_share.running()
+    if len(queues) < 2 or not any(q.owner == vm.owner_id for q in queues):
+        return None
+    if not any(q.waiting and q.owner != vm.owner_id for q in queues):
+        return None
+    if _cluster_started(vm):
+        return None
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    view = share_view(
+        [vm.mem],
+        kind,
+        vm.owner_id,
+        vm.name,
+        busy,
+        queues,
+        guest_reclaim.expected(vm),
+    )
+    if view is None:
+        return None
+    me = next(q for q in queues if q.owner == vm.owner_id)
+    other = queue_share.yield_to(
+        view.cap,
+        me,
+        view.pool.need,
+        mem_pool.CPU_PRIORS[kind],
+        view.pool.room,
+        view.room_cpus,
+        queues,
+    )
+    if other is None:
+        return None
+    use = queue_share.use_of(view.cap, me)
+    theirs = queue_share.use_of(view.cap, other)
+    return _Shortfall(
+        f"holding VM '{vm.name}' for a queue further below its fair share\n"
+        f"  this queue:   weight {me.weight:g}, using {use:.0%} of what "
+        f"the queues share ({me.mem_mb} MiB, {me.cpus:.1f} CPUs)\n"
+        f"  waiting:      {other.info.get('queue_dir') or other.owner}, "
+        f"weight {other.weight:g}, using {theirs:.0%}\n"
+        f"  shared:       {view.cap.mem_mb} MiB, {view.cap.cpus:.1f} CPUs "
+        f"among {len(queues)} queues",
+        True,
+    )
+
+
+def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
+    """What a queue's new guest of *mem* MiB waits for: its expected
+    hold with KSM merging (all of it unmerged) and its expected CPU."""
+    share, _ = mem_pool.prior(kind, True)
+    mb = mem if unmerged else math.ceil(share * mem)
+    return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
+
+
+def _cluster_nodes() -> set[str]:
+    """The names of every cluster's nodes."""
+    names: set[str] = set()
+    for c in ClusterInfo.all_names():
+        try:
+            names.update(n.name for n in ClusterInfo.load(c).get_nodes())
+        except (ClusterNotFound, RuntimeError, ValueError, OSError):
+            continue
+    return names
+
+
+def admitted_mb(mem: int, unmerged: bool) -> int:
+    """What a new guest of *mem* MiB must find room for now: its whole
+    ``-m``, or under ``[memory] packing = measured`` what it is
+    expected to hold."""
+    packing = mem_packing.settings()
+    if packing is None:
+        return mem
+    return mem_packing.expected_mb(mem, unmerged, packing)
 
 
 def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
@@ -572,20 +926,48 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     reserve is not taken off again: what is already in use is out of
     the available figure.
     """
-    room = live_headroom(skip=vm.name)
-    if room is None:
+    reclaim = guest_reclaim.expected(vm)
+    verdict = live_admits(
+        [vm.mem],
+        vm.unmerged_ram,
+        skip=vm.name,
+        owner=vm.owner_id,
+        reclaim=reclaim,
+    )
+    if verdict is None:
         return None
-    headroom, live = room
-    if live.pressure != REFUSING_PRESSURE and vm.mem <= headroom:
+    fits, need, headroom, live = verdict
+    if fits:
         return None
     lines = [f"not enough free host memory to start VM '{vm.name}' now"]
     if live.pressure:
-        lines.append(f"  memory pressure: {live.pressure}")
+        lines.append(f"  memory pressure: {live.describe_pressure()}")
+    lines.append(f"  requested:    {vm.mem} MiB")
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        pool, _ = pooled_room(
+            [vm.mem],
+            vm.unmerged_ram,
+            vm.name,
+            packing,
+            live,
+            owner=vm.owner_id,
+            reclaim=reclaim,
+        )
+        lines += pool.describe()
+    elif need != vm.mem:
+        lines.append(
+            f"  expected:     {need} MiB at its peak ([memory] packing = "
+            "measured)"
+        )
+    less = (
+        "may yet grow into and the reserve"
+        if mem_packing.settings()
+        else f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB"
+    )
     lines += [
-        f"  requested:    {vm.mem} MiB",
         f"  available:    {live.available_mb} MiB",
-        f"  room:         {max(0, headroom)} MiB, less what running VMs "
-        f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB",
+        f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
         "running VMs and other programs hold this memory; close "
         "programs, stop VMs, or --wait SECONDS",
@@ -642,7 +1024,14 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
         f"  host budget:  {budget_mb} MiB "
         f"({total_source} {host_total_mb} MiB - {reserve_mb} MiB reserve)",
     ]
-    if overcommit != 1.0:
+    if budget.packing is not None:
+        lines.append(
+            f"  packing:      {budget.packing.mode} ({site_config.path()}), "
+            "so running "
+            f"VMs may commit {limit_mb} MiB, packing_cap {overcommit:g} "
+            f"times the budget"
+        )
+    elif overcommit != 1.0:
         lines.append(
             f"  overcommit:   {overcommit:g} ({site_config.path()}), so "
             f"running VMs may commit {limit_mb} MiB, but no single VM "
@@ -681,6 +1070,96 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
         "\n".join(lines),
         needed_mb <= budget_mb and podman_mb + charged <= limit_mb,
     )
+
+
+def _cpu_shortfall(
+    vm: VMInfo, busy: float | None = None, evictable: bool | None = None
+) -> _Shortfall | None:
+    """Why the host has no CPU for ``vm`` now, under ``[memory] packing
+    = measured`` or ``pooled``; None in the reserved mode, which leaves
+    CPU alone.  *evictable* (None: look it up) says whether a suite
+    queue may evict ``vm``, which pooled's CPU rule needs.
+
+    Packed by memory, a host runs more guests than it has cores, so
+    their vCPUs are capped at packing_vcpu_ratio times the host's CPUs,
+    and nothing starts while CPU PSI's some avg10 is above
+    packing_cpu_psi: runnable threads already wait for a CPU.
+    """
+    packing = mem_packing.settings()
+    if packing is None:
+        return None
+    if packing.pooled:
+        if evictable is None:
+            evictable = mem_watch.evictable(vm.owner_id, vm.name)
+        return _pooled_cpu_shortfall(vm, packing, busy, evictable)
+    cpus = mem_packing.host_cpus()
+    limit = int(cpus * packing.vcpu_ratio)
+    used = sum(o.vcpus for o in _running_vms(skip=vm.name))
+    psi = mem_packing.cpu_psi_some_avg10()
+    busy = psi is not None and psi > packing.cpu_psi
+    if used + vm.vcpus <= limit and not busy:
+        return None
+    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    if busy:
+        lines.append(
+            f"  CPU pressure: PSI some avg10 {psi:g}% "
+            f"(packing_cpu_psi {packing.cpu_psi:g}%)"
+        )
+    lines += [
+        f"  requested:    {vm.vcpus} vCPUs",
+        f"  running VMs:  {used} vCPUs of {limit} "
+        f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
+        "",
+        "stop VMs, or --wait SECONDS",
+    ]
+    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+
+
+def _pooled_cpu_shortfall(
+    vm: VMInfo,
+    packing: mem_packing.Packing,
+    busy: float | None,
+    evictable: bool = True,
+) -> _Shortfall | None:
+    """Under pooled packing, CPU is what the host burns: for a guest a
+    suite queue may evict, its busy share (*busy*, read before the
+    launch lock) plus the new guest's expected use must stay within
+    packing_cpu_target of its CPUs, with CPU PSI under packing_cpu_psi.
+    Any other guest is someone's to use now, as under the reserved
+    count, so only the ceiling holds it: the running guests' vCPUs
+    under packing_vcpu_ratio times the CPUs, far above the others."""
+    cpus = mem_packing.host_cpus()
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    expect = mem_pool.CPU_PRIORS[kind]
+    burned = None if busy is None or not evictable else busy * cpus
+    over_busy = (
+        burned is not None and burned + expect > packing.cpu_target * cpus
+    )
+    limit = int(cpus * packing.vcpu_ratio)
+    used = sum(o.vcpus for o in _running_vms(skip=vm.name))
+    psi = mem_packing.cpu_psi_some_avg10() if evictable else None
+    pressed = psi is not None and psi > packing.cpu_psi
+    if not over_busy and not pressed and used + vm.vcpus <= limit:
+        return None
+    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    if burned is not None:
+        lines.append(
+            f"  host busy:    {burned:.1f} of {cpus} CPUs, and the new "
+            f"guest is expected to burn {expect:g} "
+            f"(packing_cpu_target {packing.cpu_target:g})"
+        )
+    if pressed:
+        lines.append(
+            f"  CPU pressure: PSI some avg10 {psi:g}% "
+            f"(packing_cpu_psi {packing.cpu_psi:g}%)"
+        )
+    lines += [
+        f"  running VMs:  {used} vCPUs, ceiling {limit} "
+        f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
+        "",
+        "stop VMs, or --wait SECONDS",
+    ]
+    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
 
 
 @contextmanager
@@ -804,6 +1283,19 @@ def host_node_cpus(node: int) -> str:
 
 
 @functools.cache
+def ksmtuned_visible(qemu_bin: str, kvm: bool) -> list[str]:
+    """argv that runs *qemu_bin* with its bare name as argv[0] under KVM.
+
+    ksmtuned counts guest memory from ``pgrep -f
+    '^qemu-system.*-enable-kvm'``, which a full path such as
+    /opt/qemu/bin/qemu-system-x86_64 never matches, so it saw no ltvm
+    guests and kept KSM off.  comm and /proc/PID/exe are unchanged.
+    """
+    if not kvm:
+        return [qemu_bin]
+    return ["bash", "-c", 'exec -a "${0##*/}" "$0" "$@"', qemu_bin]
+
+
 def qemu_binds_numa(qemu_bin: str) -> bool:
     """Whether *qemu_bin* can bind memory backends to host nodes.
 
@@ -1314,29 +1806,68 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
 
     deadline = time.monotonic() + wait_seconds
     waited = False
-    while True:
-        with _launch_lock():
-            shortfall = _memory_shortfall(vm)
-            if shortfall is None:
-                _start_qemu(vm)
-                return
-        if not shortfall.fits_when_idle:
-            die(shortfall.message)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if waited:
-                die(
-                    f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s"
-                )
-            die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
-        if not waited:
-            print(
-                f"{shortfall.message.splitlines()[0]}; waiting up to "
-                f"{wait_seconds}s for room",
-                file=sys.stderr,
+    marker: queue_share.Held | None = None
+    try:
+        while True:
+            # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
+            # only a guest a suite queue may evict is held to it.
+            packing = mem_packing.settings()
+            evict = (
+                packing is not None
+                and packing.pooled
+                and mem_watch.evictable(vm.owner_id, vm.name)
             )
+            busy = mem_packing.cpu_busy() if evict else None
+            with _launch_lock():
+                shortfall = (
+                    _memory_shortfall(vm)
+                    or _cpu_shortfall(vm, busy, evict)
+                    or _share_shortfall(vm, busy, evict)
+                )
+                if shortfall is None:
+                    _start_qemu(vm)
+                    return
+            if evict and marker is None and wait_seconds and vm.owner_id:
+                # Other queues' creates hold back for this one while it
+                # is further below its share (queue_share).
+                kind = (
+                    mem_pool.NODE
+                    if vm.name in _cluster_nodes()
+                    else mem_pool.SINGLE
+                )
+                want_mb, want_cpus = queue_want(vm.mem, kind, vm.unmerged_ram)
+                marker = queue_share.wait_marker(
+                    vm.owner_id, want_mb, want_cpus
+                )
+            _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
             waited = True
-        time.sleep(min(_MEMORY_POLL_SECONDS, remaining))
+    finally:
+        if marker is not None:
+            marker.close()
+
+
+def _launch_wait(
+    vm: VMInfo,
+    shortfall: _Shortfall,
+    wait_seconds: int,
+    deadline: float,
+    waited: bool,
+) -> None:
+    """Refuse *vm* for *shortfall*, or wait a poll for room."""
+    if not shortfall.fits_when_idle:
+        die(shortfall.message)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if waited:
+            die(f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s")
+        die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
+    if not waited:
+        print(
+            f"{shortfall.message.splitlines()[0]}; waiting up to "
+            f"{wait_seconds}s for room",
+            file=sys.stderr,
+        )
+    time.sleep(min(_MEMORY_POLL_SECONDS, remaining))
 
 
 def _shmrdma_preflight(vm: VMInfo) -> None:
@@ -1386,6 +1917,58 @@ NMI_PANIC_ARGS = (
 # A tickless guest reprograms its TSC deadline timer, a trapped MSR
 # write, on every idle entry and exit (docs/VM_EXIT_OVERHEAD.md).
 KVM_TICK_ARGS = " nohz=off"
+CPUINFO = Path("/proc/cpuinfo")
+TICK_SETTINGS = ("auto", "periodic", "tickless")
+
+
+def host_is_vm() -> bool:
+    """Whether this host is itself a virtual machine.
+
+    Every x86 hypervisor sets the CPUID hypervisor bit for its guests
+    (Hyper-V under WSL2 among them) and bare metal never has it.
+    """
+    try:
+        with CPUINFO.open() as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return "hypervisor" in line.split()
+    except OSError:
+        pass
+    return False
+
+
+def periodic_tick() -> bool:
+    """Whether an x86_64 KVM guest boots with ``nohz=off``.
+
+    On bare metal it saves exits on every wake-up of a busy guest.
+    Nested, each tick is a nested exit, and on a loaded host an idle
+    guest's tick costs up to a host CPU, so ``auto`` leaves it tickless.
+    ``[host] tick = periodic | tickless`` in /etc/ltvm.conf forces one.
+    """
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(site_config.path())
+        setting = parser.get("host", "tick", fallback="auto").strip()
+    except configparser.Error as e:
+        _warn_tick(str(e))
+        setting = "auto"
+    if setting not in TICK_SETTINGS:
+        _warn_tick(
+            f"tick must be one of {', '.join(TICK_SETTINGS)}, not {setting!r}"
+        )
+        setting = "auto"
+    if setting == "auto":
+        return not host_is_vm()
+    return setting == "periodic"
+
+
+def _warn_tick(problem: str) -> None:
+    if problem not in _site_config_warned:
+        _site_config_warned.add(problem)
+        print(
+            f"warning: ignoring [host] tick in {site_config.path()}: {problem}",
+            file=sys.stderr,
+        )
 
 
 def _start_qemu(vm: VMInfo) -> None:
@@ -1465,7 +2048,7 @@ def _start_qemu(vm: VMInfo) -> None:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if "accel=kvm" in qemu_machine_for_arch("x86_64"):
+        if "accel=kvm" in qemu_machine_for_arch("x86_64") and periodic_tick():
             boot_args += KVM_TICK_ARGS
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
@@ -1476,6 +2059,7 @@ def _start_qemu(vm: VMInfo) -> None:
     # Lustre console messages during tests are logged as before.
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
+    boot_args += guest_reclaim.kernel_args(vm)
     # Last, so that a parameter whose last occurrence wins
     # (crashkernel=, panic=) takes the user's value.
     if vm.kernel_args:
@@ -1687,8 +2271,12 @@ def _start_qemu(vm: VMInfo) -> None:
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not macos and vhost_net_usable(as_user)
 
+    if "accel=kvm" in machine:
+        # ksmtuned starts KSM only for processes whose command line
+        # starts with "qemu-system" and holds -enable-kvm.
+        accel_args = ["-enable-kvm", *accel_args]
     qemu_args = [
-        qemu_bin,
+        *ksmtuned_visible(qemu_bin, "accel=kvm" in machine),
         "-name",
         vm.name,
         *accel_args,
@@ -1859,6 +2447,7 @@ def _start_qemu(vm: VMInfo) -> None:
 
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
+    qemu_args += page_reporting.qemu_args(vm)
 
     pin_plan = vcpu_pin.plan_for(vm)
     if vm.host_node >= 0:

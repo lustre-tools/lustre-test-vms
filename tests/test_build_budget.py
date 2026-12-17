@@ -1,0 +1,501 @@
+"""The host-wide build budget: its arithmetic, its slots and the retry."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from ltvm_pkg import build_budget as bb
+from ltvm_pkg.build_budget import Grant, Holder
+
+
+def _settings(tmp_path: Path, **kw: object) -> bb.Settings:
+    values: dict = {
+        "max_jobs": 128,
+        "max_jobs_per_build": 128,
+        "min_jobs": 4,
+        "job_mb": 512,
+        "reserve_mb": 1024,
+        "memory_limit": True,
+        "slots": tmp_path / "slots",
+    }
+    values.update(kw)
+    return bb.Settings(**values)
+
+
+def _running(jobs: int, mem_mb: int | None = None) -> Holder:
+    return Holder(
+        jobs=jobs, mem_mb=1024 + jobs * 512 if mem_mb is None else mem_mb
+    )
+
+
+WAITING = Holder(jobs=0, mem_mb=0, waiting=True)
+
+
+class TestPlan:
+    def test_alone_capped_by_available_memory(self, tmp_path: Path) -> None:
+        # Sookie's hang: 128 CPUs, ~17 GB available
+        s = _settings(tmp_path)
+        g = bb.plan(s, base_mb=1024, avail_mb=17 * 1024, others=[])
+        assert g == Grant(30, 1024 + 30 * 512)
+
+    def test_alone_with_memory_to_spare_takes_every_cpu(
+        self, tmp_path: Path
+    ) -> None:
+        s = _settings(tmp_path, max_jobs=8, max_jobs_per_build=8)
+        g = bb.plan(s, base_mb=1024, avail_mb=64 * 1024, others=[])
+        assert g is not None and g.jobs == 8
+
+    def test_alone_always_runs(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        g = bb.plan(s, base_mb=1024, avail_mb=100, others=[])
+        assert g is not None and g.jobs == 1
+
+    def test_without_meminfo_counts_cpus_only(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path, max_jobs=6, max_jobs_per_build=6)
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[])
+        assert g is not None and g.jobs == 6
+
+    def test_per_build_cap(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path, max_jobs_per_build=32)
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[])
+        assert g is not None and g.jobs == 32
+
+    def test_fair_share_among_running_and_waiting(self, tmp_path: Path) -> None:
+        # three others: the share is a quarter of the host
+        s = _settings(tmp_path)
+        others = [_running(32), _running(32), WAITING]
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=others)
+        assert g is not None and g.jobs == 32
+
+    def test_share_never_below_min_jobs(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        others = [_running(4)] + [WAITING] * 49
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=others)
+        assert g is not None and g.jobs == 4
+
+    def test_waits_when_cpus_are_taken(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[_running(126)])
+        assert g is None
+
+    def test_running_builds_count_at_their_whole_charge(
+        self, tmp_path: Path
+    ) -> None:
+        # 20 GB available less 1 GB reserve less a 15 GB charge leaves
+        # 4 GB: a 1 GB base and six jobs
+        s = _settings(tmp_path)
+        g = bb.plan(
+            s,
+            base_mb=1024,
+            avail_mb=20 * 1024,
+            others=[_running(8, mem_mb=15 * 1024)],
+        )
+        assert g is not None and g.jobs == 6
+
+    def test_waits_when_memory_is_taken(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        g = bb.plan(
+            s,
+            base_mb=1024,
+            avail_mb=20 * 1024,
+            others=[_running(8, mem_mb=17 * 1024)],
+        )
+        assert g is None
+
+    def test_waiting_builds_alone_do_not_block(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path, max_jobs=16, max_jobs_per_build=16)
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[WAITING])
+        assert g is not None and g.jobs == 8
+
+    def test_explicit_jobs_granted_as_given(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        g = bb.plan(
+            s, base_mb=1024, avail_mb=None, others=[_running(8)], want=64
+        )
+        assert g == Grant(64, 1024 + 64 * 512)
+
+    def test_explicit_jobs_wait_until_they_fit(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        g = bb.plan(
+            s, base_mb=1024, avail_mb=None, others=[_running(100)], want=64
+        )
+        assert g is None
+
+    def test_explicit_jobs_alone_run_whatever_the_budget(
+        self, tmp_path: Path
+    ) -> None:
+        s = _settings(tmp_path, max_jobs=4, max_jobs_per_build=4)
+        g = bb.plan(s, base_mb=1024, avail_mb=2048, others=[], want=16)
+        assert g is not None and g.jobs == 16
+
+    def test_why_waiting_names_the_holders(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        holder = Holder(
+            jobs=124,
+            mem_mb=9000,
+            pid=42,
+            user="alice",
+            kind="lustre",
+            what="/home/alice/lustre",
+            since=time.time(),
+        )
+        text = bb.why_waiting(
+            s,
+            base_mb=1024,
+            avail_mb=20000,
+            others=[holder, WAITING],
+            want=None,
+        )
+        assert "1 build(s) hold 124 of the host's 128 make jobs" in text
+        assert "9000 MB of memory (20000 MB available" in text
+        assert "1 other build(s) also wait" in text
+        assert "alice lustre /home/alice/lustre -j124" in text
+
+
+class TestSettings:
+    def _conf(self, tmp_path: Path, text: str, monkeypatch) -> None:
+        conf = tmp_path / "ltvm.conf"
+        conf.write_text(text)
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+
+    def test_defaults(self, monkeypatch, tmp_path: Path) -> None:
+        monkeypatch.delenv(bb.SLOTS_ENV)
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 28)
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 24000})
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build, s.min_jobs) == (28, 28, 4)
+        assert (s.job_mb, s.reserve_mb) == (512, 2400)
+        assert s.memory_limit
+        assert s.slots == bb.DEFAULT_SLOTS
+
+    def test_reserve_bounds(self, monkeypatch) -> None:
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 4000})
+        assert bb.settings().reserve_mb == 1024
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 512000})
+        assert bb.settings().reserve_mb == 4096
+
+    def test_site_config(self, monkeypatch, tmp_path: Path) -> None:
+        monkeypatch.delenv(bb.SLOTS_ENV)
+        self._conf(
+            tmp_path,
+            "[build]\nmax_jobs = 64\nmax_jobs_per_build = 16\n"
+            "min_jobs = 2\njob_mb = 768\nreserve = 6G\n"
+            "memory_limit = off\nslots = /srv/ltvm-slots\n",
+            monkeypatch,
+        )
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build, s.min_jobs) == (64, 16, 2)
+        assert (s.job_mb, s.reserve_mb) == (768, 6144)
+        assert not s.memory_limit
+        assert s.slots == Path("/srv/ltvm-slots")
+
+    def test_reserve_percent(self, monkeypatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 100000})
+        self._conf(tmp_path, "[build]\nreserve = 20%\n", monkeypatch)
+        assert bb.settings().reserve_mb == 20000
+
+    def test_bad_values_warn_and_default(
+        self, monkeypatch, tmp_path: Path, capsys
+    ) -> None:
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 8)
+        monkeypatch.setattr(bb, "_warned", set())
+        self._conf(
+            tmp_path, "[build]\nmax_jobs = lots\nreserve = some\n", monkeypatch
+        )
+        s = bb.settings()
+        assert s.max_jobs == 8 and s.reserve_mb == 1024
+        err = capsys.readouterr().err
+        assert "max_jobs" in err and "reserve" in err
+
+    def test_env_moves_the_slots(self, monkeypatch, tmp_path: Path) -> None:
+        self._conf(tmp_path, "[build]\nslots = /srv/x\n", monkeypatch)
+        monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "mine"))
+        assert bb.settings().slots == tmp_path / "mine"
+
+    def test_per_build_and_min_never_exceed_the_total(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        self._conf(
+            tmp_path,
+            "[build]\nmax_jobs = 2\nmax_jobs_per_build = 16\n",
+            monkeypatch,
+        )
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build, s.min_jobs) == (2, 2, 2)
+
+
+class TestSlotDirectory:
+    def test_created_shared_and_sticky(self, tmp_path: Path) -> None:
+        s = _settings(tmp_path)
+        assert bb.slots_dir(s) == s.slots
+        assert s.slots.stat().st_mode & 0o7777 == 0o1777
+
+    def test_unusable_falls_back_to_this_user(
+        self, tmp_path: Path, capsys, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(bb, "_warned", set())
+        s = _settings(tmp_path)
+        s.slots.write_text("not a directory")
+        chosen = bb.slots_dir(s)
+        assert chosen != s.slots and chosen.is_dir()
+        assert "budgeting this user's builds only" in capsys.readouterr().err
+
+
+_HOLDER = """
+import fcntl, json, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.write(fd, json.dumps({"jobs": 12, "mem_mb": 7000, "pid": os.getpid(),
+                         "user": "bob", "kind": "lustre", "what": "t"}).encode())
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+class TestSlotLocks:
+    def test_live_holder_in_another_process_counts(
+        self, tmp_path: Path
+    ) -> None:
+        d = tmp_path / "slots"
+        d.mkdir()
+        p = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER, str(d / "bob-1.json")],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert p.stdout is not None and p.stdout.readline() == "held\n"
+            [h] = bb.live_slots(d)
+            assert (h.jobs, h.mem_mb, h.user) == (12, 7000, "bob")
+            # a dead holder frees its slot: nobody cleans up for it
+            os.kill(p.pid, signal.SIGKILL)
+            p.wait()
+            assert bb.live_slots(d) == []
+            assert not (d / "bob-1.json").exists()
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_unlocked_file_is_stale(self, tmp_path: Path) -> None:
+        d = tmp_path / "slots"
+        d.mkdir()
+        (d / "x-1.json").write_text('{"jobs": 99, "mem_mb": 1}')
+        assert bb.live_slots(d) == []
+
+    def test_slot_freed_on_exit(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "slots"))
+        with bb.slot("lustre", what="/t") as s:
+            assert s.jobs >= 1
+            [h] = bb.live_slots(tmp_path / "slots")
+            assert (h.kind, h.what, h.jobs, h.waiting) == (
+                "lustre",
+                "/t",
+                s.jobs,
+                False,
+            )
+        assert bb.live_slots(tmp_path / "slots") == []
+
+    def test_slot_freed_when_the_build_raises(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "slots"))
+        with pytest.raises(RuntimeError), bb.slot("lustre"):
+            raise RuntimeError("build failed")
+        assert bb.live_slots(tmp_path / "slots") == []
+
+    def test_second_build_waits_for_the_first(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        d = tmp_path / "slots"
+        monkeypatch.setenv(bb.SLOTS_ENV, str(d))
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 8)
+        monkeypatch.setattr(bb, "POLL_SECONDS", 0.01)
+        got: list[int] = []
+        with bb.slot("lustre", what="/first") as first:
+            assert first.jobs == 8
+
+            def second() -> None:
+                with bb.slot("lustre", what="/second") as s:
+                    got.append(s.jobs)
+
+            t = threading.Thread(target=second)
+            t.start()
+
+            # Read under the admission lock, as slot() does: outside it a
+            # read between the waiter's create and its flock takes the
+            # file for a dead holder's and removes it.
+            def waiting() -> list[bb.Holder]:
+                with bb._admission(d):
+                    return [h for h in bb.live_slots(d) if h.waiting]
+
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not waiting():
+                time.sleep(0.01)
+            [waiter] = waiting()
+            assert waiter.what == "/second"
+            # Hold the first slot until the second has looked and said
+            # why it waits.
+            out = ""
+            while time.monotonic() < deadline and "waiting for" not in out:
+                out += capsys.readouterr().out
+                time.sleep(0.01)
+            assert got == []
+        t.join(10)
+        assert got == [8]
+        out += capsys.readouterr().out
+        assert "waiting for a build slot: 1 build(s) hold 8" in out
+        assert "lustre /first -j8" in out
+
+
+class TestContainerCommand:
+    CMD = [
+        "podman",
+        "run",
+        "--rm",
+        "-e",
+        "KVER=1",
+        "-e",
+        "JOBS=99",
+        "--entrypoint",
+        "bash",
+        "img",
+        "/zfs-build-inner.sh",
+    ]
+
+    def test_sets_jobs_limit_and_entrypoint(self) -> None:
+        out = bb.container_command(self.CMD, 6, 4096)
+        assert out[:2] == ["podman", "run"]
+        assert out[-2:] == ["img", "/zfs-build-inner.sh"]
+        assert "JOBS=99" not in out and "bash" not in out
+        assert out.count("--entrypoint") == 1
+        assert out[out.index("--entrypoint") + 1] == bb.OOM_ENTRYPOINT
+        assert out[out.index("--memory") + 1] == "4096m"
+        assert out[out.index("--memory-swap") + 1] == "4096m"
+        assert "JOBS=6" in out and "OMP_NUM_THREADS=6" in out
+        assert "KVER=1" in out
+
+    def test_no_limit(self) -> None:
+        out = bb.container_command(self.CMD, 6, None)
+        assert "--memory" not in out and "JOBS=6" in out
+
+    def test_a_suite_queues_owner_goes_in(self, monkeypatch) -> None:
+        """So the queue's watcher can tell its own builds from others'."""
+        monkeypatch.setenv("LTVM_OWNER_ID", "suite-queue:/q")
+        cmd = [*self.CMD[:2], "-e", "LTVM_OWNER_ID=x", *self.CMD[2:]]
+        out = bb.container_command(cmd, 6, None)
+        assert "LTVM_OWNER_ID=suite-queue:/q" in out
+        assert "LTVM_OWNER_ID=x" not in out
+        monkeypatch.setenv("LTVM_OWNER_ID", "claude:abc")
+        out = bb.container_command(self.CMD, 6, None)
+        assert not any(a.startswith("LTVM_OWNER_ID") for a in out)
+
+    def test_oom_wrapper_passes_status_and_args(self, tmp_path: Path) -> None:
+        import json
+
+        argv = json.loads(bb.OOM_ENTRYPOINT)
+        r = subprocess.run(
+            [*argv, "-c", 'echo "$0 $1"; exit 3', "x", "y"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r.returncode == 3
+        assert r.stdout == "x y\n"
+
+
+class TestOomRetry:
+    def _slot(self, jobs: int = 16) -> bb.Slot:
+        return bb.Slot("lustre", jobs, 1024 + jobs * 512, True)
+
+    def _runner(self, codes: list[int]):
+        seen: list[list[str]] = []
+
+        def run(cmd: list[str]) -> SimpleNamespace:
+            seen.append(cmd)
+            return SimpleNamespace(returncode=codes[len(seen) - 1])
+
+        return run, seen
+
+    def test_retries_once_at_half_the_jobs(self, capsys) -> None:
+        slot = self._slot()
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        assert slot.run(["podman", "run", "img"], run).returncode == 0
+        assert "JOBS=16" in seen[0] and "JOBS=8" in seen[1]
+        # the limit stays: each job gets twice the memory
+        assert seen[1][seen[1].index("--memory") + 1] == "9216m"
+        assert "ran out of its 9216 MB memory limit at -j16" in (
+            capsys.readouterr().out
+        )
+
+    def test_only_once(self) -> None:
+        slot = self._slot()
+        run, seen = self._runner([bb.OOM_EXIT, bb.OOM_EXIT, bb.OOM_EXIT])
+        assert slot.run(["podman", "run", "img"], run).returncode == 137
+        assert slot.run(["podman", "run", "img"], run).returncode == 137
+        assert len(seen) == 3 and "JOBS=8" in seen[2]
+
+    def test_other_failures_not_retried(self) -> None:
+        run, seen = self._runner([2])
+        assert self._slot().run(["podman", "run", "img"], run).returncode == 2
+        assert len(seen) == 1
+
+    def test_one_job_not_retried(self) -> None:
+        run, seen = self._runner([bb.OOM_EXIT])
+        self._slot(1).run(["podman", "run", "img"], run)
+        assert len(seen) == 1
+
+    def test_lustre_build_retries(self, tmp_path: Path) -> None:
+        from ltvm_pkg import lustre_build as lb
+
+        lustre_tree = tmp_path / "lustre"
+        (lustre_tree / "lustre" / "kernel_patches").mkdir(parents=True)
+        (lustre_tree / "lnet").mkdir()
+        (lustre_tree / "configure.ac").write_text("")
+        build_tree = tmp_path / "kernel"
+        (build_tree / "include" / "config").mkdir(parents=True)
+        (build_tree / "include" / "config" / "kernel.release").write_text(
+            "1.2.3"
+        )
+        (build_tree / "Module.symvers").write_text("")
+        codes = iter([bb.OOM_EXIT, bb.OOM_EXIT])
+        seen: list[list[str]] = []
+
+        def fake(cmd, **kw):
+            seen.append(cmd)
+            return SimpleNamespace(returncode=next(codes))
+
+        with (
+            patch.object(lb, "run_podman_with_cleanup", side_effect=fake),
+            patch.object(lb, "_show_configure_log"),
+            patch(
+                "ltvm_pkg.release_package.container_image_id",
+                return_value="sha256:" + "c" * 64,
+            ),
+            pytest.raises(RuntimeError, match="ran out of memory at -j2"),
+        ):
+            lb._build_in_container(
+                lustre_tree,
+                build_tree,
+                "ltvm-build-rocky9",
+                "1.2.3",
+                True,
+                None,
+                4,
+                False,
+            )
+        assert len(seen) == 2
+        assert "JOBS=4" in seen[0] and "JOBS=2" in seen[1]
+        # `make` carries cross-compile variables on a non-x86 host.
+        assert '-j"$JOBS"' in seen[0][-1]
+        assert seen[0][-3:-1] == ["ltvm-build-rocky9", "-c"]

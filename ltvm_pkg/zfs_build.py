@@ -45,8 +45,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from . import build_timeout
-from .paths import load_meta_safe, usable_cpus
+from . import build_budget, build_timeout
+from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
 if TYPE_CHECKING:
@@ -904,7 +904,6 @@ def _run_build(
     build_tree = tc.kernel_output_dir(kernel) / "build-tree"
 
     log.info("Building ZFS %s for %s (kernel=%s)...", ver, tc.name, kver)
-    t0 = time.monotonic()
 
     # A wedged configure fails rather than hanging the command.
     timeout = build_timeout.seconds(build_timeout.ZFS)
@@ -917,8 +916,6 @@ def _run_build(
         *build_timeout.podman_args(timeout),
         "-e",
         f"KVER={kver}",
-        "-e",
-        f"JOBS={jobs or usable_cpus()}",
         "-v",
         f"{INNER_SCRIPT}:/zfs-build-inner.sh:ro",
         "-v",
@@ -941,9 +938,13 @@ def _run_build(
             "-c",
             "cd /zfs-src && ./autogen.sh && exec bash /zfs-build-inner.sh",
         ]
-    r = run_podman_with_cleanup(cmd)
+    with build_budget.slot("zfs", what=f"{ver} {kver}", want=jobs) as slot:
+        t0 = time.monotonic()
+        r = slot.run(cmd, run_podman_with_cleanup)
     if r.returncode != 0:
         why = build_timeout.explain(timeout, time.monotonic() - t0)
+        if r.returncode == build_budget.OOM_EXIT:
+            why = slot.out_of_memory()
         raise ZfsBuildError(
             f"ZFS {ver} build failed (rc={r.returncode})"
             + (f": {why}" if why else "")

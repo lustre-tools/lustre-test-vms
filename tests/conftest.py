@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import tempfile
 import textwrap
 from collections.abc import Callable
@@ -14,6 +16,27 @@ import yaml
 
 if TYPE_CHECKING:
     from ltvm_pkg.target_config import TargetConfig
+
+# git exports GIT_DIR, GIT_CONFIG_PARAMETERS, GIT_PREFIX and others
+# to whatever it runs: hooks, `rebase -x`, a worktree's exec.  A
+# suite run there inherits them, and git obeys GIT_DIR over -C, so
+# the tests' throwaway repos became the real checkout: one run set
+# core.bare, wrote a [user] section into its config and tagged
+# v2_17_0.  Drop every GIT_* variable before any test or fixture
+# runs git, give commits an identity through the environment, and
+# keep the developer's global and system config out of it.
+for _var in [v for v in os.environ if v.startswith("GIT_")]:
+    del os.environ[_var]
+os.environ.update(
+    {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "ltvm test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "ltvm test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+)
 
 _ROCKY9_YAML: dict = {
     "defaults": {"arch": "x86_64", "os_family": "rhel"},
@@ -130,6 +153,45 @@ def _scratch(base: Path, name: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
 
 
+class _PlentyFree:
+    """statvfs for disk_floor: a petabyte free wherever it is asked."""
+
+    f_bavail = 1 << 38
+    f_frsize = 4096
+
+
+def _plenty_free(path: str) -> _PlentyFree:
+    return _PlentyFree()
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create and the suite queue keep a disk floor (disk_floor): no
+    test may depend on the free space of the machine it runs on.  Tests
+    of the floor pass their own statvfs."""
+    from ltvm_pkg import disk_floor
+
+    monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
+@pytest.fixture(autouse=True)
+def _portable_proc_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the queue watcher a process start time off Linux.
+
+    mem_watch reads it from /proc/<pid>/stat, which macOS lacks, so no
+    watcher file would ever look live.  Any live pid gets one start time.
+    """
+    if sys.platform == "linux":
+        return
+    from ltvm_pkg import mem_watch
+
+    monkeypatch.setattr(
+        mem_watch,
+        "_proc_start",
+        lambda pid: "start-of-this-process" if pid == os.getpid() else None,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _isolate_user_state(
     _scratch_base: Path,
@@ -165,6 +227,21 @@ def _isolate_user_state(
     monkeypatch.setenv("LTVM_VHOST_NET", "off")
     # The developer's own build time limit would change podman argv.
     monkeypatch.delenv("LTVM_BUILD_TIMEOUT", raising=False)
+    # A suite queue's owner goes into its build containers' env.
+    monkeypatch.delenv("LTVM_OWNER_ID", raising=False)
+    # Build slots are host-wide; a test's builds take theirs here, and
+    # neither ask podman about memory limits nor read the host's RAM.
+    from ltvm_pkg import build_budget
+
+    monkeypatch.setenv(build_budget.SLOTS_ENV, str(root / "build-slots"))
+    monkeypatch.setattr(build_budget, "podman_limits_memory", lambda: False)
+    monkeypatch.setattr(build_budget, "_meminfo", dict)
+    monkeypatch.setattr(build_budget, "SETTLE_SECONDS", 0)
+    # So is the suite queues' registry (queue_share).
+    from ltvm_pkg import queue_share
+
+    monkeypatch.setenv(queue_share.REGISTRY_ENV, str(root / "queues"))
+    monkeypatch.delenv(queue_share.MACHINE_ENV, raising=False)
     # On a Mac, build_lustre, clean and doctor would otherwise create,
     # probe and list real podman volumes from tests that mock only the
     # build's own podman run.  Telling build_volumes it is not on a Mac
@@ -308,6 +385,15 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_cpuinfo(_scratch_base: Path) -> object:
+    """Read every host as bare metal, so a guest's boot arguments do not
+    depend on whether the suite runs on a VM (WSL2) or not."""
+    tmp = _scratch(_scratch_base, "cpuinfo")
+    with patch("ltvm_pkg.qemu_run.CPUINFO", tmp / "cpuinfo"):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_ksm(_scratch_base: Path) -> object:
     """Keep doctor, install and the memory check off the host's real KSM.
 
@@ -318,6 +404,8 @@ def _isolate_ksm(_scratch_base: Path) -> object:
     with (
         patch("ltvm_pkg.host_ksm.KSM_DIR", tmp / "ksm"),
         patch("ltvm_pkg.host_ksm.TMPFILES", tmp / "ltvm-ksm.conf"),
+        patch("ltvm_pkg.host_ksm.TMPFILES_DIRS", (tmp,)),
+        patch("ltvm_pkg.host_ksm.PROC", tmp / "proc"),
         patch("ltvm_pkg.host_ksm.ksmtuned_active", new=_returns(False)),
         patch("ltvm_pkg.host_ksm.ksmtuned_installed", new=_returns(True)),
     ):
@@ -590,13 +678,14 @@ def _neutralize_guest_memory_budget() -> object:
 
 @pytest.fixture(autouse=True)
 def _neutralize_live_host_memory() -> object:
-    """Keep the host's podman machine and live memory out of every
-    launch check.  TestPodmanMachineMemory and TestLiveShortfall patch
+    """Keep the host's podman machine, live memory and CPU busy share
+    out of every launch check.  TestPodmanMachineMemory and TestLiveShortfall patch
     them back.
     """
     with (
         patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
         patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
+        patch("ltvm_pkg.mem_packing.cpu_busy", new=_returns(None)),
     ):
         yield
 
@@ -691,3 +780,15 @@ def _neutralize_default_branch_check() -> object:
         ),
     ):
         yield
+
+
+@pytest.fixture
+def reserved_packing(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """``[memory] packing = reserved``, for the tests of that count:
+    pooled is the default."""
+    site = tmp_path_factory.mktemp("site") / "ltvm.conf"
+    site.write_text("[memory]\npacking = reserved\n")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+    return site

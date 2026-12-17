@@ -17,9 +17,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
-from . import vm_claim
+from . import staging_sources, vm_claim
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -252,6 +253,148 @@ def _stream_tree_once(
             )
 
 
+# What the last deploy installed from its Lustre staging, one absolute
+# path per line.  In the guest, so it follows the disk through snapshots.
+DEPLOYED_FILES = "/var/lib/ltvm/deployed-files"
+
+# Paths per ssh command: one argument of a guest's `sh -c` caps at 128 KB.
+_SCRIPT_CHUNK = 64 * 1024
+
+
+def staged_files(staging: Path) -> set[str]:
+    """The guest path of every file and symlink *staging* installs.
+
+    Kernel modules are left to remove_unstaged_modules.
+    """
+    files = set()
+    for dirpath, dirnames, filenames in os.walk(staging):
+        d = Path(dirpath)
+        rel = d.relative_to(staging)
+        links = [n for n in dirnames if (d / n).is_symlink()]
+        dirnames[:] = [
+            n
+            for n in dirnames
+            if not (n == "modules" and rel.parts[-1:] == ("lib",))
+            and not (rel.parts == () and n.startswith(".ltvm-"))
+        ]
+        for name in filenames + links:
+            if rel.parts == () and name.startswith(".ltvm-"):
+                continue
+            path = "/" + str(rel / name)
+            if "\n" not in path:
+                files.add(path)
+    return files
+
+
+def _chunked(lines: list[str]) -> Iterator[list[str]]:
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and size + len(line) > _SCRIPT_CHUNK:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        yield chunk
+
+
+def _guest_step(vm: VMInfo, script: str, what: str) -> str:
+    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"{what} on {vm.name} failed (rc={r.returncode}): {r.stderr}"
+        )
+    return r.stdout or ""
+
+
+def read_deployed_files(vm: VMInfo) -> set[str]:
+    """The files the last deploy recorded; empty when there is no record."""
+    out = _guest_step(
+        vm,
+        f"[ ! -f {DEPLOYED_FILES} ] || cat {DEPLOYED_FILES}",
+        "reading the list of deployed files",
+    )
+    return {line for line in out.splitlines() if line.startswith("/")}
+
+
+def write_deployed_files(vm: VMInfo, files: set[str]) -> None:
+    tmp = f"{DEPLOYED_FILES}.new"
+    what = "recording the deployed files"
+    _guest_step(
+        vm,
+        f"mkdir -p {shlex.quote(os.path.dirname(DEPLOYED_FILES))} && : > {tmp}",
+        what,
+    )
+    for chunk in _chunked([shlex.quote(f) for f in sorted(files)]):
+        _guest_step(vm, f"printf '%s\\n' {' '.join(chunk)} >> {tmp}", what)
+    _guest_step(vm, f"mv {tmp} {DEPLOYED_FILES}", what)
+
+
+# Never a file a package owns, nor one that is another name for a file
+# this build ships (/sbin and /usr/sbin are one directory in the guest).
+_REMOVE_FUNCTIONS = """\
+owned() { rpm -qf "$1" >/dev/null 2>&1 || dpkg -S "$1" >/dev/null 2>&1; }
+drop() {
+f=$1; shift
+[ -L "$f" ] || [ -f "$f" ] || return 0
+for n in "$@"; do [ "$f" -ef "$n" ] && return 0; done
+owned "$f" && return 0
+rm -f -- "$f" && echo "removed $f"
+}
+prune() { [ ! -d "$1" ] || owned "$1" || rmdir -- "$1" 2>/dev/null || :; }
+"""
+
+
+def stale_files_scripts(
+    gone: set[str], kept: set[str], root: str = ""
+) -> list[str]:
+    """Shell scripts that remove *gone* from the guest, and then the
+    directories that leaves empty and *kept* has nothing under."""
+    by_name: dict[str, list[str]] = {}
+    for path in kept:
+        by_name.setdefault(os.path.basename(path), []).append(path)
+    kept_dirs = {str(d) for path in kept for d in Path(path).parents}
+    dirs = {str(d) for path in gone for d in Path(path).parents} - kept_dirs
+    dirs.discard("/")
+
+    def q(path: str) -> str:
+        return shlex.quote(root + path)
+
+    lines = [
+        " ".join(
+            ["drop", q(f)]
+            + [q(n) for n in sorted(by_name.get(os.path.basename(f), []))]
+        )
+        for f in sorted(gone)
+    ]
+    # deepest first, so a parent is empty by the time it is tried
+    lines += [
+        f"prune {q(d)}" for d in sorted(dirs, key=lambda d: (-d.count("/"), d))
+    ]
+    return [
+        _REMOVE_FUNCTIONS + "\n".join(chunk) + "\n:\n"
+        for chunk in _chunked(lines)
+    ]
+
+
+def remove_stale_files(vm: VMInfo, gone: set[str], kept: set[str]) -> None:
+    """Remove files an earlier deploy installed and this one does not."""
+    removed: list[str] = []
+    for script in stale_files_scripts(gone, kept):
+        out = _guest_step(vm, script, "removing stale files")
+        removed += [
+            ln[8:] for ln in out.splitlines() if ln.startswith("removed ")
+        ]
+    if removed:
+        print(
+            f"{vm.name}: removed {len(removed)} file(s) an earlier deploy "
+            f"installed and this build does not: "
+            f"{staging_sources.sample(removed)}",
+            file=sys.stderr,
+        )
+
+
 # Images since 2026-10-06 carry this (targets/common/build-tools.sh):
 # auster by name without the tests directory on PATH, exec'd by full
 # path since it finds the tree from its own $0.  Older ones get it here.
@@ -303,6 +446,8 @@ def deploy_to_vm(
 
     1. tar | ssh the ZFS staging dir into / (``zfs_staging``), then the
        Lustre one -- ZFS first so one depmod covers both
+       and remove what an earlier deploy installed that this staging
+       no longer has (DEPLOYED_FILES)
     2. depmod + ldconfig
     3. Configure test disk mappings in cfg/local.sh
     4. Optionally set the OST count (``ost_count``), file-backing the
@@ -393,7 +538,7 @@ def _deploy_to_vm(
     if not userspace_only:
         unload_lustre(vm)
 
-    kept = read_kept_blocks(vm.ip, os_family)
+    blocks = read_kept_blocks(vm.ip, os_family)
 
     # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
     # below only resolves that if both are already on disk.
@@ -404,10 +549,26 @@ def _deploy_to_vm(
             )
         _stream_tree(vm, zfs_staging, exclude_modules=False)
 
+    # Recorded before the stream as well as after, so a deploy that
+    # fails part way leaves nothing behind that no record names.
+    installs = staged_files(staging)
+    previous = read_deployed_files(vm) if installs else set()
+    if previous:
+        write_deployed_files(vm, previous | installs)
+
     _stream_tree(vm, staging, exclude_modules=userspace_only)
 
     if not userspace_only:
         remove_unstaged_modules(vm, staging)
+    remove_unstaged_test_files(vm, staging)
+
+    if installs:
+        if previous:
+            kept = installs
+            if zfs_staging is not None:
+                kept = kept | staged_files(zfs_staging)
+            remove_stale_files(vm, previous - kept, kept)
+        write_deployed_files(vm, installs)
 
     # depmod + ldconfig to pick up new modules and libraries.
     post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
@@ -470,7 +631,7 @@ def _deploy_to_vm(
         skip.add(OST_COUNT_BEGIN)
     if fstype is not None:
         skip.add(FSTYPE_BEGIN)
-    restore_kept_blocks(vm.ip, kept, skip, os_family=os_family)
+    restore_kept_blocks(vm.ip, blocks, skip, os_family=os_family)
 
     if lnet and uses_own_lnet(vm):
         configure_single_lnet(
@@ -618,6 +779,67 @@ def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
             f"{vm.name}: removed {len(removed)} module(s) the build "
             "did not produce: "
             + ", ".join(Path(ln[8:]).name for ln in removed[:8])
+            + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
+            file=sys.stderr,
+        )
+
+
+def unstaged_test_files_script(staging: Path, root: str = "") -> str:
+    """Shell script that removes from the VM's tests directory every file
+    the tree's install wildcards (``*.d/*.ltsh`` and the like) cover there
+    but staging does not hold.
+
+    As with modules, the stream only adds and replaces, so a test file
+    renamed or deleted in the tree would stay on the VM: a renamed .ltsh
+    then runs under its old name too, and the same subtest in two files
+    fails.  Returns "" when staging recorded no wildcards.
+    """
+    from .staging_sources import glob_files, read_globs, staged_test_roots
+
+    globs = read_globs(staging)
+    if not globs:
+        return ""
+    parts = []
+    for rel_dir in staged_test_roots(staging):
+        d = shlex.quote(f"{root}/{rel_dir}")
+        for pattern in globs:
+            keep = sorted(glob_files(staging / rel_dir, pattern))
+            case = (
+                f'case "${{f#{d}/}}" in '
+                + "|".join(shlex.quote(k) for k in keep)
+                + ") continue;; esac; "
+                if keep
+                else ""
+            )
+            parts.append(
+                f"for f in {d}/{pattern}; do "
+                '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+                + case
+                + 'echo "removed $f"; rm -f "$f"; done'
+            )
+    return "\n".join(parts) + "\n" if parts else ""
+
+
+def remove_unstaged_test_files(vm: VMInfo, staging: Path) -> None:
+    """Remove test files staging no longer holds from the VM (see
+    unstaged_test_files_script)."""
+    script = unstaged_test_files_script(staging)
+    if not script:
+        return
+    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"removing stale test files on {vm.name} failed "
+            f"(rc={r.returncode}): {r.stderr}"
+        )
+    removed = [
+        ln for ln in (r.stdout or "").splitlines() if ln.startswith("removed ")
+    ]
+    if removed:
+        print(
+            f"{vm.name}: removed {len(removed)} test file(s) no longer in "
+            "the tree: "
+            + ", ".join(ln[8:] for ln in removed[:8])
             + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
             file=sys.stderr,
         )
@@ -823,7 +1045,13 @@ def configure_test_disks(
 
 
 # The settings ltvm's blocks write that the environment still overrides.
-ENV_SAVED = ("MDSCOUNT", "OSTCOUNT", "FSTYPE", "SHARED_DIRECTORY")
+ENV_SAVED = (
+    "MDSCOUNT",
+    "OSTCOUNT",
+    "FSTYPE",
+    "SHARED_DIRECTORY",
+    "LOAD_MODULES_REMOTE",
+)
 ENV_SAVE_BEGIN = "# --- ltvm: target counts from the environment"
 ENV_SAVE_END = "# --- END ltvm: target counts from the environment"
 

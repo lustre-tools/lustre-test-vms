@@ -38,8 +38,18 @@ RUN cat /tmp/packages-base.txt \
     | xargs dnf -y --allowerasing --skip-broken install \
     && dnf clean all
 
+# The rockylinux:8.10 base has coreutils-single, which provides
+# "coreutils", so the install above keeps it.  Its tools are shebang
+# scripts ("#!/usr/bin/coreutils --coreutils-prog-shebang=sleep"), and
+# the kernel does not block writes to a running script, so sanity
+# 43a/43b (ETXTBSY on a running copy of sleep) fail.  Swap in the full
+# coreutils, as on Autotest nodes and the rocky9/rocky10 images.
+RUN dnf -y swap coreutils-single coreutils \
+    && dnf clean all
+
 # Copy shared setup scripts
 COPY common/build-e2fsprogs.sh /tmp/build-e2fsprogs.sh
+COPY common/install-e2fsprogs-wc.sh /tmp/install-e2fsprogs-wc.sh
 COPY common/build-tools.sh     /tmp/build-tools.sh
 COPY common/setup-ssh.sh       /tmp/setup-ssh.sh
 COPY common/setup-serial.sh    /tmp/setup-serial.sh
@@ -70,8 +80,8 @@ RUN dnf -y install kernel-devel libnl3-devel libselinux-devel \
 # Source-built tools: IOR, mdtest, iozone, pjdfstest, FlameGraph, drgn
 RUN bash /tmp/build-tools.sh
 
-# Lustre-patched e2fsprogs (pinned release)
-RUN bash /tmp/build-e2fsprogs.sh
+# Whamcloud's e2fsprogs packages, the ones Autotest installs
+RUN bash /tmp/install-e2fsprogs-wc.sh
 
 # System configuration
 RUN bash /tmp/setup-ssh.sh

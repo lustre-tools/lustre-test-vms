@@ -230,3 +230,36 @@ class TestMissingDependency:
         guard = src[src.index("except ModuleNotFoundError") :]
         assert 'e.name not in ("yaml", "argcomplete")' in guard
         assert "raise" in guard
+
+
+class TestFindPython:
+    """`_find_python`, which the floor guard uses to restart ltvm under
+    a newer interpreter when started by an old system Python."""
+
+    @staticmethod
+    def _fake(path: Path, ok: bool) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\nexit {0 if ok else 1}\n")
+        path.chmod(0o755)
+        return path
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(ltvm, "_PY_DIRS", [])
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+
+    def test_prefers_the_venv(self, tmp_path: Path) -> None:
+        venv = self._fake(tmp_path / "repo/.venv/bin/python", ok=True)
+        self._fake(tmp_path / "bin/python3.12", ok=True)
+        assert ltvm._find_python(str(tmp_path / "repo")) == str(venv)
+
+    def test_newest_working_python_on_path(self, tmp_path: Path) -> None:
+        self._fake(tmp_path / "repo/.venv/bin/python", ok=False)
+        self._fake(tmp_path / "bin/python3.13", ok=False)  # no PyYAML
+        want = self._fake(tmp_path / "bin/python3.11", ok=True)
+        self._fake(tmp_path / "bin/python3.10", ok=True)
+        assert ltvm._find_python(str(tmp_path / "repo")) == str(want)
+
+    def test_none_when_nothing_works(self, tmp_path: Path) -> None:
+        self._fake(tmp_path / "bin/python3.12", ok=False)
+        assert ltvm._find_python(str(tmp_path / "repo")) is None

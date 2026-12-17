@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from . import kernel_store
+from . import build_budget, kernel_store
 from .cross_compile import host_podman_platform
 from .lustre_tree import kp_configs, kp_patches, kp_series, kp_targets
 from .paths import load_meta_safe
@@ -107,14 +107,14 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _kernel_build_jobs() -> int:
-    """Pick a make -j value sized to the available container memory.
+def _kernel_build_jobs() -> int | None:
+    """An explicit make -j for a kernel build, or None for the host
+    build budget's share (build_budget).
 
     LTVM_KERNEL_JOBS overrides everything when set.  Otherwise on
     macOS we cap at 4: podman machine defaults to 2 GB RAM and 4
     vCPUs, and a kernel C compile peaks around 250 MB per job, so 8
-    parallel gcc invocations OOM-kill the build with exit 137.  Linux
-    builds on the bare host get to use all cores.
+    parallel gcc invocations OOM-kill the build with exit 137.
     """
     env = os.environ.get("LTVM_KERNEL_JOBS")
     if env:
@@ -124,14 +124,13 @@ def _kernel_build_jobs() -> int:
                 return n
         except ValueError:
             pass
-    from .paths import usable_cpus
-
-    cores = usable_cpus()
     import sys as _sys
 
+    from .paths import usable_cpus
+
     if _sys.platform == "darwin":
-        return min(cores, 4)
-    return cores
+        return min(usable_cpus(), 4)
+    return None
 
 
 INNER_SCRIPT = Path(__file__).parent / "kernel-build-inner.sh"
@@ -159,8 +158,15 @@ def _kernel_outputs_complete(kernel_out: Path) -> bool:
     )
 
 
-def _run_kernel_podman(container_cmd: list[str], kernel_out: Path) -> None:
-    """Run a kernel-build podman container, tolerating cleanup EOF.
+def _run_kernel_podman(
+    container_cmd: list[str],
+    kernel_out: Path,
+    *,
+    jobs: int | None = None,
+    what: str = "",
+) -> None:
+    """Run a kernel-build podman container in a host build slot
+    (build_budget), tolerating cleanup EOF.
 
     When podman exits non-zero after the inner build succeeded (macOS
     podman-machine socket drops during container removal), we treat
@@ -169,9 +175,14 @@ def _run_kernel_podman(container_cmd: list[str], kernel_out: Path) -> None:
     """
     # In a setgid tree shared with another group, rsync -a's chown of
     # what it creates fails unless /output has the user's own group.
-    with mapped_group(kernel_out):
+    with (
+        build_budget.slot(
+            "kernel", what=what or kernel_out.name, want=jobs
+        ) as slot,
+        mapped_group(kernel_out),
+    ):
         try:
-            r = run_podman_with_cleanup(container_cmd, check=True)
+            r = slot.run(container_cmd, run_podman_with_cleanup)
         finally:
             # tar and rsync -a keep a source tarball's owners, which
             # land in build-tree/ as the user's subuids.
@@ -188,6 +199,8 @@ def _run_kernel_podman(container_cmd: list[str], kernel_out: Path) -> None:
             r.returncode,
         )
         return
+    if r.returncode == build_budget.OOM_EXIT:
+        log.error("Kernel build failed: %s", slot.out_of_memory())
     raise subprocess.CalledProcessError(r.returncode, container_cmd)
 
 
@@ -1280,8 +1293,6 @@ def _build_kernel_upstream(
             "-v",
             f"{_ccache_volume(target_config)}:/ccache:Z",
             "-e",
-            f"JOBS={jobs}",
-            "-e",
             f"KERNEL_TARBALL={tarball.name}",
             "-e",
             f"KERNEL_VERSION={rel.version}",
@@ -1293,14 +1304,15 @@ def _build_kernel_upstream(
         ]
 
         log.info(
-            "Starting upstream kernel build in container (j%d, linux %s)...",
-            jobs,
+            "Starting upstream kernel build in container (linux %s)...",
             rel.version,
         )
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
         with kernel_store.replacing(kernel_out):
-            _run_kernel_podman(container_cmd, kernel_out)
+            _run_kernel_podman(
+                container_cmd, kernel_out, jobs=jobs, what=full_name
+            )
 
     return _finalize_kernel_build(
         target_config,
@@ -1379,8 +1391,6 @@ def _build_kernel_deb(
             "-v",
             f"{_ccache_volume(target_config)}:/ccache:Z",
             "-e",
-            f"JOBS={jobs}",
-            "-e",
             f"KERNEL_DEB_SOURCE={deb_source}",
             "-e",
             f"TARGET_ARCH={target_config.arch}",
@@ -1389,15 +1399,13 @@ def _build_kernel_deb(
             "/input/staging/kernel-build-inner-deb.sh",
         ]
 
-        log.info(
-            "Starting deb kernel build in container (j%d, %s)...",
-            jobs,
-            deb_source,
-        )
+        log.info("Starting deb kernel build in container (%s)...", deb_source)
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
         with kernel_store.replacing(kernel_out):
-            _run_kernel_podman(container_cmd, kernel_out)
+            _run_kernel_podman(
+                container_cmd, kernel_out, jobs=jobs, what=full_name
+            )
 
     abi = deb_abi(deb_source)
     if abi is not None:
@@ -1639,8 +1647,6 @@ def _build_kernel_suse(
             "-v",
             f"{_ccache_volume(target_config)}:/ccache:Z",
             "-e",
-            f"JOBS={jobs}",
-            "-e",
             f"KERNEL_RELEASE={info['release']}",
             "-e",
             f"TARGET_ARCH={target_config.arch}",
@@ -1649,11 +1655,13 @@ def _build_kernel_suse(
             "/input/staging/kernel-build-inner-suse.sh",
         ]
 
-        log.info("Starting SUSE kernel build in container (j%d)...", jobs)
+        log.info("Starting SUSE kernel build in container...")
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
         with kernel_store.replacing(kernel_out):
-            _run_kernel_podman(container_cmd, kernel_out)
+            _run_kernel_podman(
+                container_cmd, kernel_out, jobs=jobs, what=full_name
+            )
 
     if (
         archived_build_id
@@ -1827,8 +1835,6 @@ def _build_kernel_srpm(
             "-v",
             f"{_ccache_volume(target_config)}:/ccache:Z",
             "-e",
-            f"JOBS={jobs}",
-            "-e",
             f"LNXMAJ={target_info['lnxmaj']}",
             "-e",
             f"LNXREL={target_info['lnxrel']}",
@@ -1839,11 +1845,13 @@ def _build_kernel_srpm(
             "/input/staging/kernel-build-inner.sh",
         ]
 
-        log.info("Starting kernel build in container (j%d)...", jobs)
+        log.info("Starting kernel build in container...")
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
         with kernel_store.replacing(kernel_out):
-            _run_kernel_podman(container_cmd, kernel_out)
+            _run_kernel_podman(
+                container_cmd, kernel_out, jobs=jobs, what=full_name
+            )
 
     # A rebuild that reproduced the same binary makes the archive a
     # duplicate of the new vmlinux; drop it rather than keep a few

@@ -7,7 +7,9 @@ desktop (i7-14700KF, nested KVM under Hyper-V, QEMU 9.2).
 
 ## Result
 
-An x86_64 KVM guest now boots with `nohz=off` (`qemu_run.KVM_TICK_ARGS`).
+An x86_64 KVM guest now boots with `nohz=off` (`qemu_run.KVM_TICK_ARGS`)
+on bare metal, and tickless on a host that is itself a VM (see "Nested
+hosts" below).
 The tickless default reprograms the guest's TSC deadline timer on every
 idle entry and exit, and each of those is an MSR write KVM traps, so a
 guest that sleeps and wakes per RPC pays two exits on every wake-up.
@@ -46,6 +48,43 @@ turns the report into a note.
 intel_pstate and amd-pstate-epp in active mode are left alone; they
 were not measured.  The C-state made no difference: C2's exit latency
 is not what a woken vCPU waits for.
+
+## Nested hosts
+
+On a host that is itself a VM the tick is not worth it, so ltvm leaves
+those guests tickless.  `qemu_run.host_is_vm` reads the `hypervisor`
+flag in the host's /proc/cpuinfo: every x86 hypervisor sets that CPUID
+bit for its guests (Hyper-V under WSL2, cloud VMs, nested KVM) and bare
+metal never has it.  `[host] tick = periodic` or `tickless` in
+/etc/ltvm.conf overrides it for the whole host, and `--kernel-args
+nohz=on` or `nohz=off` for one VM.
+
+Each guest timer interrupt and halt wake-up is then a nested exit,
+handled first by the outer hypervisor, and its cost grows with the
+host's load.  Measured 2026-12-14 on the WSL2 desktop (i7-14700KF, 28
+CPUs, nested KVM under Hyper-V), a pair of 4-vCPU 2.5 GB rocky9 guests
+side by side, one with `nohz=off` and one tickless, each QEMU's
+task-clock over 60 s, both measured at once:
+
+| host, during the minute | rounds | idle `nohz=off` | idle tickless |
+|---|---|---|---|
+| quiet, load 3 to 9 | 8 | 0.07 to 0.10 host CPU | 0.012 to 0.019 |
+| others' VMs starting, load rising to 20 or more | 5 | 0.12 to 1.01 | 0.017 to 0.055 |
+
+Three of the quiet rounds were with Lustre mounted in both guests; it
+added 0.02 to the periodic guest and 0.005 to the tickless one.
+
+The same pair running the sanity subset `0a` to `27f` (109 tests here,
+less `24v`) at once, on a local llmount, four rounds with the host's
+load between 9 and 22: 138 s against 138 s on average, 183 host CPU-s
+each, and no round apart by more than 3 s, while the rounds themselves
+ranged from 124 s to 151 s with the load.  A longer run up to `27K`,
+`24v`'s 100,000 files included, took 1,467 s periodic and 1,483 s
+tickless, with tickless using 10% less host CPU.  So on this host the
+tick buys nothing for a busy guest and costs up to a host CPU for each
+idle one, and the host runs many idle ones.  The November desktop
+numbers in the Result section, from 2-vCPU guests on a quiet desktop,
+did show a gain (211 s to 189 s); this run did not reproduce it.
 
 ## Where the host CPU goes
 

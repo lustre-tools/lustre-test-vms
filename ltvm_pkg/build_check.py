@@ -519,12 +519,15 @@ def plan_slots(
     mem: int | None,
     jobs: int | None = None,
     make_jobs: int | None = None,
+    max_make_jobs: int | None = None,
 ) -> Slots:
     """How many builds to run at once, and make -j for each.
 
     Asked-for values are upper bounds.  By default one build per
     CPUS_PER_SLOT CPUs, the CPUs shared out among them, and fewer
     builds when MemAvailable cannot hold them all at their peak.
+    ``max_make_jobs`` caps the default only: an explicit -j is granted
+    past the host build budget's per-build cap.
     """
     if builds <= 0:
         return Slots(0, make_jobs or MIN_MAKE_JOBS)
@@ -541,7 +544,10 @@ def plan_slots(
     n = max(1, n)
 
     def per_build(k: int) -> int:
-        return make_jobs or max(MIN_MAKE_JOBS, cpus // k)
+        if make_jobs:
+            return make_jobs
+        share = max(MIN_MAKE_JOBS, cpus // k)
+        return min(share, max_make_jobs) if max_make_jobs else share
 
     if mem is not None:
         want = n

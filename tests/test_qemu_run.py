@@ -195,7 +195,12 @@ class _LaunchHarness:
         if self.qemu_args is None:
             return None
         args = self.qemu_args
-        return args[1:] if args and args[0] == "sudo" else args
+        args = args[1:] if args and args[0] == "sudo" else args
+        # Under KVM the binary is exec'd with its bare name as argv[0]
+        # (qemu_run.ksmtuned_visible); return the command from there.
+        if args[:2] == ["bash", "-c"]:
+            return args[3:]
+        return args
 
     def run(self, cmd, **kwargs):
         """Stand-in for qemu_run.run used by launch_qemu."""
@@ -265,6 +270,39 @@ class TestLaunchQemuCommand:
         assert "virtio-net-pci" in joined
         assert "virtio-rng-pci" in joined
         assert "virtio-blk-device" not in joined
+
+    def test_kvm_launch_is_visible_to_ksmtuned(self, tmp_vmdir: Path) -> None:
+        """argv[0] is the bare binary name and -enable-kvm is given, so
+        ksmtuned's pgrep -f '^qemu-system.*-enable-kvm' finds the guest."""
+        vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
+        h = _LaunchHarness()
+        with patch(
+            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
+            return_value="q35,accel=kvm",
+        ):
+            _run_launch(vm, h)
+        args = h.qemu_args
+        assert args is not None
+        args = args[1:] if args[0] == "sudo" else args
+        at = args.index("bash")
+        assert args[at : at + 3] == [
+            "bash",
+            "-c",
+            'exec -a "${0##*/}" "$0" "$@"',
+        ]
+        assert args[at + 3].endswith("/qemu-system-x86_64")
+        assert "-enable-kvm" in args
+
+    def test_tcg_launch_runs_the_binary_directly(self, tmp_vmdir: Path) -> None:
+        vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
+        h = _LaunchHarness()
+        with patch(
+            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
+            return_value="q35,accel=tcg",
+        ):
+            _run_launch(vm, h)
+        assert h.qemu_args is not None
+        assert "bash" not in h.qemu_args and "-enable-kvm" not in h.qemu_args
 
     def test_aarch64_virt_with_pci(self, tmp_vmdir: Path) -> None:
         """aarch64 uses virt + virtio-*-pci devices."""
@@ -397,6 +435,7 @@ class TestLaunchQemuCommand:
         vm = _make_vm(tmp_vmdir)
         vm.nics = [NicSpec.parse("tcp")]
         vm.kernel_args = "crashkernel=1G kasan_multi_shot"
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
@@ -408,6 +447,7 @@ class TestLaunchQemuCommand:
         self, tmp_vmdir: Path
     ) -> None:
         vm = _make_vm(tmp_vmdir)
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
@@ -418,6 +458,7 @@ class TestLaunchQemuCommand:
         loglevel= of the user's comes after `quiet`, so it wins."""
         vm = _make_vm(tmp_vmdir)
         vm.kernel_args = "loglevel=8"
+        vm.guest_reclaim = False
         h = _LaunchHarness()
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
@@ -456,6 +497,70 @@ class TestLaunchQemuCommand:
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert (" nohz=off" in append) == ticks
+
+    @pytest.mark.parametrize(
+        "flags,setting,ticks",
+        [
+            ("fpu sse2 lm", None, True),
+            ("fpu sse2 hypervisor lm", None, False),
+            ("fpu sse2 hypervisor lm", "auto", False),
+            ("fpu sse2 lm", "tickless", False),
+            ("fpu sse2 hypervisor lm", "periodic", True),
+            ("fpu sse2 hypervisor lm", "bogus", False),
+            ("fpu sse2 lm", "bogus", True),
+        ],
+    )
+    def test_tick_follows_host_and_site_config(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flags: str,
+        setting: str | None,
+        ticks: bool,
+    ) -> None:
+        """A periodic tick on bare metal, tickless on a host that is
+        itself a VM, and [host] tick in /etc/ltvm.conf forces either;
+        a value it does not know falls back to auto."""
+        cpuinfo = tmp_vmdir / "cpuinfo"
+        cpuinfo.write_text(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\n"
+            f"flags\t\t: {flags}\n\nprocessor\t: 1\n"
+        )
+        monkeypatch.setattr(qemu_run, "CPUINFO", cpuinfo)
+        if setting is not None:
+            conf = tmp_vmdir / "ltvm.conf"
+            conf.write_text(f"[host]\ntick = {setting}\n")
+            monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        with patch.object(
+            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
+        ):
+            _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert (" nohz=off" in append) == ticks
+
+    def test_unreadable_cpuinfo_reads_as_bare_metal(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "CPUINFO", tmp_vmdir / "missing")
+        assert qemu_run.host_is_vm() is False
+
+    def test_bad_tick_setting_warns_once(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        conf = tmp_vmdir / "ltvm.conf"
+        conf.write_text("[host]\ntick = sometimes\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        monkeypatch.setattr(qemu_run, "_site_config_warned", set())
+        assert qemu_run.periodic_tick() is True
+        assert qemu_run.periodic_tick() is True
+        err = capsys.readouterr().err
+        assert err.count("ignoring [host] tick") == 1
+        assert "'sometimes'" in err
 
     def test_users_nohz_comes_after_ltvms(self, tmp_vmdir: Path) -> None:
         """--kernel-args nohz=on wins, since the last nohz= does."""
@@ -1305,7 +1410,16 @@ class TestLiveMemory:
 
 
 class TestMemoryBudgetCheck:
-    """_memory_shortfall says when a launch would exceed the host."""
+    """_memory_shortfall says when a launch would exceed the host, under
+    the reserved count (pooled, the default, is tests/test_mem_pool.py)."""
+
+    @pytest.fixture(autouse=True)
+    def _reserved(
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._site(tmp_path_factory, monkeypatch, "")
 
     @pytest.fixture(autouse=True)
     def _no_cgroup_limit(self) -> Iterator[None]:
@@ -1463,6 +1577,13 @@ class TestMemoryBudgetCheck:
         text: str,
     ) -> None:
         site = tmp_path_factory.mktemp("site") / "ltvm.conf"
+        if "packing" not in text:
+            if "[memory]\n" in text:
+                text = text.replace(
+                    "[memory]\n", "[memory]\npacking = reserved\n"
+                )
+            else:
+                text += "[memory]\npacking = reserved\n"
         site.write_text(text)
         monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         monkeypatch.setattr(qemu_run, "_site_config_warned", set())

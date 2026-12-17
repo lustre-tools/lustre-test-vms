@@ -25,7 +25,9 @@ ltvm build status               # what is stale
 
 On macOS it is `./ltvm install` with no `sudo`: it refuses to run as
 root there and prompts for sudo itself where it must (README.md,
-"Running on macOS").
+"Running on macOS").  On Windows, ltvm runs in WSL2 on Windows 11 with
+the Linux commands; README.md "Running on Windows (WSL2)" lists the
+settings it needs (systemd, nested virtualization, memory).
 
 Native aarch64 VMs on macOS expose Arm EL2 by default on capable
 Apple Silicon (M3 or later), macOS 15+, and QEMU 11.1+. A Linux guest
@@ -152,6 +154,27 @@ unless set; the same goes for it. When overcommit is unset, a refusal
 says whether KSM is on; `ltvm install` and `ltvm doctor --fix` turn it
 on. Pass the suggestion to the user rather than act on it.
 
+On Linux the default admission is `[memory] packing = pooled`: a VM
+you create counts at the most a test guest holds (0.86 of `--mem`,
+0.79 for a cluster node, with KSM merging; all of it without),
+divided by `[memory] overcommit` when the admin set it, and must fit the host's available memory less the reserve (25%, at most
+4 GiB under pooled unless the admin set `reserve`). Only an
+`ltvm suite queue`'s own guests are packed tighter, because the queue
+pauses or evicts them when memory runs short; nothing ever pauses or
+destroys a VM you made. A refusal under pooled prints the pooled
+arithmetic (`pooled:`, `guests:`, `margin:` lines).
+
+On a dedicated test host the admin may instead have set `[memory]
+packing = measured`: VMs are then admitted by the memory the running guests hold
+(their PSS against MemAvailable) rather than by their `--mem`, with a
+hard cap on the total, and nothing starts while the host is under
+memory pressure. It also caps running vCPUs at the host's CPU count
+and waits out CPU pressure, so `--wait` may be waiting on CPU, not
+memory. It needs KSM on and falls back to the reserved count without
+it. `ltvm list` shows it next to the budget. It is the
+admin's setting, as overcommit is; do not change it to get past a
+refusal.
+
 `--no-ksm` keeps one VM's memory out of the host's page merging (KSM).
 Use it for timing runs: on a host with KSM on, a guest that writes a
 merged page waits for a host page fault, and a test that fills a lot of
@@ -169,6 +192,23 @@ ltvm create co1-timing --no-ksm
 ltvm cluster create co1 mgs+mds:co1-mds:1 oss:co1-oss:2 client:co1-c --no-ksm
 ltvm stop co1-timing && ltvm vm set co1-timing --ksm on && ltvm start co1-timing
 ```
+
+Every VM has a virtio-balloon with free page reporting, so memory the
+guest frees goes back to the host within seconds instead of staying
+with the VM. The guest keeps all of its `--mem`; nothing to do. A guest
+running tests frees little (it keeps its page cache), so on a host with
+KSM on it makes no room for more VMs; with KSM off it saves about a
+tenth. It can
+be turned off per VM with `--no-page-reporting` (`ltvm vm set <name>
+--page-reporting off` on a stopped VM), or for the host with `[memory]
+page_reporting = off` in `/etc/ltvm.conf`.
+
+Guest reclaim, also on by default, has the guest report smaller free
+blocks and zero the pages it frees (`init_on_free=1`), which cuts what a
+test guest holds on a KSM host by about 40% (a 2 GiB VM held 27% of
+`--mem` against 47%). Turn it off with `--no-guest-reclaim` (`ltvm vm
+set <name> --guest-reclaim off`) or `[memory] guest_reclaim = off`, for
+timing work that must not pay for zeroing freed pages.
 
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing
 Lustre CPTs (`cpu_npartitions`, `cpu_pattern`): the vCPUs, which N must
@@ -262,7 +302,10 @@ the old modules running; `cluster deploy` does the same on every node.
 `--userspace-only` leaves a running Lustre alone and never rebuilds, but
 edited test scripts, cfg files and other uncompiled sources are copied
 into the staging before every deploy, so a script edit needs no rebuild;
-it warns when compiled sources changed. `cluster deploy --userspace-only`
+it warns when compiled sources changed. Test files the tests Makefile
+installs by wildcard (`sanity.d/*.ltsh`, `except/*.ex`) follow the tree
+too: a new or renamed one is added, and one deleted or renamed away is
+removed from the staging and from the VM. `cluster deploy --userspace-only`
 does the same on every node, from the staging an earlier `cluster deploy`
 built. **The tree flag is never positional** -- `--lustre-tree <path>`
 (`cluster deploy` also accepts `--build`).
@@ -467,6 +510,15 @@ for recovery, add `--wait-recovery SECS`.  The command then exits 1
 if a target still recovers after SECS.  A node that does not answer in
 10 seconds shows as unreachable.
 
+With more than one MDS node, `cluster deploy` places the MDTs
+round-robin across them, as Autotest does: with `mgs+mds:co4-mds1:2
+mds:co4-mds2:2`, mds1 and mds3 (MDT0, MDT2) are on co4-mds1 and mds2
+and mds4 on co4-mds2.  So MDT0 and MDT1 are on different hosts, which
+DNE tests such as sanity 48f need.  `cluster status` shows each node's
+facets.  `cluster deploy --mdt-placement consecutive` gives the old
+layout, each node's MDTs in a run (mds1 and mds2 on the first), and
+later deploys keep it until `--mdt-placement round-robin`.
+
 `cluster create` and `cluster destroy` need `sudo` in front on a host
 that is not set up for unprivileged VMs (see Root).
 
@@ -491,7 +543,8 @@ either flag for more drives. `cluster status` shows each node's drives.
 target, so one cluster can mix targets.  That node boots its target's
 default kernel and base variant (`--kernel` and `--variant` name things
 in the cluster-wide target); `--node-kernel VM=KERNEL` gives it another
-of its own target's kernels.  `cluster deploy` builds Lustre once per
+of its own target's kernels, and `--node-variant VM=VARIANT` one of its
+variants (`--node-variant co9-c1=selinux` for an SELinux client).  `cluster deploy` builds Lustre once per
 distinct target and kernel.  Targets that install Lustre in different
 places (Debian and Ubuntu under /usr/lib, the rest under /usr/lib64)
 mix too: deploy links each node's directory under the other name.
@@ -582,10 +635,16 @@ Security suites need a cluster, not one VM: on a single node every
 connection is over `0@lo`, which Lustre never gives a security flavor
 (LU-13343), so sanity-krb5 and sanity-sec's SSK runs (`SHARED_KEY=true`)
 cannot pass there.  SSK needs nothing more.  sanity-krb5 needs a KDC and
-keytabs, which one command sets up (KDC on the first MDS, realm
-LTVM.TEST; rerunning keeps the keys, recreating the cluster loses them):
+keytabs, which one command sets up after `cluster deploy` (KDC on the
+first MDS, realm LTVM.TEST; rerunning keeps the keys, recreating the
+cluster loses them).  The lgss_keyring request-key rule comes with the
+deployed Lustre, not from this command.  Nodes may be Rocky (EL) or
+Ubuntu/Debian in any role, the KDC included; Ubuntu servers use the
+`ubuntu2604-server` target.  test_151 needs the MGS and the OSS on
+different nodes: on one host their connection is `0@lo`.
 
 ```bash
+ltvm cluster deploy co2 --lustre-tree ~/lustre-release
 ltvm cluster krb5 co2
 ```
 
@@ -650,6 +709,25 @@ the QP's retries run out (`--retry MS` sets that time, 13000 for what
 a ConnectX HCA was seen to take), connects time out, and frames are dropped.
 `--silent` keeps the VM's own carrier up.  docs/SHMRDMA.md has the
 detail.
+
+### IPv6 NIDs
+
+eth0 has no IPv6 address, so a cluster on IPv6 runs LNet on an extra
+tcp NIC, which holds both families.  `--ip-family ipv6` writes
+`FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh, and every
+node then comes up with an IPv6 NID:
+
+```bash
+ltvm cluster create co6 rocky9 mgs+mds:co6-mds:2 oss:co6-oss:4 \
+    client:co6-c1 --nic tcp:net=tcp0
+ltvm cluster deploy co6 --build <tree> --ip-family ipv6 --mount
+for n in co6-mds co6-oss co6-c1; do ssh $n lctl list_nids; done
+```
+
+Mounting needs Lustre 2.17.60 or later (LU-18041); older trees fail
+the mount with "target UUID must be 40 characters or less".  For
+Autotest's review-dne-ipv6 group, use the suite queue's `ipv6` shape
+(below).  docs/IPV6.md in the ltvm checkout has the rest.
 
 ### Failover pairs
 
@@ -732,7 +810,9 @@ VM.  `run` now turns them into the options, with a note.
 
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
-suites into jobs of about `--chunk-minutes` by local timings, makes up
+suites into jobs of about `--chunk-minutes` by local timings (or as
+long as `--target-minutes M` allows on that many VMs, so fewer jobs
+pay the setup; it says when M needs more VMs), makes up
 to `--max-vms` VMs and `--max-clusters` clusters (default 1), runs the
 longest job first on each, and destroys each as soon as no job is left
 for it; a crashed or hung one is remade and the rest of its job retried
@@ -746,21 +826,93 @@ ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
 ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
+ltvm suite queue --set DIR --max-vms 20 [--max-clusters 2]  # while it runs
+ltvm suite queue --stop DIR           # stop the runner; guests' runs go on
+ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
+ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
+
+`--dial PCT` (try it with `--dry-run` first) runs only the subtests
+with the most bugs caught per GB-hour of VM RAM (by Autotest's last
+year of review testing), up to PCT% of the run's GB-hours; the plan
+says what share of the estimated catches that keeps and which subtests
+it leaves out.  Subtests with no data always run.  `--dial-rotate N`
+also runs 1 in N of the left-out ones, a different slice for each
+commit.  Use it for a quick local check; Autotest still runs everything
+on the pushed patch.  The plan also shows what 10% to 100% would keep,
+and `dial-table.tsv` in the queue dir (`--dial-table FILE` on a dry
+run) has every subtest's cost, value, rank and decision.  `ltvm suite
+dial` explains how it works and where the numbers come from.
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
-clients, 2 vCPU and 2 GB a node).  `--shape NAME=SPEC` defines more
-(`c3=cluster:clients=3`, `mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
+clients, 2048 MB a node).  Every VM gets 4 vCPUs by default, because
+fewer hide races; `--vcpus` or a shape's `vcpus=` changes it.  A single
+VM gets 2048 MiB (2560 with `--zfs`), 2 MDTs and 4 OSTs unless `--mem`, `--mdt-disks`,
+`--ost-disks` or a shape's settings change them.  The subtests that
+need more (4 MDTs, 8 OSTs, 3 GiB, bigger disks, a client on its own
+node, MDTs on two hosts) or one MDT run together in jobs of their own
+on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  Jobs
+are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines
+more (`c2=cluster:servers=combined,clients=1` for a server node holding
+every target and one client, `c3=cluster:clients=3`,
+`mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
 for conf-sanity's second file system on disks, `nis2=single:nics=2`
 for two LNet interfaces, `fo=cluster:failover=mds+oss`,
-`slow=single:slow=1` for SLOW=yes), and `SUITE@NAME` puts a suite on
-one.  With `--subtests-key split`, each suite in the
+`slow=single:slow=1` for SLOW=yes, `dne=cluster:mds=2` for two MDS
+hosts with their MDTs round-robin, `mdt_placement=consecutive` on a
+cluster for the old layout, `cluster:ipv6=1` for NIDs on IPv6), and
+`SUITE@NAME` puts a suite on one.  `selinux=1` boots the clients
+SELinux enforcing (a single VM whole), `ssk=1` runs the jobs with
+`SHARED_KEY=true`, and `target=rocky8` makes the shape's machines on
+that target.
+
+Two more need no `--shape`.  `ipv6` is Autotest's review-dne-ipv6
+(2 MDS nodes with 4 MDTs, an OSS with 8 OSTs, 2 clients, LNet on IPv6
+NIDs), so `ltvm suite queue sanity@ipv6 sanity-lnet@ipv6 --max-clusters
+1 ...` runs that group.  `dne-selinux-ssk` is the layout of Autotest's
+two SELinux review groups (rocky8, 2 MDS hosts with 4 MDTs, an OSS with
+8 OSTs, 2 SELinux-enforcing clients, servers not, SSK on).
+Build its client image once; the queue refuses to start without it:
+
+```bash
+ltvm build image rocky8 --variant selinux
+ltvm suite queue sanity@dne-selinux-ssk \
+    sanity-sec@dne-selinux-ssk recovery-small@dne-selinux-ssk \
+    sanity-selinux@dne-selinux-ssk --lustre-tree <tree> --max-clusters 2
+```
+
+The image is labelled when it is built, so its VMs boot enforcing
+straight away (one built on macOS relabels at first boot instead, which
+takes minutes).  sanity-selinux test_4 skips there, as in Autotest: the
+stock policy does not allow its role changes.  With `--subtests-key split`, each suite in the
 file runs its `single` list on single VMs and everything else of it
 (`cluster`, `unsure`, and subtests in no list, which it notes) on a
 cluster; an entry's `"shapes": {"mgt": ["5f"]}` sends those to shape
-`mgt` instead.  A suite the file does not name runs whole on
-`--default-shape`.
+`mgt` instead (the file's `_shapes` defines each such shape, so the
+bundled file needs no `--shape`; a `--shape` of the same name wins), and a skip of one of those on its shape is an error in
+the summary (`--no-placed-skips-fail` turns that off): a shape too
+small for a subtest makes it skip, not fail.  A suite the file does not
+name runs whole on `--default-shape`.
+
+**Interop** (servers on one Lustre version, clients on another) is a
+queue too: `--server-tree DIR` deploys DIR's Lustre to the servers
+(`cluster deploy --server-only`) and `--lustre-tree`'s to the clients
+(`--client-only`), whose test scripts run the suites, as in Autotest.
+Every job runs on a cluster, by default `interop`, a server holding
+every target and one client, and `--max-clusters` defaults to
+`--max-vms`.  The clients take `--target`/`--kernel`, the servers
+`--server-target`/`--server-kernel`:
+
+```bash
+ltvm suite queue sanity sanityn --lustre-tree ~/lustre-2_15 \
+    --target rocky8 --server-tree ~/lustre-release --server-target rocky9 \
+    --max-vms 6 --chunk-minutes 20 --dry-run
+```
+
+Its timings are kept apart from same-version runs, under the two
+releases (`interop=s2.17.60-c2.15.8`), and summary.json's `interop`
+names both trees and versions.
 
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
@@ -769,6 +921,33 @@ of pass/fail/skip per suite, planned subtests that left no result
 shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
+
+Several queues on one host share it by `--weight` (default 1): each
+gets its weight over the sum of the running queues' weights, a queue
+needing less leaves the rest to the others, and freed room goes to the
+queue furthest below its share. A queue started on a full host reaches
+its share as the others' jobs finish; nothing is evicted for it. VMs
+you make by hand are admitted as before and are never held for a
+queue. To see where things stand:
+
+Change a running queue's limits with `--set DIR --max-vms N`: a higher
+limit makes machines at once; a lower one makes none, lets the running
+jobs finish and then destroys the machines over it.  Stop a runner with
+`--stop DIR`, never `pkill -f` (its pattern also matches your own ssh
+command line): it ends as Ctrl-C does, the guests' runs go on, and
+`--resume DIR` picks them up.  The queue makes a machine only while the
+filesystem holding the VM disks keeps `--disk-floor` (default 15G) free
+after the machines have grown, waits otherwise (`ltvm create` refuses,
+or waits under `--wait`, by the same floor for the VM it makes), and resumes its own
+guests QEMU paused on a full disk (io-error) once there is room;
+`--status` shows the free space and any such guests.
+
+```bash
+ltvm suite queue --status DIR --json   # jobs, work left, finish estimate
+ltvm suite queue --status              # every queue running here
+ltvm host capacity --json              # room to admit now, and each
+                                       # queue's weight, share and use
+```
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted
@@ -788,6 +967,11 @@ use it when the current directory is a git tree that should not get
 them.  The `*.debug_log.*` files stay in the guest unless `collect` or
 `run --wait` is given `--debug-logs`; the summary says how many were
 left.
+
+For a patch-level run, `--short-timeouts` (on `suite run` and `suite
+queue`) sets `ldlm_enqueue_min=20` on every node and `RECOVERY_TIMEOUT=5`:
+the recovery suites finish 20 to 35% sooner with the same results.
+Leave it off for branch and batch runs, which keep the real timeouts.
 
 For a single subtest by hand:
 
@@ -867,6 +1051,8 @@ OSTs past the disks are files in the root filesystem, sized to fit it,
 and later deploys keep the count until `--ost-count 0`.  Later deploys,
 `--userspace-only` included, keep the `FSTYPE` and the cluster block
 too; `--fstype zfs` with `--userspace-only` pins ZFS on a VM that has it.
+`ltvm suite queue` gives sanity-ec its 8 OSTs by itself: its jobs run
+on a copy of their shape with 8 OST disks (`single-osts8`).
 
 ZFS comes from the target's release (`--zfs`), another release
 (`--zfs-version 2.4.3`, any OpenZFS release tag), or your own OpenZFS
@@ -999,8 +1185,8 @@ ltvm make-uninstall
 ```
 
 Both refuse unless the machine is one ltvm built and the working
-directory is a Lustre tree. On EL8/EL9 images run them with
-`python3.11`, and install podman first.
+directory is a Lustre tree. On EL8/EL9 images ltvm restarts itself
+under the image's `python3.11`; install podman first.
 
 ## On Google Cloud
 

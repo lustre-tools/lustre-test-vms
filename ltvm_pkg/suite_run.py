@@ -5,7 +5,9 @@ and each part of that recipe was learned from a run that went wrong:
 
 - unmounted (llmountcleanup.sh first): a suite that finds the targets
   mounted takes the raw disks as each target's device instead of the
-  dm-flakey mapper, and sanity 39r fails every time;
+  dm-flakey mapper, and sanity 39r fails every time.  The suite queue
+  reuses a mount its last run of the suite left, with the devices
+  auster's setup would have exported (REUSE_CHECK);
 - CLEANUP_DM_DEV=false, the framework's own default: true makes every
   stop() drop the mapper behind the framework's back, and the next
   start mounts a path that is gone (sanity 160h, 278);
@@ -67,7 +69,9 @@ _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
 
 class Unreachable(RuntimeError):
-    pass
+    def __init__(self, message: str, *, stdout: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
 
 
 class TargetNotFound(RuntimeError):
@@ -104,7 +108,7 @@ def resolve_target(name: str) -> SuiteTarget:
 
 def _ssh(
     node: str, command: str, *, stdin: str | None = None, timeout: int = 60
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     ip = VMInfo.load(node).ip
     try:
         return subprocess.run(
@@ -119,7 +123,10 @@ def _ssh(
             start_new_session=True,
         )
     except subprocess.TimeoutExpired as e:
-        raise Unreachable(f"{node}: no answer in {timeout}s") from e
+        stdout = (e.stdout or b"").decode(errors="replace")
+        raise Unreachable(
+            f"{node}: no answer in {timeout}s", stdout=stdout
+        ) from e
 
 
 def check_name(kind: str, value: str) -> None:
@@ -170,6 +177,88 @@ def run_dir(run_id: str) -> str:
     return f"{SUITE_ROOT}/{run_id}"
 
 
+# --short-timeouts, for patch-level runs: lock callbacks time out after
+# 20 s instead of 100 (ldlm_enqueue_min, set in modprobe.d on every node
+# before llmountcleanup reloads the modules), and recovery suites run at
+# obd_timeout 5 instead of 10 (RECOVERY_TIMEOUT, set_recovery_timeout()).
+# recovery-small 10a..22 ran 35% faster and replay-vbr 1a..7a 20%, all
+# passing.  Every start writes or removes the file, so a VM never keeps
+# the profile into a run that did not ask for it.
+SHORT_TIMEOUTS_CONF = "/etc/modprobe.d/ltvm-short-timeouts.conf"
+SHORT_TIMEOUTS_OPTIONS = "options ptlrpc ldlm_enqueue_min=20"
+SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
+SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
+SHORT_TIMEOUTS_RC = 3
+
+
+def timeouts_command(short: bool) -> str:
+    """Shell that sets the node's module options for the run's profile;
+    it exits SHORT_TIMEOUTS_RC if it cannot."""
+    if not short:
+        return f"rm -f {SHORT_TIMEOUTS_CONF}"
+    return (
+        f"echo {shlex.quote(SHORT_TIMEOUTS_OPTIONS)} > {SHORT_TIMEOUTS_CONF}"
+        f" || exit {SHORT_TIMEOUTS_RC}"
+    )
+
+
+def short_timeouts_env(env: list[str] | None) -> list[str]:
+    """*env* with RECOVERY_TIMEOUT=5 added, unless it sets its own."""
+    env = list(env or [])
+    if not any(e.startswith("RECOVERY_TIMEOUT=") for e in env):
+        env.append(SHORT_TIMEOUTS_ENV)
+    return env
+
+
+def short_timeouts_run(dest: Path) -> bool:
+    """Whether the collected run in *dest* ran with --short-timeouts."""
+    try:
+        return SHORT_TIMEOUTS_MARK in (dest / "run.sh").read_text()
+    except OSError:
+        return False
+
+
+# Run in the guest before a suite that reuses the Lustre an earlier run of
+# it left mounted.  It fails unless the client is mounted and every
+# target answers, and prints the exports auster's own setup would have
+# left (export_dm_dev): each ldiskfs target's device is the dm-flakey
+# mapper it is mounted through, not the raw disk, which tests that read
+# the device behind Lustre's back need (sanity 39r).
+REUSE_CHECK = r"""
+. ./test-framework.sh
+init_test_env >&2
+is_mounted $MOUNT || { echo "$MOUNT is not mounted" >&2; exit 1; }
+$LFS check servers >&2 || exit 1
+# start() names the raw device as a combined MGS's failover device
+combined_mgs_mds && mgs= || mgs=mgs
+[[ -n $mgs ]] || echo "export mgsfailover_dev=$(facet_device mds1)"
+for facet in $(get_facets MDS OST | tr , ' ') $mgs; do
+	dm=$(dm_facet_devpath $facet)
+	is_dm_dev $facet $dm || continue
+	alias=$(facet_device_alias $facet)
+	raw=$(facet_device $facet)
+	echo "export ${alias}_dev_saved=$raw ${alias}_dev=$dm"
+	failover=${alias}failover_dev
+	[[ -z ${!failover} || ${!failover} == $raw ]] &&
+		echo "export ${failover}_saved=$raw ${failover}=$dm"
+done
+exit 0
+"""
+
+
+# libcfs's default debug buffer, 5 MB per possible CPU, as DEBUG_SIZE:
+# with it empty test-framework restores only the debug flags, so a
+# test that sets 512 MB (sanity 63c) leaves it for the rest of the
+# run, and for the next run on a kept mount.
+DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
+	for (i = 1; i <= NF; i++) {
+		split($i, r, "-")
+		n += (r[2] == "") ? 1 : r[2] - r[1] + 1
+	}
+} END { print n + 0 }' /sys/devices/system/cpu/possible 2>/dev/null)
+(( n > 0 )) && export DEBUG_SIZE=$((5 * n))"""
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -182,10 +271,18 @@ def run_script(
     env: list[str] | None = None,
     reformat: bool = True,
     slow: bool = False,
+    short_timeouts: bool = False,
+    keep_mounted: bool = False,
+    reuse: bool = False,
 ) -> str:
-    """The run.sh a suite run executes in the guest."""
+    """The run.sh a suite run executes in the guest.
+
+    *keep_mounted* leaves Lustre mounted when the suite passes, for the
+    next run of the same suite to *reuse*, as Autotest runs a whole
+    suite on one setup.
+    """
     d = run_dir(run_id)
-    auster = ["./auster", "-k", "-v"]
+    auster = [f"{d}/auster" if keep_mounted else "./auster", "-k", "-v"]
     if slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
@@ -202,6 +299,7 @@ def run_script(
         auster += ["--stop-at", stop_at]
     lines = [
         "#!/bin/bash",
+        *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
         f"echo $$ > {d}/pid",
         f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
         f"export LUSTRE={libdir}",
@@ -210,10 +308,28 @@ def run_script(
         # For the timing store: ldiskfs and ZFS durations differ.
         "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
         f" cut -d- -f2 > {d}/fstype",
-        f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1",
-        " ".join(env_assignments(env or []) + [shlex.join(auster)]),
-        f"echo rc=$? > {d}/done",
+        DEBUG_SIZE_EXPORT,
     ]
+    assigns = env_assignments(env or [])
+    cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
+    if reuse:
+        lines += [
+            " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
+            + f" > {d}/mounted.env 2> {d}/reuse.log &&",
+            f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
+            f"\t{{ echo no > {d}/reused; {cleanup}; }}",
+        ]
+    else:
+        lines.append(cleanup)
+    if keep_mounted:
+        # auster without its last cleanupall; an auster that does not
+        # end that way cleans up as before.
+        lines.append(
+            "sed -E 's/^([[:space:]]*)cleanup_if_needed[[:space:]]*$/\\1:/'"
+            f" auster > {d}/auster"
+        )
+    run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
+    lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
@@ -273,6 +389,8 @@ for id in {ids}; do
 	alive=0
 	[[ -n $pid ]] && grep -aqF "/$id/run.sh" "/proc/$pid/cmdline" \\
 		2>/dev/null && alive=1
+	# run.sh may have written done and exited since rc was read
+	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
 	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
 		cut -c1-100)
 	printf 'run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{rc#rc=}}" \\
@@ -428,14 +546,26 @@ def _uptime_and_boot(node: str) -> tuple[int | None, str | None]:
     return up, (lines[1] if len(lines) > 1 else None)
 
 
-def boot_ids(nodes: list[str]) -> dict[str, str]:
-    """Each node's boot_id, leaving out any that does not answer."""
+def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
+    """Each node's boot_id, leaving out any that does not answer.
+
+    *before* runs first on each node in the same ssh (timeouts_command);
+    RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
     out = {}
     for n in nodes:
         try:
-            r = _ssh(n, f"cat {BOOT_ID}", timeout=30)
+            r = _ssh(
+                n,
+                f"{before}\ncat {BOOT_ID}" if before else f"cat {BOOT_ID}",
+                timeout=30,
+            )
         except Unreachable:
             continue
+        if r.returncode == SHORT_TIMEOUTS_RC:
+            raise RuntimeError(
+                f"{n}: cannot write {SHORT_TIMEOUTS_CONF}: "
+                f"{(r.stderr or '').strip()}"
+            )
         b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
@@ -796,6 +926,9 @@ def start(
     env: list[str] | None = None,
     reformat: bool = True,
     slow: bool = False,
+    short_timeouts: bool = False,
+    keep_mounted: bool = False,
+    reuse: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -820,13 +953,17 @@ def start(
         except_=except_,
         start_at=start_at,
         stop_at=stop_at,
-        env=env,
+        env=short_timeouts_env(env) if short_timeouts else env,
         reformat=reformat,
         slow=slow,
+        short_timeouts=short_timeouts,
+        keep_mounted=keep_mounted,
+        reuse=reuse,
     )
+    boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boot_ids(t.nodes)),
+        launch_command(run_id, boots),
         stdin=script,
         timeout=60,
     )
@@ -836,13 +973,20 @@ def start(
         )
 
 
-def wait_command(run_id: str, seconds: int) -> str:
+def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
     It looks every 2 seconds, in the guest, so the caller learns of the
     end at once without an ssh per look.
     """
     d = run_dir(run_id)
+    if progress:
+        return (
+            f"pid=$(cat {d}/pid 2>/dev/null)\n"
+            "[[ -n $pid ]] || exit 0\n"
+            f'timeout {int(seconds)} tail --pid="$pid" -n +1 -f {d}/out | '
+            "awk '/^== [^ ]+ test [^ ]+:/ { print substr($0, 1, 100); fflush() }'"
+        )
     return "\n".join(
         [
             f"pid=$(cat {d}/pid 2>/dev/null)",
@@ -858,15 +1002,19 @@ def wait_command(run_id: str, seconds: int) -> str:
     )
 
 
-def wait_for(t: SuiteTarget, run_id: str, seconds: int) -> None:
+def wait_for(
+    t: SuiteTarget, run_id: str, seconds: int, *, progress: bool = False
+) -> str:
     """Block until the run ends or *seconds* pass.  Raises Unreachable
-    when the node stops answering (ssh's keepalives notice in 45s)."""
-    r = _ssh(t.exec_node, wait_command(run_id, seconds), timeout=seconds + 60)
+    when the node stops answering, with any progress already received."""
+    cmd = wait_command(run_id, seconds, progress=progress)
+    r = _ssh(t.exec_node, cmd, timeout=seconds + 60)
     if r.returncode != 0:
         raise Unreachable(
-            f"{t.exec_node}: wait failed (rc={r.returncode}): "
-            f"{r.stderr.strip()}"
+            f"{t.exec_node}: wait failed (rc={r.returncode}): {r.stderr.strip()}",
+            stdout=r.stdout,
         )
+    return r.stdout
 
 
 def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
@@ -894,6 +1042,10 @@ def learn(
     """
     from .suite_plan import TimingStore
 
+    if short_timeouts_run(dest):
+        # Short timeouts shorten the recovery suites; the store keeps
+        # the durations of the default profile.
+        return 0
     if fstype is None:
         try:
             fstype = (dest / "fstype").read_text().strip() or None
@@ -994,6 +1146,7 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             env=env,
             reformat=not args.no_reformat,
             slow=args.slow,
+            short_timeouts=getattr(args, "short_timeouts", False),
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
@@ -1193,5 +1346,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_timings as run
+
+    return run(args)
+
+
+def cmd_suite_dial(args: argparse.Namespace) -> int:
+    from .suite_queue import cmd_suite_dial as run
 
     return run(args)

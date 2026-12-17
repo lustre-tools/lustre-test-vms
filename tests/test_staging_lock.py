@@ -32,9 +32,9 @@ from tests.test_staging_sources import (
 _KERNEL = "5.14-rhel9.7"
 
 
-def _lock_state(staging: Path) -> str:
+def _lock_state(staging: Path, path: Path | None = None) -> str:
     """How another process would find the staging lock right now."""
-    path = lb.staging_lock_path(staging)
+    path = path or lb.staging_lock_path(staging)
     if not path.exists():
         return "free"
     fd = os.open(path, os.O_RDONLY)
@@ -256,6 +256,50 @@ class TestDeploy:
         }
         assert _lock_state(staging) == "free"
 
+    def test_nothing_to_refresh_keeps_the_lock_shared(
+        self, tmp_sockets: Path, tmp_path: Path
+    ) -> None:
+        """A deploy that has nothing to copy into the staging does not
+        wait for the deploys streaming it."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg import staging_sources as ss
+        from tests.test_deploy import _deploy_args
+
+        tree, staging = _tree_and_staging(tmp_path)
+        ss.write_manifest(staging, tree)
+        _mark_staging_fresh(staging, tree, _stub_tc())
+        self._vm()
+        seen: dict = {}
+        real_refresh = ss.refresh
+
+        def refresh(staging_arg, tree_arg):
+            seen["refresh"] = _lock_state(staging_arg)
+            return real_refresh(staging_arg, tree_arg)
+
+        out: list[int] = []
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(ss, "refresh", side_effect=refresh),
+            patch("ltvm_pkg.cli.deploy_to_vm"),
+            lb.staging_lock(staging, exclusive=False),
+        ):
+            # Another deploy streams: this one must not wait for it.
+            t = threading.Thread(
+                target=lambda: out.append(
+                    cli_mod.cmd_deploy(
+                        _deploy_args(vm="co1-lock", lustre_tree=str(tree))
+                    )
+                ),
+                daemon=True,
+            )
+            t.start()
+            t.join(20)
+            finished = not t.is_alive()
+        t.join(20)
+        assert finished, "the deploy waited for the streaming deploy"
+        assert out == [0]
+        assert seen == {"refresh": "shared"}
+
     def test_no_lock_is_held_across_the_build(
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:
@@ -287,6 +331,88 @@ class TestDeploy:
             )
         assert rc == 0
         assert seen["build"] == "free"
+
+
+class TestBuildTurn:
+    """Deploys that start together build a stale staging once.
+
+    Seen on a ZFS queue: fourteen deploys found the staging stale
+    before any of them built, and each ran its own build in turn.
+    """
+
+    def _turn(self, staging: Path) -> str:
+        return _lock_state(staging, lb.build_turn_lock_path(staging))
+
+    def test_turn_is_held_across_check_and_build(
+        self, tmp_sockets: Path, tmp_path: Path
+    ) -> None:
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.cli import deploy as cli_deploy
+        from tests.test_deploy import _deploy_args
+
+        tree, staging = _tree_and_staging(tmp_path)
+        tc = _stub_tc()
+        TestDeploy()._vm()
+        builds: list[tuple[str, str]] = []
+        checks: list[str] = []
+        real_fresh = cli_deploy.staging_is_fresh
+
+        def fresh(*a, **kw):
+            checks.append(self._turn(staging))
+            return real_fresh(*a, **kw)
+
+        def run(cmd, *a, **kw):
+            if cmd[:3] == ["ltvm", "build", "lustre"]:
+                builds.append((self._turn(staging), _lock_state(staging)))
+                _mark_staging_fresh(staging, tree, tc)
+                return MagicMock(returncode=0)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(cli_mod, "_gate_lustre_validation"),
+            patch.object(cli_deploy, "staging_is_fresh", side_effect=fresh),
+            patch.object(cli_deploy.subprocess, "run", side_effect=run),
+            patch("ltvm_pkg.cli.deploy_to_vm"),
+        ):
+            for _ in range(2):
+                rc = cli_mod.cmd_deploy(
+                    _deploy_args(vm="co1-lock", lustre_tree=str(tree))
+                )
+                assert rc == 0
+        # One build, with the turn held and the staging lock left to it.
+        assert builds == [("exclusive", "free")]
+        assert checks == ["exclusive", "exclusive"]
+        assert self._turn(staging) == "free"
+
+    def test_a_waiting_deploy_finds_the_build_done(
+        self, tmp_path: Path
+    ) -> None:
+        staging = tmp_path / "staging"
+        entered, release = threading.Event(), threading.Event()
+        order: list[str] = []
+
+        def first() -> None:
+            with lb.build_turn(staging):
+                entered.set()
+                release.wait(10)
+                order.append("first built")
+
+        def second() -> None:
+            with lb.build_turn(staging):
+                order.append("second checked")
+
+        t1 = threading.Thread(target=first)
+        t1.start()
+        assert entered.wait(10)
+        t2 = threading.Thread(target=second)
+        t2.start()
+        t2.join(0.3)
+        assert order == []
+        release.set()
+        t1.join(10)
+        t2.join(10)
+        assert order == ["first built", "second checked"]
 
 
 class TestDeployInProgress:
@@ -414,3 +540,73 @@ class TestClusterDeploy:
             )
         assert seen == {"build": "free", "streams": ["shared", "shared"]}
         assert _lock_state(staging) == "free"
+
+    def test_fresh_staging_is_not_rebuilt(self, tmp_path: Path) -> None:
+        """A cluster deploy without ZFS takes a staging built with it.
+
+        It rebuilt every time, and on a tree a ZFS queue shared that
+        reconfigured without ZFS, so every ZFS deploy after it rebuilt.
+        """
+        from tests.test_deploy import _STUB_KERNELS_ROOT
+
+        tc = _stub_tc()
+        tc.os_family = "rhel"
+        tree, staging = _tree_and_staging(tmp_path)
+        (staging / "lib/modules/5.14/extra/lustre.ko").write_text("")
+        _mark_staging_fresh(staging, tree, tc)
+        meta = staging / ".ltvm-staging-meta.json"
+        meta.write_text(
+            meta.read_text().replace("{", '{"zfs_version": "2.4.0", ', 1)
+        )
+        (staging / ".ltvm-staging-stamp").touch()
+        assert _STUB_KERNELS_ROOT
+        real_run = subprocess.run
+        builds: list[list[str]] = []
+
+        def run(cmd, *a, **kw):
+            # the freshness check's find and the refresh's git ls-files
+            # run for real
+            if cmd[0] in ("find", "git"):
+                return real_run(cmd, *a, **kw)
+            builds.append(cmd)
+            return MagicMock(returncode=0)
+
+        cluster = ClusterInfo(
+            name="co3",
+            nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}],
+        )
+        node = MagicMock(
+            os_id="rocky9",
+            arch="x86_64",
+            variant="base",
+            kernel="/a/kernels/5.14-rhel9.7/vmlinuz",
+            ip="10.0.0.5",
+        )
+        with (
+            patch.object(ClusterInfo, "load", return_value=cluster),
+            patch.object(vm_cluster.VMInfo, "load", return_value=node),
+            patch.object(vm_cluster, "_validate_lustre_source"),
+            patch("ltvm_pkg.target_config.TargetConfig", return_value=tc),
+            patch.object(vm_cluster.subprocess, "run", side_effect=run),
+            patch.object(
+                vm_cluster,
+                "_deploy_one_node",
+                side_effect=lambda name, *a, **k: (name, 0, ""),
+            ),
+            patch.object(vm_cluster, "probe_mgs_lnet"),
+            patch.object(vm_cluster, "generate_local_sh", return_value=""),
+            patch.object(
+                vm_cluster,
+                "_write_cluster_local_sh",
+                side_effect=lambda name, *a, **k: (name, 0, ""),
+            ),
+            patch.object(
+                vm_cluster, "_distribute_cluster_hosts", return_value=[]
+            ),
+        ):
+            vm_cluster.cmd_cluster_deploy(
+                argparse.Namespace(
+                    name="co3", lustre_source=str(tree), mount=False
+                )
+            )
+        assert builds == []

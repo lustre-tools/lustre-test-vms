@@ -13,3 +13,5 @@ epel-release
 # optional and only affects tab completion.
 python3.11
 python3.11-pyyaml
+# common/build-tools.sh applies patches to the tools it builds
+patch

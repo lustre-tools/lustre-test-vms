@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg import build_budget
 from ltvm_pkg import build_check as bc
 from ltvm_pkg import release_build as rb
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_OK, _error, arch_for
@@ -215,6 +216,7 @@ def cmd_build_check(args: argparse.Namespace) -> int:
         bc.mem_available(),
         jobs=args.jobs,
         make_jobs=args.make_jobs,
+        max_make_jobs=build_budget.settings().max_jobs_per_build,
     )
     work = _work_dir(args)
     for opt, d in (

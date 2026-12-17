@@ -1451,3 +1451,18 @@ class TestAmbiguousKernelResolution:
         with caplog.at_level("WARNING", logger="ltvm"):
             cfg.resolve_kernel_dir(kernels, "5.14-rhel9.7")
         assert [r for r in caplog.records if "matches 2" in r.getMessage()]
+
+
+class TestSelinuxVariant:
+    def test_the_el_targets_share_one_overlay(self) -> None:
+        """rocky8 (Autotest's review-dne-selinux-ssk distro) and rocky9
+        boot SELinux enforcing from one image-only overlay."""
+        from ltvm_pkg.target_config import TargetConfig
+
+        for target in ("rocky8", "rocky9"):
+            v = TargetConfig(target).variant("selinux")
+            assert v.image_overlay is not None and v.image_overlay.is_file()
+            assert v.image_overlay.name == "selinux.image.Dockerfile"
+            assert v.container_overlay is None and v.pinned_kernel is None
+            text = v.image_overlay.read_text()
+            assert "SELINUX=enforcing" in text and "/.autorelabel" in text

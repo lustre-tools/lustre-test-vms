@@ -536,6 +536,54 @@ class TestClusterCreateArgs:
         assert ns.node_targets == [None, "opensuse156"]
         assert ns.node_kernels == [None, "6.4-sles15sp6"]
 
+    def test_node_variant_picks_one_nodes_variant(self) -> None:
+        """--node-variant boots one node on a variant of its target, so
+        SELinux clients can run against base-image servers."""
+        cmd_cluster(
+            _ns(
+                "create",
+                "co9",
+                "rocky8",
+                "mgs+mds:co9-mds1:2",
+                "oss:co9-oss1:4",
+                "client:co9-c1",
+                "client:co9-c2",
+                "--node-variant",
+                "co9-c1=selinux",
+                "--node-variant=co9-c2=selinux",
+            )
+        )
+        ns = self._captured_ns()
+        assert ns.variant == "base"
+        assert ns.node_variants == [None, None, "selinux", "selinux"]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--node-variant", "co7-c1"],
+            ["--node-variant", "co7-c9=selinux"],
+            [
+                "--node-variant",
+                "co7-c1=selinux",
+                "--node-variant",
+                "co7-c1=mofed-24",
+            ],
+        ],
+    )
+    def test_bad_node_variant_errors(self, extra: list[str]) -> None:
+        rc = cmd_cluster(
+            _ns(
+                "create",
+                "co7",
+                "rocky9",
+                "mgs+mds:co7-mds:1",
+                "client:co7-c1",
+                *extra,
+            )
+        )
+        assert rc == EXIT_ERROR
+        assert not self.handler.called
+
     @pytest.mark.parametrize(
         "extra",
         [
@@ -753,6 +801,20 @@ class TestClusterDeployArgs:
         # None, not 0: a bare deploy keeps the cluster's recorded count.
         cmd_cluster(_ns("deploy", "co1"))
         assert self._ns_call().ost_count is None
+
+    def test_mdt_placement_flag(self) -> None:
+        cmd_cluster(_ns("deploy", "co1", "--mdt-placement", "consecutive"))
+        assert self._ns_call().mdt_placement == "consecutive"
+
+    def test_mdt_placement_default_is_none(self) -> None:
+        # None, not round-robin: a bare deploy keeps the recorded one.
+        cmd_cluster(_ns("deploy", "co1"))
+        assert self._ns_call().mdt_placement is None
+
+    def test_invalid_mdt_placement_errors(self) -> None:
+        err = _expect_usage_error("deploy", "co1", "--mdt-placement", "x")
+        assert "invalid choice" in err
+        assert not self.handler.called
 
     def test_invalid_ip_family_errors(self) -> None:
         err = _expect_usage_error("deploy", "co1", "--ip-family", "ipv5")
@@ -1937,6 +1999,107 @@ class TestCmdClusterDeployOstCount:
             self._deploy(self._cluster(), tmp_path, ost_count=-1)
 
 
+class TestCmdClusterDeployMdtPlacement:
+    """--mdt-placement reaches the cluster block and outlives the deploy."""
+
+    def _deploy(
+        self, cluster: ClusterInfo, tree: Path, **flags: object
+    ) -> tuple[str, MagicMock]:
+        class _TC:
+            os_family = "rhel"
+
+        node = MagicMock(
+            os_id="rocky9",
+            arch="x86_64",
+            variant="base",
+            kernel="/a/kernels/k/vmlinuz",
+            ip="10.0.0.5",
+            disk_size=500 << 20,
+        )
+        seen: list[str] = []
+
+        def gen(c: ClusterInfo, **kw: object) -> str:
+            seen.append(c.mdt_placement)
+            return ""
+
+        with (
+            patch.object(ClusterInfo, "load", return_value=cluster),
+            patch.object(ClusterInfo, "save") as save,
+            patch.object(vm_cluster.VMInfo, "load", return_value=node),
+            patch.object(vm_cluster, "_validate_lustre_source"),
+            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
+            patch.object(
+                vm_cluster.subprocess,
+                "run",
+                return_value=MagicMock(returncode=0),
+            ),
+            patch.object(
+                vm_cluster,
+                "_deploy_one_node",
+                side_effect=lambda name, *a, **k: (name, 0, ""),
+            ),
+            patch.object(vm_cluster, "probe_mgs_lnet"),
+            patch.object(vm_cluster, "generate_local_sh", side_effect=gen),
+            patch.object(
+                vm_cluster,
+                "_write_cluster_local_sh",
+                side_effect=lambda name, *a, **k: (name, 0, ""),
+            ),
+            patch.object(
+                vm_cluster, "_distribute_cluster_hosts", return_value=[]
+            ),
+        ):
+            vm_cluster.cmd_cluster_deploy(
+                argparse.Namespace(
+                    name="co3", lustre_source=str(tree), mount=False, **flags
+                )
+            )
+        return seen[0], save
+
+    def _cluster(self, placement: str = "") -> ClusterInfo:
+        return ClusterInfo(
+            name="co3",
+            nodes=[
+                {"name": "co3-mds1", "roles": ["mgs", "mds"], "mdt_disks": 2},
+                {"name": "co3-mds2", "roles": ["mds"], "mdt_disks": 2},
+            ],
+            fstype="ldiskfs",
+            ip_family="ipv4",
+            mdt_placement=placement,
+        )
+
+    def test_default_is_round_robin_and_saves_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        cluster = self._cluster()
+        placement, save = self._deploy(cluster, tmp_path)
+        assert placement == ""
+        assert vm_cluster.mdt_placement_name(cluster) == "round-robin"
+        save.assert_not_called()
+
+    def test_flag_is_used_and_recorded(self, tmp_path: Path) -> None:
+        cluster = self._cluster()
+        placement, save = self._deploy(
+            cluster, tmp_path, mdt_placement="consecutive"
+        )
+        assert placement == "consecutive"
+        assert cluster.mdt_placement == "consecutive"
+        save.assert_called_once()
+
+    def test_bare_redeploy_keeps_consecutive(self, tmp_path: Path) -> None:
+        placement, save = self._deploy(self._cluster("consecutive"), tmp_path)
+        assert placement == "consecutive"
+        save.assert_not_called()
+
+    def test_round_robin_flag_clears_the_record(self, tmp_path: Path) -> None:
+        cluster = self._cluster("consecutive")
+        placement, save = self._deploy(
+            cluster, tmp_path, mdt_placement="round-robin"
+        )
+        assert placement == cluster.mdt_placement == ""
+        save.assert_called_once()
+
+
 class TestCmdClusterDeployFstype:
     """The backend outlives the deploy, as --ost-count does."""
 
@@ -2439,9 +2602,11 @@ class TestClusterNodeDiskArgs:
         argv = run.call_args.args[0]
         assert argv[argv.index("--wait") + 1] == "600"
         # A node that waits for memory must not be killed for waiting.
-        assert run.call_args.kwargs["timeout"] == (
-            vm_cluster._node_create_timeout() + 600
+        # the budget for the arch the node boots (on an arm64 host, aarch64)
+        budget = vm_cluster._node_create_timeout(
+            vm_cluster._node_arch(None, None)
         )
+        assert run.call_args.kwargs["timeout"] == budget + 600
 
     def test_wait_omitted_when_not_asked_for(self) -> None:
         from ltvm_pkg import vm_cluster
@@ -2451,8 +2616,8 @@ class TestClusterNodeDiskArgs:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             vm_cluster._create_one_node(node, vcpus=2, mem=None)
         assert "--wait" not in run.call_args.args[0]
-        assert (
-            run.call_args.kwargs["timeout"] == vm_cluster._node_create_timeout()
+        assert run.call_args.kwargs["timeout"] == (
+            vm_cluster._node_create_timeout(vm_cluster._node_arch(None, None))
         )
 
     def test_refused_kernel_args_create_no_node(self, tmp_path: Path) -> None:
@@ -2739,8 +2904,10 @@ class TestNodeCreateProgress:
         )
 
 
+@pytest.mark.usefixtures("reserved_packing")
 class TestClusterMemoryPreflight:
-    """A cluster that cannot fit is refused before any node is made."""
+    """A cluster that cannot fit is refused before any node is made,
+    under the reserved count."""
 
     _BUDGET = None
 

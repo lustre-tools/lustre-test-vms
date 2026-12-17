@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    guest_reclaim,
     kernel_store,
     numa_dist,
     p2pmem,
+    page_reporting,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -1102,6 +1104,8 @@ def _allocate_and_persist_vm(
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
             pin=getattr(args, "pin", None),
+            page_reporting=getattr(args, "page_reporting", None),
+            guest_reclaim=getattr(args, "guest_reclaim", None),
             p2pmem=str(p2pmem.parse(args.p2pmem))
             if getattr(args, "p2pmem", "")
             else "",
@@ -1219,6 +1223,8 @@ def _print_create_plan(
         "numa_dist": getattr(args, "numa_dist", "") or "",
         "no_ksm": bool(getattr(args, "no_ksm", False)),
         "pin": getattr(args, "pin", None),
+        "page_reporting": getattr(args, "page_reporting", None),
+        "guest_reclaim": getattr(args, "guest_reclaim", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1253,6 +1259,10 @@ def _print_create_plan(
         print(f"  ksm:     {_NO_KSM_DESC}")
     if plan["pin"] is not None:
         print(f"  pin:     {'on' if plan['pin'] else 'off'}")
+    if plan["page_reporting"] is not None:
+        print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
+    if plan["guest_reclaim"] is not None:
+        print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -2041,6 +2051,13 @@ def cmd_create(args: argparse.Namespace) -> None:
         )
         return
 
+    wait = getattr(args, "wait", 0) or 0
+    waited = _wait_for_disk(
+        args, disk_size, 0 if shared_owner is not None else None, wait
+    )
+    if waited:
+        args.wait = max(1, int(wait - waited))
+
     vm = _allocate_and_persist_vm(
         args,
         info_path,
@@ -2073,6 +2090,57 @@ def cmd_create(args: argparse.Namespace) -> None:
         raise
 
     _print_create_report(vm, args)
+
+
+_DISK_POLL_SECONDS = 10
+
+
+def _wait_for_disk(
+    args: argparse.Namespace,
+    disk_size: int,
+    data_disks: int | None,
+    wait_seconds: int,
+) -> float:
+    """Refuse a new VM, or wait up to *wait_seconds* for room, while a
+    filesystem its disks go on would keep less than the disk floor
+    (disk_floor) once it has grown: its root overlay, and half of its
+    data disks (*data_disks*, else --mdt-disks plus --ost-disks).  The
+    seconds spent waiting."""
+    from . import disk_floor
+
+    try:
+        floor = disk_floor.floor_of(
+            {"disk_floor": getattr(args, "disk_floor", None)}
+        )
+    except disk_floor.SizeError as e:
+        die(f"--disk-floor: {e}")
+    if data_disks is None:
+        data_disks = int(getattr(args, "mdt_disks", 0) or 0) + int(
+            getattr(args, "ost_disks", 0) or 0
+        )
+    nvme = sum(getattr(args, "nvme_sizes", None) or [])
+    data = int((data_disks * disk_size + nvme) * disk_floor.DATA_FILL)
+    data_dir = Path(getattr(args, "disk_dir", "") or disk_floor.overlays_dir())
+    start = time.monotonic()
+    said = False
+    while True:
+        short = disk_floor.create_shortfall(
+            floor, data_dir, disk_floor.ROOT_GROWTH, data
+        )
+        if short is None:
+            return time.monotonic() - start if said else 0.0
+        left = wait_seconds - (time.monotonic() - start)
+        if left <= 0:
+            if said:
+                die(f"{short}\n\ngave up after waiting {wait_seconds}s")
+            die(short)
+        if not said:
+            print(
+                f"{args.name}: waiting up to {wait_seconds}s for disk space",
+                file=sys.stderr,
+            )
+            said = True
+        time.sleep(min(_DISK_POLL_SECONDS, left))
 
 
 def _require_manageable(vm: VMInfo, verb: str) -> None:
@@ -2579,6 +2647,8 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "mem_rss_mb": rss,
                 "no_ksm": vm.no_ksm,
                 "pin": vm.pin,
+                "page_reporting": vm.page_reporting,
+                "guest_reclaim": vm.guest_reclaim,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
@@ -3679,6 +3749,8 @@ def cmd_set(args: argparse.Namespace) -> None:
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
+    reporting = getattr(args, "page_reporting", None)
+    reclaim = getattr(args, "guest_reclaim", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3699,12 +3771,15 @@ def cmd_set(args: argparse.Namespace) -> None:
         and p2p is None
         and ksm is None
         and pin is None
+        and reporting is None
+        and reclaim is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --eth0-speed and/or --current-kernel"
+            "--p2pmem, --ksm, --pin, --page-reporting, --guest-reclaim, "
+            "--eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3768,6 +3843,22 @@ def cmd_set(args: argparse.Namespace) -> None:
         if want != vm.pin:
             changes.append(f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}")
             vm.pin = want
+    if reporting is not None:
+        want = {"on": True, "off": False, "default": None}[reporting]
+        if want != vm.page_reporting:
+            changes.append(
+                f"page reporting {page_reporting.label(vm.page_reporting)}"
+                f" -> {page_reporting.label(want)}"
+            )
+            vm.page_reporting = want
+    if reclaim is not None:
+        want = {"on": True, "off": False, "default": None}[reclaim]
+        if want != vm.guest_reclaim:
+            changes.append(
+                f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
+                f" -> {guest_reclaim.label(want)}"
+            )
+            vm.guest_reclaim = want
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"
