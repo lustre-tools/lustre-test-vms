@@ -798,6 +798,8 @@ ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
 ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
+ltvm suite queue --set DIR --max-vms 20 [--max-clusters 2]  # while it runs
+ltvm suite queue --stop DIR           # stop the runner; guests' runs go on
 ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
@@ -880,6 +882,18 @@ queue furthest below its share. A queue started on a full host reaches
 its share as the others' jobs finish; nothing is evicted for it. VMs
 you make by hand are admitted as before and are never held for a
 queue. To see where things stand:
+
+Change a running queue's limits with `--set DIR --max-vms N`: a higher
+limit makes machines at once; a lower one makes none, lets the running
+jobs finish and then destroys the machines over it.  Stop a runner with
+`--stop DIR`, never `pkill -f` (its pattern also matches your own ssh
+command line): it ends as Ctrl-C does, the guests' runs go on, and
+`--resume DIR` picks them up.  The queue makes a machine only while the
+filesystem holding the VM disks keeps `--disk-floor` (default 15G) free
+after the machines have grown, waits otherwise (`ltvm create` refuses,
+or waits under `--wait`, by the same floor for the VM it makes), and resumes its own
+guests QEMU paused on a full disk (io-error) once there is room;
+`--status` shows the free space and any such guests.
 
 ```bash
 ltvm suite queue --status DIR --json   # jobs, work left, finish estimate

@@ -639,6 +639,7 @@ def _create_one_node(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     eth0_speed: int | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
@@ -713,6 +714,8 @@ def _create_one_node(
         cmd += ["--share-disks"]
     if node.failover_for:
         cmd += ["--disks-from", node.failover_for]
+    if disk_floor is not None:
+        cmd += ["--disk-floor", str(disk_floor)]
     if not node.failover_for or nvme_sizes:
         if disk_dir:
             cmd += ["--disk-dir", disk_dir]
@@ -985,6 +988,7 @@ def _print_cluster_plan(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
 ) -> None:
@@ -1039,6 +1043,8 @@ def _print_cluster_plan(
         print(f"  cache:   {disk_cache}")
     if disk_prealloc:
         print(f"  prealloc: {disk_prealloc}")
+    if disk_floor is not None:
+        print(f"  floor:   {disk_floor} kept free")
     if nics:
         print(f"  nics:    eth0 (mgmt) + {', '.join(nics)}")
     if kernel_args:
@@ -1306,6 +1312,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         "disk_dir": args.disk_dir,
         "disk_cache": args.disk_cache,
         "disk_prealloc": args.disk_prealloc,
+        "disk_floor": getattr(args, "disk_floor", None),
     }
     # Multi-NIC: same list of --nic specs applies to every node in the
     # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into

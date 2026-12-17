@@ -942,6 +942,20 @@ finished first.  Tests: `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 
+**Disk floor:** a new VM (`create`, and each node of `cluster
+create`) is refused, or under `--wait` waited on, while the filesystem
+for its overlay or its data disks (`--disk-dir`) would keep less than
+the floor free once it has grown: 3 GiB of root overlay and half its
+data disks (`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`;
+a failover partner counts no data disks).  The floor is `--disk-floor
+SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
+/etc/ltvm.conf, else 15G.  It runs after the dry run and before
+anything is written, and the time it waits comes off the memory
+`--wait`.  Converging an existing VM is not checked.  On 2026-12-17 a
+full overlays filesystem paused every guest on Sookie in QEMU's
+io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
+petabyte free.
+
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
 sizes the VM's own OS disk (default 8G, floor 1G, and never smaller than
 the base image it overlays).  The guest's rc.local grows the root
@@ -2168,6 +2182,64 @@ anything else.  An evicted
 job reruns whole and its retry is untouched.  It also shares the host
 with the other queues running there by `--weight` (Fair share between
 queues, above), and `--status` reports its progress.
+
+**Limits while it runs: `--set DIR`.**  `ltvm suite queue --set DIR
+--max-vms N [--max-clusters M] [--disk-floor SIZE]` writes
+`control.json` in the queue dir (`CONTROL`); the runner's main loop
+(`Queue.run`, which looks once a second) renames it aside, checks it
+(`control_values`), applies it to the config, saves and logs `--set:
+max_vms 36 -> 20`.  Worker slots are tracked per kind in `Queue.slots`:
+a raised limit starts slots at once (`fill_slots`, never more than the
+pending jobs of the kind); a lowered one starts nothing, lets running
+jobs finish, and a slot over the limit (`retire`) destroys its machine
+when its job ends instead of taking the next, or gives up a machine it
+is still waiting to make (`Retire`, raised from the gate's waits).
+With no runner, `--set` writes queue.json itself under the runner lock,
+for `--resume`, which still takes `--max-vms` too.  `--status` shows
+`limits` and `pending_set` (asked, not yet taken).
+
+**Free disk: the floor** ([ltvm_pkg/disk_floor.py](ltvm_pkg/disk_floor.py),
+`DiskWatch`; `ltvm create`'s own check is under VM Management).  On 2026-12-17 a queue at `--max-vms 36` filled Sookie's
+295G root filesystem, which held `/opt/qemu-vms/overlays`, to 0 bytes:
+QEMU paused every guest on the host, other users' included, in its
+io-error state, and the workers died with ENOSPC tracebacks.  Every
+create now waits (`Queue.disk_hold`, ahead of the memory gate, whatever
+the packing mode) until each filesystem its disks go on -- the one
+holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
+`--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
+new machine and the queue's running ones have grown to what they are
+expected to hold (`Growth`: 3 GiB of root overlay per node, half the
+size of each data disk), less what their files hold now (st_blocks).
+A machine let through is marked `disk_admitted` and counts from then,
+so two creates never take the same room.  The floor is `--disk-floor`,
+else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
+assumes where the VM dir is.  The watcher's thread looks every 10 s
+(`DISK_POLL_S`): it logs once when a filesystem falls below the floor
+and once when it is back, and asks each of the queue's running guests
+for QEMU's run state (`vm_commands.run_state`).  A guest paused on a
+write error (`io-error`) is logged, kept in `state["disk"]` for
+`--status`, counted as paused by the job's follow loop (no lost-node
+or timeout clock), and sent QMP cont once the filesystem is above the
+floor; one the memory watcher paused is left to it.  Only the queue's
+own guests: other users' VMs are never asked or resumed.  The queue
+passes its `--disk-floor` on to `create` and `cluster create`.
+
+A full filesystem no longer kills a worker: `Queue.save` keeps the state
+in memory and writes it on the next save, `Queue.log` drops the file
+line with one notice, an ltvm child whose log cannot be opened runs
+without it (a destroy is what frees the space), and ENOSPC in a worker
+puts its job back to pending without the attempt (not counted, as after
+an eviction) and destroys the machine, which is made again when the
+disk gate lets it.
+
+**Stopping the runner: `--stop DIR`.**  `_lock` writes the runner's pid,
+start time (`proc_start`) and host into `.runner.lock`; `--stop` checks
+all three and that the lock is held, sends SIGTERM, and waits up to a
+minute for the lock to go.  `_run` turns SIGTERM into the Ctrl-C path
+(`_Stopped`, a KeyboardInterrupt): the state is saved, runs in the
+guests and ltvm children go on, and `--resume DIR` follows them.  It
+replaces `pkill -f`, whose pattern matched the caller's own ssh command
+line and killed it.
 
 **A patch's run: `--review`.**  It adds the suites Autotest's review
 testing runs on a patch for the backend (`suite_plan.review_suites`,
