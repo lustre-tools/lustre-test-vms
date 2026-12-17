@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar, cast
 
 GIB = 1024**3
 # Measured on the #60 rebuild: about 5.4 GiB of artifacts per build,
@@ -906,7 +906,8 @@ class Runner:
     """Runs ltvm commands in slots, each pinned to its CPU set."""
 
     ltvm: list[str]
-    arch: str
+    # Appended as --arch to every command; None leaves it to argv.
+    arch: str | None
     cpus: list[list[int] | None]
     say: Callable[[str], None]
     env: dict[str, str] = field(default_factory=dict)
@@ -918,9 +919,12 @@ class Runner:
     # holds the run forever).  None never stops one.
     stall_seconds: float | None = 3600
     poll_seconds: float = 30
+    # Who stopped a stalled command, for its log.
+    name: str = "ltvm build release"
 
     def run(self, slot: int, argv: list[str], log: Path) -> int:
-        cmd = list(self.ltvm) + argv + ["--arch", self.arch, "--no-update"]
+        arch = ["--arch", self.arch] if self.arch else []
+        cmd = list(self.ltvm) + argv + arch + ["--no-update"]
         cpus = self.cpus[slot]
         if cpus is not None:
             cmd = ["taskset", "-c", format_cpulist(cpus)] + cmd
@@ -981,7 +985,7 @@ class Runner:
             )
             try:
                 f.write(
-                    f"\nltvm build release: no output for {mins} min; "
+                    f"\n{self.name}: no output for {mins} min; "
                     f"stopped\n".encode()
                 )
                 f.flush()
@@ -1036,21 +1040,32 @@ def _mins(s: float) -> str:
     return f"{s / 60:.0f}m"
 
 
+class _Item(Protocol):
+    @property
+    def target(self) -> str: ...
+
+
+_T = TypeVar("_T", bound=_Item)
+_R = TypeVar("_R")
+
+
 def run_parallel(
-    items: list[Build],
+    items: list[_T],
     jobs: int,
-    work: Callable[[int, Build], Result],
+    work: Callable[[int, _T], _R],
     runner: Runner,
     one_per_target: bool,
-) -> dict[Build, Result]:
+    failed: Callable[[_T, str], _R] | None = None,
+) -> dict[_T, _R]:
     """Run ``work(slot, item)`` over ``items`` in order with ``jobs``
     slots; with ``one_per_target``, never two items of one target at
     once.  Ctrl-C stops the running commands and returns what finished,
-    with ``runner.stopping`` set.
+    with ``runner.stopping`` set.  An item whose work raises gets
+    ``failed(item, why)``, by default a failed release :class:`Result`.
     """
     pending = list(items)
     busy: set[str] = set()
-    results: dict[Build, Result] = {}
+    results: dict[_T, _R] = {}
     cond = threading.Condition()
     # An interrupted join can leave a thread looking finished while its
     # worker still runs, so the workers say when they are done.
@@ -1084,9 +1099,13 @@ def run_parallel(
             try:
                 res = work(slot, item)
             except Exception as e:  # noqa: BLE001 -- one build, not the run
-                res = Result(
-                    item, "failed", problems=[f"{type(e).__name__}: {e}"]
-                )
+                why = f"{type(e).__name__}: {e}"
+                if failed is not None:
+                    res = failed(item, why)
+                else:
+                    res = cast(
+                        _R, Result(cast(Build, item), "failed", problems=[why])
+                    )
             with cond:
                 busy.discard(item.target)
                 results[item] = res
@@ -1213,6 +1232,8 @@ def build_all(
             kdir = built_kernel_dir(log.read_text(errors="replace"))
         except OSError:
             kdir = None
+        # a release Runner always names its arch
+        assert runner.arch is not None
         if kdir is None:
             problems = ["the log does not say which kernel the image is on"]
         else:

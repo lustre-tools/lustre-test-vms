@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -397,7 +398,8 @@ class BuildResult(TypedDict):
     kernel_version: str
     ko_count: int
     container: str | None
-    staging: str
+    # None for a compile_only build, which installs nothing
+    staging: str | None
 
 
 def _kernel_release(build_tree: str | Path) -> str:
@@ -437,6 +439,9 @@ def configure_builds_modules(cfg: str) -> bool:
     """
     builds = True
     for word in shlex.split(cfg):
+        # autoconf takes -disable-modules as well
+        if word.startswith("-"):
+            word = "--" + word.lstrip("-")
         if word in ("--disable-modules", "--enable-modules=no"):
             builds = False
         elif word in ("--enable-modules", "--enable-modules=yes"):
@@ -777,6 +782,7 @@ def build_lustre(
     zfs_src: str | Path | None = None,
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
+    compile_only: bool = False,
 ) -> BuildResult:
     """Build a Lustre source tree.
 
@@ -801,6 +807,10 @@ def build_lustre(
     lnd_dirs:       {"kfi": dir, "efa": dir} or None -- the
                     lnd_deps.ensure() result for the hardware LNDs to
                     build (kfilnd, efalnd), mounted at /kfi and /efa
+    compile_only:   bool -- configure and make, and stop there: no
+                    `make install`, nothing written to or locked in
+                    the staging dir, so no deploy or image build can
+                    pick the result up (``ltvm build check``)
 
     Raises RuntimeError on build failure.
     """
@@ -853,7 +863,9 @@ def build_lustre(
     )
     with (
         _tree_build_lock(lustre_tree),
-        staging_lock(host_staging, exclusive=True),
+        contextlib.nullcontext()
+        if compile_only
+        else staging_lock(host_staging, exclusive=True),
     ):
         return _build_in_container(
             lustre_tree,
@@ -871,6 +883,7 @@ def build_lustre(
             zfs_src=zfs_src,
             zfs_version=zfs_version,
             lnd_dirs=lnd_dirs,
+            compile_only=compile_only,
         )
 
 
@@ -933,6 +946,8 @@ def _kernel_changed(
 # cleanup that establishes the claim, so it can never vouch for a
 # distclean that didn't run.
 CLAIM_STAMP = ".ltvm-last-build"
+# Touched by a compile_only build once make has succeeded.
+COMPILED_MARKER = ".ltvm-compiled"
 
 
 def _tree_claim(target: str, arch: str, variant: str, kver: str) -> str:
@@ -1279,6 +1294,50 @@ def genksyms_cache_mounts(
     ]
 
 
+def _verify_install(host_staging: Path, cfg: str) -> None:
+    """Post-install verification.  `make install` can return rc=0 even
+    when the install was partial (e.g. a failed sub-make under a
+    trap, or a missing DESTDIR component silently skipped).  If we
+    stamp a half-populated staging dir, `ltvm deploy` will happily
+    rsync near-empty trees into the VM and fail mysteriously at
+    mount time.  Assert the baseline artifacts exist before stamping:
+    the .ko unless configure was told --disable-modules.
+    RHEL/Rocky DESTDIR installs lay modules under extra/; Debian/Ubuntu
+    puts them directly under net/ and fs/.  Accept either layout.
+    """
+    ko_probe = list((host_staging / "lib" / "modules").rglob("*.ko"))
+    mount_lustre = None
+    for candidate in (
+        host_staging / "sbin" / "mount.lustre",
+        host_staging / "usr" / "sbin" / "mount.lustre",
+    ):
+        if candidate.exists():
+            mount_lustre = candidate
+            break
+    if not ko_probe and configure_builds_modules(cfg):
+        raise RuntimeError(
+            f"Lustre install verification failed: no .ko files under "
+            f"{host_staging}/lib/modules/ -- `make install` may have "
+            f"silently partial-failed.  Not writing stamps."
+        )
+    if mount_lustre is None:
+        raise RuntimeError(
+            f"Lustre install verification failed: mount.lustre not "
+            f"found under {host_staging}/sbin or usr/sbin -- "
+            f"`make install` may have silently partial-failed.  "
+            f"Not writing stamps."
+        )
+
+
+def built_modules(lustre_tree: Path) -> list[Path]:
+    """The .ko files make left in the tree, staging aside."""
+    return [
+        ko
+        for ko in lustre_tree.rglob("*.ko")
+        if ".ltvm-staging" not in ko.relative_to(lustre_tree).parts
+    ]
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -1295,6 +1354,7 @@ def _build_in_container(
     zfs_src: Path | None = None,
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
+    compile_only: bool = False,
 ) -> BuildResult:
     """Build Lustre inside the build container.
 
@@ -1798,6 +1858,8 @@ fi""")
         "GKCPP=; [ -f /ltvm-genksyms.real ] && "
         "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
     )
+    if compile_only:
+        script_parts.append(f"rm -f {COMPILED_MARKER}")
     script_parts.append(
         f'make{make_cross} -j"$JOBS" $GKCPP{libtool_silent}{noise_filter}'
     )
@@ -1806,12 +1868,19 @@ fi""")
     # stay outside the autotools tree but still inside the user's lustre
     # tree -- which means they're naturally per-user on a multi-user
     # host with no extra namespacing.
-    script_parts.append("rm -rf /staging/*")
-    script_parts.append(
-        f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
-        f"{libtool_silent}{noise_filter}"
-    )
-    if "kfi" in lnds:
+    # A compile-only build stops after make: no /staging is mounted.
+    # This build's own token: a marker an earlier build left, or one
+    # dated ahead by a clock that moved, is not this build's success.
+    compiled_token = secrets.token_hex(8)
+    if compile_only:
+        script_parts.append(f"echo {compiled_token} > {COMPILED_MARKER}")
+    else:
+        script_parts.append("rm -rf /staging/*")
+        script_parts.append(
+            f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
+            f"{libtool_silent}{noise_filter}"
+        )
+    if "kfi" in lnds and not compile_only:
         # kkfilnd needs kfabric.ko to load; ship it where its own
         # `make install` puts it (INSTALL_MOD_DIR=kfabric).
         script_parts.append(
@@ -1832,14 +1901,15 @@ fi""")
     resolved_kernel, host_staging = _resolve_staging(
         lustre_tree, target, arch, kernel, kver, variant
     )
-    host_staging.mkdir(parents=True, exist_ok=True)
+    if not compile_only:
+        host_staging.mkdir(parents=True, exist_ok=True)
     # When invoked via sudo, chown the staging dir to the real user so
     # the user can read their own modules and `rm -rf` their tree
     # without sudo.  The container side runs as root inside the
     # container and writes to the bind mount, but the host-side dir
     # we just created is owned by whoever ran ltvm.
     sudo_user_env = os.environ.get("SUDO_USER")
-    if sudo_user_env and os.getuid() == 0:
+    if sudo_user_env and os.getuid() == 0 and not compile_only:
         try:
             import pwd
 
@@ -1913,8 +1983,7 @@ fi""")
             if sysroot_dir
             else []
         ),
-        "-v",
-        f"{host_staging}:/staging",
+        *([] if compile_only else ["-v", f"{host_staging}:/staging"]),
         "-v",
         f"{ccache_src}:/ccache",
         *(
@@ -1976,15 +2045,24 @@ fi""")
             r = build_slot.run(cmd, run_podman_with_cleanup)
             if r.returncode == 0:
                 break
-            # installed by this attempt, not left from an earlier build
-            has_ko = (
-                any(
-                    ko.stat().st_mtime >= attempt_start
-                    for ko in (host_staging / "lib" / "modules").rglob("*.ko")
+            if compile_only:
+                try:
+                    done = (lustre_tree / COMPILED_MARKER).read_text().strip()
+                except OSError:
+                    done = ""
+                has_ko = done == compiled_token
+            else:
+                # installed by this attempt, not left from an earlier build
+                has_ko = (
+                    any(
+                        ko.stat().st_mtime >= attempt_start
+                        for ko in (host_staging / "lib" / "modules").rglob(
+                            "*.ko"
+                        )
+                    )
+                    if (host_staging / "lib" / "modules").is_dir()
+                    else False
                 )
-                if (host_staging / "lib" / "modules").is_dir()
-                else False
-            )
             if getattr(r, "cleanup_eof", False) and has_ko:
                 print(
                     f"--- WARNING: Lustre build finished but podman cleanup "
@@ -2040,37 +2118,8 @@ fi""")
         except (KeyError, OSError):
             pass
 
-    # Post-install verification.  `make install` can return rc=0 even
-    # when the install was partial (e.g. a failed sub-make under a
-    # trap, or a missing DESTDIR component silently skipped).  If we
-    # stamp a half-populated staging dir, `ltvm deploy` will happily
-    # rsync near-empty trees into the VM and fail mysteriously at
-    # mount time.  Assert the baseline artifacts exist before stamping:
-    # the .ko unless configure was told --disable-modules.
-    # RHEL/Rocky DESTDIR installs lay modules under extra/; Debian/Ubuntu
-    # puts them directly under net/ and fs/.  Accept either layout.
-    ko_probe = list((host_staging / "lib" / "modules").rglob("*.ko"))
-    mount_lustre = None
-    for candidate in (
-        host_staging / "sbin" / "mount.lustre",
-        host_staging / "usr" / "sbin" / "mount.lustre",
-    ):
-        if candidate.exists():
-            mount_lustre = candidate
-            break
-    if not ko_probe and configure_builds_modules(cfg):
-        raise RuntimeError(
-            f"Lustre install verification failed: no .ko files under "
-            f"{host_staging}/lib/modules/ -- `make install` may have "
-            f"silently partial-failed.  Not writing stamps."
-        )
-    if mount_lustre is None:
-        raise RuntimeError(
-            f"Lustre install verification failed: mount.lustre not "
-            f"found under {host_staging}/sbin or usr/sbin -- "
-            f"`make install` may have silently partial-failed.  "
-            f"Not writing stamps."
-        )
+    if not compile_only:
+        _verify_install(host_staging, cfg)
 
     # Record per-(target, arch) stamps on the host filesystem so a
     # subsequent build for the OTHER arch sees them as missing and
@@ -2083,10 +2132,11 @@ fi""")
     ):
         stamp_kconfig.unlink(missing_ok=True)
         stamp_vmlinux.unlink(missing_ok=True)
-        # it was installed over: nothing may ship or take it as fresh
-        (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
-        (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
-        shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
+        if not compile_only:
+            # it was installed over: nothing may ship or take it as fresh
+            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
+            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
+            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
         raise RuntimeError(
             f"The kernel at {build_tree} was rebuilt during this build; "
             f"build again"
@@ -2103,6 +2153,24 @@ fi""")
         str(enable_server) + "\n"
     )
     (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
+    if compile_only:
+        for line in check_configured(lustre_tree, version):
+            print(line)
+        n_ko = len(built_modules(lustre_tree))
+        if not n_ko and configure_builds_modules(cfg):
+            raise RuntimeError(
+                "Lustre compile check failed: make succeeded but built "
+                "no kernel modules"
+            )
+        print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
+        return {
+            "lustre_tree": str(lustre_tree),
+            "kernel_tree": str(build_tree),
+            "kernel_version": kver,
+            "ko_count": n_ko,
+            "container": container_tag,
+            "staging": None,
+        }
     # Drop a build stamp at the staging root.  cmd_deploy uses it as
     # the reference mtime for the source-tree freshness check, so an
     # in-place rewrite of an existing .ko file under

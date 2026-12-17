@@ -751,6 +751,17 @@ class TestValidateTarget:
         assert r.status == "ok"
         assert r.matched_in == "changelog_client_primary"
 
+    def test_mode_overrides_the_targets(self, tmp_path: Path) -> None:
+        tree = _make_tree(
+            tmp_path,
+            which_patch=_WP_BASIC,
+            changelog=_CL_PRIMARY,
+            target_ins={"5.14-rhel9.7": _TI_RHEL97},
+        )
+        tc = _FakeTC("5.14-rhel9.7", LustreMode.SERVER_LDISKFS)
+        r = validate_target(tc, tree, mode=LustreMode.CLIENT)
+        assert r.matched_in == "changelog_client_primary"
+
     def test_client_best_effort_match(self, tmp_path: Path) -> None:
         tree = _make_tree(
             tmp_path,

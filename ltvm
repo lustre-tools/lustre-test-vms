@@ -265,6 +265,7 @@ try:
     from ltvm_pkg.cli import (  # noqa: E402
         EXIT_ERROR,
         cmd_build_all,
+        cmd_build_check,
         cmd_build_container,
         cmd_build_image,
         cmd_build_kernel,
@@ -1007,11 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
     tsp.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
     tel.set_defaults(func=cmd_telemetry)
 
-    # -- build (all | container | kernel | image | lustre | shell | status) --
+    # -- build (all | check | container | kernel | image | lustre | ...) --
     build_parser = sub.add_parser(
         "build",
         parents=[common],
-        help="Build artifacts (all/container/kernel/image/lustre/shell/status)",
+        help="Build artifacts "
+        "(all/check/container/kernel/image/lustre/shell/status)",
     )
     build_sub = build_parser.add_subparsers(
         dest="build_action", metavar="<action>"
@@ -1220,7 +1222,98 @@ def build_parser() -> argparse.ArgumentParser:
     blp.add_argument(
         "--jobs", type=int, default=None, help="Parallel jobs (default: nproc)"
     )
+    blp.add_argument(
+        "--compile-only",
+        action="store_true",
+        default=False,
+        help="Configure and make, and stop: no `make install`, nothing "
+        "staged for deploy or an image (what `build check` runs)",
+    )
     blp.set_defaults(func=cmd_build_lustre)
+
+    bchk = build_sub.add_parser(
+        "check",
+        parents=[common, force_compat_arg],
+        help="Compile a Lustre tree against several targets and report "
+        "pass or fail with the errors, for CI; makes no image or staging",
+    )
+    bchk.add_argument(
+        "--targets",
+        action="append",
+        metavar="TARGET[:KERNEL],...",
+        help="Targets to compile against, comma-separated, each with an "
+        "optional kernel (default: the target's); repeatable",
+    )
+    bchk.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    srv = bchk.add_mutually_exclusive_group()
+    srv.add_argument(
+        "--enable-server",
+        action="store_true",
+        default=False,
+        help="Build server and client for every target "
+        "(default: per targets.yaml lustre.mode)",
+    )
+    srv.add_argument(
+        "--disable-server",
+        action="store_true",
+        default=False,
+        help="Build the client only, for every target",
+    )
+    bchk.add_argument(
+        "--configure",
+        help="Extra configure arguments (quoted string), added after the "
+        "target's own.  The = form works too: --configure=--with-o2ib=no",
+    )
+    bchk.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Most targets to build at once (default: one per 4 CPUs; "
+        "fewer when memory is short)",
+    )
+    bchk.add_argument(
+        "--make-jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="make -j for each build (default: the CPUs shared out)",
+    )
+    bchk.add_argument(
+        "--prepare",
+        action="store_true",
+        default=False,
+        help="Build a missing build container or kernel first, instead "
+        "of reporting the target not ready.  Never builds an image",
+    )
+    bchk.add_argument(
+        "--max-errors",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Errors to report per target (default 10)",
+    )
+    bchk.add_argument(
+        "--work-dir",
+        metavar="DIR",
+        help="Where the per-target tree copies go, and the logs unless "
+        "--log-dir (default: <artifacts>/.build-check/<user>)",
+    )
+    bchk.add_argument(
+        "--log-dir",
+        metavar="DIR",
+        help="Per-target build logs and summary.json "
+        "(default: <work-dir>/logs/<run>)",
+    )
+    bchk.add_argument(
+        "--keep-trees",
+        action="store_true",
+        default=False,
+        help="Keep each target's built tree copy (default: removed "
+        "once its build ends)",
+    )
+    bchk.set_defaults(func=cmd_build_check)
 
     bshp = build_sub.add_parser(
         "shell",
@@ -4380,7 +4473,16 @@ def parse_cli(
 # not become group-writable.
 _ARTIFACT_WRITERS: dict[str, frozenset[str] | None] = {
     "build": frozenset(
-        {"all", "container", "kernel", "image", "zfs", "mofed-kmods", "release"}
+        {
+            "all",
+            "check",
+            "container",
+            "kernel",
+            "image",
+            "zfs",
+            "mofed-kmods",
+            "release",
+        }
     ),
     "target": frozenset(
         {"build", "fetch", "clean", "delete", "archive", "restore"}

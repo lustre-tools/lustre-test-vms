@@ -96,6 +96,7 @@ GITHUB_REPO = os.environ.get("LTVM_GITHUB_REPO", "lustre-tools/lustre-test-vms")
 # _cli_attr indirection at call time, so order here is mostly a
 # style issue -- but keep it consistent with the "constants first,
 # submodule re-exports second" pattern.
+from ltvm_pkg.cli.check import cmd_build_check  # noqa: E402
 from ltvm_pkg.cli.cluster import (  # noqa: E402
     cmd_cluster_create,
     cmd_cluster_deploy,
@@ -261,6 +262,7 @@ __all__ = [
     "build_kernel",
     "build_lustre",
     "cmd_build_all",
+    "cmd_build_check",
     "cmd_build_release",
     "cmd_build_container",
     "cmd_build_image",

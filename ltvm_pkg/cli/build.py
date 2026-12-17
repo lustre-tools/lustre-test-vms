@@ -1228,12 +1228,22 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
         resolved_kernel = tc.resolve_kernel(kernel)
         build_tree = tc.kernel_output_dir(kernel=resolved_kernel) / "build-tree"
 
+        # The gate checks what --enable/--disable-server builds.
+        gate_mode = None
+        if getattr(args, "disable_server", False):
+            gate_mode = LustreMode.CLIENT
+        elif (
+            getattr(args, "enable_server", False)
+            and tc.lustre_mode == LustreMode.CLIENT
+        ):
+            gate_mode = LustreMode.SERVER_LDISKFS
         _cli_attr("_gate_lustre_validation")(
             tc,
             lustre_tree,
             force=args.force_compat,
             kernel_build_tree=build_tree,
             kernel=resolved_kernel,
+            **({"mode": gate_mode} if gate_mode else {}),
         )
 
         if not build_tree.is_dir():
@@ -1301,6 +1311,7 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                 zfs_src=zfs_src,
                 zfs_version=zfs_version,
                 lnd_dirs=lnd_dirs,
+                compile_only=getattr(args, "compile_only", False),
             )
         except Exception as e:
             return _error(f"Lustre build failed: {e}", use_json)
@@ -1582,6 +1593,7 @@ def _gate_lustre_validation(
     force: bool,
     kernel_build_tree: Path | None = None,
     kernel: str | None = None,
+    mode: LustreMode | None = None,
 ) -> None:
     """Run validate_target as a gate before producing Lustre artifacts.
 
@@ -1598,7 +1610,11 @@ def _gate_lustre_validation(
     kernel lists).
     """
     result = _cli_attr("validate_target")(
-        tc, lustre_tree, kernel_build_tree=kernel_build_tree, kernel=kernel
+        tc,
+        lustre_tree,
+        kernel_build_tree=kernel_build_tree,
+        kernel=kernel,
+        **({"mode": mode} if mode else {}),
     )
     if result.status == "ok":
         return
