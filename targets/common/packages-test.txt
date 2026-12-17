@@ -106,6 +106,8 @@ rsync
 jq
 lsof
 psmisc
+# netstat: sanity test_100 of 2.15 and 2.16 clients (master uses ss)
+net-tools
 
 # Source-built tools (not in repos, built during image creation):
 # - IOR + mdtest (from github.com/hpc/ior)
