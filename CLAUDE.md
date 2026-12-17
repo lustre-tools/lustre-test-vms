@@ -942,6 +942,20 @@ finished first.  Tests: `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 
+**Disk floor:** a new VM (`create`, and each node of `cluster
+create`) is refused, or under `--wait` waited on, while the filesystem
+for its overlay or its data disks (`--disk-dir`) would keep less than
+the floor free once it has grown: 3 GiB of root overlay and half its
+data disks (`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`;
+a failover partner counts no data disks).  The floor is `--disk-floor
+SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
+/etc/ltvm.conf, else 15G.  It runs after the dry run and before
+anything is written, and the time it waits comes off the memory
+`--wait`.  Converging an existing VM is not checked.  On 2026-12-17 a
+full overlays filesystem paused every guest on Sookie in QEMU's
+io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
+petabyte free.
+
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
 sizes the VM's own OS disk (default 8G, floor 1G, and never smaller than
 the base image it overlays).  The guest's rc.local grows the root
@@ -1103,10 +1117,14 @@ KSM-merged pages times the share of merged pages that are copies,
 within about 10% of PSS and without the 17 ms smaps_rollup read) and
 its kind's share of `-m`, and adds its variance to the margin; every
 other guest counts alone at the larger of its hold and
-`worst_share()` of its `-m` (`PEAKS`, 0.86 single and 0.79 node, with
-KSM merging; 1.0 without), or for a running one `packing_others` of
-it when set; an unmerged one at its `-m`.  A new non-evictable guest
-always counts at `worst_share` (`Room.fixed`).  The share is the
+`fixed_share()` of its `-m`: the worst case (`PEAKS`, 0.86 single and
+0.79 node, with KSM merging; 1.0 without) divided by `[memory]
+overcommit`, but not below its kind's evictable share; or for a
+running one `packing_others` of it when set; an unmerged one at its
+`-m`.  A new non-evictable guest always counts at `fixed_share`
+(`Room.fixed`).  Without the overcommit division the setting did
+nothing under pooled packing: on Sookie, 28 such guests with 110 GB of
+`-m` and 31 GB held left 3 GB of room out of 70 GB available.  The share is the
 larger of the `PRIORS` mean and what the settled evictable guests
 (SETTLED_S) hold now.  A guest booted with guest reclaim's arguments
 (`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
@@ -1841,7 +1859,18 @@ MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
 its own /etc/krb5.keytab, password principals for the test users.  The
 guest-side work is `krb5-node.sh` and `krb5-kdc.sh` beside it, piped to
-`bash -s`.  rhel-family targets only (dnf, sssd-kcm's drop-in).
+`bash -s`.  Every node, the KDC included, may be rhel- or debian-family
+(Ubuntu, Debian), and `family_problem` checks them all before anything
+runs; suse is refused.  On Debian the KDC is `krb5-kdc` (kdc.conf in
+/etc/krb5kdc, database in /var/lib/krb5kdc), and the images keep it and
+kadmind disabled until `cluster krb5` enables the KDC.  An Ubuntu server
+needs Lustre's `lsvcgss.service`, which `l_getauth` restarts lsvcgssd
+through: configure installs systemd units only when `pkg-config systemd`
+answers, and Debian moved systemd.pc into `systemd-dev`, which the
+package maps add to the build containers.  VM-proven 2026-12-16 on
+aarch64: sanity-krb5 from an ubuntu2404 client on a rocky9 server, and
+on ubuntu2604-server with MGS, MDS, OSS and client on their own nodes
+(22 pass; test_102 is a known flake).
 
 The framework runs every remote command through pdsh.  The rocky10
 and mainline images take it from the epel-10 branch (their 10.1 base
@@ -2169,6 +2198,64 @@ job reruns whole and its retry is untouched.  It also shares the host
 with the other queues running there by `--weight` (Fair share between
 queues, above), and `--status` reports its progress.
 
+**Limits while it runs: `--set DIR`.**  `ltvm suite queue --set DIR
+--max-vms N [--max-clusters M] [--disk-floor SIZE]` writes
+`control.json` in the queue dir (`CONTROL`); the runner's main loop
+(`Queue.run`, which looks once a second) renames it aside, checks it
+(`control_values`), applies it to the config, saves and logs `--set:
+max_vms 36 -> 20`.  Worker slots are tracked per kind in `Queue.slots`:
+a raised limit starts slots at once (`fill_slots`, never more than the
+pending jobs of the kind); a lowered one starts nothing, lets running
+jobs finish, and a slot over the limit (`retire`) destroys its machine
+when its job ends instead of taking the next, or gives up a machine it
+is still waiting to make (`Retire`, raised from the gate's waits).
+With no runner, `--set` writes queue.json itself under the runner lock,
+for `--resume`, which still takes `--max-vms` too.  `--status` shows
+`limits` and `pending_set` (asked, not yet taken).
+
+**Free disk: the floor** ([ltvm_pkg/disk_floor.py](ltvm_pkg/disk_floor.py),
+`DiskWatch`; `ltvm create`'s own check is under VM Management).  On 2026-12-17 a queue at `--max-vms 36` filled Sookie's
+295G root filesystem, which held `/opt/qemu-vms/overlays`, to 0 bytes:
+QEMU paused every guest on the host, other users' included, in its
+io-error state, and the workers died with ENOSPC tracebacks.  Every
+create now waits (`Queue.disk_hold`, ahead of the memory gate, whatever
+the packing mode) until each filesystem its disks go on -- the one
+holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
+`--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
+new machine and the queue's running ones have grown to what they are
+expected to hold (`Growth`: 3 GiB of root overlay per node, half the
+size of each data disk), less what their files hold now (st_blocks).
+A machine let through is marked `disk_admitted` and counts from then,
+so two creates never take the same room.  The floor is `--disk-floor`,
+else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
+assumes where the VM dir is.  The watcher's thread looks every 10 s
+(`DISK_POLL_S`): it logs once when a filesystem falls below the floor
+and once when it is back, and asks each of the queue's running guests
+for QEMU's run state (`vm_commands.run_state`).  A guest paused on a
+write error (`io-error`) is logged, kept in `state["disk"]` for
+`--status`, counted as paused by the job's follow loop (no lost-node
+or timeout clock), and sent QMP cont once the filesystem is above the
+floor; one the memory watcher paused is left to it.  Only the queue's
+own guests: other users' VMs are never asked or resumed.  The queue
+passes its `--disk-floor` on to `create` and `cluster create`.
+
+A full filesystem no longer kills a worker: `Queue.save` keeps the state
+in memory and writes it on the next save, `Queue.log` drops the file
+line with one notice, an ltvm child whose log cannot be opened runs
+without it (a destroy is what frees the space), and ENOSPC in a worker
+puts its job back to pending without the attempt (not counted, as after
+an eviction) and destroys the machine, which is made again when the
+disk gate lets it.
+
+**Stopping the runner: `--stop DIR`.**  `_lock` writes the runner's pid,
+start time (`proc_start`) and host into `.runner.lock`; `--stop` checks
+all three and that the lock is held, sends SIGTERM, and waits up to a
+minute for the lock to go.  `_run` turns SIGTERM into the Ctrl-C path
+(`_Stopped`, a KeyboardInterrupt): the state is saved, runs in the
+guests and ltvm children go on, and `--resume DIR` follows them.  It
+replaces `pkill -f`, whose pattern matched the caller's own ssh command
+line and killed it.
+
 **A patch's run: `--review`.**  It adds the suites Autotest's review
 testing runs on a patch for the backend (`suite_plan.review_suites`,
 the `review` lists in full-suites.json): the full groups' suites less
@@ -2191,6 +2278,32 @@ is ZFS only (it skips itself on ldiskfs, counted as done), runs on the
 default single VM, and skips its test 4 there and on any cluster with
 the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
 (`single:mgs=1`), where it fails today (LU-17209).
+
+**Interop: `--server-tree DIR`.**  Servers run DIR's Lustre and
+clients `--lustre-tree`'s, whose test scripts drive every suite, as in
+Autotest's interop testing: the suite lists, `merge_ltsh` listing,
+estimates and dial key all read the client tree, as they read the
+queue's one tree otherwise.  `interop_from_args` keeps the pair in
+`cfg["interop"]` (server tree, `--server-target`, `--server-kernel`, both
+trees' versions from `lustre_version.tree_version`, which writes
+nothing, and a `label` of their releases, `s2.17.60-c2.15.8`).  Every
+job runs on a cluster: the default shape is the `interop` preset
+(`servers=combined,clients=1`, one server holding the 2 MDTs and 4
+OSTs, and a client), a split's `single` list goes to it, and a job left
+on a single shape is refused; `--max-clusters` defaults to `--max-vms`.
+`cluster_default` puts the label in every cluster shape as `interop`, a
+setting no SPEC may give, which keys the timings
+(`ldiskfs@cluster:clients=1,servers=combined,interop=s2.17.60-c2.15.8`),
+so the store's same-version durations stay clean.  A machine is made
+with `--node-target`/`--node-kernel` for its server nodes
+(`suite_shape.server_nodes`; failover partners follow their primary)
+and deployed twice (`Ops.deploy_argvs`): `cluster deploy --server-only`
+from the server tree with `--zfs`, which records the backend in the
+cluster, then `--client-only` from the client tree, which takes it from
+there.  Each tree is built once for all the clusters, by the deploy
+build turn.  The plan and summary name both sides, and summary.json's
+`interop` records both trees, targets and versions.  Mounting stays
+with the run's llmountcleanup and auster, from the client.
 
 **The next job of a suite runs on the Lustre its last one left
 mounted**, as Autotest runs a whole suite on one setup.  Cleanup,

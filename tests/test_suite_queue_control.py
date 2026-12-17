@@ -1,0 +1,671 @@
+"""suite_queue: limits changed while the runner runs (--set), the free
+disk floor (disk_floor, DiskWatch), a full filesystem (ENOSPC), QEMU's
+io-error pause, and stopping the runner (--stop)."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import disk_floor as qd
+from ltvm_pkg import suite_queue as sq
+from tests.test_suite_queue import FakeOps, _job, _pass, _queue
+
+G = qd.GIB
+
+
+class HookOps(FakeOps):
+    """FakeOps that calls on_start(n) as job n starts, before the
+    hold_starts wait, and reports disk files and run states."""
+
+    def __init__(self, scripts: dict[str, list[dict[str, Any]]]) -> None:
+        super().__init__(scripts)
+        self.on_start: Any = None
+        self.states: dict[str, dict[str, str]] = {}
+        self.conts: list[str] = []
+        self.collect_errors: list[OSError] = []
+
+    def start(
+        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+    ) -> None:
+        if self.on_start is not None:
+            with self.lock:
+                n = sum(1 for w, _ in self.calls if w.startswith("start"))
+            self.on_start(n + 1, vm)
+        super().start(vm, job, run_id, reuse)
+
+    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+        if self.collect_errors:
+            raise self.collect_errors.pop(0)
+        return super().collect(vm, run_id, dest)
+
+    def disk_files(
+        self, name: str, shape: str
+    ) -> tuple[list[Path], list[Path]]:
+        return [], []
+
+    def run_states(self, name: str, shape: str) -> dict[str, str]:
+        return dict(self.states.get(name, {}))
+
+    def cont_node(self, node: str) -> bool:
+        self.conts.append(node)
+        for states in self.states.values():
+            if node in states:
+                states[node] = "running"
+        return True
+
+
+def _starts(ops: FakeOps) -> list[tuple[str, str]]:
+    return [(w.split()[1], vm) for w, vm in ops.calls if w.startswith("start")]
+
+
+def _write_control(qdir: Path, **values: Any) -> None:
+    (qdir / sq.CONTROL).write_text(json.dumps(values))
+
+
+def _log(qdir: Path) -> str:
+    try:
+        return (qdir / sq.LOG).read_text()
+    except FileNotFoundError:
+        return ""
+
+
+# -- disk_floor ---------------------------------------------------------
+
+
+class TestSizes:
+    @pytest.mark.parametrize(
+        "text,want",
+        [
+            ("15G", 15 * G),
+            ("500M", 500 * qd.MIB),
+            ("1T", 1 << 40),
+            ("2", 2 * G),
+        ],
+    )
+    def test_parse(self, text: str, want: int) -> None:
+        assert qd.parse_size(text) == want
+
+    def test_bad(self) -> None:
+        with pytest.raises(qd.SizeError):
+            qd.parse_size("lots")
+
+    def test_floor_from_queue_then_site_then_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert qd.floor_of({}) == qd.DEFAULT_FLOOR
+        site = tmp_path / "ltvm.conf"
+        site.write_text("[storage]\nvm_free_floor = 40G\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+        assert qd.floor_of({}) == 40 * G
+        assert qd.floor_of({"disk_floor": "5G"}) == 5 * G
+
+    def test_a_bad_site_value_warns_and_is_ignored(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        site = tmp_path / "ltvm.conf"
+        site.write_text("[storage]\nvm_free_floor = plenty\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+        assert qd.floor_of({}) == qd.DEFAULT_FLOOR
+        assert "vm_free_floor" in capsys.readouterr().err
+
+    def test_disk_dir_of(self) -> None:
+        assert qd.disk_dir_of(["--disk-dir", "/hdd"]) == Path("/hdd")
+        assert qd.disk_dir_of(["--disk-dir=/nvme"]) == Path("/nvme")
+        assert qd.disk_dir_of(["--no-ksm"]) is None
+
+
+class TestGrowth:
+    def test_single(self) -> None:
+        from ltvm_pkg import suite_shape
+
+        spec = suite_shape.single_default({"disk_size": "2G"})
+        g = qd.Growth.of(spec)
+        # 2 MDTs and 4 OSTs of 2G, half written.
+        assert g == qd.Growth(root=qd.ROOT_GROWTH, data=6 * G)
+
+    def test_cluster(self) -> None:
+        from ltvm_pkg import suite_shape
+
+        spec = suite_shape.cluster_default({})
+        g = qd.Growth.of(spec)
+        # mds1 (2 MDTs), oss1 (4 OSTs), two clients, 3G disks.
+        assert g.root == 4 * qd.ROOT_GROWTH
+        assert g.data == int(6 * 3 * G * qd.DATA_FILL)
+
+    def test_combined_server(self) -> None:
+        from ltvm_pkg import suite_shape
+
+        spec = suite_shape.parse("cluster:servers=combined,clients=1", {})
+        assert qd.data_disks(spec) == spec["mdts"] + spec["osts"]
+
+
+def _statvfs(free: dict[str, int]) -> Any:
+    """A statvfs answering *free* bytes for paths under each key."""
+
+    def stat(path: str) -> Any:
+        best = max((k for k in free if path.startswith(k)), key=len)
+        return SimpleNamespace(f_bavail=free[best] // 4096, f_frsize=4096)
+
+    return stat
+
+
+class TestRoom:
+    def test_fits_and_not(self, tmp_path: Path) -> None:
+        st = _statvfs({"/": 20 * G})
+        ok = qd.room(15 * G, [(tmp_path, 4 * G)], [], statvfs=st)
+        assert ok.ok
+        short = qd.room(15 * G, [(tmp_path, 6 * G)], [], statvfs=st)
+        assert not short.ok
+        assert "20.0G free" in short.reason
+
+    def test_running_machines_owe_what_they_have_not_written(
+        self, tmp_path: Path
+    ) -> None:
+        f = tmp_path / "vm.qcow2"
+        f.write_bytes(b"x" * (1 << 20))
+        st = _statvfs({"/": 20 * G})
+        r = qd.room(15 * G, [], [(tmp_path, 3 * G, [f])], statvfs=st)
+        held = qd.allocated([f])
+        assert r.filesystems[0].owed == 3 * G - held
+        assert r.ok
+        r = qd.room(
+            15 * G, [(tmp_path, 3 * G)], [(tmp_path, 3 * G, [f])], statvfs=st
+        )
+        assert not r.ok
+
+    def test_below_the_floor_now(self, tmp_path: Path) -> None:
+        r = qd.room(
+            15 * G, [], [], watch=[tmp_path], statvfs=_statvfs({"/": G})
+        )
+        assert r.low and not r.ok
+
+    def test_unmeasurable_is_not_counted(self, tmp_path: Path) -> None:
+        def broken(path: str) -> Any:
+            raise OSError(errno.EIO, "no")
+
+        assert qd.room(15 * G, [(tmp_path, 9 * G)], [], statvfs=broken).ok
+
+
+# -- limits changed while running -------------------------------------
+
+
+class TestSet:
+    def test_raising_makes_machines_at_once(self, tmp_path: Path) -> None:
+        jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(3)]
+        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        # Every job waits until three have started, which takes three
+        # machines: the first one's start raises the limit.
+        ops.hold_starts = 3
+
+        def raise_limit(n: int, vm: str) -> None:
+            if n == 1:
+                _write_control(tmp_path, max_vms=3)
+                q.apply_control()
+
+        ops.on_start = raise_limit
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        assert sorted(vm for w, vm in ops.calls if w == "create") == [
+            "tt-q1",
+            "tt-q2",
+            "tt-q3",
+        ]
+        assert q.cfg["max_vms"] == 3
+        assert not (tmp_path / sq.CONTROL).exists()
+        assert "--set: max_vms 1 -> 3" in _log(tmp_path)
+
+    def test_lowering_lets_jobs_finish_then_destroys_the_surplus(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(4)]
+        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=2)
+        ops.hold_starts = 2
+
+        def lower(n: int, vm: str) -> None:
+            if n == 2:
+                _write_control(tmp_path, max_vms=1)
+                q.apply_control()
+
+        ops.on_start = lower
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        starts = _starts(ops)
+        # The two jobs that ran when the limit fell finished; the rest
+        # ran on the one machine left.
+        assert len(starts) == 4
+        assert len({vm for _, vm in starts[2:]}) == 1
+        assert sorted(vm for w, vm in ops.calls if w == "create") == [
+            "tt-q1",
+            "tt-q2",
+        ]
+        assert ops.vms == set()
+        assert "than the limit of 1 now; destroying it" in _log(tmp_path)
+
+    def test_a_slot_waiting_to_make_its_machine_gives_up(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = HookOps({"a": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.slots = {"single": {1, 2}}
+        assert q.over_limit("single")
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 0}))
+        q.disk.wait = lambda seconds: None  # type: ignore[method-assign]
+        rec = q.vm_record("tt-q2", 2)
+        with pytest.raises(sq.Retire):
+            q.gate("tt-q2")
+        assert q.retire("single", 2)
+        assert not q.retire("single", 1)
+        assert rec["destroyed"] is None  # bring_up marks it, not gate
+
+    def test_control_values(self) -> None:
+        assert sq.control_values({"max_vms": 3, "at": 1}) == {"max_vms": 3}
+        assert sq.control_values({"max_clusters": 0}) == {"max_clusters": 0}
+        assert sq.control_values({"disk_floor": "30G"}) == {"disk_floor": "30G"}
+        for bad in ({"max_vms": 0}, {"max_vms": "4"}, {"max_clusters": -1}):
+            with pytest.raises(ValueError):
+                sq.control_values(bad)
+        with pytest.raises(ValueError):
+            sq.control_values({"disk_floor": "lots"})
+
+    def test_a_bad_control_file_is_ignored(self, tmp_path: Path) -> None:
+        q = _queue(tmp_path, [], HookOps({}), max_vms=2)
+        _write_control(tmp_path, max_vms=0)
+        q.apply_control()
+        assert q.cfg["max_vms"] == 2
+        assert not (tmp_path / sq.CONTROL).exists()
+        assert "ignoring" in _log(tmp_path)
+
+
+def _set_args(qdir: Path, **kw: Any) -> argparse.Namespace:
+    return argparse.Namespace(
+        set_dir=str(qdir),
+        max_vms=kw.get("max_vms"),
+        max_clusters=kw.get("max_clusters"),
+        disk_floor=kw.get("disk_floor"),
+    )
+
+
+def _saved(qdir: Path, **cfg: Any) -> None:
+    state = {"config": {"max_vms": 4, **cfg}, "jobs": [], "vms": []}
+    (qdir / sq.STATE).write_text(json.dumps(state))
+
+
+class TestSetCommand:
+    def test_with_a_runner_it_asks_the_runner(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _saved(tmp_path)
+        held = sq._lock(tmp_path)
+        try:
+            assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=20)) == 0
+            assert sq.cmd_queue_set(_set_args(tmp_path, max_clusters=2)) == 0
+        finally:
+            held.close()
+        want = json.loads((tmp_path / sq.CONTROL).read_text())
+        assert want["max_vms"] == 20 and want["max_clusters"] == 2
+        # queue.json is the runner's to write.
+        assert json.loads((tmp_path / sq.STATE).read_text())["config"] == {
+            "max_vms": 4
+        }
+        assert "asked the runner" in capsys.readouterr().out
+
+    def test_without_one_it_saves_for_resume(self, tmp_path: Path) -> None:
+        _saved(tmp_path)
+        assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=8)) == 0
+        cfg = json.loads((tmp_path / sq.STATE).read_text())["config"]
+        assert cfg["max_vms"] == 8
+        assert not (tmp_path / sq.CONTROL).exists()
+
+    def test_refuses_nothing_and_bad_values(self, tmp_path: Path) -> None:
+        _saved(tmp_path)
+        with pytest.raises(SystemExit):
+            sq.cmd_queue_set(_set_args(tmp_path))
+        with pytest.raises(SystemExit):
+            sq.cmd_queue_set(_set_args(tmp_path, max_vms=0))
+        with pytest.raises(SystemExit):
+            sq.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
+
+    def test_status_shows_limits_and_what_is_asked(
+        self, tmp_path: Path
+    ) -> None:
+        _saved(tmp_path, max_clusters=1)
+        state = json.loads((tmp_path / sq.STATE).read_text())
+        held = sq._lock(tmp_path)
+        try:
+            sq.cmd_queue_set(_set_args(tmp_path, max_vms=12))
+            st = sq.queue_status(tmp_path, state)
+        finally:
+            held.close()
+        assert st["limits"] == {"max_vms": 4, "max_clusters": 1}
+        assert st["pending_set"]["max_vms"] == 12
+        assert st["disk"]["floor"] == qd.DEFAULT_FLOOR
+        assert st["disk"]["io_error"] == {}
+
+
+# -- free disk floor and io-error -------------------------------------
+
+
+class TestDiskWatch:
+    def test_admits_one_at_a_time(self, tmp_path: Path) -> None:
+        q = _queue(tmp_path, [], HookOps({}), disk_size="2G")
+        # A single VM: 3G of root and 6G of data; 15G floor.
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 30 * G}))
+        q.vm_record("tt-q1", 1)
+        q.vm_record("tt-q2", 2)
+        assert q.disk.admit("tt-q1", "single").ok
+        r = q.disk.admit("tt-q2", "single")
+        assert not r.ok
+        assert "running machines' growth 9.0G" in r.reason
+        assert (q.live_record("tt-q1") or {})["disk_admitted"]
+        assert not (q.live_record("tt-q2") or {}).get("disk_admitted")
+
+    def test_creates_wait_for_space(self, tmp_path: Path) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = HookOps({"a": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        free = {"/": 1 * G}
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
+        t = threading.Thread(target=q.run, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while "waiting for disk space" not in _log(tmp_path):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert not [c for c in ops.calls if c[0] == "create"]
+        free["/"] = 100 * G
+        with q.disk.cond:
+            q.disk.cond.notify_all()
+        t.join(10)
+        assert not t.is_alive()
+        assert jobs[0]["state"] == "done"
+        assert "held" in _log(tmp_path)
+
+    def test_io_error_is_reported_and_resumed_once_there_is_room(
+        self, tmp_path: Path
+    ) -> None:
+        ops = HookOps({})
+        q = _queue(tmp_path, [], ops)
+        rec = q.vm_record("tt-q1", 1)
+        rec["booted"] = sq.now()
+        free = {"/": 2 * G}
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
+        ops.states["tt-q1"] = {"tt-q1": "io-error"}
+        q.disk.tick()
+        assert q.disk.low
+        assert q.paused("tt-q1")
+        assert ops.conts == []
+        assert q.state["disk"]["io_error"] == {"tt-q1": ["tt-q1"]}
+        log = _log(tmp_path)
+        assert "below the floor" in log and "io-error" in log
+        free["/"] = 100 * G
+        q.disk.tick()
+        assert ops.conts == ["tt-q1"]
+        assert "back above the floor" in _log(tmp_path)
+        q.disk.tick()
+        assert not q.paused("tt-q1")
+        assert q.state["disk"]["io_error"] == {}
+
+    def test_only_the_queues_own_machines_are_asked(
+        self, tmp_path: Path
+    ) -> None:
+        ops = HookOps({})
+        q = _queue(tmp_path, [], ops)
+        asked: list[str] = []
+
+        def run_states(name: str, shape: str) -> dict[str, str]:
+            asked.append(name)
+            return {}
+
+        ops.run_states = run_states  # type: ignore[method-assign]
+        rec = q.vm_record("tt-q1", 1)
+        rec["booted"] = sq.now()
+        gone = q.vm_record("tt-q2", 2)
+        gone["booted"] = sq.now()
+        gone["destroyed"] = sq.now()
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 100 * G}))
+        q.disk.tick()
+        assert asked == ["tt-q1"]
+
+
+# -- a full filesystem ----------------------------------------------------
+
+
+def _unsaved(q: sq.Queue) -> bool:
+    return q.unsaved
+
+
+class TestNoSpace:
+    def test_a_worker_hit_by_enospc_requeues_without_counting(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = HookOps({"a": [_pass(["1"]), _pass(["1"])]})
+        ops.collect_errors = [
+            OSError(errno.ENOSPC, "No space left on device", "results.yml")
+        ]
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        job = jobs[0]
+        assert job["state"] == "done"
+        # The attempt the full disk broke is not kept.
+        assert len(job["attempts"]) == 1
+        assert [vm for w, vm in ops.calls if w == "create"] == [
+            "tt-q1",
+            "tt-q1",
+        ]
+        log = _log(tmp_path)
+        assert "no space left on device (results.yml)" in log
+        assert "a back to pending, not counted" in log
+        assert "worker error" not in log
+
+    def test_save_keeps_going_and_writes_later(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        q = _queue(tmp_path, [], HookOps({}))
+        real = os.fsync
+        full = [True]
+
+        def fsync(fd: int) -> None:
+            if full[0]:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(fd)
+
+        monkeypatch.setattr(sq.os, "fsync", fsync)
+        q.state["marker"] = 1
+        q.save()
+        assert _unsaved(q)
+        assert not (tmp_path / f".{sq.STATE}.tmp").exists()
+        full[0] = False
+        q.save()
+        assert not _unsaved(q)
+        assert json.loads((tmp_path / sq.STATE).read_text())["marker"] == 1
+
+    def test_log_survives_a_full_disk(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        q = _queue(tmp_path, [], HookOps({}))
+        (tmp_path / sq.LOG).mkdir()  # opening it fails
+        real_open = open
+
+        def full_open(path: Any, *a: Any, **kw: Any) -> Any:
+            if str(path).endswith(sq.LOG):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(path, *a, **kw)
+
+        monkeypatch.setattr("builtins.open", full_open)
+        q.log("one")
+        q.log("two")
+        out = capsys.readouterr()
+        assert "one" in out.out and "two" in out.out
+        assert out.err.count("cannot write") == 1
+
+
+# -- stopping the runner -------------------------------------------------
+
+
+_HOLDER = """
+import sys, time
+from pathlib import Path
+from ltvm_pkg import suite_queue as sq
+f = sq._lock(Path(sys.argv[1]))
+print("locked", flush=True)
+time.sleep(60)
+"""
+
+
+class TestStop:
+    def test_lock_records_the_runner(self, tmp_path: Path) -> None:
+        held = sq._lock(tmp_path)
+        try:
+            info = sq.runner_info(tmp_path)
+            assert info is not None
+            assert info["pid"] == os.getpid()
+            assert info["start"] == sq.proc_start(os.getpid())
+            assert sq.runner_alive(tmp_path)
+        finally:
+            held.close()
+
+    def test_stops_the_runner(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _saved(tmp_path)
+        p = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER, str(tmp_path)],
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=Path(sq.__file__).parent.parent,
+        )
+        try:
+            assert p.stdout is not None
+            assert p.stdout.readline().strip() == "locked"
+            assert sq.cmd_queue_stop(str(tmp_path), wait=10) == 0
+            assert p.wait(10) != 0
+        finally:
+            p.kill()
+            p.wait()
+        assert "stopped the runner" in capsys.readouterr().out
+        assert not sq.runner_alive(tmp_path)
+
+    def test_no_runner(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _saved(tmp_path)
+        assert sq.cmd_queue_stop(str(tmp_path)) == 0
+        assert "no runner" in capsys.readouterr().out
+
+    def test_refuses_a_reused_pid(self, tmp_path: Path) -> None:
+        _saved(tmp_path)
+        held = sq._lock(tmp_path)
+        try:
+            info = sq.runner_info(tmp_path) or {}
+            info["start"] = "not when it started"
+            (tmp_path / sq.LOCK).write_text(json.dumps(info))
+            with pytest.raises(SystemExit):
+                sq.cmd_queue_stop(str(tmp_path))
+        finally:
+            held.close()
+
+    def test_sigterm_is_a_ctrl_c(self) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            sq._on_sigterm(15, None)
+
+
+# -- ltvm create's floor ----------------------------------------------------
+
+
+def _create_args(**kw: Any) -> argparse.Namespace:
+    base: dict[str, Any] = {
+        "name": "wb9-x",
+        "disk_floor": None,
+        "mdt_disks": 1,
+        "ost_disks": 2,
+        "disk_dir": "",
+        "nvme_sizes": [],
+    }
+    return argparse.Namespace(**{**base, **kw})
+
+
+class TestCreateFloor:
+    def _free(
+        self, monkeypatch: pytest.MonkeyPatch, free: dict[str, int]
+    ) -> None:
+        monkeypatch.setattr(qd, "_statvfs", _statvfs(free))
+
+    def test_refused_below_the_floor(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import vm_commands
+
+        self._free(monkeypatch, {"/": 16 * G})
+        with pytest.raises(SystemExit):
+            vm_commands._wait_for_disk(_create_args(), 2 * G, None, 0)
+        err = capsys.readouterr().err
+        assert "not enough free disk space" in err
+        assert (
+            "16.0G free, wants 21.0G (floor 15.0G, the new one's 6.0G)" in err
+        )
+
+    def test_fits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ltvm_pkg import vm_commands
+
+        # 3G root and half of 3 x 2G: 6G over the 15G floor.
+        self._free(monkeypatch, {"/": 21 * G})
+        assert vm_commands._wait_for_disk(_create_args(), 2 * G, None, 0) == 0
+
+    def test_a_failover_partner_has_no_data_disks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import vm_commands
+
+        self._free(monkeypatch, {"/": 18 * G + qd.MIB})
+        assert vm_commands._wait_for_disk(_create_args(), 2 * G, 0, 0) == 0
+
+    def test_zero_turns_it_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ltvm_pkg import vm_commands
+
+        self._free(monkeypatch, {"/": 0})
+        args = _create_args(disk_floor="0")
+        assert vm_commands._wait_for_disk(args, 2 * G, None, 0) == 0
+
+    def test_waits_for_room(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ltvm_pkg import vm_commands
+
+        free = {"/": 1 * G}
+        self._free(monkeypatch, free)
+
+        def sleep(s: float) -> None:
+            free["/"] = 100 * G
+
+        monkeypatch.setattr(vm_commands.time, "sleep", sleep)
+        assert vm_commands._wait_for_disk(_create_args(), G, None, 60) >= 0
+        assert free["/"] == 100 * G
+
+    def test_the_queue_passes_its_floor_on(self) -> None:
+        ops = sq.Ops({"vcpus": 2, "mem": 2048, "disk_floor": "40G"}, Path("/q"))
+        argv = ops.create_argv("tt-q1")
+        assert argv[argv.index("--disk-floor") + 1] == "40G"
+        argv = ops.create_argv("tt-q-cl1", "cluster")
+        assert argv[argv.index("--disk-floor") + 1] == "40G"

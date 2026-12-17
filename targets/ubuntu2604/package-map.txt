@@ -38,9 +38,9 @@ nfs-utils         nfs-common
 sg3_utils         sg3-utils
 libselinux-utils  selinux-utils
 krb5-workstation  krb5-user
-# `ltvm cluster krb5` is rhel-only
-krb5-server       -
-sssd-kcm          -
+# the KDC `ltvm cluster krb5` runs: kdb5_util and krb5kdc, and
+# kadmin.local, which Debian ships with kadmind
+krb5-server       krb5-kdc krb5-admin-server
 # Debian ships prove(1) in the perl package itself (RHEL splits it
 # into perl-Test-Harness), and perl is already on the list.
 perl-Test-Harness -
@@ -88,7 +88,10 @@ zlib-devel            zlib1g-dev
 keyutils-libs-devel   libkeyutils-dev
 krb5-devel            libkrb5-dev
 fuse-devel            libfuse-dev
-pkgconf-pkg-config    pkg-config
+# systemd.pc, which EL ships in systemd itself: Lustre's configure finds
+# the unit directory through it and installs no units without it
+# (lnet.service, lsvcgss.service, which l_getauth restarts lsvcgssd by)
+pkgconf-pkg-config    pkg-config systemd-dev
 kernel-rpm-macros     -
 rpm-build             debhelper dpkg-dev
 xz                    xz-utils

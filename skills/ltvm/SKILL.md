@@ -156,8 +156,8 @@ on. Pass the suggestion to the user rather than act on it.
 
 On Linux the default admission is `[memory] packing = pooled`: a VM
 you create counts at the most a test guest holds (0.86 of `--mem`,
-0.79 for a cluster node, with KSM merging; all of it without), and
-must fit the host's available memory less the reserve (25%, at most
+0.79 for a cluster node, with KSM merging; all of it without),
+divided by `[memory] overcommit` when the admin set it, and must fit the host's available memory less the reserve (25%, at most
 4 GiB under pooled unless the admin set `reserve`). Only an
 `ltvm suite queue`'s own guests are packed tighter, because the queue
 pauses or evicts them when memory runs short; nothing ever pauses or
@@ -613,10 +613,16 @@ Security suites need a cluster, not one VM: on a single node every
 connection is over `0@lo`, which Lustre never gives a security flavor
 (LU-13343), so sanity-krb5 and sanity-sec's SSK runs (`SHARED_KEY=true`)
 cannot pass there.  SSK needs nothing more.  sanity-krb5 needs a KDC and
-keytabs, which one command sets up (KDC on the first MDS, realm
-LTVM.TEST; rerunning keeps the keys, recreating the cluster loses them):
+keytabs, which one command sets up after `cluster deploy` (KDC on the
+first MDS, realm LTVM.TEST; rerunning keeps the keys, recreating the
+cluster loses them).  The lgss_keyring request-key rule comes with the
+deployed Lustre, not from this command.  Nodes may be Rocky (EL) or
+Ubuntu/Debian in any role, the KDC included; Ubuntu servers use the
+`ubuntu2604-server` target.  test_151 needs the MGS and the OSS on
+different nodes: on one host their connection is `0@lo`.
 
 ```bash
+ltvm cluster deploy co2 --lustre-tree ~/lustre-release
 ltvm cluster krb5 co2
 ```
 
@@ -798,6 +804,8 @@ ltvm suite queue sanity-krb5@cluster sanity ...   # a suite on a cluster
 ltvm suite queue --subtests-key split \
     --max-vms 6 --max-clusters 2 ...   # each suite's lists on their shape
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
+ltvm suite queue --set DIR --max-vms 20 [--max-clusters 2]  # while it runs
+ltvm suite queue --stop DIR           # stop the runner; guests' runs go on
 ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
@@ -865,6 +873,25 @@ the summary (`--no-placed-skips-fail` turns that off): a shape too
 small for a subtest makes it skip, not fail.  A suite the file does not
 name runs whole on `--default-shape`.
 
+**Interop** (servers on one Lustre version, clients on another) is a
+queue too: `--server-tree DIR` deploys DIR's Lustre to the servers
+(`cluster deploy --server-only`) and `--lustre-tree`'s to the clients
+(`--client-only`), whose test scripts run the suites, as in Autotest.
+Every job runs on a cluster, by default `interop`, a server holding
+every target and one client, and `--max-clusters` defaults to
+`--max-vms`.  The clients take `--target`/`--kernel`, the servers
+`--server-target`/`--server-kernel`:
+
+```bash
+ltvm suite queue sanity sanityn --lustre-tree ~/lustre-2_15 \
+    --target rocky8 --server-tree ~/lustre-release --server-target rocky9 \
+    --max-vms 6 --chunk-minutes 20 --dry-run
+```
+
+Its timings are kept apart from same-version runs, under the two
+releases (`interop=s2.17.60-c2.15.8`), and summary.json's `interop`
+names both trees and versions.
+
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
 or `--queue-dir`): `jobs/<job>/` as `collect` makes them, and a summary
 of pass/fail/skip per suite, planned subtests that left no result
@@ -880,6 +907,18 @@ queue furthest below its share. A queue started on a full host reaches
 its share as the others' jobs finish; nothing is evicted for it. VMs
 you make by hand are admitted as before and are never held for a
 queue. To see where things stand:
+
+Change a running queue's limits with `--set DIR --max-vms N`: a higher
+limit makes machines at once; a lower one makes none, lets the running
+jobs finish and then destroys the machines over it.  Stop a runner with
+`--stop DIR`, never `pkill -f` (its pattern also matches your own ssh
+command line): it ends as Ctrl-C does, the guests' runs go on, and
+`--resume DIR` picks them up.  The queue makes a machine only while the
+filesystem holding the VM disks keeps `--disk-floor` (default 15G) free
+after the machines have grown, waits otherwise (`ltvm create` refuses,
+or waits under `--wait`, by the same floor for the VM it makes), and resumes its own
+guests QEMU paused on a full disk (io-error) once there is room;
+`--status` shows the free space and any such guests.
 
 ```bash
 ltvm suite queue --status DIR --json   # jobs, work left, finish estimate

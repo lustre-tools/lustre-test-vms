@@ -451,6 +451,7 @@ _COMPLETERS_BY_OPTION: dict[str, Any] = {
     "--node-nvme": complete_node_nvme,
     "--nvme": complete_nvme_sizes,
     "--outdir": complete_directories,
+    "--server-tree": complete_directories,
     "--variant": complete_variants,
     "--zfs-version": complete_zfs_versions,
 }
@@ -471,6 +472,17 @@ def _add_disk_option_args(
         "instead of the overlays directory, e.g. on another filesystem" + each,
     )
     disk_dir.completer = complete_directories  # type: ignore[attr-defined]
+    parser.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Refuse (or with --wait, wait) while the filesystem for the "
+        "VM's overlay or data disks would keep less than SIZE free once "
+        "the VM has grown (its root overlay and half its data disks); 0 "
+        "turns the check off (default [storage] vm_free_floor in "
+        "/etc/ltvm.conf, else 15G)" + each,
+    )
     parser.add_argument(
         "--disk-cache",
         dest="disk_cache",
@@ -3765,6 +3777,29 @@ def build_parser() -> argparse.ArgumentParser:
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
     sqp.add_argument(
+        "--server-tree",
+        dest="server_tree",
+        default=None,
+        metavar="DIR",
+        help="Interop run: the servers run this tree's Lustre and the "
+        "clients --lustre-tree's, whose test scripts run the suites; every "
+        "job runs on a cluster (default shape interop: one server, one "
+        "client), and --max-clusters defaults to --max-vms",
+    )
+    _sqp_server_target = sqp.add_argument(
+        "--server-target",
+        dest="server_target",
+        default=None,
+        help="OS target for an interop run's servers (default: --target)",
+    )
+    _sqp_server_target.completer = complete_targets  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--server-kernel",
+        dest="server_kernel",
+        default=None,
+        help="Kernel for an interop run's servers, one of --server-target's",
+    )
+    sqp.add_argument(
         "--vcpus",
         type=int,
         default=None,
@@ -3830,7 +3865,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="VMs at once (default 4; never more than there are jobs)",
+        help="VMs at once (default 4; never more than there are jobs); "
+        "with --set, the new limit for a queue that is running",
     )
     sqp.add_argument(
         "--max-clusters",
@@ -3839,7 +3875,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Clusters at once (default 1; never more than there are "
-        "cluster jobs)",
+        "cluster jobs); with --set, the new limit",
+    )
+    sqp.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Free space to keep on the filesystems holding the VMs' disks "
+        "(the VM directory's overlays/ and any --disk-dir): a machine is "
+        "made only while each keeps SIZE after it and the running machines "
+        "have grown to what they are expected to hold (default [storage] "
+        "vm_free_floor in /etc/ltvm.conf, else 15G)",
     )
     sqp.add_argument(
         "--shape",
@@ -4080,6 +4127,28 @@ def build_parser() -> argparse.ArgumentParser:
         "this host; --json for the scheduler's form",
     )
     _sqp_status.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_set = sqp.add_argument(
+        "--set",
+        dest="set_dir",
+        default=None,
+        metavar="DIR",
+        help="Change --max-vms, --max-clusters or --disk-floor of the queue "
+        "in DIR while it runs.  A raised limit makes machines at once; a "
+        "lowered one makes no new machine, lets running jobs finish and "
+        "then destroys the machines over it.  With no runner, the values "
+        "are saved for --resume",
+    )
+    _sqp_set.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_stop = sqp.add_argument(
+        "--stop",
+        default=None,
+        metavar="DIR",
+        help="Stop the runner of the queue in DIR, as Ctrl-C would: runs "
+        "in the guests and ltvm children making or removing machines go "
+        "on, and --resume DIR follows them.  Signals only the process "
+        "recorded in DIR's lock, so no pkill is needed",
+    )
+    _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(func=cmd_suite_queue)
 
     sdp = suite_sub.add_parser(

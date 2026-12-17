@@ -153,6 +153,27 @@ def _scratch(base: Path, name: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
 
 
+class _PlentyFree:
+    """statvfs for disk_floor: a petabyte free wherever it is asked."""
+
+    f_bavail = 1 << 38
+    f_frsize = 4096
+
+
+def _plenty_free(path: str) -> _PlentyFree:
+    return _PlentyFree()
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create and the suite queue keep a disk floor (disk_floor): no
+    test may depend on the free space of the machine it runs on.  Tests
+    of the floor pass their own statvfs."""
+    from ltvm_pkg import disk_floor
+
+    monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
 @pytest.fixture(autouse=True)
 def _portable_proc_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the queue watcher a process start time off Linux.

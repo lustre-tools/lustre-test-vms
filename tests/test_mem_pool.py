@@ -1140,6 +1140,50 @@ class TestOthers:
         )
         assert got.growth == 2048 - 1000
 
+    def test_overcommit_divides_the_peak(self, site: Path) -> None:
+        """[memory] overcommit stretches the not-evictable worst case, as
+        it stretches the reserved count's budget."""
+        other = Guest("dev", 4096, 1000, SINGLE, evictable=False)
+        site.write_text("[memory]\npacking = pooled\novercommit = 1.5\n")
+        p = mem_packing.settings()
+        assert p is not None and p.overcommit == 1.5
+        got = mem_pool.plan(
+            40000, 8192, [other], [], [(2048, SINGLE, False, False)], p, True
+        )
+        share = mem_pool.PEAKS[SINGLE] / 1.5
+        assert share > got.shares["single"]
+        assert got.growth == math.ceil(share * 4096) - 1000
+        assert got.fixed == math.ceil(share * 2048)
+        assert any("over overcommit 1.5" in line for line in got.describe())
+
+    def test_overcommit_stops_at_the_evictable_share(self, site: Path) -> None:
+        other = Guest("dev", 4096, 100, SINGLE, evictable=False)
+        site.write_text("[memory]\npacking = pooled\novercommit = 10\n")
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(40000, 8192, [other], [], [], p, True)
+        floor = got.shares["single"]
+        assert got.growth == math.ceil(floor * 4096) - 100
+
+    def test_others_wins_over_overcommit(self, site: Path) -> None:
+        other = Guest("dev", 4096, 1000, SINGLE, evictable=False)
+        site.write_text(
+            "[memory]\npacking = pooled\novercommit = 2\npacking_others = 0\n"
+        )
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(40000, 8192, [other], [], [], p, True)
+        assert got.growth == 0
+
+    def test_overcommit_leaves_unmerged_guests_whole(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\novercommit = 2\n")
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(
+            40000, 8192, [], [], [(2048, SINGLE, True, False)], p, True
+        )
+        assert got.need == 2048
+
     def test_unset_takes_the_peak(self, site: Path) -> None:
         site.write_text("[memory]\npacking = pooled\n")
         p = mem_packing.settings()
