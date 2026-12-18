@@ -17,10 +17,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   queue routes the subtests that need it (sanity 77k to 77n and other
   T10 tests) to that shape.  Mixed 512 and 4K OSTs expose the sanity
   77l/77n test bug now in the garage.
-- **Cluster snapshots for `ltvm bisect`** (straight to master).  Set up
-  and mount once per commit, snapshot, and restore for each repeat and
-  each `bisect subtests` case, instead of paying create, deploy and
-  mount every time.
 
 ## Higher priority
 
@@ -181,7 +177,10 @@ not yet done or dropped.
   not the move between them.
 - **Clusters spanning more than one host** (issue #32): for example
   x86_64 servers with aarch64 clients on another machine.  PR #122
-  (`--node-host`) is open for this.
+  (`--node-host`) is open for this.  Do it together with spreading one
+  suite queue or flake farm over several hosts (both run only on the
+  host they start from today), so the two use the same notion of a
+  remote host.
 - **Vanilla kernels** (issue #3): build Lustre against an unpatched
   upstream kernel, as Lustre supports for clients and some servers.
 - **Configure probe audit** in `ltvm build check`: find configure
