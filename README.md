@@ -267,8 +267,9 @@ ltvm cluster    <action> ...    Multi-node cluster management (see below)
 ltvm create     <name>          Create a VM (idempotent; --root-size sets
                                 the OS disk, --disk-size the MDT/OST ones,
                                 --nvme adds local NVMe drives,
-                                --disk-dir/--disk-cache/--disk-prealloc
-                                apply to MDT/OST and NVMe disks,
+                                --disk-dir/--disk-prealloc apply to
+                                MDT/OST and NVMe disks, --disk-cache to
+                                those and the root disk (default unsafe),
                                 --kernel-args adds boot parameters,
                                 --no-ksm keeps its memory unmerged,
                                 --wait SECONDS waits for host memory)
@@ -1067,6 +1068,30 @@ vhost_net = off
 ```
 
 or `LTVM_VHOST_NET=off` for one command.
+
+### Disk cache mode
+
+Every VM disk ltvm attaches (the root overlay, the MDT/OST disks and
+the NVMe disks) is opened with QEMU's `cache=unsafe` unless asked
+otherwise.  Under the other modes QEMU turns each guest flush (fsync,
+a journal commit) into an fdatasync on the host, and a sanity run spent
+7% of its time waiting in them.  With unsafe the guest still issues its
+flushes and sees them complete in order; only a host crash can lose
+what it wrote, and a test VM is thrown away anyway.  A failover pair's
+shared disks are the exception: two QEMUs open them, so they are
+always `cache=none`.
+
+`--disk-cache MODE` on `create` or `cluster create`, or `ltvm vm set
+NAME --disk-cache MODE` on a stopped VM, picks another mode (none,
+writeback, writethrough, directsync); `--disk-cache none` keeps the
+host page cache out entirely, for measuring a real device.  To change
+the default for every VM on a host:
+
+```ini
+# /etc/ltvm.conf
+[storage]
+disk_cache = writeback
+```
 
 ### Shared host: hot and cold artifact storage
 

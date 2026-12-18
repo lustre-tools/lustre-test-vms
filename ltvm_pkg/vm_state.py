@@ -159,9 +159,52 @@ def _nested_kvm_on_apple(cpuinfo: Path = Path("/proc/cpuinfo")) -> bool:
 
 DISK_SIZE_BYTES = 500 * 1024 * 1024  # 500 MiB default
 
-# QEMU cache modes a data disk may take (--disk-cache).  Unset leaves
-# QEMU's default, writeback.
+# QEMU cache modes a VM's disks may take (--disk-cache).
 DISK_CACHE_MODES = ("none", "writeback", "writethrough", "directsync", "unsafe")
+# The mode of a VM that names none, unless /etc/ltvm.conf's `[storage]
+# disk_cache` names another.  unsafe drops QEMU's host fdatasync on each
+# guest flush: the guest still sees its flushes complete in order, and
+# only a host crash can lose what it wrote, which a test VM can afford.
+DEFAULT_DISK_CACHE = "unsafe"
+# The cache mode of a disk that two QEMUs open at once.  Both must use
+# the same one: a write one process holds in the host page cache is
+# invisible to the other's O_DIRECT reads, and the MMP block is exactly
+# such a write.  "none" bypasses the host cache on both sides, as a
+# shared SAN LUN would.
+SHARED_DISK_CACHE = "none"
+DISK_CACHE_SITE_SECTION = "storage"
+DISK_CACHE_SITE_KEY = "disk_cache"
+_disk_cache_warned: set[str] = set()
+
+
+def default_disk_cache() -> str:
+    """`[storage] disk_cache` from /etc/ltvm.conf, else unsafe.  A bad
+    value warns once and is ignored, as the other site settings are."""
+    import configparser
+
+    from . import site_config
+
+    site = site_config.path()
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(site)
+        mode = parser.get(
+            DISK_CACHE_SITE_SECTION, DISK_CACHE_SITE_KEY, fallback=""
+        ).strip()
+    except configparser.Error as e:
+        problem = f"ignoring [{DISK_CACHE_SITE_SECTION}] in {site}: {e}"
+    else:
+        if not mode or mode in DISK_CACHE_MODES:
+            return mode or DEFAULT_DISK_CACHE
+        problem = (
+            f"ignoring [{DISK_CACHE_SITE_SECTION}] {DISK_CACHE_SITE_KEY} "
+            f"in {site}: {mode!r} is not one of {', '.join(DISK_CACHE_MODES)}"
+        )
+    if problem not in _disk_cache_warned:
+        _disk_cache_warned.add(problem)
+        print(f"warning: {problem}", file=sys.stderr)
+    return DEFAULT_DISK_CACHE
+
 
 # qemu-img preallocation modes for the data disks (--disk-prealloc).
 # Unset makes them sparse, as truncate does.
@@ -729,10 +772,12 @@ class VMInfo:
     share_disks: bool = False
     disks_from: str = ""
 
-    # Where the data disks live (--disk-dir), their QEMU cache mode
-    # (--disk-cache) and how they were preallocated (--disk-prealloc).
-    # Empty is the overlays directory, QEMU's default cache and sparse
-    # files, which is what older .info files load as.
+    # Where the data disks live (--disk-dir), the QEMU cache mode of
+    # the root overlay and the disks (--disk-cache) and how the data
+    # disks were preallocated (--disk-prealloc).  Empty is the overlays
+    # directory, ltvm's default cache (default_disk_cache(), read at
+    # each start) and sparse files, which is what older .info files
+    # load as.
     disk_dir: str = ""
     disk_cache: str = ""
     disk_prealloc: str = ""
@@ -781,6 +826,19 @@ class VMInfo:
             self.disk_dir_path / f"{self.name}-nvme{n}.img"
             for n in range(len(self.nvme_sizes))
         ]
+
+    @property
+    def cache_mode(self) -> str:
+        """The cache mode of the root overlay, NVMe disks and unshared
+        data disks.  Shared data disks are always none (qemu_run)."""
+        return self.disk_cache or default_disk_cache()
+
+    @property
+    def data_cache_mode(self) -> str:
+        """The cache mode of the data disks: none when they are shared."""
+        if self.share_disks or self.disks_from:
+            return SHARED_DISK_CACHE
+        return self.cache_mode
 
     @property
     def shared_ram(self) -> bool:

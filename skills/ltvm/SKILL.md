@@ -114,8 +114,12 @@ ltvm create co1-hdd --disk-dir /mnt/hdd/ltvm --disk-cache none --disk-prealloc
 ```
 
 `--disk-dir` must be an absolute directory that already exists;
-`--disk-cache` is passed to QEMU as `cache=` (none, writeback,
-writethrough, directsync, unsafe; unset is QEMU's writeback);
+`--disk-cache` is passed to QEMU as `cache=` on the root overlay and
+the data and NVMe disks (none, writeback, writethrough, directsync,
+unsafe). Unset is `unsafe`, or `[storage] disk_cache` in
+/etc/ltvm.conf: guest flushes then cost no host fsync, and only a host
+crash can lose data, which a disposable VM can afford. A failover
+pair's shared disks are always `none`;
 `--disk-prealloc` allocates the files up front (falloc, or
 `--disk-prealloc=full` to write them out) and stops the guest's discards
 from punching holes back in them. `cluster create` takes all three for

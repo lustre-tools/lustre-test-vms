@@ -499,10 +499,12 @@ def _add_disk_option_args(
         choices=DISK_CACHE_MODES,
         default=None,
         metavar="MODE",
-        help="QEMU cache= mode for the MDT/OST and NVMe disks: "
+        help="QEMU cache= mode for the root overlay and the MDT/OST and "
+        "NVMe disks: "
         + ", ".join(DISK_CACHE_MODES)
-        + ".  Unset, QEMU uses its own default (writeback); 'none' "
-        "bypasses the host page cache" + each,
+        + ".  Unset is unsafe (no host fsync on guest flushes), or "
+        "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
+        "page cache.  Shared failover disks are always none" + each,
     )
     parser.add_argument(
         "--disk-prealloc",
@@ -2475,7 +2477,7 @@ def build_parser() -> argparse.ArgumentParser:
     vsetp = vm_sub.add_parser(
         "set",
         parents=[common],
-        help="Change the vCPUs, memory, NUMA layout, data disk cache or "
+        help="Change the vCPUs, memory, NUMA layout, disk cache or "
         "kernel of a stopped VM (next start)",
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
@@ -2506,8 +2508,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="disk_cache",
         choices=[*DISK_CACHE_MODES, "default"],
         default=None,
-        help="New QEMU cache mode for the data disks; 'default' drops "
-        "cache= and leaves QEMU's own (writeback)",
+        help="New QEMU cache mode for the root overlay and data disks; "
+        "'default' is ltvm's (unsafe, or [storage] disk_cache in "
+        "/etc/ltvm.conf)",
     )
     vsetp.add_argument(
         "--host-node",
