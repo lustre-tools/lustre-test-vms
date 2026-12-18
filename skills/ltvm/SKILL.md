@@ -844,6 +844,14 @@ and `dial-table.tsv` in the queue dir (`--dial-table FILE` on a dry
 run) has every subtest's cost, value, rank and decision.  `ltvm suite
 dial` explains how it works and where the numbers come from.
 
+`--changed-since REV` (for a patch, `HEAD~1` or `origin/master`) makes
+the subtests the tree changed since REV mandatory: a changed `.ltsh`
+file, a changed `test_X` function or `run_test X` line, and the ONLY
+subtests of the commits' Test-Parameters.  `--require SUITE=LIST` names
+more.  Mandatory subtests run whatever `--dial` does, and the dial
+ranks only the rest; the plan lists each with its reason, and changed
+helpers with their callers (not made mandatory).
+
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
 clients, 2048 MB a node).  Every VM gets 4 vCPUs by default, because

@@ -20,6 +20,8 @@ CI's time, 0.2x to 0.9x per job); then a flat default.
 
 `--dial` leaves out the subtests with the fewest estimated catches per
 GB-hour, by suite-data/dial-values.json, another bundled snapshot.
+Subtests a change touches or the user asks for (Required) are set
+aside first and always run; the dial ranks only the rest.
 """
 
 from __future__ import annotations
@@ -712,6 +714,7 @@ class _Resolved:
     secs: dict[str, float]
     src: dict[str, str]
     isolated: dict[str, tuple[str, str]] = field(default_factory=dict)
+    required: dict[str, list[str]] = field(default_factory=dict)
 
     def shape_of(self, test: str | None) -> str:
         placed = self.isolated.get(test or "")
@@ -731,6 +734,7 @@ def plan(
     dial: Dial | None = None,
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
+    required: Required | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -761,8 +765,10 @@ def plan(
     as ONLY and EXCEPT words in the job's env, which the runner turns
     into auster's options.
 
-    *dial* then leaves out subtests across all the specs at once (see
-    apply_dial), and its record is left in dial.record."""
+    *required* marks the subtests that run whatever the dial does (see
+    mark_required; its record is left in required.record).  *dial* then
+    leaves out others across all the specs at once (see apply_dial), and
+    its record is left in dial.record."""
     resolved = _resolve_specs(
         specs,
         tree,
@@ -780,6 +786,8 @@ def plan(
                 for t in r.tests or []
                 if (shape := subtest_shape(r.spec, t)) is not None
             }
+    if required is not None:
+        required.record = mark_required(resolved, required, tree)
     if dial is not None:
         dial.record = apply_dial(resolved, dial)
     jobs: list[dict[str, Any]] = []
@@ -943,6 +951,115 @@ def _resolve_specs(
     return out
 
 
+# -- required subtests --------------------------------------------------
+
+
+# The reason a subtest named by --require carries.
+ASKED = "--require"
+
+
+@dataclass
+class Required:
+    """Subtests that run whatever the dial does: those a change touches
+    and those asked for by name (suite_changes, --require).
+
+    *wants* is {suite: {name: [reasons]}}, a name being a subtest or a
+    group number (56 for 56a, 56b...) as ONLY reads it.  *helpers* and
+    *notes* are what the change touched that names no subtest, carried
+    into the record for the plan to show.  mark_required leaves in
+    *record* what it found in which spec, and what it could not place."""
+
+    wants: Mapping[str, Mapping[str, list[str]]]
+    helpers: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    since: dict[str, str] = field(default_factory=dict)
+    record: dict[str, Any] = field(default_factory=dict)
+
+
+def mark_required(
+    resolved: list[_Resolved], req: Required, tree: Path
+) -> dict[str, Any]:
+    """Mark each resolved spec's required subtests, and return the record:
+    `subtests` (suite, subtest, the specs that run it, reasons) and
+    `not_planned` (suite, name, reasons, why: the suite is not queued,
+    the selection leaves it out, or the suite has no such subtest)."""
+    found: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for suite in sorted(req.wants):
+        rs = [r for r in resolved if r.spec.suite == suite]
+        listed = rs[0].listed if rs else list_subtests(tree, suite)
+        for name, reasons in req.wants[suite].items():
+            tests = (
+                select(listed, [name], suite, strict=False)
+                if listed is not None
+                else [subtest_name(name)]
+            )
+            if not tests:
+                missing.append(
+                    {
+                        "suite": suite,
+                        "name": name,
+                        "reasons": list(reasons),
+                        "why": "no such subtest",
+                    }
+                )
+                continue
+            for t in tests:
+                tags = []
+                for r in rs:
+                    if r.tests is None:
+                        tags.append(r.spec.tag)
+                    elif t in r.tests:
+                        tags.append(r.spec.tag)
+                        got = r.required.setdefault(t, [])
+                        got += [x for x in reasons if x not in got]
+                if tags:
+                    prev = next(
+                        (
+                            f
+                            for f in found
+                            if f["suite"] == suite and f["subtest"] == t
+                        ),
+                        None,
+                    )
+                    if prev:
+                        prev["reasons"] += [
+                            x for x in reasons if x not in prev["reasons"]
+                        ]
+                    else:
+                        found.append(
+                            {
+                                "suite": suite,
+                                "subtest": t,
+                                "jobs": tags,
+                                "reasons": list(reasons),
+                            }
+                        )
+                    continue
+                missing.append(
+                    {
+                        "suite": suite,
+                        "name": t,
+                        "reasons": list(reasons),
+                        "why": (
+                            "outside the selection"
+                            if rs
+                            else "suite not in the plan"
+                            if listed is not None
+                            or suite_script(tree, suite) is not None
+                            else "no such suite"
+                        ),
+                    }
+                )
+    return {
+        "since": dict(req.since),
+        "subtests": found,
+        "not_planned": missing,
+        "helpers": list(req.helpers),
+        "notes": list(req.notes),
+    }
+
+
 # -- the dial ------------------------------------------------------------
 
 
@@ -1044,6 +1161,7 @@ DIAL_TABLE_COLUMNS = (
     "rank",
     "cum_gb_share",
     "cum_catch_share",
+    "why",
     "decision",
 )
 KEPT = "kept"
@@ -1052,6 +1170,7 @@ ROTATED_IN = "rotated in"
 NO_VALUE = "always run: no value"
 NO_SUITE = "always run: suite not in data"
 WHOLE_SUITE = "always run: whole suite"
+MANDATORY = "mandatory"
 # The budgets the curve shows, in percent.
 CURVE = tuple(range(10, 101, 10))
 
@@ -1078,12 +1197,15 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     A subtest with a value costs its estimated seconds times its shape's
     GB.  These are taken by value over cost, best first (ties in plan
     order), each while it still fits the budget; one that does not is
-    left out and the next tried.  Subtests the values do not cover (new
-    ones, a suite they lack) and suites run whole always run.  The
-    record's curve is what each of CURVE's budgets would keep of the
-    same subtests, without rotation."""
+    left out and the next tried.  Required subtests are set aside
+    before the ranking, outside the budget, and the budget is PCT% of
+    the rest.  Subtests the values do not cover (new ones, a suite they
+    lack) and suites run whole always run.  The record's curve is what
+    each of CURVE's budgets would keep of the same ranked subtests,
+    without rotation."""
     items: list[tuple[_Resolved, str, float, float]] = []
     always: list[dict[str, Any]] = []
+    mandatory: list[dict[str, Any]] = []
 
     def row(
         r: _Resolved, t: str | None, decision: str, **kw: Any
@@ -1111,11 +1233,24 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
             always.append(row(r, None, WHOLE_SUITE))
             continue
         vals = dial.values.get(r.spec.suite)
-        if vals is None:
-            always += [row(r, t, NO_SUITE) for t in r.tests]
-            continue
         for t in r.tests:
-            if t in vals:
+            if t in r.required:
+                v = vals.get(t) if vals else None
+                mandatory.append(
+                    row(
+                        r,
+                        t,
+                        MANDATORY,
+                        value=v,
+                        value_per_10k_runs=(
+                            round(v * 1e4, 6) if v is not None else None
+                        ),
+                        why="; ".join(r.required[t]),
+                    )
+                )
+            elif vals is None:
+                always.append(row(r, t, NO_SUITE))
+            elif t in vals:
                 shape = r.shape_of(t)
                 if shape not in dial.shape_gb:
                     raise PlanError(f"--dial: no memory size for shape {shape}")
@@ -1182,7 +1317,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
                 ),
             )
         )
-    dial.rows = ranked + always
+    dial.rows = ranked + mandatory + always
     left_out: dict[str, list[str]] = {}
     for r in resolved:
         gone = out.get(id(r))
@@ -1213,6 +1348,12 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
             "no_value": count(NO_VALUE),
             "no_suite": count(NO_SUITE),
             "whole_suite_jobs": count(WHOLE_SUITE),
+        },
+        "mandatory": {
+            "subtests": len(mandatory),
+            "gb_hours": round(
+                math.fsum(x["cost_gb_h"] or 0.0 for x in mandatory), 3
+            ),
         },
         "curve": curve,
         "left_out_by": left_out,

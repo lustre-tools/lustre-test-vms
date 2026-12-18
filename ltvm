@@ -4178,6 +4178,26 @@ def build_parser() -> argparse.ArgumentParser:
         "value, decision) to FILE as TSV and beside it as JSON; a queue "
         "always writes it to dial-table.tsv in its directory",
     )
+    sqp.add_argument(
+        "--changed-since",
+        dest="changed_since",
+        default=None,
+        metavar="REV",
+        help="Make mandatory the subtests the Lustre tree changed since its "
+        "merge base with REV (a changed .ltsh file, or test_ function or "
+        "run_test line of a suite script; the working tree included) and "
+        "those named by ONLY in the Test-Parameters of its commits; --dial "
+        "ranks only the rest.  The plan says which and why, and lists "
+        "changed helpers without making their callers mandatory",
+    )
+    sqp.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        metavar="SUITE=LIST",
+        help="Subtests that run whatever --dial does; a group number (56) "
+        "names its subtests (repeatable)",
+    )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",
         dest="queue_dir",
