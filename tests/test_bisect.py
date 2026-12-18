@@ -381,6 +381,9 @@ class Fake:
         return [(t, status, 2) for t in job["only"]]
 
     def install(self, mp: pytest.MonkeyPatch) -> None:
+        # The host's own rsync and flock are not under test (macOS has
+        # no flock).
+        mp.setattr(bh, "have_rsync_flock", lambda: None)
         mp.setattr(bh.Git, "ensure", lambda g, shas: None)
         mp.setattr(
             bh.Git, "worktree", lambda g, p, s: self.trees.__setitem__(p, s)
@@ -1207,6 +1210,20 @@ class TestReview:
                 [bh.parse_host("far:ssh=me@far,dir=/d,ltvm=l", 1, "p")]
             )
 
+    def test_a_local_host_without_flock_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            bh.shutil, "which", lambda t: None if t == "flock" else "/x"
+        )
+        with pytest.raises(bh.HostError, match="flock is needed"):
+            bh.check_tools(bh.Host("local"))
+        monkeypatch.setattr(bh.shutil, "which", lambda t: "/x")
+        bh.check_tools(bh.Host("local"))
+
+    @pytest.mark.skipif(
+        shutil.which("flock") is None, reason="needs flock (not on macOS)"
+    )
     def test_queue_state_tells_a_missing_flock_from_a_live_runner(
         self, tmp_path: Path
     ) -> None:
