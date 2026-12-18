@@ -353,7 +353,7 @@ class TestLaunchQemuCommand:
         append_small = h1.qemu_args[h1.qemu_args.index("-append") + 1]
         assert "crashkernel=256M" in append_small
         assert " panic=1 " in append_small
-        assert "vmcoreinfo" not in h1.qemu_args
+        assert "pvpanic" not in h1.qemu_args
 
         big = _make_vm(tmp_vmdir, name="big", mem=4096)
         big.kdump = True
@@ -410,12 +410,12 @@ class TestLaunchQemuCommand:
         _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert "crashkernel=512M" in append
-        assert "vmcoreinfo" not in h.qemu_args
+        assert "pvpanic" not in h.qemu_args
         assert _isolate_host_dumps == []
         vm.kdump = False
         h = _LaunchHarness()
         _run_launch(vm, h)
-        assert "vmcoreinfo" in h.qemu_args
+        assert "pvpanic" in h.qemu_args
 
     def test_console_ttyAMA0_on_aarch64(self, tmp_vmdir: Path) -> None:
         """aarch64 uses ttyAMA0; x86 uses ttyS0."""

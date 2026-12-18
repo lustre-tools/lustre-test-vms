@@ -21,10 +21,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   replay-single 3.3 times and recovery-small about 7 times faster
   (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
   nothing on the wire between them.
-- **Host-side crash dumps by default.**  QEMU dumps a panicked guest
-  (vmcoreinfo, pvpanic, panic pauses instead of rebooting), so guests
-  stop reserving `crashkernel` (a sixth of a 3 GB VM) and running
-  kdump.  In-guest kdump stays behind an option.
 
 ## Higher priority
 

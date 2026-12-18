@@ -1499,9 +1499,9 @@ refuses only when that fails and the QEMU's cmdline lacks them.
 **Crash dumps:** QEMU dumps a guest that panics from the host
 ([ltvm_pkg/host_dump.py](ltvm_pkg/host_dump.py)), so the guest reserves
 no `crashkernel=` and its kdump units are masked on the cmdline
-(`systemd.mask=kdump.service ...`).  QEMU gets `-device vmcoreinfo`
-(the dump carries VMCOREINFO, so crash and drgn read it), `-device
-pvpanic` on x86 (the ISA device; EL kernels bind it with pvpanic-mmio,
+(`systemd.mask=kdump.service ...`).  Every VM has `-device vmcoreinfo`
+(the dump carries VMCOREINFO, so crash and drgn read it); QEMU also gets
+`-device pvpanic` on x86 (the ISA device; EL kernels bind it with pvpanic-mmio,
 and have no PCI driver) with `-action panic=none`, and a second QMP
 socket, `<vm>.watch.qmp`.  `launch_qemu` starts a watcher
 (`python -m ltvm_pkg.host_dump <vm>`, in a scope of its own like QEMU)

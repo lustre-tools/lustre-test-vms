@@ -7,6 +7,8 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -75,8 +77,18 @@ class TestSettings:
     def test_booted_with_reads_qemu_cmdline(self, tmp_path: Path) -> None:
         """The running QEMU decides, not the setting changed since."""
         vm = _vm(pid=os.getpid(), kdump=False)
-        # This process's command line has no vmcoreinfo device.
+        # This process's command line has no watcher socket.
         assert not host_dump.booted_with(vm)
+        # Every VM has a vmcoreinfo device; the watcher socket decides.
+        sock = f"unix:{host_dump.watch_socket('co1-single')},server=on"
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()", sock],
+            stdin=subprocess.PIPE,
+        )
+        try:
+            assert host_dump.booted_with(_vm(pid=p.pid, kdump=True))
+        finally:
+            p.communicate(b"")
 
     def test_booted_with_falls_back_to_setting(self) -> None:
         # No such process: the setting stands in for it.

@@ -1,11 +1,11 @@
 """Host-side crash dumps: QEMU writes the guest's memory when it panics.
 
 A guest booted this way reserves no crashkernel memory and runs no
-kdump.  QEMU gets three things:
+kdump.  Every VM has ``-device vmcoreinfo`` (qemu_run), through which
+the guest kernel publishes its VMCOREINFO, so the dump is a kdump file
+crash, drgn and lustre-crash read like one kdump wrote.  QEMU gets two
+more things here:
 
-- ``-device vmcoreinfo``, through which the guest kernel publishes its
-  VMCOREINFO, so the dump is a kdump file crash, drgn and lustre-crash
-  read like one kdump wrote;
 - ``-device pvpanic`` (x86 only: the ISA device, whose ACPI node the
   guest's pvpanic driver binds), so a panic reaches the host at once as
   a GUEST_PANICKED event, and ``-action panic=none`` so QEMU only
@@ -117,8 +117,6 @@ def qemu_args(vm: VMInfo) -> list[str]:
     if kdump_wanted(vm):
         return []
     args = [
-        "-device",
-        "vmcoreinfo",
         "-qmp",
         f"unix:{watch_socket(vm.name)},server=on,wait=off",
         "-action",
@@ -132,14 +130,14 @@ def qemu_args(vm: VMInfo) -> list[str]:
 def booted_with(vm: VMInfo) -> bool:
     """Whether the running QEMU of *vm* dumps from the host.
 
-    Its command line says; where /proc cannot (macOS, another user's
-    QEMU), the VM's setting does.
+    Its command line says (the watcher's QMP socket); where /proc cannot
+    (macOS, another user's QEMU), the VM's setting does.
     """
     try:
         argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return not kdump_wanted(vm)
-    return b"vmcoreinfo" in argv
+    return any(b".watch.qmp," in a for a in argv)
 
 
 # -- where dumps live ---------------------------------------------------
