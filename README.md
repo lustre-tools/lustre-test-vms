@@ -281,6 +281,9 @@ ltvm make-uninstall             Remove what make-install put here
 ltvm make-reinstall             make-uninstall + make-install
 ltvm llmount <vm>               Mount Lustre in a VM
 ltvm llumount <vm>              Unmount (same as llmount --cleanup)
+ltvm bisect    <action> ...    Find the commit that broke a test, several
+                                commits a round, on VMs here and on other
+                                hosts (commits, status, resume, stop)
 ltvm clean                      Prune superseded artifacts and dead podman
                                 images, list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
@@ -951,6 +954,46 @@ iterations to the first failure with an interval for the rate, or, run
 for a fixed number of iterations, the failure rate with a confidence
 interval, and counts VMs that die or lose ssh apart from the failures.  See
 [docs/FLAKE_FARM.md](docs/FLAKE_FARM.md).
+
+### Bisecting a regression: ltvm bisect
+
+`ltvm bisect commits` finds the first commit a test fails on. Each
+round it tests `--ways` commits that cut the remaining range into equal
+parts, so 8 a round finds one commit in 3,000 in about 4 rounds instead
+of 12. Each commit is built in a git worktree of its own beside your
+checkout (your checkout is not touched; later builds are incremental and
+ccache shares objects between worktrees) and runs on VMs that one `ltvm
+suite queue` per host makes and destroys, so memory and disk admission
+and crash capture work as for any queue.
+
+```bash
+ltvm bisect commits --lustre-tree ~/lustre-release --good v2_17_50 \
+    --bad master --suite sanity --only 56c --ways 4 --dry-run
+ltvm bisect commits ... --fail-rate 0.5   # a flaky test: more runs a commit
+ltvm bisect commits ... --script check.sh # run a script on the mount instead
+ltvm bisect commits ... --host local:vms=2 \
+    --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
+ltvm bisect status DIR                    # verdicts so far, the report
+ltvm bisect stop DIR; ltvm bisect resume DIR
+```
+
+A run is a pass, a failure, a skip, a missing subtest or an
+infrastructure failure, and only passes and failures decide a commit. A
+commit that does not compile is skipped, as `git bisect skip` does, and
+the report says when skipped commits leave a range rather than one
+commit. The good and bad commits are run first, and the bisect stops if
+the test fails on the good one or passes on the bad one. With
+`--fail-rate` (how often one run fails on a bad commit), a commit is
+good only after enough passes, each on a fresh VM, and the last good
+commit gets more runs at the end so that the answer holds with
+`--confidence` (0.95) over the whole search, given one regression in
+the range. Everything goes in the
+bisect directory: `bisect.json`, `bisect.log`, `builds/`, each round's
+queue under `rounds/`, and `report.json` (`ltvm bisect status DIR
+--json`). Exit 0 means one first bad commit was found; 4 a range, or a
+commit that passed above the first failure (not one regression); 3 that
+the endpoints did not hold; 1 that a host stopped answering mid-round,
+to be resumed.
 
 ### Fast networking between VMs: shmrdma
 

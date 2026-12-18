@@ -384,6 +384,8 @@ class Ops:
                 + suite_shape.deploy_args(self.spec(shape))
                 + list(c.get("cluster_deploy_opts") or [])
             ]
+        # A shape may carry its own tree (ltvm bisect: one per commit).
+        tree = str(self.spec(shape).get("lustre_tree") or c["lustre_tree"])
         if self.is_cluster(shape):
             layout = suite_shape.deploy_args(self.spec(shape))
             opts = list(c.get("cluster_deploy_opts") or [])
@@ -396,10 +398,10 @@ class Ops:
                 return [
                     argv(io["server_tree"])
                     + ["--server-only", *layout, *zfs, *opts],
-                    argv(c["lustre_tree"]) + ["--client-only", *layout, *opts],
+                    argv(tree) + ["--client-only", *layout, *opts],
                 ]
-            return [argv(c["lustre_tree"]) + layout + zfs + opts]
-        single = ["deploy-lustre", name, "--lustre-tree", c["lustre_tree"]]
+            return [argv(tree) + layout + zfs + opts]
+        single = ["deploy-lustre", name, "--lustre-tree", tree]
         if c.get("zfs"):
             single.append("--zfs")
         return [single + list(c.get("deploy_opts") or [])]
@@ -2109,7 +2111,11 @@ class Queue:
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
         if verdict not in ("lost", "launch-failed"):
-            if self.ops.collect(vm, att["run_id"], dest):
+            got = self.ops.collect(vm, att["run_id"], dest)
+            # Whether the copy completed: what a failed one left behind
+            # (kept for a crash's sake) may be cut short.
+            att["collected"] = bool(got)
+            if got:
                 rec = self.ops.record(
                     vm, att["run_id"], dest, probe=verdict != "vanished"
                 )
@@ -2259,6 +2265,11 @@ class Queue:
             and tests is not None
             and len(rest) < len(tests)
         )
+        # A job may cap its attempts (ltvm bisect: a retry would mix a
+        # second run into the first's outcome).
+        cap = int(job.get("max_attempts") or MAX_ATTEMPTS)
+        if cap < MAX_ATTEMPTS:
+            advanced = False
         counted = sum(
             a.get("verdict") != "evicted"
             and (
@@ -2276,7 +2287,7 @@ class Queue:
             if uncollected_failure:
                 job["state"] = "failed"
                 note = f"failed (rc={att['rc']}, results not collected)"
-            elif rest != [] and (advanced or counted < MAX_ATTEMPTS):
+            elif rest != [] and (advanced or counted < cap):
                 job["state"] = "pending"
                 job["only"] = rest
                 if rest is not None and job.get("weights"):
@@ -3408,6 +3419,14 @@ def prepare_resume(q: Queue) -> None:
         elif job["state"] == "running":
             vm = job.get("vm")
             att = job["attempts"][-1] if job["attempts"] else None
+            cap = int(job.get("max_attempts") or MAX_ATTEMPTS)
+            if att and att.get("verdict") and cap < MAX_ATTEMPTS:
+                # The last runner judged this attempt and died before
+                # it settled the job.  Its one attempt stands.
+                ok = att["verdict"] in ("done", "skip")
+                job["state"], job["vm"] = ("done" if ok else "failed"), None
+                q.log(f"{job['id']}: its attempt ended {att['verdict']}")
+                continue
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
                 if att.pop("paused_at", None) is not None:

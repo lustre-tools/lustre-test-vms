@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import host_setup
+from ltvm_pkg.cli.bisect import (
+    cmd_bisect_commits,
+    cmd_bisect_resume,
+    cmd_bisect_status,
+    cmd_bisect_stop,
+)
 from ltvm_pkg.cli.build import (
     _do_build_container,
     _gate_lustre_validation,
@@ -304,6 +310,10 @@ __all__ = [
     "cmd_fetch",
     "cmd_list",
     "cmd_llmount",
+    "cmd_bisect_commits",
+    "cmd_bisect_resume",
+    "cmd_bisect_status",
+    "cmd_bisect_stop",
     "cmd_make_install",
     "cmd_make_reinstall",
     "cmd_make_uninstall",

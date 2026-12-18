@@ -19,13 +19,10 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## Higher priority
 
-- **`ltvm bisect`.**  The N-way parallel bisect we now run by hand:
-  several commits per round, each built and tested on its own VM,
-  spread over this host and Sookie.  An 8 way split finds the culprit
-  in 3,000 commits in about 4 rounds instead of 12.  Cluster snapshots
-  make each step cheaper.  A second mode searches subtests instead of
-  commits: find the earlier subtests a failure needs (857 fails only
-  after 51f), on the same parallel machinery.
+- **`ltvm bisect` over subtests.**  `ltvm bisect commits` is in; a
+  second mode searches subtests instead of commits: find the earlier
+  subtests a failure needs (857 fails only after 51f), on the same
+  parallel machinery.  Cluster snapshots would make each step cheaper.
 - **Debug and coverage builds.**  One line of work: kernels and
   Lustre builds that find more bugs and say what ran.
   - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,
