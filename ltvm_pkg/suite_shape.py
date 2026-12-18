@@ -84,6 +84,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from .nvme_pi import layout_problem
 from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
 SINGLE = "single"
@@ -125,11 +126,31 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     # An interop queue's server/client pair (--server-tree), set from
     # the queue's config, never by a SPEC: it keys the timings.
     "interop": "",
+    "ost_pi": "",
 }
 # The smallest cluster: one server with every target, and one client.
 REMOTE_SPEC = "cluster:servers=combined,clients=1"
 # The default shape of an interop queue.
 INTEROP = "interop"
+PI = "pi"
+PI_SUBTESTS = {
+    "sanity": frozenset(
+        {
+            "77a",
+            "77b",
+            "77c",
+            "77d",
+            "77f",
+            "77g",
+            "77k",
+            "77l",
+            "77m",
+            "77n",
+            "77o",
+            "810",
+        }
+    ),
+}
 # Shapes a suite may name without --shape, as SPECs; a --shape of the
 # same name replaces one.  Each is the layout of an Autotest test group.
 PRESETS: dict[str, str] = {
@@ -138,10 +159,23 @@ PRESETS: dict[str, str] = {
         "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
     ),
     INTEROP: REMOTE_SPEC,
+    PI: "single:osts=2,ost_pi=mixed",
+    "pi512": "single:osts=1,ost_pi=512",
+    "pi4096": "single:osts=1,ost_pi=4096",
 }
 # Settings that change what a subtest takes, and so key its timings.
 _LAYOUT = {
-    SINGLE: ("mdts", "osts", "mgs", "fs2", "nics", "slow", "selinux", "target"),
+    SINGLE: (
+        "mdts",
+        "osts",
+        "mgs",
+        "fs2",
+        "nics",
+        "slow",
+        "selinux",
+        "target",
+        "ost_pi",
+    ),
     CLUSTER: (
         "mds",
         "oss",
@@ -159,6 +193,7 @@ _LAYOUT = {
         "ssk",
         "target",
         "interop",
+        "ost_pi",
     ),
 }
 _INT = {
@@ -191,6 +226,7 @@ _KEYS = {
         "slow",
         "selinux",
         "target",
+        "ost_pi",
     },
     CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
@@ -269,6 +305,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "slow": 0,
         "selinux": 0,
         "target": "",
+        "ost_pi": "",
         "disk": str(cfg["disk_size"]).strip().upper()
         if cfg.get("disk_size")
         else "",
@@ -307,6 +344,13 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 raise ShapeError(f"shape {spec!r}: {k} is 0 or 1")
         else:
             out[k] = v.upper() if k == "disk" else v
+    if mode := out["ost_pi"]:
+        if problem := layout_problem(mode, out["osts"]):
+            raise ShapeError(f"shape {spec!r}: {problem}")
+        if out.get("failover") or out.get("fs2"):
+            raise ShapeError(
+                f"shape {spec!r}: ost_pi excludes failover and fs2"
+            )
     if out["target"] and not _TARGET_RE.match(str(out["target"])):
         raise ShapeError(f"shape {spec!r}: target wants a target name")
     if kind == SINGLE:
@@ -677,7 +721,7 @@ def single_env(shape: dict[str, Any]) -> list[str]:
 
 def describe(shape: dict[str, Any]) -> str:
     n, vcpus, mem = size(shape)
-    extra = ""
+    extra = f", NVMe PI {shape['ost_pi']}" if shape.get("ost_pi") else ""
     if int(shape.get("nics") or 1) > 1:
         extra += f", {shape['nics']} LNet NICs"
     if shape.get("slow"):

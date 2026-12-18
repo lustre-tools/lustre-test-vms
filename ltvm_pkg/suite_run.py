@@ -286,6 +286,7 @@ def run_script(
     reuse: bool = False,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    check_pi: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -298,7 +299,8 @@ def run_script(
     if mount_only and not keep_mounted:
         raise ValueError("mount_only needs keep_mounted")
     d = run_dir(run_id)
-    auster = [f"{d}/auster" if keep_mounted else "./auster", "-k", "-v"]
+    copy_auster = keep_mounted or check_pi
+    auster = [f"{d}/auster" if copy_auster else "./auster", "-k", "-v"]
     if slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
@@ -359,23 +361,46 @@ def run_script(
         ]
     else:
         lines.append(cleanup)
+    setup_hooks = []
+    if check_pi:
+        from . import nvme_pi
+
+        lines += [
+            f"cat > {d}/check-pi.sh <<'LTVM_PI'",
+            nvme_pi.mount_check().rstrip("\n"),
+            "LTVM_PI",
+        ]
+        setup_hooks.append(f". {d}/check-pi.sh")
+    cleanup_hook = ""
     if keep_mounted:
-        # auster without its last cleanupall, sampling the settings
-        # mount_state compares after its setup and when the suite
-        # passes; an auster that does not end that way cleans up as
-        # before.
+        # Sample the mount settings after setup and before cleanup so
+        # mount_state can tell whether another run may reuse the mount.
         start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
         lines += [
             f"cat > {d}/state.sh <<'LTVM_STATE'",
             mount_state.SAMPLE.rstrip("\n"),
             "LTVM_STATE",
-            "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
-            f". {d}/state.sh {start}{'; exit 0' if mount_only else ''}|'"
+        ]
+        setup_hooks.append(f". {d}/state.sh {start}")
+        cleanup_hook = (
             " -e 's|^([[:space:]]*)cleanup_if_needed[[:space:]]*$|"
             f"\\1. {d}/state.sh {end}|'"
-            f" auster > {d}/auster",
-        ]
-    run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
+        )
+    if mount_only:
+        setup_hooks.append("exit 0")
+    if copy_auster:
+        lines.append(
+            "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
+            + "; ".join(setup_hooks)
+            + f"|'{cleanup_hook} auster > {d}/auster"
+        )
+        if check_pi:
+            lines.append(
+                f"grep -qF '. {d}/check-pi.sh' {d}/auster || "
+                f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
+                f"echo rc=1 > {d}/done; exit 1; }}"
+            )
+    run = [*assigns, *(["bash"] if copy_auster else []), shlex.join(auster)]
     if timewarp:
         lines.append(
             f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
@@ -1297,6 +1322,7 @@ def _ensure_layout(
                 disk_size_bytes=exec_vm.disk_size,
                 before=_CHECK_CLOCK,
                 os_family=os_family,
+                pi_vm=exec_vm if exec_vm.ost_pi else None,
             )
         except RuntimeError as e:
             die(str(e))
@@ -1369,6 +1395,19 @@ def start(
     if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
         raise RuntimeError("--timewarp requires a single VM, not a cluster")
     exec_vm = VMInfo.load(t.exec_node)
+    check_pi = bool(exec_vm.ost_pi) or (
+        t.kind == "cluster"
+        and any(VMInfo.load(n).ost_pi for n in t.nodes if n != t.exec_node)
+    )
+    if check_pi:
+        from . import nvme_pi
+
+        if problem := nvme_pi.suite_problem(suite):
+            raise RuntimeError(problem)
+        if timewarp:
+            raise RuntimeError("--timewarp cannot be used on NVMe PI shapes")
+        if any(e == "FSTYPE=zfs" for e in env or []):
+            raise RuntimeError("NVMe PI shapes require ldiskfs")
     if timewarp:
         from .timewarp import check_guest, payload
 
@@ -1409,6 +1448,7 @@ def start(
         reuse=reuse,
         stop_on_error=stop_on_error,
         mount_only=mount_only,
+        check_pi=check_pi,
     )
     if timewarp:
         script = payload(exec_vm, script)

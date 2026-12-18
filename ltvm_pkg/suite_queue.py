@@ -303,6 +303,7 @@ class Ops:
         c = self.cfg
         s = self.spec(shape)
         nics = suite_shape.nic_args(s)
+        pi = ["--ost-pi", str(s["ost_pi"])] if s.get("ost_pi") else []
         target = self.target_of(s)
         if s["kind"] == suite_shape.CLUSTER:
             argv = ["cluster", "create", name]
@@ -316,7 +317,7 @@ class Ops:
                 "--disk-size",
                 str(s["disk"]),
             ]
-            argv += self._common_create(s) + nics
+            argv += self._common_create(s) + nics + pi
             argv += suite_shape.variant_args(name, s)
             argv += self.interop_create_args(name, s)
             if c.get("no_ksm"):
@@ -344,7 +345,7 @@ class Ops:
         disk = s.get("disk") or c.get("disk_size")
         if disk:
             argv += ["--disk-size", str(disk)]
-        argv += self._common_create(s) + nics
+        argv += self._common_create(s) + nics + pi
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
@@ -1091,6 +1092,7 @@ _SNAPSHOT_OPTS = {
     "passthrough": "passthrough NICs",
     "--p2pmem": "--p2pmem",
     "--nvme": "local NVMe disks",
+    "--ost-pi": "NVMe PI disks",
 }
 
 
@@ -1099,6 +1101,8 @@ def snapshot_shape_refusal(
 ) -> str | None:
     """Why machines of shape *spec* cannot run from a memory snapshot,
     by the queue's settings alone, or None."""
+    if spec.get("ost_pi"):
+        return "NVMe PI disks"
     if not keeps_mounted(cfg, spec):
         if spec.get("failover"):
             return "failover pairs (a target may be on either node)"
@@ -5021,6 +5025,27 @@ def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
             )
 
 
+def subtest_shape(
+    spec: suite_plan.SuiteSpec, test: str, cfg: dict[str, Any]
+) -> str | None:
+    shapes = cfg["shapes"]
+    name = spec.shape or suite_shape.SINGLE
+    base = shapes[name]
+    if base.get("ost_pi"):
+        return None
+    if not (
+        cfg.get("zfs") or cfg.get("timewarp") or cfg.get("interop")
+    ) and test in suite_shape.PI_SUBTESTS.get(spec.suite, ()):
+        if suite_shape.PI not in shapes:
+            shapes[suite_shape.PI] = suite_shape.parse(
+                suite_shape.PRESETS[suite_shape.PI], cfg
+            )
+        if not shapes[suite_shape.PI].get("ost_pi"):
+            raise suite_plan.PlanError("the automatic pi shape requires ost_pi")
+        return suite_shape.PI
+    return suite_shape.subtest_shape(spec.suite, test, name, shapes)
+
+
 def fit_shapes(
     specs: list[suite_plan.SuiteSpec], cfg: dict[str, Any]
 ) -> list[suite_plan.SuiteSpec]:
@@ -5799,9 +5824,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         spec: suite_plan.SuiteSpec, test: str
     ) -> tuple[str, str] | None:
         shapes = cfg["shapes"]
-        name = suite_shape.subtest_shape(
-            spec.suite, test, spec.shape or suite_shape.SINGLE, shapes
-        )
+        name = subtest_shape(spec, test, cfg)
         if name is None:
             return None
         if dial is not None:
@@ -5854,6 +5877,17 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die(str(e))
     if not jobs:
         die("the selections leave no subtest to run")
+    from . import nvme_pi
+
+    for j in jobs:
+        shape = job_shape(j)
+        if cfg["shapes"][shape].get("ost_pi"):
+            if problem := nvme_pi.suite_problem(j["suite"]):
+                die(problem)
+            if cfg.get("zfs") or "FSTYPE=zfs" in j.get("env", []):
+                die(f"shape {shape}: NVMe PI requires ldiskfs")
+            if cfg.get("timewarp"):
+                die(f"shape {shape}: NVMe PI cannot be used with --timewarp")
     if cfg.get("timewarp"):
         from .cli.util import arch_for
         from .timewarp import check_platform

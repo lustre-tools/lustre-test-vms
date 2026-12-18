@@ -846,6 +846,7 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
             os_id="rocky9",
             mdt_disks=2,
             ost_disks=4,
+            ost_pi="",
             disk_size=3 << 30,
         ),
     )
@@ -858,7 +859,7 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="": (
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="", pi_vm=None: (
             disks.append((ip, mdt, ost, disk_size_bytes, os_family))
         ),
     )

@@ -621,6 +621,43 @@ in a report says which machine the VM is on and two hosts never hand out
 the same one: `bl1-single`, `ts2-mds`, `ts2-oss`.  The number need only
 be unused on that host.  Never bare names like `testvm`.
 
+### NVMe OSTs with T10 protection information
+
+Use `--ost-pi 512`, `--ost-pi 4096`, or `--ost-pi mixed` when
+creating a VM or cluster for ldiskfs. Mixed alternates 4096-byte and
+512-byte intervals and requires at least two OSTs per OSS. `--ost-disks`
+and the cluster node specs still set the counts. The namespace uses a
+small part of each backing file for its eight metadata bytes per block.
+
+```bash
+ltvm create bl42-pi rocky9 --ost-disks 2 --ost-pi mixed
+ltvm llmount bl42-pi
+ltvm cluster create bl43 rocky9 mgs+mds+oss:bl43-srv:1:2 client:bl43-c1 \
+    --ost-pi 4096 --image-lustre --mount
+```
+
+The guest config names each namespace by serial and namespace ID and
+disables dm-flakey for the shape. After mounting, ltvm checks the mount
+source, the kernel's Type 1 CRC protection profile and interval, and
+each OST's active client checksum type. Replay and recovery suites
+require dm-flakey and are refused. A subtest that calls the Lustre
+framework's replay barrier reports a skip. Memory snapshots are
+unavailable for NVMe devices. See the [QEMU NVMe protection documentation](https://www.qemu.org/docs/master/system/devices/nvme.html#end-to-end-data-protection).
+
+Same-version ldiskfs suite queues route the checksum and PI subtests listed in
+`ltvm_pkg/suite_shape.py` to the mixed `pi` preset. Use `SUITE@pi`,
+`SUITE@pi512` or `SUITE@pi4096` to select the shape for a whole suite or
+combine it with `--subtests` to select a range. The `ost_pi` shape
+setting also works with custom single and cluster shapes. Some versions
+of sanity 77l and 77n ask every OSC to use one OST's T10 checksum type.
+Use a uniform interval to run those tests without this mixed-layout
+limitation.
+
+```bash
+ltvm suite queue --image-lustre --target rocky9 --subtests sanity=77k..77n sanity
+ltvm suite queue --image-lustre --target rocky9 --subtests sanity=0a..60 sanity@pi512
+```
+
 ### Memory snapshots: skip setup
 
 `ltvm cluster snapshot co2 mounted` pauses every node, saves its RAM,

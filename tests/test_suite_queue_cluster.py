@@ -2133,3 +2133,74 @@ class TestFileShapes:
         specs, _ = sq.selections_from_args(args, cfg)
         assert {x.shape for x in specs} == named | {"single", "cluster"}
         assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)
+
+
+@pytest.mark.parametrize(
+    ("suite", "options", "expected"),
+    [
+        (
+            "sanity",
+            [],
+            {
+                "60": "single",
+                **dict.fromkeys(("77k", "77l", "77m", "77n", "77o"), "pi"),
+            },
+        ),
+        (
+            "sanity@pi512",
+            [],
+            dict.fromkeys(("60", "77k", "77l", "77m", "77n", "77o"), "pi512"),
+        ),
+        (
+            "sanity@pi4096",
+            ["--subtests", "sanity=77k..77n"],
+            dict.fromkeys(("77k", "77l", "77m", "77n"), "pi4096"),
+        ),
+        (
+            "sanity",
+            ["--zfs"],
+            dict.fromkeys(("60", "77k", "77l", "77m", "77n", "77o"), "single"),
+        ),
+    ],
+)
+def test_pi_subtest_routing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    suite: str,
+    options: list[str],
+    expected: dict[str, str],
+) -> None:
+    from tests.test_parser_coverage import ltvm
+
+    tests_dir = tmp_path / "lustre" / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "sanity.sh").write_text(
+        "".join(
+            f"run_test {n} example\n"
+            for n in ("60", "77k", "77l", "77m", "77n", "77o")
+        )
+    )
+    args = ltvm.build_parser().parse_args(
+        [
+            "suite",
+            "queue",
+            suite,
+            "--lustre-tree",
+            str(tmp_path),
+            "--dry-run",
+            "--no-ci",
+            "--json",
+            *options,
+        ]
+    )
+    assert sq.cmd_suite_queue(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert {n: j["shape"] for j in data["jobs"] for n in j["tests"]} == expected
+    ops = sq.Ops(data["config"], tmp_path)
+    for shape in set(expected.values()) - {"single"}:
+        argv = ops.create_argv("sample-vm", shape)
+        assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]
+        assert (
+            sq.snapshot_shape_refusal(data["config"], ops.spec(shape))
+            == "NVMe PI disks"
+        )
