@@ -160,6 +160,10 @@ from ltvm_pkg.cli.setup import (  # noqa: E402
     cmd_uninstall,
     cmd_update,
 )
+from ltvm_pkg.cli.snapshot import (  # noqa: E402
+    cmd_cluster_restore,
+    cmd_cluster_snapshot,
+)
 from ltvm_pkg.cli.suite import (  # noqa: E402
     cmd_suite_collect,
     cmd_suite_dial,
@@ -283,6 +287,8 @@ __all__ = [
     "cmd_cluster_llmount",
     "cmd_cluster_ssh",
     "cmd_cluster_start",
+    "cmd_cluster_restore",
+    "cmd_cluster_snapshot",
     "cmd_cluster_status",
     "cmd_cluster_stop",
     "cmd_completion",

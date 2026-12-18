@@ -275,6 +275,9 @@ _CLUSTER_ARGS: dict[str, list[str]] = {
     "llmount": ["co1"],
     "llumount": ["co1"],
     "status": ["co1"],
+    # The listing forms: they read the snapshot directory and nothing else.
+    "snapshot": ["co1", "--list"],
+    "restore": ["co1"],
     "exec": ["co1", "oss", "lctl dl"],
     "list": [],
     "ssh": ["co1", "oss"],
