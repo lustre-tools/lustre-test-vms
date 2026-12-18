@@ -1854,6 +1854,28 @@ reads the facets from the same block, so a failover moves the right
 MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
 (passed to deploy, and in the timing tag only when set).
 
+**LNet routers and multi-net clusters** ([docs/LNET_ROUTING.md](docs/LNET_ROUTING.md),
+[ltvm_pkg/lnet_routing.py](ltvm_pkg/lnet_routing.py)).  A node spec's
+`@NET[/TYPE],...` suffix becomes that node's own `--nic` specs, one per
+item, each with `net=` and the net's fixed subnet (`tcpN` is
+10.210.N.0/24, `o2ibN` 10.211.N.0/24); `ClusterNode.nics` keeps them in
+the record, and `_create_one_node` gets them in place of the cluster's
+`--nic`.  `node_nic_lists` makes it all or nothing, refuses `--nic`,
+`--shmrdma` and `--failover` beside it, and refuses a layout where some
+node cannot reach a server's net.  `router` is a role of its own.  At
+deploy, `configure_cluster_lnet` plans the routes from each VM's NICs
+(`plan_routes`: shortest paths over a graph of nets joined by routers,
+one gateway per router) and writes `/etc/ltvm/lnet.yaml`,
+`ltvm-lnet-up` and an `install lnet` modprobe rule on each node, so
+every cold load of LNet imports the routes; a router also gets
+`ltvm-lnet.service` and small router buffer pools.  The networks stay
+`networks=` in lnet.conf, as rc.local writes them.  Only clusters made
+with `@` lists are touched, so the deploy tests' mocked ssh sees no
+extra calls.  Routers are left out of the premount sweep (its
+lustre_rmmod would stop routing), and `_run_llmount` and `suite run`
+start any router whose LNet is down, then wait for forwarding: through
+lnetctl it starts 110 s after it is enabled (LU-15135).
+
 `ltvm cluster krb5 <name>` sets up Kerberos for sanity-krb5
 ([ltvm_pkg/cluster_krb5.py](ltvm_pkg/cluster_krb5.py)): a KDC on the
 first MDS node, each node's lustre_{mgs,mds,oss,root} and host keys in
