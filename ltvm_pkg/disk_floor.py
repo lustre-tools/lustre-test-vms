@@ -1,8 +1,9 @@
 """Free disk space for new VMs: how much a machine is expected to
 write, and whether the filesystems holding the VM disks have room for
 one more.  `ltvm create` refuses (or with --wait waits) when one would
-keep less than the floor; `ltvm suite queue` also counts what its
-running machines have yet to write.
+keep less than the floor, counting what every admitted machine on the
+host has yet to write (disk_reserve); `ltvm suite queue` counts its
+running machines too.
 
 A queue at --max-vms 36 on Sookie filled the 295G filesystem holding
 /opt/qemu-vms/overlays to 0 bytes on 2026-12-17.  QEMU then paused every
@@ -120,23 +121,29 @@ def create_shortfall(
     root: int,
     data: int,
     statvfs: Callable[[str], Any] | None = None,
+    nodes: Iterable[str] = (),
+    name: str = "",
 ) -> str | None:
-    """Why `ltvm create` should not make a VM expected to write *root*
-    bytes of overlay and *data* bytes of data disks now, or None."""
-    if floor <= 0:
-        return None
-    root_dir = overlays_dir()
-    r = room(
+    """Why `ltvm create` should not make a VM (or a cluster of VMs
+    *nodes*) expected to write *root* bytes of overlays and *data*
+    bytes of data disks now, or None.  None also reserves the room for
+    this process, host wide (disk_reserve)."""
+    from . import disk_reserve
+
+    nodes = tuple(nodes)
+    r = disk_reserve.admit(
         floor,
-        [(root_dir, root), (data_dir, data)],
-        [],
+        disk_reserve.Machine(
+            name or nodes[0], nodes, overlays_dir(), root, data_dir, data
+        ),
         statvfs=statvfs,
     )
-    if r.ok:
+    if r is None or r.ok:
         return None
+    what = "cluster" if len(nodes) > 1 else "VM"
     return (
-        f"not enough free disk space for a new VM: {r.reason}.  Running "
-        f"VMs' disks grow as their tests write; free space, pass "
+        f"not enough free disk space for a new {what}: {r.reason}.  "
+        f"Running VMs' disks grow as their tests write; free space, pass "
         f"--disk-floor SIZE (0 turns the check off), or --wait SECONDS"
     )
 
@@ -321,10 +328,18 @@ def room(
 
     for d in watch:
         fs_for(d)
+    # A file listed twice (a failover pair's shared disks) is
+    # subtracted once.
+    counted: set[Path] = set()
     for d, grow, files in running:
         f = fs_for(d)
         if f is not None:
-            f.owed += max(0, grow - allocated(files))
+            mine = []
+            for p in files:
+                if p not in counted:
+                    counted.add(p)
+                    mine.append(p)
+            f.owed += max(0, grow - allocated(mine))
     for d, grow in new:
         f = fs_for(d)
         if f is not None:

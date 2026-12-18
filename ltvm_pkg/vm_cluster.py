@@ -1057,6 +1057,50 @@ def _print_cluster_plan(
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
+def _require_cluster_disk(
+    cluster_name: str,
+    node_specs: list[ClusterNode],
+    node_nvme: dict[str, list[int]],
+    disk_size: str | None,
+    disk_dir: str | None,
+    floor_arg: str | None,
+    wait_seconds: int,
+) -> None:
+    """Admit the cluster's disk growth as one unit (disk_reserve), or
+    wait up to *wait_seconds* for it: each node's create then finds its
+    VM reserved and adds nothing of its own, so no cluster is left half
+    made for want of disk space."""
+    from . import disk_floor
+    from .vm_commands import _parse_disk_size, wait_for_disk_room
+
+    try:
+        floor = disk_floor.floor_of({"disk_floor": floor_arg})
+    except disk_floor.SizeError as e:
+        die(f"--disk-floor: {e}")
+    size = _parse_disk_size(disk_size)
+    data = 0
+    for n in node_specs:
+        disks = 0
+        if not n.failover_for:
+            mgs_disk = 1 if (n.is_mgs and not n.is_mds) else 0
+            disks = n.mdt_disks + mgs_disk + n.ost_disks
+        data += disks * size + sum(node_nvme.get(n.name) or [])
+    data_dir = Path(disk_dir or disk_floor.overlays_dir())
+    nodes = [n.name for n in node_specs]
+    wait_for_disk_room(
+        cluster_name,
+        lambda: disk_floor.create_shortfall(
+            floor,
+            data_dir,
+            len(nodes) * disk_floor.ROOT_GROWTH,
+            int(data * disk_floor.DATA_FILL),
+            nodes=nodes,
+            name=cluster_name,
+        ),
+        wait_seconds,
+    )
+
+
 def _require_cluster_memory(
     node_specs: list[ClusterNode],
     mem: int | None,
@@ -1420,6 +1464,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 guest_reclaim=getattr(args, "guest_reclaim", None),
             )
         ),
+    )
+
+    _require_cluster_disk(
+        cluster_name,
+        node_specs,
+        node_nvme,
+        disk_size,
+        args.disk_dir,
+        disk_opts["disk_floor"],
+        wait_seconds,
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)

@@ -55,6 +55,7 @@ from typing import Any
 
 from . import (
     disk_floor,
+    disk_reserve,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -2301,7 +2302,13 @@ class DiskWatch:
     each of the queue's guests for QEMU's run state.  A guest QEMU
     paused on a write error (io-error) is logged, counted as paused by
     the job's follow loop, and sent QMP cont once the space is back.
-    Only the queue's own guests: another user's are never touched."""
+    Only the queue's own guests: another user's are never touched.
+
+    The room is the host's, not the queue's alone: `admit` takes the
+    host's admission lock, counts every other queue's and create's
+    reservation, and publishes the queue's own machines as its
+    reservation (disk_reserve).  The tick refreshes it, so a machine
+    destroyed stops counting."""
 
     def __init__(
         self,
@@ -2329,6 +2336,8 @@ class DiskWatch:
         self.low = False
         self.last: disk_floor.Room | None = None
         self._admit = threading.Lock()
+        self.reserve_dir = disk_reserve.reserve_dir()
+        self.reservation: disk_reserve.Reservation | None = None
         self.cond = threading.Condition()
         self.done = threading.Event()
         self.thread: threading.Thread | None = None
@@ -2367,6 +2376,7 @@ class DiskWatch:
                 if self._counted(r) and r["name"] != exclude
             ]
         running: list[tuple[Path, int, list[Path]]] = []
+        mine: set[str] = set()
         for name, sh in recs:
             grow = disk_floor.Growth.of(q.ops.spec(sh))
             try:
@@ -2375,6 +2385,14 @@ class DiskWatch:
                 roots, datas = [], []
             running.append((self.root_dir, grow.root, roots))
             running.append((self.data_dir(sh), grow.data, datas))
+            mine.update(self._nodes(name, sh))
+        # Every other admitter's on the host; a VM of the queue's own
+        # that an older runner of it reserved counts once.
+        running += disk_reserve.scan(
+            self.reserve_dir,
+            skip=self.reservation.path if self.reservation else None,
+            seen_nodes=mine,
+        ).running
         new = (
             disk_floor.Growth.of(q.ops.spec(shape)).where(
                 self.root_dir, self.data_dir(shape)
@@ -2390,15 +2408,60 @@ class DiskWatch:
             statvfs=self.statvfs,
         )
 
+    def _nodes(self, name: str, shape: str) -> list[str]:
+        nodes = getattr(self.q.ops, "nodes", None)
+        if nodes is None:
+            return [name]
+        try:
+            return list(nodes(name, shape))
+        except (OSError, RuntimeError, ValueError):
+            return [name]
+
+    def publish(self) -> None:
+        """Write the queue's counted machines as its host-wide
+        reservation.  Call with the host lock held."""
+        q = self.q
+        with q.lock:
+            recs = [
+                (str(r["name"]), str(r.get("shape") or "single"))
+                for r in q.state["vms"]
+                if self._counted(r)
+            ]
+        machines = []
+        for name, sh in recs:
+            grow = disk_floor.Growth.of(q.ops.spec(sh))
+            machines.append(
+                disk_reserve.Machine(
+                    name,
+                    tuple(self._nodes(name, sh)),
+                    self.root_dir,
+                    grow.root,
+                    self.data_dir(sh),
+                    grow.data,
+                )
+            )
+        try:
+            if self.reservation is None:
+                self.reservation = disk_reserve.Reservation(
+                    self.reserve_dir, str(getattr(q.ops, "owner", ""))
+                )
+            self.reservation.set(machines)
+        except OSError as e:
+            self._errors += 1
+            if self._errors <= 3:
+                q.log(f"disk: cannot write the queue's reservation: {e}")
+
     def admit(self, vm: str, shape: str) -> disk_floor.Room:
-        """Room for machine *vm*; when there is, it counts from now."""
-        with self._admit:
+        """Room for machine *vm*; when there is, it counts from now,
+        for every admitter on the host."""
+        with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(shape, exclude=vm)
             if r.ok:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
                     if rec is not None:
                         rec["disk_admitted"] = True
+                self.publish()
             return r
 
     def wait(self, seconds: float) -> None:
@@ -2417,6 +2480,9 @@ class DiskWatch:
             self.cond.notify_all()
         if self.thread is not None:
             self.thread.join(10)
+        # The file stays while the queue's VMs exist (disk_reserve).
+        if self.reservation is not None:
+            self.reservation.release()
 
     def run(self) -> None:
         while not self.done.wait(DISK_POLL_S):
@@ -2429,7 +2495,9 @@ class DiskWatch:
 
     def tick(self) -> None:
         q = self.q
-        r = self.room()
+        with disk_reserve.host_lock(self.reserve_dir):
+            r = self.room()
+            self.publish()
         self.last = r
         low = bool(r.low)
         if low and not self.low:

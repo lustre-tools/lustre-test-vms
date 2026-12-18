@@ -2103,9 +2103,11 @@ def _wait_for_disk(
 ) -> float:
     """Refuse a new VM, or wait up to *wait_seconds* for room, while a
     filesystem its disks go on would keep less than the disk floor
-    (disk_floor) once it has grown: its root overlay, and half of its
-    data disks (*data_disks*, else --mdt-disks plus --ost-disks).  The
-    seconds spent waiting."""
+    (disk_floor) once it and every machine admitted on the host have
+    grown: its root overlay, and half of its data disks (*data_disks*,
+    else --mdt-disks plus --ost-disks).  Admitted, the VM's room stays
+    reserved while it runs (disk_reserve).  The seconds spent
+    waiting."""
     from . import disk_floor
 
     try:
@@ -2121,12 +2123,24 @@ def _wait_for_disk(
     nvme = sum(getattr(args, "nvme_sizes", None) or [])
     data = int((data_disks * disk_size + nvme) * disk_floor.DATA_FILL)
     data_dir = Path(getattr(args, "disk_dir", "") or disk_floor.overlays_dir())
+    return wait_for_disk_room(
+        args.name,
+        lambda: disk_floor.create_shortfall(
+            floor, data_dir, disk_floor.ROOT_GROWTH, data, nodes=[args.name]
+        ),
+        wait_seconds,
+    )
+
+
+def wait_for_disk_room(
+    label: str, shortfall: Callable[[], str | None], wait_seconds: int
+) -> float:
+    """Ask *shortfall* until it says None, for up to *wait_seconds*,
+    then die with what it said.  The seconds spent waiting."""
     start = time.monotonic()
     said = False
     while True:
-        short = disk_floor.create_shortfall(
-            floor, data_dir, disk_floor.ROOT_GROWTH, data
-        )
+        short = shortfall()
         if short is None:
             return time.monotonic() - start if said else 0.0
         left = wait_seconds - (time.monotonic() - start)
@@ -2136,7 +2150,7 @@ def _wait_for_disk(
             die(short)
         if not said:
             print(
-                f"{args.name}: waiting up to {wait_seconds}s for disk space",
+                f"{label}: waiting up to {wait_seconds}s for disk space",
                 file=sys.stderr,
             )
             said = True

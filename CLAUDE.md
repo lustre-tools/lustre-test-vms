@@ -942,7 +942,7 @@ finished first.  Tests: `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 
-**Disk floor:** a new VM (`create`, and each node of `cluster
+**Disk floor:** a new VM (`create`, or a whole `cluster
 create`) is refused, or under `--wait` waited on, while the filesystem
 for its overlay or its data disks (`--disk-dir`) would keep less than
 the floor free once it has grown: 3 GiB of root overlay and half its
@@ -954,7 +954,16 @@ anything is written, and the time it waits comes off the memory
 `--wait`.  Converging an existing VM is not checked.  On 2026-12-17 a
 full overlays filesystem paused every guest on Sookie in QEMU's
 io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
-petabyte free.
+petabyte free.  Admission is host wide
+([ltvm_pkg/disk_reserve.py](ltvm_pkg/disk_reserve.py)): under one flock
+(`disk-admit.lock` in the queue registry) each admitter subtracts every
+live reservation on the host, each queue's and each create's, then
+writes its own (a `d-*.json` it holds locked while it lives).  `cluster
+create` reserves the whole cluster before any node, so each node's
+create finds its VM reserved and adds nothing.  A reservation outlives
+its owner while one of its VMs runs, and is removed once none of its
+VMs exist.  What a VM's files hold is subtracted from its reservation,
+and a file or VM listed twice counts once.
 
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
 sizes the VM's own OS disk (default 8G, floor 1G, and never smaller than
@@ -2226,7 +2235,10 @@ new machine and the queue's running ones have grown to what they are
 expected to hold (`Growth`: 3 GiB of root overlay per node, half the
 size of each data disk), less what their files hold now (st_blocks).
 A machine let through is marked `disk_admitted` and counts from then,
-so two creates never take the same room.  The floor is `--disk-floor`,
+so two creates never take the same room.  The room is the host's:
+`admit` holds the host lock (`disk_reserve`), counts every other
+queue's and create's reservation, and publishes the queue's counted
+machines as its own; the tick refreshes it.  The floor is `--disk-floor`,
 else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
 assumes where the VM dir is.  The watcher's thread looks every 10 s
 (`DISK_POLL_S`): it logs once when a filesystem falls below the floor
