@@ -2333,9 +2333,6 @@ def _destroy_vm_artifacts(name: str) -> None:
             check=False,
             quiet=True,
         )
-    from . import mem_snapshot
-
-    mem_snapshot.remove_scope(mem_snapshot.VM, name)
 
 
 _DISK_IMAGE_SUFFIX = r"-(?:disk|nvme)\d+"
@@ -2436,11 +2433,8 @@ def cmd_destroy(args: argparse.Namespace) -> None:
     # A cluster whose nodes were destroyed one by one would otherwise
     # keep its record, and `cluster create` of the same name refuses.
     if getattr(args, "drop_cluster_records", True):
-        from . import mem_snapshot
-
         for cname in drop_orphan_clusters(set(args.names)):
             print(f"removed cluster record {cname}: all its VMs are gone")
-            mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cname)
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
@@ -3622,15 +3616,12 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
 def cmd_snapshot(args: argparse.Namespace) -> None:
     vm_claim.require(args.name, "snapshot")
     vm = VMInfo.load(args.name)
-    if args.tag and not getattr(args, "delete", None):
-        _refuse_memory_tag(args.tag, "create")
 
     # --delete: remove a named snapshot from the overlay.  Kept small
     # on purpose: no VM restart dance since qemu-img snapshot -d works
     # on a stopped-or-running overlay the same way snapshot -c does.
     delete_tag = getattr(args, "delete", None)
     if delete_tag:
-        _refuse_memory_tag(delete_tag, "delete")
         delete_err: str | None = None
         with _with_vm_stopped(
             vm,
@@ -3670,24 +3661,6 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         die(f"snapshot failed: {snapshot_err}")
 
 
-def _refuse_memory_tag(tag: str, verb: str) -> None:
-    """The root disk's half of a memory snapshot is not a disk snapshot:
-    restored alone it would not match the data disks."""
-    from .mem_snapshot_qmp import root_snapshot_name
-
-    prefix = root_snapshot_name("")
-    if tag.startswith(prefix):
-        die(
-            f"'{tag}' belongs to the memory snapshot "
-            f"'{tag[len(prefix) :]}'; {verb} it with --memory, or with "
-            f"ltvm cluster snapshot/restore for a cluster"
-        )
-    if tag.isdigit():
-        # qemu-img takes a number as a snapshot ID before a tag, which
-        # can select a memory snapshot's root disk.
-        die(f"'{tag}' is a number, which qemu-img reads as a snapshot ID")
-
-
 def _parse_snapshot_tags(qemu_img_output: str) -> set[str]:
     """Extract the TAG column from `qemu-img snapshot -l` output.
 
@@ -3720,19 +3693,12 @@ def cmd_restore(args: argparse.Namespace) -> None:
     vm = VMInfo.load(args.name)
 
     if not args.tag:
-        print(f"snapshots for {vm.name}:", flush=True)
+        print(f"snapshots for {vm.name}:")
         run(
             [QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)],
             capture_output=False,
         )
-        from . import mem_snapshot
-
-        snaps = mem_snapshot.list_snapshots(mem_snapshot.VM, vm.name)
-        if snaps:
-            print(mem_snapshot.format_list(vm.name, snaps))
-            print(f"(restore one with: ltvm vm restore {vm.name} TAG --memory)")
         return
-    _refuse_memory_tag(args.tag, "restore")
 
     # Verify the tag exists before stopping the VM.  Parse the
     # `qemu-img snapshot -l` table and check the TAG column exactly,

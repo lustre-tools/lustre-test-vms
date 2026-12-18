@@ -116,10 +116,6 @@ def cmd_nmi(args: argparse.Namespace) -> int:
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
     use_json = args.json
-    if getattr(args, "memory", False) or getattr(args, "list", False):
-        from ltvm_pkg.cli.snapshot import cmd_vm_snapshot_memory
-
-        return cmd_vm_snapshot_memory(args)
     from ltvm_pkg.vm_commands import cmd_snapshot as _snapshot
 
     return _vm_call(_snapshot, args, use_json)
@@ -127,10 +123,6 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     use_json = args.json
-    if getattr(args, "memory", False):
-        from ltvm_pkg.cli.snapshot import cmd_vm_restore_memory
-
-        return cmd_vm_restore_memory(args)
     from ltvm_pkg.vm_commands import cmd_restore as _restore
 
     return _vm_call(_restore, args, use_json)

@@ -164,9 +164,6 @@ def complete_snapshot_tags(
     name = getattr(parsed_args, "name", None) if parsed_args else None
     if not name:
         return []
-    if getattr(parsed_args, "memory", False):
-        tags: list[str] = complete_mem_snapshot_tags(prefix, parsed_args)
-        return tags
     overlay = VMInfo.load(name).overlay_path
     if not overlay.exists():
         return []
@@ -177,39 +174,7 @@ def complete_snapshot_tags(
         text=True,
         timeout=5,
     )
-    from .mem_snapshot_qmp import root_snapshot_name
-
-    hidden = root_snapshot_name("")
-    return sorted(
-        t
-        for t in _parse_snapshot_tags(r.stdout or "")
-        if not t.startswith(hidden)
-    )
-
-
-@_safe
-def complete_mem_snapshot_tags(
-    prefix: str = "",
-    parsed_args: argparse.Namespace | None = None,
-    **kwargs: Any,
-) -> list[str]:
-    """Complete a memory snapshot tag: `cluster restore`, `cluster
-    snapshot --delete`, and `vm restore|snapshot --memory`."""
-    from . import mem_snapshot
-
-    name = getattr(parsed_args, "name", None) if parsed_args else None
-    if not name:
-        return []
-    kind = (
-        mem_snapshot.VM
-        if parsed_args is not None and hasattr(parsed_args, "memory")
-        else mem_snapshot.CLUSTER
-    )
-    return [
-        s["tag"]
-        for s in mem_snapshot.list_snapshots(kind, name)
-        if "error" not in s
-    ]
+    return sorted(_parse_snapshot_tags(r.stdout or ""))
 
 
 @_safe
