@@ -1814,6 +1814,18 @@ used to mean only `llmount.sh --server-only` and required `--mount`,
 while still building the tree for every node's target, the client's
 included; with `--mount` it still mounts the servers only.
 
+`cluster deploy --image-lustre` (`_deploy_image_lustre`) builds and
+installs nothing: the nodes run the Lustre their images carry.  It runs
+`_IMAGE_LUSTRE_PROBE` on every node first (lustre.ko's version, the
+server modules on a server, the test scripts, and no
+`/var/lib/ltvm/deployed-files`, which any deploy leaves), then the same
+`_configure_cluster` a tree deploy ends with.  `cluster create
+--image-lustre [--mount]` calls it after the create.  The run record
+reads the same deploy marker on each node for `lustre_from`.  `suite
+queue --image-lustre` plans from the image's tests, copied out of the
+image file with `debugfs rdump` into `<state>/image-scripts/<hash>/`
+(`image_lustre_from_args`, `scripts_tree`).
+
 With at least two client nodes, every deploy, including
 `--userspace-only`, exports `/export/shared` from the MGS to the
 clients' management addresses and mounts it at `/mnt/shared` via

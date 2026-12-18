@@ -262,6 +262,16 @@ ltvm cluster llmount co2
 ltvm cluster destroy co2
 ```
 
+With a fetched image, a cluster can run the image's own Lustre with no
+tree or build: `--image-lustre` configures the nodes as one cluster and
+installs nothing, and `--mount` mounts it.
+
+```bash
+ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3 \
+    client:co2-c --image-lustre --mount
+ltvm suite run co2 sanity --only 1 --wait   # "the image's on every node"
+```
+
 `cluster create` and `cluster destroy` need `sudo` in front when this
 host cannot run VMs unprivileged; `ltvm doctor` says which applies.
 

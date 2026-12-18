@@ -835,6 +835,10 @@ def print_summary(
     c = summary["counts"]
     other = sum(n for s, n in c.items() if s not in ("PASS", "SKIP"))
     print(f"  {c.get('PASS', 0)} pass, {other} fail, {c.get('SKIP', 0)} skip")
+    rec = run_record.load(dest)
+    lustre = run_record.describe_lustre(rec) if rec else None
+    if lustre:
+        print(f"  {lustre}")
     for f in summary["failures"]:
         print(
             f"  {f['status']} {f['suite']} {f['name']} "
@@ -920,7 +924,8 @@ def _ensure_layout(
         die(
             f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
             "would format one node's defaults\n"
-            f"  ltvm cluster deploy {t.name} --build <tree>"
+            f"  ltvm cluster deploy {t.name} --build <tree>   (or "
+            "--image-lustre to run the images' Lustre)"
         )
 
 
@@ -1264,12 +1269,14 @@ def _collect_json(
     dest: Path,
     skipped: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
+    rec = run_record.load(dest) or {}
     return {
         "target": t.name,
         "node": t.exec_node,
         "dest": str(dest),
         "status": asdict(status),
         "debug_logs_skipped": skipped[0] if skipped else 0,
+        "lustre_from": rec.get("lustre_from"),
         **summary,
     }
 

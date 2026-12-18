@@ -45,7 +45,8 @@ doctor --fix` installs it on a host that predates it.
 
 `ltvm target fetch` is the fast path, and a fetched image already has
 Lustre baked in -- `ltvm create` then `ltvm llmount` gives a mounted
-filesystem with no build at all. Build locally only when a target has no
+filesystem with no build at all, and `ltvm cluster create ...
+--image-lustre --mount` a mounted cluster (see Clusters). Build locally only when a target has no
 release, or when the kernel or image genuinely needs to change:
 `ltvm build all rocky9 --lustre-tree <tree>` rebuilds only what is stale,
 `--force` rebuilds everything, and `ltvm build status` shows what is.
@@ -503,6 +504,29 @@ ltvm cluster stop co2                      # start to bring it back
 ltvm cluster destroy co2
 ```
 
+**A cluster on the images' Lustre, with no tree or build:**
+`--image-lustre` runs the Lustre each node's image was built with (a
+fetched image's packaged Lustre, `lustre=` in `ltvm target list
+<target>`), for a reference run or to check whether a failure happens
+without your patch.  It installs nothing; it only makes the nodes one
+cluster (hosts, pdsh, the helpers, the cluster block in cfg/local.sh).
+It checks first that each node's image has the Lustre its roles need
+and that no deploy has replaced it, and prints each node's version.
+ldiskfs only: the published images have no ZFS.
+
+```bash
+sudo ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 \
+    client:co2-c --image-lustre --mount        # one command, mounted
+ltvm cluster deploy co2 --image-lustre --mount  # an existing cluster
+ltvm suite run co2 sanity --wait
+```
+
+Afterwards `cluster deploy --build <tree> --client-only` puts a tree's
+client on the image's servers.  A suite's summary says which Lustre it
+ran ("Lustre 2.17.63_173_gbf782e1, the image's on every node"), and its
+inputs.json records `lustre_from` (`image`, `deploy` or `mixed`) for
+the run and for each node, beside each node's `lustre_version`.
+
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are
 not FULL or IDLE.  `--json` gives the same data under `lustre`.  To wait
@@ -833,8 +857,16 @@ ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>  # runner died
 ltvm suite queue --set DIR --max-vms 20 [--max-clusters 2]  # while it runs
 ltvm suite queue --stop DIR           # stop the runner; guests' runs go on
 ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
+ltvm suite queue sanity sanityn@cluster --image-lustre [--target rocky9] ...
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
+
+`--image-lustre` instead of `--lustre-tree` runs the Lustre the
+target's image was built with: VMs get no deploy and clusters `cluster
+deploy --image-lustre`.  The plan comes from the image's own test
+scripts, which ltvm reads out of the image file (debugfs, no VM), and
+its last line names the version.  It does not go with `--zfs`,
+`--server-tree`, `--deploy-opt` or `--changed-since`.
 
 `--dial PCT` (try it with `--dry-run` first) runs only the subtests
 with the most bugs caught per GB-hour of VM RAM (by Autotest's last

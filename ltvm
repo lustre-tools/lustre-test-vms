@@ -3280,6 +3280,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opaque lifecycle owner/session ID, applied to every node",
     )
     ccp.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Then configure the cluster to run its images' Lustre, with "
+        "no tree or build: `ltvm cluster deploy NAME --image-lustre`",
+    )
+    ccp.add_argument(
+        "--mount",
+        action="store_true",
+        help="With --image-lustre, mount Lustre too",
+    )
+    ccp.add_argument(
         "--dry-run",
         "-n",
         dest="dry_run",
@@ -3359,10 +3371,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--build",
         "--lustre-tree",
         dest="lustre_source",
-        default=".",
+        default=None,
         help="Lustre source tree to build and deploy (default: cwd)",
     )
     _cdpl_build.completer = complete_directories  # type: ignore[attr-defined]
+    cdpl.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Build and install nothing: run the Lustre each node's image "
+        "was built with (a fetched image's packaged Lustre), and only make "
+        "the nodes one cluster (hosts, pdsh, cfg/local.sh).  ldiskfs only",
+    )
     cdpl.add_argument(
         "--mount", action="store_true", help="Mount Lustre after deploying"
     )
@@ -3863,6 +3883,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help="Built Lustre tree to deploy, as for deploy-lustre",
+    )
+    sqp.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Instead of --lustre-tree: run the Lustre the target's image "
+        "was built with, deploying nothing (a cluster gets `cluster deploy "
+        "--image-lustre`); the plan reads the image's own test scripts",
     )
     _sqp_target = sqp.add_argument(
         "--target",

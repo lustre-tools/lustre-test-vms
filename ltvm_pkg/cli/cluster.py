@@ -108,6 +108,15 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
         except P2PMemError as e:
             return _error(str(e), use_json)
 
+    image_lustre = bool(getattr(args, "image_lustre", False))
+    mount = bool(getattr(args, "mount", False))
+    if mount and not image_lustre:
+        return _error(
+            "--mount goes with --image-lustre; to mount a tree's Lustre, "
+            "give it to `ltvm cluster deploy --build <tree> --mount`",
+            use_json,
+        )
+
     # A dry run only reads, so it must not demand root: prompting for a
     # password nothing will spend is the surest way to stop people using
     # it.
@@ -250,6 +259,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             owner_id=args.owner_id,
             dry_run=args.dry_run,
             wait=args.wait,
+            image_lustre=image_lustre,
+            mount=mount,
         ),
         use_json,
     )
@@ -318,6 +329,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
         _qemu_ns(
             name=args.name,
             lustre_source=args.lustre_source,
+            image_lustre=getattr(args, "image_lustre", False),
             mount=args.mount,
             mount_timeout=args.mount_timeout,
             server_only=args.server_only,
