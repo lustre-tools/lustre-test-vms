@@ -1,0 +1,21 @@
+Started at Thu Dec 17 12:00:01 UTC 2026
+== conf-sanity test 32a: Upgrade (not live) ============== 12:00:05 (1797508805)
+MDS1_VERSION=2.17.90 T32INDEX=0: image 1/5
+Upgrading from disk2_7-ldiskfs.tar.bz2, created with:
+  Commit: 2.7.0
+PASS 32a (40s)
+== conf-sanity test 32b: Upgrade with writeconf ========== 12:00:45 (1797508845)
+MDS1_VERSION=2.17.90 T32INDEX=1: image 2/5
+Upgrading from disk2_9-ldiskfs.tar.bz2, created with:
+PASS 32b (40s)
+== conf-sanity test 32c: dne upgrade test ================ 12:01:25 (1797508885)
+MDS1_VERSION=2.17.90 T32INDEX=2: image 3/5
+SKIP: conf-sanity test_32c needs >= 2 MDTs
+== conf-sanity test 32d: convert ff test ================= 12:01:30 (1797508890)
+MDS1_VERSION=2.17.90 T32INDEX=3: image 4/5
+== conf-sanity testing /usr/lib64/lustre/tests/disk2_12-ldiskfs.tar.bz2 upgrade ========== 12:01:30 (1797508890)
+Upgrading from disk2_12-ldiskfs.tar.bz2, created with:
+using random seed 12345 for this run
+PASS 32d (40s)
+== conf-sanity test 32d: convert ff test ================= 12:02:10 (1797508930)
+== conf-sanity test complete, duration 140 sec =========== 12:02:20 (1797508940)

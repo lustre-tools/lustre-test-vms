@@ -23,7 +23,9 @@ cluster's local.sh treats as local (ClusterInfo.local_node()).
 Collected results come back to ./ltvm-suite/<target>/<run-id>/ under the
 caller's working directory, unless the caller names another place with
 --results-dir.  `status` also finds runs collected to ltvm's state
-directory, ``$XDG_STATE_HOME/ltvm/suite/``, briefly the default.
+directory, ``$XDG_STATE_HOME/ltvm/suite/``, briefly the default.  A run
+collected once it has ended gets inputs.json there too (run_record):
+what it ran and with which build, scripts and inputs.
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import vm_claim
+from . import run_record, vm_claim
 from .qemu_run import die, is_running
 from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
@@ -1237,6 +1239,7 @@ def _wait_and_collect(
         _pause(t, run_id, POLL_SECONDS)
 
     skipped = collect(t, run_id, dest, debug_logs)
+    run_record.write(t, run_id, dest)
     learn(dest)
     summary = summarize(dest)
     if use_json:
@@ -1327,6 +1330,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     _note(f"collecting {args.run_id} to {dest}", args.json)
     skipped = collect(t, args.run_id, dest, getattr(args, "debug_logs", False))
     if status.state != "running":
+        run_record.write(t, args.run_id, dest)
         learn(dest)
     summary = summarize(dest)
     if args.json:

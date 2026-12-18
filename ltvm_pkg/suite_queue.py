@@ -29,8 +29,9 @@ is work for them and destroys each as soon as there is none:
 Everything goes in the queue directory: queue.json (the state, rewritten
 on every change, which --resume reads), queue.log, vms/<name>.log
 (create, deploy and destroy output, a cluster's under its name),
-jobs/<job>/ (what `suite collect` makes; retries may use jobs/.attempts/)
-and summary.json.
+jobs/<job>/ (what `suite collect` makes, with the run's inputs.json;
+retries may use jobs/.attempts/, and the log says how a retry's inputs
+differ from the first attempt's) and summary.json.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ from . import (
     mem_pool,
     mem_watch,
     queue_share,
+    run_record,
     suite_changes,
     suite_plan,
     suite_run,
@@ -695,6 +697,16 @@ class Ops:
         except (SystemExit, OSError, Unreachable, subprocess.SubprocessError):
             return False
         return True
+
+    def record(
+        self, vm: str, run_id: str, dest: Path, probe: bool = True
+    ) -> dict[str, Any] | None:
+        """Write the run's inputs.json, before the machine goes."""
+        try:
+            t = self._t(vm)
+        except (RuntimeError, ValueError, OSError):
+            return None
+        return run_record.write(t, run_id, dest, probe_nodes=probe)
 
     def _per_node(self, name: str, dest: Path) -> list[tuple[str, Path]]:
         """Each VM of the machine, with where its files go: *dest* for
@@ -1509,6 +1521,10 @@ class Queue:
         if verdict not in ("lost", "launch-failed"):
             if not self.ops.collect(vm, att["run_id"], dest):
                 self.log(f"{vm}: could not collect {att['run_id']}")
+            rec = self.ops.record(
+                vm, att["run_id"], dest, probe=verdict != "vanished"
+            )
+            self.compare_inputs(vm, job, att, rec)
         summary = (
             suite_run.summarize(dest)
             if dest.is_dir()
@@ -1640,6 +1656,32 @@ class Queue:
             self.save()
         self.log(f"{vm}: {job['id']} {verdict} after {took}; {note}")
         return Outcome(verdict, rebuild=True)
+
+    def compare_inputs(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        rec: dict[str, Any] | None,
+    ) -> None:
+        """Log how a retry's inputs differ from the job's first attempt
+        that left a record."""
+        if rec is None or att["n"] < 2:
+            return
+        for first in job["attempts"][:-1]:
+            old = run_record.load(self.qdir / first["dest"])
+            if old is None:
+                continue
+            lines = run_record.diff(old, rec)
+            what = f"{job['id']} attempt {att['n']}"
+            if not lines:
+                self.log(f"{vm}: {what} had attempt {first['n']}'s inputs")
+            else:
+                self.log(
+                    f"{vm}: {what} inputs differ from attempt "
+                    f"{first['n']}: " + "; ".join(lines)
+                )
+            return
 
     def evict_attempt(
         self, vm: str, job: dict[str, Any], att: dict[str, Any]

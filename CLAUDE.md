@@ -2028,6 +2028,29 @@ flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
 
+**What a run used: `inputs.json`**
+([ltvm_pkg/run_record.py](ltvm_pkg/run_record.py)).  Every collect of
+an ended run (`run --wait`, `collect`, and the queue's, before it
+destroys the machine) writes it beside the results, so a rerun, a bisect
+step or a crash analysis can use the same inputs.  It holds the
+subtests the `out` file shows starting, in order and with repeats; the
+auster command line and its `--env`; the backend; each node as ltvm
+made it (OS, kernel, disks, cluster roles); the allowlisted settings,
+hosts and devices from cfg/local.sh after sourcing it; and per node,
+from one ssh running a python3 probe, the kernel release, Lustre
+version and commit, the GNU build ID of every Lustre, ldiskfs and ZFS
+module (loaded from /sys/module/*/notes, else from the installed file,
+with `match` when both), compared with the staging of the tree the VM
+was deployed from, and SHA-256 of the test scripts.  Known random inputs
+are resolved under `random_inputs`: conf-sanity 32a to 32d each upgrade
+from one image picked in rotation (LU-20869), so 32d alone uses a
+different one than after 32a to 32c; the record names each test's image
+from its `Upgrading from` line, with the `T32IMAGE=` that pins it.
+Inputs it cannot resolve (bash `$RANDOM`) are listed as `unknown`.  A
+field it cannot read goes under `errors`; a record never fails a run.
+The queue logs how a retry's inputs differ from its first attempt's
+(`run_record.diff`); `suite run` has no retry to compare.
+
 **Short timeouts: `--short-timeouts`** on `suite run` and `suite queue`
 (the queue keeps it in its config, so `--resume` does too) is the
 profile for patch-level runs; branch and batch runs keep the default.

@@ -189,6 +189,16 @@ class FakeOps(sq.Ops):
         (dest / "logs" / "results.yml").write_text(text)
         return True
 
+    def record(
+        self, vm: str, run_id: str, dest: Path, probe: bool = True
+    ) -> dict[str, Any] | None:
+        _, s = self.runs[run_id]
+        rec = s.get("record")
+        if rec is not None:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "inputs.json").write_text(json.dumps(rec))
+        return rec
+
     def save_crash(self, vm: str, dest: Path) -> None:
         self._call("save_crash", vm)
 
@@ -471,6 +481,40 @@ class TestWorkers:
         assert s["suites"][0]["pass"] == 4
         assert s["suites"][0]["unfinished"] == 0
         assert s["jobs"][0]["result"] == "pass"
+
+    def test_retry_logs_how_its_inputs_differ(self, tmp_path: Path) -> None:
+        def rec(image: str, lustre: str) -> dict[str, Any]:
+            return {
+                "nodes": {"tt-q1": {"modules": {"lustre": {"loaded": lustre}}}},
+                "random_inputs": {
+                    "T32IMAGE": {
+                        "tests": {"conf-sanity 32d": {"images": [image]}}
+                    }
+                },
+            }
+
+        jobs = [_job("conf-sanity", ["32c", "32d"], 60)]
+        ops = FakeOps(
+            {
+                "conf-sanity": [
+                    {
+                        "verdict": "crash",
+                        "results": [("32c", "PASS", 3)],
+                        "unfinished": "32d",
+                        "record": rec("disk2_12.tar.bz2", "aa"),
+                    },
+                    {**_pass(["32d"]), "record": rec("disk2_7.tar.bz2", "bb")},
+                ]
+            }
+        )
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        log = (tmp_path / "queue.log").read_text()
+        assert "conf-sanity attempt 2 inputs differ from attempt 1" in log
+        assert (
+            "T32IMAGE.conf-sanity 32d: disk2_12.tar.bz2 -> disk2_7.tar.bz2"
+            in log
+        )
+        assert "module build ids differ: 1 (lustre)" in log
 
     def test_second_crash_fails_the_job(self, tmp_path: Path) -> None:
         crash = {"verdict": "crash", "results": [], "unfinished": "2"}
