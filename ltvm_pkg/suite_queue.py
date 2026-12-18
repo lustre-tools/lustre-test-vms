@@ -2365,6 +2365,34 @@ class Queue:
     def evicted(self, vm: str) -> bool:
         return self.watch is not None and vm in self.watch.evicting
 
+    def take_copy(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        dest: Path,
+        verdict: str,
+        status: RunStatus | None,
+    ) -> tuple[str, RunStatus | None]:
+        """Record the inputs of a run whose copy came back.  A timed out
+        run whose copy has its done file ended before the copy: it is
+        done, with that rc."""
+        rec = self.ops.record(
+            vm, att["run_id"], dest, probe=verdict != "vanished"
+        )
+        if rec is not None and att.get("start"):
+            rec["start"] = att["start"]
+            run_record.note(dest, "start", att["start"])
+        self.compare_inputs(vm, job, att, rec)
+        ended, rc = collected_done(dest)
+        if verdict == "timeout" and ended:
+            self.log(
+                f"{vm}: {att['run_id']} ended rc={rc} before "
+                "its results were copied"
+            )
+            return "done", RunStatus(att["run_id"], "done", rc=rc)
+        return verdict, status
+
     def finish_attempt(
         self,
         vm: str,
@@ -2433,21 +2461,9 @@ class Queue:
             if collected and dest is not None:
                 att["dest"] = str(dest.relative_to(self.qdir))
                 att.pop("collection_error", None)
-                rec = self.ops.record(
-                    vm, att["run_id"], dest, probe=verdict != "vanished"
+                verdict, status = self.take_copy(
+                    vm, job, att, dest, verdict, status
                 )
-                if rec is not None and att.get("start"):
-                    rec["start"] = att["start"]
-                    run_record.note(dest, "start", att["start"])
-                self.compare_inputs(vm, job, att, rec)
-                ended, rc = collected_done(dest)
-                if verdict == "timeout" and ended:
-                    self.log(
-                        f"{vm}: {att['run_id']} ended rc={rc} before "
-                        "its results were copied"
-                    )
-                    verdict = "done"
-                    status = RunStatus(att["run_id"], "done", rc=rc)
             elif verdict != "launch-failed":
                 att["collection_error"] = (
                     "guest unavailable"
@@ -2474,21 +2490,9 @@ class Queue:
                 else:
                     att["collected"] = bool(collected)
                     if collected:
-                        rec = self.ops.record(
-                            vm, att["run_id"], dest, probe=verdict != "vanished"
+                        verdict, status = self.take_copy(
+                            vm, job, att, dest, verdict, status
                         )
-                        if rec is not None and att.get("start"):
-                            rec["start"] = att["start"]
-                            run_record.note(dest, "start", att["start"])
-                        self.compare_inputs(vm, job, att, rec)
-                        ended, rc = collected_done(dest)
-                        if verdict == "timeout" and ended:
-                            self.log(
-                                f"{vm}: {att['run_id']} ended rc={rc} before "
-                                "its results were copied"
-                            )
-                            verdict = "done"
-                            status = RunStatus(att["run_id"], "done", rc=rc)
                     else:
                         self.log(f"{vm}: could not collect {att['run_id']}")
                         if verdict == "done":
