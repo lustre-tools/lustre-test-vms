@@ -83,8 +83,6 @@ not yet done or dropped.
   TIMEOUT, at_min/at_max, recovery windows.
 - **Per-job fixed cost** (A8): reformat, teardown, `llmountcleanup`
   when nothing is mounted; fewer, longer chunks.
-- **Ready images for every VM after the first** of a shape, not only
-  some (suite queue follow-up).
 - **Skipped and unexercised test audit.**  Which subtests skip in
   ltvm runs and in autotest, and why, and which run but never reach
   the code they are named for (sanity 77n passes with T10 checksums on
@@ -192,6 +190,3 @@ not yet done or dropped.
 - **Mainline release candidate canary.**  Build Lustre against each
   mainline rc as it comes out, so kernel API breaks show up before
   the release.
-- **Trim unused drivers from the kernel config** (issue #30): GPU,
-  sound, media, wireless and staging, at the next deliberate kernel
-  hash bump.
