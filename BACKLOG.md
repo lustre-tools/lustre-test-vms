@@ -81,6 +81,16 @@ not yet done or dropped.
   the code they are named for (sanity 77n passes with T10 checksums on
   the client while osd-ldiskfs's integrity path never runs, because no
   test disk carries protection information).
+- **Random test order.**  Run a suite's subtests, or a given list,
+  in a random order from a recorded seed, so a failing order can be
+  replayed.  auster and the suite scripts run subtests in file order
+  whatever ONLY lists, so this needs either test-framework support or
+  one invocation per subtest; choose by measured cost.  A long-term
+  goal: it will turn up many test-framework and Lustre order
+  dependencies, and fixing those is separate work.  When building it,
+  only implementation bugs matter; do not chase or report the
+  failures it finds.  Start after the snapshot, virtual clock and
+  bisect PRs land, since they touch the same code.
 - **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
   ZFS, MDT count, network type, distro, nodemap, ...) are too many to
   test in every combination, but most bugs from mixing settings need
