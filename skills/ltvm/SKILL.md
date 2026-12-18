@@ -555,6 +555,10 @@ ltvm vm restore co1-single base --memory
 - A failed restore leaves the nodes stopped: restore again.
 - `cluster destroy` and `destroy` delete the snapshots.  Details:
   docs/CLUSTER_SNAPSHOTS.md in the ltvm repo.
+- `ltvm suite queue --snapshots` does this for every machine: it mounts
+  once, saves the mount, and restores it before each later job instead
+  of cleaning up and formatting.  Shapes it cannot save (failover
+  pairs, the devices above) format as before; the plan says which.
 
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are

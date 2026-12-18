@@ -2496,6 +2496,37 @@ Settings one sample lacks are recorded, not counted as a change, and a
 run without samples (an auster the hook does not match) is reused as
 before.
 
+**`--snapshots` starts every job of a machine from a memory snapshot
+of its first mount** (opt in; docs/CLUSTER_SNAPSHOTS.md, "In the suite
+queue").  On the machine's first job the queue formats and mounts with
+the job's environment through its auster copy, stopped right after
+`setup_if_needed` and the settings sample (`run_script(mount_only=True)`,
+collected to `mounts/<machine>/`), saves snapshot `queue-mounted`, and
+runs the job on that mount.  Before each later job it restores the
+snapshot and runs the job with `reuse`, whichever suite the last job
+ran, unless the last job left a mount kept for this one (a kept mount
+is faster than a restore; not for `fresh` jobs): jobs share the
+snapshot when their `env` matches (`snapshot_key`), and others format.  Restore and snapshot
+happen in `launch` before the attempt is `running`, so the memory
+watcher leaves them alone; the attempt's time includes them.  A
+machine a job crashed, hung or lost is kept and restored rather than
+remade (`keep_for_restore`; not an evicted one), and `fresh` jobs may
+take a restored machine.  Failover shapes, `--no-keep-mounted`, and
+shmrdma, shmnet, passthrough, p2pmem or NVMe create options run as
+without the flag (`snapshot_shape_refusal`; the plan prints
+`snapshots:` lines), as does a machine `mem_snapshot.unsupported`
+refuses.  A failed mount, snapshot, or a restore refused before it
+stopped anything leaves the machine to format; a restore that leaves
+nodes stopped requeues the job uncounted and remakes the machine
+(`RestoreLost`), and two of those turn snapshots off for the shape.
+DiskWatch reserves each machine's snapshot with it (`snapshot_room`:
+RAM plus expected data, in `disk_reserve.Machine.snap_dir`), and a
+hand-run snapshot reserves through `disk_reserve.admit` too.  Each
+attempt's `start` (`snapshot`, `restore`, `mounted`, `format`) is in
+queue.json, the summary and inputs.json.  Measured on single node
+suites, a restore saves about 30 s on each job that would format, a
+few percent of a queue's total (the doc's "Measured").
+
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
 setting (`config.shapes`, kept in queue.json so `--resume` makes the

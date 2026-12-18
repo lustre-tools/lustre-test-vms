@@ -51,7 +51,10 @@ here starts, say so in its entry; when it lands, delete the entry.
   disks, which are allowed but untested; support shmrdma and p2pmem
   nodes (the daemon's RDMA state would have to be saved too); take the
   deploy lock in start, stop and set, and write the cluster record
-  before cluster deploy releases its node locks.
+  before cluster deploy releases its node locks.  For the queue's
+  `--snapshots`: run it on cluster shapes and the full single VM set,
+  see a crash dump from a restored guest, and decide whether it becomes
+  the default.
 
 ## Test time
 

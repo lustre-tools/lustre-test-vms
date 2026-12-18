@@ -245,15 +245,178 @@ fields) is written back, since the disks now hold that deploy.
 - A snapshot is refused when the snapshot directory's filesystem would
   keep less than the disk floor (`--disk-floor`, `[storage]
   vm_free_floor`, 15G) after taking the guests' RAM and the data disks'
-  allocated blocks.
+  allocated blocks, counting what every other machine and snapshot on
+  the host has reserved and not yet written (`disk_reserve`).  Its own
+  reservation lasts while the command runs.
 - The internal root snapshot pins the overlay's blocks as they were, so
   a node's overlay grows by what it rewrites afterwards until the
   snapshot is deleted.
 
-### Code
+## In the suite queue
+
+`ltvm suite queue --snapshots` starts every job of a machine from one
+snapshot of its first mount, instead of cleaning up and formatting
+whenever the machine's last job failed, ran another suite or left a
+setting changed.  It is opt in; without it the queue runs as before,
+which is also the fresh boot path to compare against.
+
+On a machine's first job the queue:
+
+1. formats and mounts Lustre with that job's environment, through the
+   queue's own auster copy (`suite_run.run_script(mount_only=True)`):
+   llmountcleanup, auster's `setup_if_needed` (format, setupall), the
+   settings sample `mount_state` compares against, and then auster
+   exits before any suite.  So the mount is what a fresh job's setup
+   leaves, from the same code.  The run is collected to
+   `mounts/<machine>/<run>/`;
+2. saves the machine as snapshot `queue-mounted` (`ltvm vm snapshot
+   --memory` or `ltvm cluster snapshot`, `--json`);
+3. runs the job on that mount, through `REUSE_CHECK` as a kept mount is
+   run.
+
+Before each later job it restores the snapshot (`ltvm vm restore
+--memory` or `ltvm cluster restore`) and runs the job the same way,
+unless the last job left a mount the queue keeps for this one (it
+passed, ran the same suite and left no setting changed): a kept mount
+starts a job in about 8 s where a restore takes 12 s to 19 s, so the
+job uses it as without the flag.
+Jobs of every suite share it, as long as their environment (`env`) is
+the snapshot's; a job with another environment cleans up and formats,
+as without the flag.  The guest comes back as it was before any job
+ran, so a job SUBTEST_NEEDS wants on a VM no other job ran on (`fresh`)
+may run on a restored machine, and a machine a job left crashed, hung
+or lost is kept and restored before the next job instead of being
+destroyed and made again.  An evicted machine is still destroyed: the
+memory watcher killed it to free host memory.
+
+The restore and the snapshot run while the job is still `assigned`,
+not `running`, so the memory watcher never pauses or kills a machine
+in the middle of one.  The attempt's time includes them, so a job's
+wall time compares with a job that formats.
+
+**Shapes.**  Shapes the snapshot cannot save run as without the flag,
+and the plan says which: failover pairs (a target may be on either
+node of a pair, and these never keep a mount), `--no-keep-mounted`,
+and shmrdma or shmnet NICs, passthrough NICs, `--p2pmem` and local
+NVMe given through `--create-opt` or `--cluster-create-opt`.  Each
+machine also asks `mem_snapshot.unsupported` of its nodes once made,
+and a machine refused there formats, with the reason in the log and
+the summary.
+
+**Fallbacks.**  A mount that fails leaves the machine to clean up and
+format, its later jobs too.  A snapshot that fails does the same,
+except that the job runs on the mount just made.  A restore refused
+before it stops anything (a node's configuration changed, a file is
+missing) leaves the machine running as it was: that job and the
+machine's later ones clean up and format.  A restore that fails after
+stopping the nodes leaves them stopped: the job goes back to pending,
+not counted as an attempt, and the machine is destroyed and made
+again.  After two of those (or two snapshots that leave a machine
+stopped) the queue stops using snapshots for that shape.
+
+**Disk.**  A machine of a shape that takes snapshots is admitted with
+its snapshot in the host-wide disk reservation (`disk_reserve`): each
+node's RAM plus its data disks' expected fill, in the machine's own
+snapshot directory, less what is already written there.  The snapshot
+command itself is given `--disk-floor 0`, since the queue reserved the
+room.  A snapshot taken by hand reserves its own room through the same
+reservation for as long as the command runs.
+
+**Records.**  Each attempt's `start` in queue.json, summary.json and
+the run's inputs.json says how it began: `snapshot` (the first job, on
+the mount just saved), `restore` (with `restore_s` and the restore's
+own timings), `mounted` (a kept mount, as without the flag), or
+`format`, with `mount_failed`, `snapshot_failed` or `restore_failed`
+when a fallback put it there.  `run_record.diff` reports a retry that
+started another way.  The summary's `snapshots` counts the starts, the
+snapshots taken and their mount and save times, the restores and their
+mean time, and the machines that ran without one.
+
+**Logs and crashes.**  A job's results, inputs.json, crash dump and
+console tail are collected before anything is restored, and the
+restore starts a new console log, so the tail a later crash collects
+is that job's.  The crash kernel kdump loads at boot is in the saved
+RAM; a crash dump from a restored guest has not been seen yet.
+
+**Clocks.**  A restored guest's clock continues from the snapshot, so
+its wall clock lags the host by the snapshot's age (see "Clocks"
+above), growing through the queue.  The queue never compares guest
+and host time.  The mount run runs without the virtual clock module
+(branch `virtual-clock`), so the snapshot holds none of its state; a
+job that loads it does so after the restore, as on a fresh mount.
+
+### Measured
+
+Starting from a snapshot saves about 30 s on each job that would
+otherwise clean up and format, so a queue's total time falls only by
+that saving over the jobs that format, which is a few percent for the
+single node suites.  It is not a large speedup, because a job's own
+subtests are most of its time and the queue already keeps a mount
+between jobs of one suite.
+
+Three pairs of runs on upstream master (bf782e1fb7, rocky9 servers,
+single node 2 GB machines), each pair on the same build and machine
+count, one without `--snapshots` and one with:
+
+| Runs | Jobs | Total without | Total with |
+|---|---|---|---|
+| this host, 13 suites, 1 machine each | 14 | 2h07m | 2h15m |
+| Sookie, 17 suites, 4 machines each | 20 | 58m18s | 56m47s |
+| Sookie, the same 17 suites in 8 minute chunks | 40 | 1h00m31s | 1h00m18s |
+
+The local pair lost 14 minutes in one subtest, lustre-rsync-test
+2a, which ran dbench and replicated it in 1072 s without and 1986 s
+with; on Sookie the same subtest took 704 s and 909 s, there on a
+machine that had not been restored.  Leaving that subtest out, the
+local pair with snapshots was 3% faster.
+
+Time outside a job's subtests (wall time less the sum of subtest
+durations: cleanup, format and mount, or the restore, plus auster's
+own overhead), median per job:
+
+| Runs | Format (without) | Restore (with) | Restore time |
+|---|---|---|---|
+| this host (QEMU 10) | 41 s | 10 s | 3 s |
+| Sookie, whole suites (QEMU 8.2) | 48 s | 19 s | 7 s |
+| Sookie, 8 minute chunks | 46 s | 14 s | 7 s |
+
+A machine's first job pays the mount run and the save, about 25 s,
+and took 5 s to 10 s longer than the same job formatting without the
+flag.  In the chunked pair a kept mount took 8 s against 12 s for a
+restore in its place; the queue now uses the kept mount (above), which
+those runs predate.  Snapshots were 650 MB to 760 MB per machine.
+
+Results matched subtest for subtest apart from four failures, each
+seen once:
+
+- sanityn 77r ("request leak in tbf policies") failed in two runs
+  without snapshots and none with.
+- sanity-lfsck 2h failed with snapshots on the local pair, in the
+  machine's first job, before any restore (LU-21361, open change
+  71731).
+- sanity-lfsck 23c ("unexpected size") failed after a restore on
+  Sookie.  The test races LFSCK against its own checks and has failed
+  in CI before (EX-14305).
+- sanity-sec 27c failed after a restore on Sookie because an OST mount
+  returned ENOMEM in the 2 GB guest.  The same ENOMEM appears in runs
+  without snapshots (sanity-hsm 40 and 50 on Sookie), and it also
+  failed one snapshot mount run there, whose machine then formatted
+  for its jobs.
+
+One restore failed on Sookie with "Capabilities negotiation is already
+complete": a QMP reply meant for an earlier request.  The machine was
+remade and its job rerun, as the fallback says.  `qmp_execute` now
+skips replies to other requests; the later Sookie pair ran with that
+change, and its 23 restores all succeeded.  The cause is inferred from
+the message, not reproduced.
+
+## Code
 
 `ltvm_pkg/mem_snapshot.py` (manifest, refusals, disks, the sequence),
 `ltvm_pkg/mem_snapshot_qmp.py` (pause, resume, RAM save and load, the
 root disk snapshot), `ltvm_pkg/cli/snapshot.py`, and
-`launch_qemu(incoming=True)` in `ltvm_pkg/qemu_run.py`.  Tests:
-`tests/test_mem_snapshot.py`, `tests/test_mem_snapshot_qmp.py`.
+`launch_qemu(incoming=True)` in `ltvm_pkg/qemu_run.py`; the queue's
+part is in `ltvm_pkg/suite_queue.py` (`Queue.snapshot_start` and what
+it calls, `DiskWatch.snapshot_room`).  Tests:
+`tests/test_mem_snapshot.py`, `tests/test_mem_snapshot_qmp.py`,
+`tests/test_suite_queue_snapshots.py`.
