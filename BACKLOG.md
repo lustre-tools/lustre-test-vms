@@ -11,9 +11,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   seconds, many times from one snapshot.  Removes the ~150 s cleanup
   and setup a test run pays, and makes reproduction retries and bisect
   steps cheap.  (Test-time angle A18.)
-- **LNet routers and multi-fabric clusters.**  A router role in
-  `cluster create`, nodes on different LNet networks (tcp, o2ib over
-  shmrdma) with routes between them, and multi-rail nodes.
 - **Flake farm.**  Run one subtest many times across many VMs until it
   fails, freeze the failing nodes, capture logs and a live memory dump,
   and report the failure rate.
@@ -29,6 +26,12 @@ here starts, say so in its entry; when it lands, delete the entry.
   spread over this host and Sookie.  An 8 way split finds the culprit
   in 3,000 commits in about 4 rounds instead of 12.  Cluster snapshots
   make each step cheaper.
+- **LNet routing follow-ups** (docs/LNET_ROUTING.md).  lnet-selftest
+  on routed clusters (its groups match NIDs on the single NETTYPE, so
+  they come out empty); `--failover` with @NET lists (the framework
+  gives targets a failover NID on the management network); routed
+  IPv6 (every net shares one /64); restoring routes after a test runs
+  `lnetctl lnet unconfigure` in place.
 
 ## Test time
 
