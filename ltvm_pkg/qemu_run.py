@@ -1447,6 +1447,8 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         shared = vm.share_disks
     cache = SHARED_DISK_CACHE if shared else vm.cache_mode
     disks = source.disk_paths()
+    if source.ost_pi:
+        disks = disks[: source.mdt_disks]
     if disks and source.disk_dir and not source.disk_dir_path.is_dir():
         die(
             f"the data disk directory of '{source.name}', "
@@ -1485,6 +1487,27 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
             "-device",
             f"nvme,drive={drive_id},serial={serial}",
         ]
+    if vm.ost_pi:
+        from . import nvme_pi
+
+        for n in range(1, vm.ost_disks + 1):
+            drive_id = f"pi-ost{n}"
+            disk = vm.disk_path(vm.mdt_disks + n)
+            if not disk.exists():
+                die(f"{drive_id} missing for '{vm.name}': {disk}")
+            drive = _raw_disk_arg(
+                drive_id, disk, vm.cache_mode, vm.disk_prealloc
+            )
+            args += [
+                "-drive",
+                drive,
+                "-device",
+                f"nvme,id={drive_id},serial={nvme_pi.serial(vm.name, n)}",
+                "-device",
+                f"nvme-ns,bus={drive_id},drive={drive_id},nsid=1,ms=8,mset=0,pi=1,"
+                f"logical_block_size={nvme_pi.interval(vm.ost_pi, n)},"
+                "physical_block_size=4096",
+            ]
     return args
 
 

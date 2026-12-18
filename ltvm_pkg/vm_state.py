@@ -782,6 +782,7 @@ class VMInfo:
     disk_cache: str = ""
     disk_prealloc: str = ""
     nvme_sizes: list[int] = field(default_factory=list)  # bytes, in drive order
+    ost_pi: str = ""
 
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
@@ -945,6 +946,7 @@ class VMInfo:
             f"DISK_CACHE={self.disk_cache}\n"
             f"DISK_PREALLOC={self.disk_prealloc}\n"
             f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
+            f"OST_PI={self.ost_pi}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
         )
         _atomic_write(self.info_path, text)
@@ -1172,6 +1174,7 @@ class VMInfo:
                 for size in vals.get("NVME_SIZES", "").split(",")
                 if size
             ],
+            ost_pi=vals.get("OST_PI", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
         )
 

@@ -240,6 +240,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             disk_dir=args.disk_dir,
             disk_cache=args.disk_cache,
             disk_prealloc=args.disk_prealloc,
+            ost_pi=getattr(args, "ost_pi", None),
             client_nvme=getattr(args, "client_nvme", None),
             node_nvme=getattr(args, "node_nvme", None),
             eth0_speed=args.eth0_speed,

@@ -365,6 +365,7 @@ class TestDeployToVm:
                 2,
                 12345,
                 os_family="rhel",
+                pi_vm=None,
             )
 
     def test_userspace_only_skips_modules_and_depmod(
