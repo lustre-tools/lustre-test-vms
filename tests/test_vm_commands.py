@@ -453,6 +453,7 @@ def _seed_vm_files(
     *,
     mdt: int = 0,
     ost: int = 0,
+    kdump: bool | None = None,
 ) -> VMInfo:
     """Create overlay, data disks, and info file for *name*."""
     vm = VMInfo(
@@ -462,6 +463,7 @@ def _seed_vm_files(
         tap=f"tap-{name}",
         mdt_disks=mdt,
         ost_disks=ost,
+        kdump=kdump,
     )
     vm.save()
     vm.overlay_path.write_text("")
@@ -1406,6 +1408,7 @@ class TestSeedKdumpBoot:
             kernel=str(kdir / "vmlinux"),
             kver="5.14.0-test",
             os_id=os_id,
+            kdump=True,
         )
 
     def _ssh_results(self, present: bool):
@@ -2192,7 +2195,7 @@ class TestCmdNmi:
     def test_success_path(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        _seed_vm_files(tmp_vmdir, "nmi-ok")
+        _seed_vm_files(tmp_vmdir, "nmi-ok", kdump=True)
         args = argparse.Namespace(name="nmi-ok", json=False)
         r = MagicMock(returncode=0, stdout="", stderr="")
         with (

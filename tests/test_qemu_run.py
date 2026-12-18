@@ -345,18 +345,77 @@ class TestLaunchQemuCommand:
         assert "root=/dev/vda" in append
 
     def test_crashkernel_scales_with_memory(self, tmp_vmdir: Path) -> None:
-        """Low-memory VMs reserve 256M; normal VMs reserve 512M."""
+        """With --kdump, low-memory VMs reserve 256M; normal VMs 512M."""
         small = _make_vm(tmp_vmdir, name="small", mem=1024)
+        small.kdump = True
         h1 = _LaunchHarness()
         _run_launch(small, h1)
         append_small = h1.qemu_args[h1.qemu_args.index("-append") + 1]
         assert "crashkernel=256M" in append_small
+        assert " panic=1 " in append_small
+        assert "pvpanic" not in h1.qemu_args
 
         big = _make_vm(tmp_vmdir, name="big", mem=4096)
+        big.kdump = True
         h2 = _LaunchHarness()
         _run_launch(big, h2)
         append_big = h2.qemu_args[h2.qemu_args.index("-append") + 1]
         assert "crashkernel=512M" in append_big
+
+    def test_host_dumps_by_default(
+        self,
+        tmp_vmdir: Path,
+        _isolate_host_dumps: list[tuple[str, int, list[str]]],
+    ) -> None:
+        """No crashkernel and no kdump; QEMU gets what the host needs to
+        dump the guest, and a watcher starts with it."""
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert "crashkernel" not in append
+        assert " panic=20 oops=panic " in append
+        assert "systemd.mask=kdump.service" in append
+        assert "systemd.mask=kdump-tools.service" in append
+        pairs = list(zip(h.qemu_args, h.qemu_args[1:]))
+        assert ("-device", "vmcoreinfo") in pairs
+        assert ("-device", "pvpanic") in pairs
+        assert ("-action", "panic=none") in pairs
+        watch = str(tmp_vmdir / "sockets" / "co1-single.watch.qmp")
+        assert ("-qmp", f"unix:{watch},server=on,wait=off") in pairs
+        assert [name for name, _o, _p in _isolate_host_dumps] == ["co1-single"]
+
+    def test_no_pvpanic_on_aarch64(self, tmp_vmdir: Path) -> None:
+        """The ISA device is x86's; arm guests are caught on the console."""
+        vm = _make_vm(tmp_vmdir, arch="aarch64")
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        assert "vmcoreinfo" in h.qemu_args
+        assert "pvpanic" not in h.qemu_args
+
+    def test_kdump_from_site_config(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        _isolate_host_dumps: list[tuple[str, int, list[str]]],
+    ) -> None:
+        """[crash] kdump = on boots every VM that does not say otherwise
+        with kdump, and starts no watcher."""
+        conf = tmp_path / "ltvm.conf"
+        conf.write_text("[crash]\nkdump = on\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert "crashkernel=512M" in append
+        assert "pvpanic" not in h.qemu_args
+        assert _isolate_host_dumps == []
+        vm.kdump = False
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        assert "pvpanic" in h.qemu_args
 
     def test_console_ttyAMA0_on_aarch64(self, tmp_vmdir: Path) -> None:
         """aarch64 uses ttyAMA0; x86 uses ttyS0."""

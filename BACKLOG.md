@@ -21,10 +21,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   replay-single 3.3 times and recovery-small about 7 times faster
   (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
   nothing on the wire between them.
-- **Host-side crash dumps by default.**  QEMU dumps a panicked guest
-  (vmcoreinfo, pvpanic, panic pauses instead of rebooting), so guests
-  stop reserving `crashkernel` (a sixth of a 3 GB VM) and running
-  kdump.  In-guest kdump stays behind an option.
 
 ## Higher priority
 
@@ -152,8 +148,11 @@ not yet done or dropped.
 
 - **Live memory dump without killing the VM.**  QEMU's
   `dump-guest-memory` writes a vmcore of a hung node for lustre-crash,
-  and the node keeps running.  Today it is NMI and kdump, which kills
-  the state being watched.
+  and the node keeps running.  A panic is already dumped this way
+  (`host_dump.py`), but a hung node still has to be panicked with
+  `vm nmi`, which reboots it.  What is left is a `vm dump` command
+  that calls `host_dump.write_dump` on a running guest and lets it go
+  on (QEMU pauses it for the seconds the dump takes).
 - **`ltvm vm gdb`.**  Attach to QEMU's gdb stub with vmlinux, the
   Lustre modules' symbols and the kernel's gdb scripts loaded.  drgn
   covers reading state (live inside the guest through /proc/kcore, or

@@ -584,7 +584,7 @@ class TestClassify:
         s = suite_run.classify(_run(), 2000, {"co1": 300})
         assert s.state == "died"
         assert s.rebooted == ["co1"]
-        assert "/var/crash" in s.warnings()[0]
+        assert "crash-collect co1" in s.warnings()[0]
 
     def test_a_server_rebooted_under_a_running_suite(self) -> None:
         s = suite_run.classify(
@@ -1191,7 +1191,7 @@ class TestCmdStatus:
         assert "sanity-a" in out and "done rc=0" in out
         b = next(x for x in out.splitlines() if x.startswith("sanity-b"))
         assert "died" in b
-        assert "co1-single rebooted" in out and "/var/crash" in out
+        assert "co1-single rebooted" in out and "crash-collect" in out
         assert "collected to" not in out
 
     def test_names_where_runs_were_collected(

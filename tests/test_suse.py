@@ -188,6 +188,7 @@ class TestKdump:
             kernel=str(kdir / "vmlinux"),
             kver="6.4.0-150700.53.66_lustre-default",
             os_id="opensuse156",
+            kdump=True,
         )
 
     def _seed(self, tmp_path: Path, present: bool) -> list[str]:

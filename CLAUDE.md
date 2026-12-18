@@ -434,7 +434,8 @@ Built as a container via podman, exported to ext4 with
 iozone, pjdfstest, FlameGraph, drgn), Whamcloud's
 e2fsprogs, passwordless root SSH, serial console
 autologin, kdump pre-configured (vmlinuz + initramfs
-baked in at build time).  No kernel inside the image --
+baked in at build time; used only by a VM booted with
+`--kdump`, see **Crash dumps**).  No kernel inside the image --
 QEMU passes it via `-kernel`.
 
 e2fsprogs is the Whamcloud ("-wc") release CI runs, at the one tag
@@ -884,7 +885,7 @@ ltvm llmount co1-single               # mount
 ltvm llumount co1-single              # unmount (= llmount --cleanup)
 ltvm vm console-log co1-single
 ltvm vm console-log co1-single -f     # keep streaming (tail -F semantics)
-ltvm vm nmi co1-single                # inject NMI -> kdump
+ltvm vm nmi co1-single                # inject NMI -> panic + dump
 ltvm vm snapshot co1-single [tag]     # snapshot the overlay disk
 ltvm vm snapshot co1-single --delete tag
 ltvm vm restore co1-single [tag]      # restore (no tag: list them)
@@ -1491,9 +1492,38 @@ against 183 s on 2-vCPU ones: pin VMs of 4 vCPUs or more.
 (`qemu_run.NMI_PANIC_ARGS`: `unknown_nmi_panic` and `sysctl.kernel.*`
 on the cmdline, which needs 5.8; create and start also write
 `/etc/sysctl.d/90-ltvm-nmi.conf` for rocky8's 4.18), so `ltvm vm nmi`
-panics a guest into kdump with no ssh, which is when it is needed.
+panics a guest with no ssh, which is when it is needed.
 `vm nmi` still sets them over ssh for a guest booted before that, and
 refuses only when that fails and the QEMU's cmdline lacks them.
+
+**Crash dumps:** QEMU dumps a guest that panics from the host
+([ltvm_pkg/host_dump.py](ltvm_pkg/host_dump.py)), so the guest reserves
+no `crashkernel=` and its kdump units are masked on the cmdline
+(`systemd.mask=kdump.service ...`).  Every VM has `-device vmcoreinfo`
+(the dump carries VMCOREINFO, so crash and drgn read it); QEMU also gets
+`-device pvpanic` on x86 (the ISA device; EL kernels bind it with pvpanic-mmio,
+and have no PCI driver) with `-action panic=none`, and a second QMP
+socket, `<vm>.watch.qmp`.  `launch_qemu` starts a watcher
+(`python -m ltvm_pkg.host_dump <vm>`, in a scope of its own like QEMU)
+that holds that socket.  On GUEST_PANICKED, or "Kernel panic - not
+syncing" on the console where there is no pvpanic (aarch64, a panic
+before udev), it stops the guest, has QEMU write `kdump-raw-zlib`
+(QEMU 8.2+; else `kdump-zlib`) through an fd it opened itself, fills in
+the header's utsname that QEMU leaves blank (drgn needs it), writes the
+console since boot as `vmcore-dmesg.txt` (makedumpfile cannot read
+QEMU's dumps), then `system_reset` and `cont`.  Dumps live in
+`/opt/qemu-vms/crash/<vm>/<date>/` (mode 1777, like `claims/`; a
+user's `~/.local/state/ltvm/crash/` where that cannot be written) and go
+with `destroy`.  The guest boots `panic=20 oops=panic`: with no watcher
+it reboots without a dump, and `oops=panic` keeps what kdump-tools set
+on Debian and Ubuntu.  `ltvm-power off` (FAILURE_MODE=HARD) logs
+`ltvm-power: off` to the console first, and the watcher leaves that
+panic alone.  `crash-collect`, `suite queue`'s crash saving and
+`--trigger` read the host's dumps; `--kdump` (`create`, `cluster
+create`, `vm set`, or `[crash] kdump = on` in /etc/ltvm.conf) is the
+old path: `crashkernel=512M` (256M under 2 GB), `panic=1`, kdump to
+`/var/crash`, no watcher.  Which one a running guest has is read from
+its QEMU's cmdline (`host_dump.booted_with`).
 
 **NUMA:** `--numa-nodes N` (`create`, `cluster create`, `vm set`) is
 `NUMA_NODES` in the `.info` file, and `qemu_run.smp_args()` turns it into
@@ -2258,7 +2288,8 @@ VM ready, not to one still waiting for memory), starts it with
 its VM as soon as no job is left.  A crash (died with a new boot_id), a
 VM that does not answer for 10 minutes, a run that dies, or one past
 its limit (`--job-timeout`, default 4x the estimate and at least an hour
-over it) saves the crash dmesg, /var/crash and the console tail, remakes
+over it) saves the crash dmesg, the VM's dumps (the host's and the
+guest's /var/crash) and the console tail, remakes
 the VM.  After a crash that reboots the guest, it retries from the
 interrupted subtest once.  After a hang, it retries once from the next
 subtest.  When the guest stops answering or the run dies, it requeues
@@ -2275,7 +2306,7 @@ Ctrl-C leaves the guests' runs and the ltvm children going (they run
 in their own sessions) and stops the workers changing the state.  The
 queue dir holds `queue.json` (rewritten on every change; `--resume`
 follows runs still going on its VMs that are up, or that do not answer
-(they may be in kdump), and destroys its other VMs the dead runner
+(they may be rebooting from a crash), and destroys its other VMs the dead runner
 left), `queue.log`, job results in `suite collect`'s layout under
 `jobs/<job>/`, `jobs/<job>.retry/` or `jobs/.attempts/<job>/<attempt>/`, and
 `summary.json` with per suite pass/fail/skip, unfinished and planned

@@ -65,8 +65,8 @@ SUITE_ROOT = "/root/ltvm-suite"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 POLL_SECONDS = 30
-# How long --wait keeps polling a node that does not answer.  A crash
-# with kdump is back well inside it; a hung node never is.
+# How long --wait keeps polling a node that does not answer.  A crash,
+# dumped and rebooted, is back well inside it; a hung node never is.
 LOST_SECONDS = 600
 _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
@@ -491,8 +491,7 @@ class RunStatus:
         for n in self.rebooted:
             out.append(
                 f"{n} rebooted after the run started, so it crashed: "
-                f"look in /var/crash on {n} "
-                f"(ltvm vm crash-collect {n})"
+                f"`ltvm vm crash-collect {n}` collects its vmcore"
             )
         for n in self.unreachable:
             out.append(f"{n} does not answer (stopped, hung or rebooting)")

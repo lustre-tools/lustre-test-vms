@@ -683,6 +683,9 @@ class VMInfo:
     # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
     # guest_reclaim).  See guest_reclaim.py.
     guest_reclaim: bool | None = None
+    # --kdump / --no-kdump: True or False as the VM asked, None for the
+    # host's default ([crash] kdump in /etc/ltvm.conf).  See host_dump.py.
+    kdump: bool | None = None
 
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
@@ -869,6 +872,7 @@ class VMInfo:
             f"NO_KSM={int(self.no_ksm)}\n"
             f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
             f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
+            f"KDUMP={'' if self.kdump is None else int(self.kdump)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
@@ -1085,6 +1089,7 @@ class VMInfo:
                 if vals.get("GUEST_RECLAIM")
                 else None
             ),
+            kdump=vals["KDUMP"] == "1" if vals.get("KDUMP") else None,
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
                 vals["SHMRDMA_KMOD"] == "1"

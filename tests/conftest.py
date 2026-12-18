@@ -330,6 +330,27 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_host_dumps(
+    _scratch_base: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, int, list[str]]]:
+    """Keep the host's crash dumps out of the real VM_DIR, and start no
+    real watcher process from a test that launches a VM.  The calls the
+    watcher would have had are returned; tests/test_host_dump.py runs
+    the real one."""
+    from ltvm_pkg import host_dump
+
+    root = _scratch(_scratch_base, "crash")
+    monkeypatch.setattr(host_dump, "crash_root", lambda: root)
+    started: list[tuple[str, int, list[str]]] = []
+    monkeypatch.setattr(
+        host_dump,
+        "start_watcher",
+        lambda vm, offset, prefix: started.append((vm.name, offset, prefix)),
+    )
+    return started
+
+
+@pytest.fixture(autouse=True)
 def _isolate_subids(_scratch_base: Path) -> object:
     """Keep doctor and install off the host's /etc/subuid and usermod.
 
