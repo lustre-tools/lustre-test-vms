@@ -1772,11 +1772,15 @@ def _scope_refused(log_path: Path, offset: int) -> bool:
     return any(refusal in text for refusal in _SCOPE_REFUSALS)
 
 
-def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
+def launch_qemu(
+    vm: VMInfo, *, wait_seconds: int = 0, incoming: bool = False
+) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
     A host whose memory budget cannot take the VM is refused at once, or
-    with ``wait_seconds`` waited on for up to that long.
+    with ``wait_seconds`` waited on for up to that long.  ``incoming``
+    starts it paused, waiting for a memory snapshot to be loaded
+    (mem_snapshot).
     """
     if is_running(vm):
         print(f"VM '{vm.name}' is already running", file=sys.stderr)
@@ -1825,7 +1829,7 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
                     or _share_shortfall(vm, busy, evict)
                 )
                 if shortfall is None:
-                    _start_qemu(vm)
+                    _start_qemu(vm, incoming=incoming)
                     return
             if evict and marker is None and wait_seconds and vm.owner_id:
                 # Other queues' creates hold back for this one while it
@@ -1971,7 +1975,7 @@ def _warn_tick(problem: str) -> None:
         )
 
 
-def _start_qemu(vm: VMInfo) -> None:
+def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
@@ -2452,6 +2456,8 @@ def _start_qemu(vm: VMInfo) -> None:
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
+    if incoming:
+        qemu_args += ["-S", "-incoming", "defer"]
 
     pin_plan = vcpu_pin.plan_for(vm)
     if vm.host_node >= 0:

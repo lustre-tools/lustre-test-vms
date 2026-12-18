@@ -220,7 +220,9 @@ class _LaunchHarness:
         return r
 
 
-def _run_launch(vm: VMInfo, harness: _LaunchHarness) -> None:
+def _run_launch(
+    vm: VMInfo, harness: _LaunchHarness, *, incoming: bool = False
+) -> None:
     """Run launch_qemu with all side effects mocked."""
     # Ensure the pidfile write/read round-trip works.
     vm.pid_path.write_text("12345\n")
@@ -242,10 +244,27 @@ def _run_launch(vm: VMInfo, harness: _LaunchHarness) -> None:
         patch.object(VMInfo, "update_pid"),
         patch.object(VMInfo, "update_last_boot"),
     ):
-        qemu_run.launch_qemu(vm)
+        qemu_run.launch_qemu(vm, incoming=incoming)
 
 
 class TestLaunchQemuCommand:
+    def test_incoming_starts_paused_for_a_memory_snapshot(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """A restore's QEMU waits, paused, for migrate-incoming."""
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        _run_launch(vm, h, incoming=True)
+        args = h.qemu_args
+        assert args[-3:] == ["-S", "-incoming", "defer"]
+
+    def test_normal_start_is_not_incoming(self, tmp_vmdir: Path) -> None:
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        assert "-incoming" not in h.qemu_args
+        assert "-S" not in h.qemu_args
+
     """launch_qemu builds the expected QEMU args for each arch."""
 
     def test_x86_64_q35_with_virtio_pci(self, tmp_vmdir: Path) -> None:
@@ -1920,7 +1939,8 @@ class TestLaunchWaitsForMemory:
                 side_effect=lambda _vm: next(answers),
             ),
             patch(
-                "ltvm_pkg.qemu_run._start_qemu", side_effect=self.started.append
+                "ltvm_pkg.qemu_run._start_qemu",
+                side_effect=lambda vm, **_kw: self.started.append(vm),
             ),
             patch(
                 "ltvm_pkg.qemu_run.time.monotonic", side_effect=lambda: clock[0]
@@ -2003,7 +2023,9 @@ class TestLaunchWaitsForMemory:
             patch("ltvm_pkg.qemu_run._memory_shortfall", side_effect=shortfall),
             patch(
                 "ltvm_pkg.qemu_run._start_qemu",
-                side_effect=lambda _vm: events.append(("start", held[0])),
+                side_effect=lambda _vm, **_kw: events.append(
+                    ("start", held[0])
+                ),
             ),
             patch(
                 "ltvm_pkg.qemu_run.time.sleep",
