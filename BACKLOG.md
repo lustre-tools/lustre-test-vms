@@ -12,12 +12,22 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## Higher priority
 
-- **Virtual clock for clusters.**  The single VM virtual clock
+- **Virtual clock for clusters.**  Start once the single VM version
+  is solid in real use.  The single VM virtual clock
   (`docs/VIRTUAL_CLOCK.md`) skips guest time when every vCPU is idle.
   A cluster needs the offset, each node's idle state and next deadline
-  in a page shared by all nodes (QEMU's ivshmem), a jump only when
-  every node is idle and nothing is on the wire between them, and a
-  doorbell to wake the other nodes after a jump.  The design note is
+  in a page shared by all nodes (QEMU's ivshmem), one coordinator
+  (probably the host) deciding each jump, and a doorbell to wake the
+  other nodes after it.  Every node moves together, since Lustre
+  compares times across nodes for leases and recovery.  A jump needs
+  every node idle and nothing on the wire: each node counts packets
+  sent and received on the cluster network, and the totals must match
+  (shmnet makes this easier, since ltvm owns that transport).  Outside
+  work must be visible: move ltvm's control traffic off the cluster
+  network (vsock or virtio-serial) and have the host hold jumps in the
+  shared page while it has a command in flight, so that only
+  unexpected traffic blocks jumps.  Expect shmrdma-sized effort: a few
+  days across several models, with Codex review.  The design note is
   the "Clusters" section of that doc.  The single VM version's open
   limits are listed under its "Known limits".
 - **Cluster snapshots for `ltvm bisect`.**  Each bisect run, and each
