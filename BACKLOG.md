@@ -14,9 +14,6 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **LNet routers and multi-fabric clusters.**  A router role in
   `cluster create`, nodes on different LNet networks (tcp, o2ib over
   shmrdma) with routes between them, and multi-rail nodes.
-- **Flake farm.**  Run one subtest many times across many VMs until it
-  fails, freeze the failing nodes, capture logs and a live memory dump,
-  and report the failure rate.
 - **Virtual clock (single VM first).**  When every vCPU is idle and no
   I/O is in flight, jump the guest clock to the next timer, so sleeps,
   recovery windows and timeouts cost no wall time while the guest sees
@@ -52,6 +49,11 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **shmrdma with per-device adapter limits.**  Let each shmrdma device
   advertise its own queue and work request limits, so o2ib's queue
   sizing and its fallbacks run against more than one adapter shape.
+- **Flake farm follow-ups** (docs/FLAKE_FARM.md).  Spread one farm
+  over two hosts (the suite queue cannot either); have lustre-crash
+  open kdump-format dumps (it does not pass the arch to drgn; ELF works);
+  stop an iteration cap exactly instead of up to one batch per worker
+  over.
 
 ## Test time
 
