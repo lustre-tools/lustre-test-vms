@@ -1,0 +1,834 @@
+"""Memory snapshots of a cluster or one VM: RAM, devices and disks.
+
+A snapshot pauses every node, saves each one's RAM and device state to a
+file (QMP migrate), takes an internal snapshot of its qcow2 root overlay
+and copies its raw data disks, then resumes them all.  A restore kills
+the nodes, puts the disks back, starts each QEMU with ``-incoming``,
+loads its RAM, and resumes them all together.  Nothing a restore does
+consumes the snapshot, so one can be restored any number of times.
+The QMP sequencing is in mem_snapshot_qmp; the design and its reasons
+are in docs/CLUSTER_SNAPSHOTS.md.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from . import disk_floor
+from . import mem_snapshot_qmp as qmp
+from .vm_state import (
+    OVERLAYS,
+    QEMU_IMG,
+    ClusterInfo,
+    VMInfo,
+    VMNotFound,
+    qemu_binary_for_arch,
+)
+
+FORMAT = 1
+MANIFEST = "manifest.json"
+PARTIAL = ".partial"
+CLUSTER = "cluster"
+VM = "vm"
+
+# A RAM file is a few GB; 10 minutes covers a slow disk on a busy host.
+SAVE_TIMEOUT = 600.0
+LOAD_TIMEOUT = 600.0
+
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# .info fields that change on every start or deploy, or only describe
+# who made the VM; everything else shapes QEMU or the guest and must
+# match for a restore.
+_VOLATILE = frozenset(
+    {
+        "pid",
+        "last_boot",
+        "last_deploy",
+        "build_path",
+        "kver",
+        "pin_cpus",
+        "shm_sockets",
+        "shm_daemon",
+        "owner_id",
+        "creator",
+    }
+)
+# Written back on restore: the disks now hold that deploy.
+_DEPLOY = ("last_deploy", "build_path", "kver")
+# The .cluster fields a deploy records.
+_CLUSTER_DEPLOY = ("ip_family", "ost_count", "fstype", "mdt_placement")
+
+
+class SnapshotError(Exception):
+    """A refusal or failure, with the message to print."""
+
+
+def root() -> Path:
+    env = os.environ.get("LTVM_SNAPSHOT_DIR")
+    return Path(env) if env else OVERLAYS / "snapshots"
+
+
+def scope_dir(kind: str, name: str) -> Path:
+    return root() / f"{kind}-{name}"
+
+
+def snapshot_dir(kind: str, name: str, tag: str) -> Path:
+    return scope_dir(kind, name) / tag
+
+
+def check_tag(tag: str) -> None:
+    if not _TAG_RE.match(tag):
+        raise SnapshotError(
+            f"bad snapshot tag {tag!r}: use letters, digits, '.', '_' "
+            f"and '-', starting with a letter or digit, at most 64"
+        )
+
+
+def default_tag() -> str:
+    return time.strftime("snap-%Y%m%d-%H%M%S")
+
+
+# -- configuration -------------------------------------------------------
+
+
+def config_of(vm: VMInfo) -> dict[str, Any]:
+    """The fields of *vm* a restore needs unchanged, as JSON values."""
+    out: dict[str, Any] = {}
+    for f in dataclasses.fields(VMInfo):
+        if f.name in _VOLATILE:
+            continue
+        value = getattr(vm, f.name)
+        if f.name == "nics":
+            value = [str(n) for n in value]
+        out[f.name] = value
+    return out
+
+
+def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
+    """What differs between the snapshot's record of a node and *vm* now."""
+    now = config_of(vm)
+    changes = []
+    for key in sorted(set(saved) | set(now)):
+        if key not in saved:
+            # A field newer than the snapshot: fine at its default.
+            default = _field_default(key)
+            if now[key] == default:
+                continue
+        if saved.get(key) != now.get(key):
+            changes.append(f"{key}: {saved.get(key)!r} -> {now.get(key)!r}")
+    return changes
+
+
+def _field_default(name: str) -> Any:
+    for f in dataclasses.fields(VMInfo):
+        if f.name != name:
+            continue
+        if f.default is not dataclasses.MISSING:
+            return f.default
+        if f.default_factory is not dataclasses.MISSING:
+            value = f.default_factory()
+            return [str(n) for n in value] if name == "nics" else value
+    return None
+
+
+# -- refusals ------------------------------------------------------------
+
+
+def unsupported(vm: VMInfo) -> list[str]:
+    """Why *vm*'s state cannot be saved by this version, if it cannot."""
+    why = []
+    if vm.shmrdma:
+        why.append("a shmrdma device (vhost-user, state in shmrdmad)")
+    on_switch = [str(n) for n in vm.nics if n.on_switch]
+    if on_switch:
+        why.append(
+            f"shmrdmad NICs {', '.join(on_switch)} (vhost-user, state in "
+            f"shmrdmad)"
+        )
+    if vm.p2pmem:
+        why.append("--p2pmem (ivshmem on shared memory)")
+    passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
+    if passthrough:
+        why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
+    if vm.nvme_sizes:
+        why.append("local NVMe disks (QEMU's NVMe device cannot migrate)")
+    return why
+
+
+def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
+    """Every reason the snapshot of *vms* is refused, one line each."""
+    from .host_setup import is_macos
+    from .qemu_run import _cluster_nodes, is_running
+
+    out = []
+    clustered = _cluster_nodes() if single else set()
+    if is_macos():
+        out.append("memory snapshots are not supported on macOS hosts yet")
+    names = {vm.name for vm in vms}
+    for vm in vms:
+        for why in unsupported(vm):
+            out.append(f"{vm.name}: {why}")
+        if not is_running(vm):
+            out.append(f"{vm.name}: not running")
+        if single and vm.name in clustered:
+            out.append(
+                f"{vm.name}: is a cluster node, and restoring it alone "
+                f"would rewind it under its peers; use ltvm cluster "
+                f"snapshot"
+            )
+        elif single and (vm.share_disks or vm.disks_from):
+            out.append(
+                f"{vm.name}: shares its data disks with a failover "
+                f"partner; snapshot the cluster instead"
+            )
+        if vm.disks_from and vm.disks_from not in names:
+            out.append(
+                f"{vm.name}: attaches the disks of {vm.disks_from}, "
+                f"which is not in the snapshot"
+            )
+    return out
+
+
+# -- disks ---------------------------------------------------------------
+
+
+def data_disks(vms: list[VMInfo]) -> list[tuple[str, Path]]:
+    """(owner, path) of each data disk the nodes open, once each.
+
+    A failover partner opens its primary's disks, so they are saved
+    once, under the primary's name.
+    """
+    seen: set[Path] = set()
+    out = []
+    for vm in vms:
+        if vm.disks_from:
+            continue
+        for path in vm.disk_paths():
+            if path not in seen:
+                seen.add(path)
+                out.append((vm.name, path))
+    return out
+
+
+def _copy(src: Path, dst: Path, *, sparse: bool) -> None:
+    """Copy *src* to *dst*, keeping holes (or not), reflinked where the
+    filesystem can."""
+    r = subprocess.run(
+        [
+            "cp",
+            "--reflink=auto",
+            f"--sparse={'always' if sparse else 'never'}",
+            str(src),
+            str(dst),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise SnapshotError(
+            f"copy {src} -> {dst} failed: {(r.stderr or '').strip()}"
+        )
+
+
+def _put_back(copy: Path, disk: Path, *, sparse: bool) -> None:
+    """Replace *disk* with a copy of the snapshot's *copy*, keeping the
+    disk's owner, and never leaving it half written."""
+    tmp = disk.with_name(f".{disk.name}.restore")
+    try:
+        st = disk.stat()
+    except FileNotFoundError:
+        st = None
+    tmp.unlink(missing_ok=True)
+    _copy(copy, tmp, sparse=sparse)
+    if st is not None:
+        os.chmod(tmp, st.st_mode & 0o7777)
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, disk)
+
+
+def _qemu_img(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [QEMU_IMG, *args], capture_output=True, text=True, check=False
+    )
+
+
+def overlay_tags(vm: VMInfo) -> set[str]:
+    from .vm_commands import _parse_snapshot_tags
+
+    r = _qemu_img(["snapshot", "-l", "-U", str(vm.overlay_path)])
+    return _parse_snapshot_tags(r.stdout or "")
+
+
+def du(path: Path) -> int:
+    """Bytes the files under *path* hold on disk."""
+    total = 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_blocks * 512
+        except OSError:
+            continue
+    return total
+
+
+def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
+    """fn(item) on its own thread for each item; the failures' messages."""
+    items = list(items)
+    if not items:
+        return []
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(16, len(items))) as pool:
+        for fut in [pool.submit(fn, i) for i in items]:
+            try:
+                fut.result()
+            except (SnapshotError, OSError, RuntimeError) as e:
+                errors.append(str(e))
+    return errors
+
+
+# -- create --------------------------------------------------------------
+
+
+def _space_problem(vms: list[VMInfo], floor: int) -> str | None:
+    need = sum(vm.mem for vm in vms) * 1024 * 1024
+    need += disk_floor.allocated(p for _o, p in data_disks(vms))
+    where = root()
+    free = disk_floor.free_bytes(disk_floor._existing(where))
+    if free - need < floor:
+        return (
+            f"not enough space for the snapshot in {where}: it needs up "
+            f"to {disk_floor.fmt(need)}, {disk_floor.fmt(free)} is free, "
+            f"and the disk floor keeps {disk_floor.fmt(floor)} "
+            f"(--disk-floor)"
+        )
+    return None
+
+
+def qemu_build(arch: str) -> str:
+    """The first line of ``qemu-system-ARCH --version``: a restore needs
+    the QEMU that saved the snapshot, whose machine type is unversioned
+    on ltvm's command line."""
+    binary = qemu_binary_for_arch(arch or "x86_64")
+    try:
+        r = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"unknown ({e})"
+    lines = (r.stdout or "").splitlines()
+    return lines[0].strip() if lines else "unknown"
+
+
+def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
+    return {arch: qemu_build(arch) for arch in sorted({vm.arch for vm in vms})}
+
+
+@contextlib.contextmanager
+def _locked(vms: list[VMInfo]) -> Any:
+    """Hold every node's deploy lock, so no deploy writes into a node
+    while it is saved or put back."""
+    from .vm_claim import DeployInProgress, deploy_lock
+
+    with contextlib.ExitStack() as stack:
+        for vm in sorted(vms, key=lambda v: v.name):
+            try:
+                stack.enter_context(deploy_lock(vm.name))
+            except DeployInProgress as e:
+                raise SnapshotError(f"{vm.name}: {e}") from e
+        yield
+
+
+def _fsync_tree(path: Path) -> None:
+    """Flush the snapshot's files and directory before it is published."""
+    for p in path.iterdir():
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _fsync_dir(path)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _mkdir(path: Path) -> None:
+    # Group writable: a root QEMU, or another ltvm user's, writes the
+    # RAM files here.
+    for p in reversed([path, *path.parents]):
+        if p.exists():
+            continue
+        p.mkdir(mode=0o2775)
+        try:
+            os.chmod(p, 0o2775)
+        except OSError:
+            pass
+
+
+def create(
+    kind: str,
+    name: str,
+    vms: list[VMInfo],
+    tag: str,
+    *,
+    cluster: ClusterInfo | None = None,
+    floor: int,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Save *vms* as snapshot *tag* of scope (*kind*, *name*); return
+    the manifest.  The nodes are running again when it returns, or
+    raises."""
+    check_tag(tag)
+    final = snapshot_dir(kind, name, tag)
+    if final.exists():
+        raise SnapshotError(
+            f"snapshot {tag!r} of {name} exists; delete it first "
+            f"(--delete {tag})"
+        )
+    problems = refusals(vms, single=kind == VM)
+    if problems:
+        raise SnapshotError(
+            "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
+        )
+    space = _space_problem(vms, floor)
+    if space:
+        raise SnapshotError(space)
+    with _locked(vms):
+        return _create(kind, name, vms, tag, final, cluster, log)
+
+
+def _create(
+    kind: str,
+    name: str,
+    vms: list[VMInfo],
+    tag: str,
+    final: Path,
+    cluster: ClusterInfo | None,
+    log: Callable[[str], None],
+) -> dict[str, Any]:
+    # Unique per snapshot: a VM's and its cluster's snapshots may share
+    # a tag, and the qcow2 holds both.
+    root_id = f"{tag}.{secrets.token_hex(3)}"
+    work = final.with_name(final.name + PARTIAL)
+    if work.exists():
+        shutil.rmtree(work)
+    _mkdir(work)
+    mapped = all(qmp.mapped_ram_supported(vm) for vm in vms)
+    disks = data_disks(vms)
+    ram = {vm.name: work / f"{vm.name}.ram" for vm in vms}
+    copies = {path: work / path.name for _o, path in disks}
+    by_name = {vm.name: vm for vm in vms}
+    sparse = {path: not by_name[owner].disk_prealloc for owner, path in disks}
+    rooted: list[VMInfo] = []
+    timings: dict[str, float] = {}
+
+    t0 = time.monotonic()
+    qmp.pause_all(vms)
+    paused = time.monotonic()
+    try:
+        errors = _parallel(vms, lambda vm: _root_create(vm, root_id, rooted))
+        if errors:
+            raise SnapshotError("; ".join(errors))
+        t_disk = time.monotonic()
+        errors = _parallel(
+            disks,
+            lambda d: _copy(d[1], copies[d[1]], sparse=sparse[d[1]]),
+        )
+        if errors:
+            raise SnapshotError("; ".join(errors))
+        timings["disks_s"] = round(time.monotonic() - t_disk, 2)
+        t_ram = time.monotonic()
+        sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
+        timings["ram_s"] = round(time.monotonic() - t_ram, 2)
+    except (SnapshotError, RuntimeError, OSError) as e:
+        _resume_after_failure(vms)
+        for vm in rooted:
+            try:
+                qmp.root_snapshot_delete(vm, root_id)
+            except (RuntimeError, OSError):
+                pass
+        shutil.rmtree(work, ignore_errors=True)
+        raise SnapshotError(f"snapshot failed: {e}") from e
+    timings["paused_s"] = round(time.monotonic() - paused, 2)
+    qmp.resume_all(vms)
+    timings["total_s"] = round(time.monotonic() - t0, 2)
+
+    manifest: dict[str, Any] = {
+        "format": FORMAT,
+        "kind": kind,
+        "name": name,
+        "tag": tag,
+        "created": int(time.time()),
+        "mapped_ram": mapped,
+        "qemu": _qemu_builds(vms),
+        "root_id": root_id,
+        "root_snapshot": qmp.root_snapshot_name(root_id),
+        "nodes": {
+            vm.name: {
+                "ram": ram[vm.name].name,
+                "ram_bytes": sizes.get(vm.name, 0),
+                "config": config_of(vm),
+                "deploy": {k: getattr(vm, k) for k in _DEPLOY},
+            }
+            for vm in vms
+        },
+        "disks": [
+            {"owner": owner, "path": str(path), "copy": copies[path].name}
+            for owner, path in disks
+        ],
+        "timings": timings,
+    }
+    if cluster is not None:
+        manifest["cluster"] = {
+            "nodes": [n.name for n in cluster.get_nodes()],
+            **{k: getattr(cluster, k) for k in _CLUSTER_DEPLOY},
+        }
+    (work / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+    t_sync = time.monotonic()
+    _fsync_tree(work)
+    os.replace(work, final)
+    _fsync_dir(final.parent)
+    timings["sync_s"] = round(time.monotonic() - t_sync, 2)
+    manifest["bytes"] = du(final)
+    log(
+        f"snapshot '{tag}' of {name}: {len(vms)} node(s), "
+        f"{disk_floor.fmt(manifest['bytes'])}, guests paused "
+        f"{timings['paused_s']}s"
+    )
+    return manifest
+
+
+def _root_create(vm: VMInfo, tag: str, done: list[VMInfo]) -> None:
+    qmp.root_snapshot_create(vm, tag)
+    done.append(vm)
+
+
+def _resume_after_failure(vms: list[VMInfo]) -> None:
+    try:
+        qmp.resume_all(vms)
+    except qmp.SnapshotQmpError as e:
+        print(f"warning: could not resume: {e}", file=sys.stderr)
+
+
+# -- restore -------------------------------------------------------------
+
+
+def load_manifest(kind: str, name: str, tag: str) -> dict[str, Any]:
+    check_tag(tag)
+    path = snapshot_dir(kind, name, tag) / MANIFEST
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise SnapshotError(
+            f"no snapshot {tag!r} of {name} (list them: --list)"
+        ) from None
+    except (OSError, ValueError) as e:
+        raise SnapshotError(f"unreadable snapshot manifest {path}: {e}")
+    if not isinstance(data, dict) or data.get("format") != FORMAT:
+        raise SnapshotError(
+            f"snapshot {tag!r} of {name} has format "
+            f"{data.get('format') if isinstance(data, dict) else '?'}; "
+            f"this ltvm reads {FORMAT}"
+        )
+    return data
+
+
+def restore_problems(
+    manifest: dict[str, Any],
+    vms: list[VMInfo],
+    *,
+    cluster: ClusterInfo | None = None,
+    tags: Callable[[VMInfo], set[str]] | None = None,
+) -> list[str]:
+    """Every reason *manifest* cannot be restored onto *vms*."""
+    tags = tags or overlay_tags
+    out = []
+    where = snapshot_dir(manifest["kind"], manifest["name"], manifest["tag"])
+    saved = manifest["nodes"]
+    names = [vm.name for vm in vms]
+    if sorted(saved) != sorted(names):
+        out.append(
+            f"the snapshot has nodes {', '.join(sorted(saved))}; now "
+            f"there are {', '.join(sorted(names))}"
+        )
+    if cluster is not None and "cluster" in manifest:
+        now = [n.name for n in cluster.get_nodes()]
+        if manifest["cluster"].get("nodes") != now:
+            out.append("the cluster's node list changed since the snapshot")
+    for vm in vms:
+        node = saved.get(vm.name)
+        if node is None:
+            continue
+        for change in config_changes(node["config"], vm):
+            out.append(f"{vm.name}: {change}")
+        ram = where / node["ram"]
+        if not ram.is_file():
+            out.append(f"{vm.name}: RAM file {node['ram']} is missing")
+        elif node.get("ram_bytes") and ram.stat().st_size != node["ram_bytes"]:
+            out.append(
+                f"{vm.name}: RAM file {node['ram']} is "
+                f"{ram.stat().st_size} bytes, the snapshot wrote "
+                f"{node['ram_bytes']}"
+            )
+        if not vm.overlay_path.exists():
+            out.append(f"{vm.name}: overlay {vm.overlay_path} is missing")
+        elif manifest["root_snapshot"] not in tags(vm):
+            out.append(
+                f"{vm.name}: its overlay has no snapshot "
+                f"{manifest['root_snapshot']!r}"
+            )
+    for disk in manifest["disks"]:
+        if not (where / disk["copy"]).is_file():
+            out.append(f"disk copy {disk['copy']} is missing")
+    for arch, built in (manifest.get("qemu") or {}).items():
+        running = qemu_build(arch)
+        if running != built:
+            out.append(
+                f"QEMU changed since the snapshot: {built!r} -> {running!r}"
+            )
+    out += [f"{vm.name}: {why}" for vm in vms for why in unsupported(vm)]
+    return out
+
+
+def restore(
+    manifest: dict[str, Any],
+    vms: list[VMInfo],
+    *,
+    cluster: ClusterInfo | None = None,
+    wait_seconds: int = 0,
+    log: Callable[[str], None] = print,
+) -> dict[str, float]:
+    """Bring *vms* back to *manifest*'s state and resume them; return
+    the timings."""
+    with _locked(vms):
+        problems = restore_problems(manifest, vms, cluster=cluster)
+        if problems:
+            raise SnapshotError(
+                "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
+            )
+        timings = _restore(manifest, vms, wait_seconds)
+    _record_deploy(manifest, vms, cluster)
+    log(
+        f"restored {manifest['name']} to '{manifest['tag']}' in "
+        f"{timings['total_s']}s"
+    )
+    return timings
+
+
+def _restore(
+    manifest: dict[str, Any], vms: list[VMInfo], wait_seconds: int
+) -> dict[str, float]:
+    from .qemu_run import is_running, kill_qemu, launch_qemu
+
+    where = snapshot_dir(manifest["kind"], manifest["name"], manifest["tag"])
+    by_name = {vm.name: vm for vm in vms}
+    timings: dict[str, float] = {}
+    t0 = time.monotonic()
+
+    for vm in vms:
+        kill_qemu(vm)
+    timings["kill_s"] = round(time.monotonic() - t0, 2)
+
+    t = time.monotonic()
+    name = manifest["root_snapshot"]
+
+    def apply_root(vm: VMInfo) -> None:
+        r = _qemu_img(["snapshot", "-a", name, str(vm.overlay_path)])
+        if r.returncode != 0:
+            raise SnapshotError(
+                f"{vm.name}: qemu-img snapshot -a failed: "
+                f"{(r.stderr or '').strip()}"
+            )
+
+    def put_disk(disk: dict[str, Any]) -> None:
+        owner = by_name[disk["owner"]]
+        _put_back(
+            where / disk["copy"],
+            Path(disk["path"]),
+            sparse=not owner.disk_prealloc,
+        )
+
+    errors = _parallel(vms, apply_root) + _parallel(manifest["disks"], put_disk)
+    if errors:
+        raise SnapshotError(
+            "restore failed, the nodes are stopped: " + "; ".join(errors)
+        )
+    timings["disks_s"] = round(time.monotonic() - t, 2)
+
+    t = time.monotonic()
+    started = []
+    try:
+        for vm in vms:
+            launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
+            started.append(vm)
+        timings["launch_s"] = round(time.monotonic() - t, 2)
+        t = time.monotonic()
+        qmp.load_all(
+            vms,
+            {vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms},
+            mapped_ram=bool(manifest.get("mapped_ram")),
+            timeout=LOAD_TIMEOUT,
+            alive=is_running,
+        )
+        timings["ram_s"] = round(time.monotonic() - t, 2)
+        qmp.resume_all(vms)
+    except (SnapshotError, RuntimeError, OSError, SystemExit) as e:
+        for vm in started:
+            try:
+                kill_qemu(vm)
+            except SystemExit:
+                pass
+        raise SnapshotError(
+            f"restore failed, the nodes are stopped: {e}"
+        ) from e
+    timings["total_s"] = round(time.monotonic() - t0, 2)
+    return timings
+
+
+def _record_deploy(
+    manifest: dict[str, Any], vms: list[VMInfo], cluster: ClusterInfo | None
+) -> None:
+    """The disks now hold the snapshot's deploy: say so in the records."""
+    for vm in vms:
+        deploy = manifest["nodes"][vm.name].get("deploy", {})
+        try:
+            vm.update_deploy(
+                int(deploy.get("last_deploy", 0) or 0),
+                str(deploy.get("build_path", "") or ""),
+                str(deploy.get("kver", "") or ""),
+            )
+        except (PermissionError, VMNotFound) as e:
+            print(
+                f"warning: {vm.name}: could not record the deploy: {e}",
+                file=sys.stderr,
+            )
+    if cluster is not None and "cluster" in manifest:
+        for key in _CLUSTER_DEPLOY:
+            if key in manifest["cluster"]:
+                setattr(cluster, key, manifest["cluster"][key])
+        try:
+            cluster.save()
+        except OSError as e:
+            print(
+                f"warning: could not record the cluster's deploy: {e}",
+                file=sys.stderr,
+            )
+
+
+# -- list and delete -----------------------------------------------------
+
+
+def list_snapshots(kind: str, name: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    base = scope_dir(kind, name)
+    if not base.is_dir():
+        return out
+    for d in sorted(base.iterdir()):
+        if not d.is_dir() or d.name.endswith(PARTIAL):
+            continue
+        try:
+            m = json.loads((d / MANIFEST).read_text())
+        except (OSError, ValueError):
+            out.append({"tag": d.name, "error": "no readable manifest"})
+            continue
+        out.append(
+            {
+                "tag": d.name,
+                "created": m.get("created", 0),
+                "bytes": du(d),
+                "nodes": sorted(m.get("nodes", {})),
+                "paused_s": m.get("timings", {}).get("paused_s"),
+            }
+        )
+    return out
+
+
+def format_list(name: str, snaps: list[dict[str, Any]]) -> str:
+    if not snaps:
+        return f"no memory snapshots of {name}"
+    now = time.time()
+    lines = [f"memory snapshots of {name}:"]
+    for s in snaps:
+        if "error" in s:
+            lines.append(f"  {s['tag']:<24} ({s['error']})")
+            continue
+        age = _age(now - s["created"])
+        lines.append(
+            f"  {s['tag']:<24} {age:>8} ago  "
+            f"{disk_floor.fmt(s['bytes']):>9}  {', '.join(s['nodes'])}"
+        )
+    return "\n".join(lines)
+
+
+def _age(seconds: float) -> str:
+    s = int(max(seconds, 0))
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def delete(kind: str, name: str, tag: str, vms: list[VMInfo]) -> list[str]:
+    """Remove snapshot *tag* and each node's internal root snapshot;
+    return warnings about nodes it could not clean."""
+    from .qemu_run import is_running
+
+    check_tag(tag)
+    d = snapshot_dir(kind, name, tag)
+    if not d.is_dir():
+        raise SnapshotError(f"no snapshot {tag!r} of {name}")
+    try:
+        root_id = json.loads((d / MANIFEST).read_text()).get("root_id", tag)
+    except (OSError, ValueError):
+        root_id = tag
+    warnings = []
+    for vm in vms:
+        try:
+            if is_running(vm):
+                qmp.root_snapshot_delete(vm, root_id)
+            elif vm.overlay_path.exists():
+                snap = qmp.root_snapshot_name(root_id)
+                if snap in overlay_tags(vm):
+                    r = _qemu_img(
+                        ["snapshot", "-d", snap, str(vm.overlay_path)]
+                    )
+                    if r.returncode != 0:
+                        raise RuntimeError((r.stderr or "").strip())
+        except (RuntimeError, OSError) as e:
+            warnings.append(
+                f"{vm.name}: could not delete its root snapshot: {e}"
+            )
+    shutil.rmtree(d)
+    return warnings
+
+
+def remove_scope(kind: str, name: str) -> None:
+    """Delete every snapshot of a scope whose VMs are going away."""
+    d = scope_dir(kind, name)
+    if d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)

@@ -2378,6 +2378,9 @@ def _destroy_vm_artifacts(name: str) -> None:
             check=False,
             quiet=True,
         )
+    from . import mem_snapshot
+
+    mem_snapshot.remove_scope(mem_snapshot.VM, name)
 
 
 _DISK_IMAGE_SUFFIX = r"-(?:disk|nvme)\d+"
@@ -3736,6 +3739,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
     # on a stopped-or-running overlay the same way snapshot -c does.
     delete_tag = getattr(args, "delete", None)
     if delete_tag:
+        _refuse_memory_tag(delete_tag, "delete")
         delete_err: str | None = None
         with _with_vm_stopped(
             vm,
@@ -3775,6 +3779,20 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
         die(f"snapshot failed: {snapshot_err}")
 
 
+def _refuse_memory_tag(tag: str, verb: str) -> None:
+    """The root disk's half of a memory snapshot is not a disk snapshot:
+    restored alone it would not match the data disks."""
+    from .mem_snapshot_qmp import root_snapshot_name
+
+    prefix = root_snapshot_name("")
+    if tag.startswith(prefix):
+        die(
+            f"'{tag}' belongs to the memory snapshot "
+            f"'{tag[len(prefix) :]}'; {verb} it with --memory, or with "
+            f"ltvm cluster snapshot/restore for a cluster"
+        )
+
+
 def _parse_snapshot_tags(qemu_img_output: str) -> set[str]:
     """Extract the TAG column from `qemu-img snapshot -l` output.
 
@@ -3812,7 +3830,14 @@ def cmd_restore(args: argparse.Namespace) -> None:
             [QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)],
             capture_output=False,
         )
+        from . import mem_snapshot
+
+        snaps = mem_snapshot.list_snapshots(mem_snapshot.VM, vm.name)
+        if snaps:
+            print(mem_snapshot.format_list(vm.name, snaps))
+            print(f"(restore one with: ltvm vm restore {vm.name} TAG --memory)")
         return
+    _refuse_memory_tag(args.tag, "restore")
 
     # Verify the tag exists before stopping the VM.  Parse the
     # `qemu-img snapshot -l` table and check the TAG column exactly,

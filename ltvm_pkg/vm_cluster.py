@@ -3141,6 +3141,9 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             )
         )
         cluster.path.unlink(missing_ok=True)
+        from . import mem_snapshot
+
+        mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cluster.name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
