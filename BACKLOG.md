@@ -10,10 +10,7 @@ Sources: the two brainstorms of December 2026 (round 1 in
 
 ## In progress
 
-- **LNet routers and multi-fabric clusters** (PR #129, on hold).  A
-  router role in `cluster create`, nodes on different LNet networks
-  (tcp, o2ib over shmrdma) with routes between them, and multi-rail
-  nodes.  Needs a rebase onto master before it can land.
+Nothing right now.
 
 ## Next priorities
 
@@ -397,6 +394,18 @@ shared-memory path cheap when experiments are off.
    model with a documented hardware configuration under isolated load,
    incast and mixed traffic. Publish discrepancies and repeatability
    before using simulated timings to predict hardware performance.
+
+### LNet routing
+
+`docs/LNET_ROUTING.md`.  What a cluster with @NET lists cannot do yet:
+
+- **lnet-selftest.**  Its groups match NIDs on the single NETTYPE, so
+  they come out empty.
+- **`--failover`.**  The framework gives targets a failover NID on the
+  management network.
+- **Routed IPv6.**  Every net shares one /64.
+- **Routes after LNet is taken down in place.**  A test that runs
+  `lnetctl lnet unconfigure` loses them until LNet is next loaded.
 
 ## Debugging and observability
 
