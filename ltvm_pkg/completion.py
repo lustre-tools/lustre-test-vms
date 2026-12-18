@@ -312,7 +312,7 @@ def complete_fetch_filter(
 
 
 # Roles a node spec accepts, per vm_cluster.parse_node_spec.
-CLUSTER_ROLES = ("mgs", "mds", "oss", "client", "router")
+CLUSTER_ROLES = ("mgs", "mds", "oss", "client")
 NVME_SIZES = (
     "64M",
     "128M",
@@ -341,7 +341,7 @@ def complete_node_nvme(
     **kwargs: Any,
 ) -> list[str]:
     names = [
-        spec.partition("@")[0].split(":", 2)[1]
+        spec.split(":", 2)[1]
         for spec in getattr(parsed_args, "specs", None) or []
         if ":" in spec
     ]
