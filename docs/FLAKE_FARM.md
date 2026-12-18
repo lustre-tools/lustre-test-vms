@@ -39,7 +39,8 @@ Its directory defaults to `./ltvm-suite/flake-SUITE-<time>/`.
 ```
 flake farm .../flake-flaky-demo-...: flaky-demo 1 on single, ended (failures), 9m02s
   rule: stop at the first failure
-  412 iterations, 1 reproduction: rate 0.24% (95% CI 0.043% to 1.4%)
+  412 iterations to the first reproduction: rate 0.0061% to 0.89% (95%, from iterations to first failure)
+  The farm stopped at the first failure, so the interval comes from the number of iterations to it and assumes independent iterations. For a rate, run with --failures 0 --iterations N.
   ...
   FROZEN co47-f3 (1 FAIL): evidence in .../frozen/co47-f3
     paused; to log in: ltvm suite flake --thaw DIR, then ssh co47-f3
@@ -119,16 +120,34 @@ its share of what was left) and the farm destroys every machine it made
 that is not frozen.  A subtest that only skips on the shape stops the
 farm (`skipped`).
 
-**The rate.**  The failure rate is reproductions over iterations, with a
-Wilson score interval (`--confidence`, default 0.95).  With no failure
-the summary gives the interval's upper bound ("rate below 0.7% at
-95%").  `runs_for_95` in the JSON is how many iterations it takes to
-see a failure with 95% probability at the measured rate.  The summary
-The interval assumes a number of iterations fixed in advance.  A farm
-that stopped at a failure did not do that: the point rate is biased
-high and the interval is approximate, which the summary notes.  For a
-rate to quote, run with `--failures 0 --iterations N`.  Iterations on
-one mount are not fully independent either.  The summary
+**The rate.**  How the farm reports a rate depends on how it stopped.
+A run that ends at a number of iterations or a time limit is a fixed
+number of trials, so the failure rate is reproductions over iterations,
+with a Wilson score interval (`--confidence`, default 0.95).  With no
+failure the summary gives the interval's upper bound ("rate below 0.7%
+at 95%").  `runs_for_95` in the JSON is how many iterations it takes to
+see a failure with 95% probability at that rate.  For a rate to quote,
+run with `--failures 0 --iterations N`.
+
+A run that stopped at its failure limit is not a fixed number of
+trials: how long it ran depended on when the failure came.
+Reproductions over iterations would then run high (for a true rate of
+1%, the mean of that figure is about 4.7%) and a Wilson interval would
+hold the true rate only about 84% of the time at a nominal 95%.  So the
+summary gives no point rate and no `runs_for_95` for such a run.  With
+one subtest and the default `--failures 1`, it reports the iterations
+to the first reproduction and an interval for the rate from the
+geometric distribution: the low end is the rate at which a failure
+this early has 2.5% probability, and the high end the rate at which
+getting this far without one has 2.5% probability.  That interval
+holds the true rate at least 95% of the time for independent
+iterations.  With several subtests, or a limit above one failure, it
+gives the counts and the stop reason only, with the counts per
+subtest.  In the JSON, `total.interval` says which: `wilson`,
+`geometric` (with `trials_to_failure`), or null.  Iterations on one
+mount are not fully independent, and parallel workers may finish an
+iteration or two after the failure before the stop reaches them, so
+read either interval as a guide.  The summary
 also gives the mean subtest duration from results.yml, and the farm's
 iterations per hour of wall time with the batch time per iteration,
 which is what an iteration costs once auster's start and the farm's

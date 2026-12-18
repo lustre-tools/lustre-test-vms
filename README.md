@@ -917,8 +917,9 @@ ltvm suite queue --status     # every queue running on this host
 subtest over and over on N short-lived VMs or clusters until it fails,
 then keeps the failing machine paused with its logs, its Lustre debug
 buffer and, with `--dump`, a memory dump of every node.  It reports the
-failure rate with a confidence interval, and counts VMs that die or
-lose ssh apart from the failures.  See
+iterations to the first failure with an interval for the rate, or, run
+for a fixed number of iterations, the failure rate with a confidence
+interval, and counts VMs that die or lose ssh apart from the failures.  See
 [docs/FLAKE_FARM.md](docs/FLAKE_FARM.md).
 
 ### Fast networking between VMs: shmrdma

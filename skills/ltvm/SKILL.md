@@ -903,7 +903,7 @@ ltvm suite flake sanityn 77k --shape cluster:servers=combined,clients=2 \
     --lustre-tree ... --failures 3 --time 120  # 3 failures or 2 hours
 ltvm suite flake sanity 56x --on co1-single    # a VM already deployed
 ltvm suite flake sanity 56x ... --failures 0 --iterations 2000  # a rate
-ltvm suite flake --status DIR      # rate with its 95% interval, workers
+ltvm suite flake --status DIR      # counts, rate interval, workers
 ltvm suite flake --thaw DIR        # unpause the frozen nodes, then ssh
 ltvm suite flake --release DIR     # destroy them when done
 ```

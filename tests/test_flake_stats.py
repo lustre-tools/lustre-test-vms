@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 
 import pytest
 
@@ -221,6 +222,7 @@ def test_rate_without_reproductions_or_timing() -> None:
         "mean_seconds": None,
         "stdev_seconds": None,
         "per_hour": None,
+        "interval": "wilson",
         "runs_for_95": None,
     }
     passes = stats.rate(Tally(iterations=10))
@@ -264,20 +266,110 @@ def test_rate_stopped_on_failure() -> None:
     tally.add_iteration("42a", "PASS", None)
     tally.add_iteration("42a", "FAIL", None)
     result = stats.rate(tally, stopped_on_failure=True)
-    assert result["rate"] == 0.5
-    assert "farm stopped at a failure" in result["note"]
-    assert "biased high" in result["note"]
+    assert result["interval"] == "geometric"
+    assert result["rate"] is None
+    assert "runs_for_95" not in result
+    assert result["trials_to_failure"] == 2
+    assert (result["low"], result["high"]) == pytest.approx(
+        stats.first_failure_interval(2)
+    )
+    assert "stopped at the first failure" in result["note"]
     assert stats.format_lines(result)[-1] == result["note"]
-    assert "note" not in stats.rate(tally)
+    assert json.loads(json.dumps(result)) == result
+
+    fixed = stats.rate(tally)
+    assert fixed["interval"] == "wilson"
+    assert fixed["rate"] == 0.5
+    assert "note" not in fixed
 
     passes = Tally(iterations=10)
-    assert "note" not in stats.rate(passes, stopped_on_failure=True)
+    result = stats.rate(passes, stopped_on_failure=True)
+    assert result["interval"] == "wilson"
+    assert "note" not in result
+
+
+@pytest.mark.parametrize(
+    "tally, single",
+    [
+        (Tally(iterations=40, failures=3), True),
+        (Tally(iterations=40, failures=1), False),
+    ],
+)
+def test_rate_stopped_on_failure_without_an_interval(
+    tally: Tally, single: bool
+) -> None:
+    result = stats.rate(tally, stopped_on_failure=True, single_subtest=single)
+    assert result["interval"] is None
+    assert result["rate"] is result["low"] is result["high"] is None
+    assert "runs_for_95" not in result
+    assert "counts give no rate" in result["note"]
+    n = tally.failures
+    unit = "reproduction" if n == 1 else "reproductions"
+    assert stats.format_lines(result)[0] == (
+        f"40 iterations, {n} {unit}: stopped at the failure limit, so no rate"
+    )
 
 
 def test_rate_stopped_on_failure_extends_the_cap_note() -> None:
     result = stats.rate(Tally(iterations=1, crashes=2), stopped_on_failure=True)
     assert result["note"].startswith("Reproductions exceed")
     assert "farm stopped at a failure" in result["note"]
+
+
+def test_first_failure_interval() -> None:
+    low, high = stats.first_failure_interval(1)
+    assert low == pytest.approx(0.025)
+    assert high == 1.0
+    # P(N <= n) = 1 - (1 - p)^n and P(N >= n) = (1 - p)^(n - 1) are
+    # each 2.5% at the two ends.
+    low, high = stats.first_failure_interval(412)
+    assert 1 - (1 - low) ** 412 == pytest.approx(0.025)
+    assert (1 - high) ** 411 == pytest.approx(0.025)
+    with pytest.raises(ValueError):
+        stats.first_failure_interval(0)
+    with pytest.raises(ValueError):
+        stats.first_failure_interval(5, 1.0)
+
+
+def _first_failure(rng: random.Random, p: float) -> int:
+    n = 1
+    while rng.random() >= p:
+        n += 1
+    return n
+
+
+@pytest.mark.parametrize("p", [0.02, 0.1])
+def test_first_failure_coverage_simulated(p: float) -> None:
+    """One worker stopping at the first failure: the reported interval
+    holds the true rate about 95% of the time, where a Wilson interval
+    over the same counts falls well short and its point rate runs high."""
+    rng = random.Random(20261217)
+    runs = 2000
+    covered = wilson_covered = 0
+    point_sum = 0.0
+    for _ in range(runs):
+        tally = Tally(iterations=_first_failure(rng, p), failures=1)
+        result = stats.rate(tally, stopped_on_failure=True)
+        covered += result["low"] <= p <= result["high"]
+        fixed = stats.rate(tally)
+        wilson_covered += fixed["low"] <= p <= fixed["high"]
+        point_sum += fixed["rate"]
+    assert covered / runs >= 0.94
+    assert wilson_covered / runs < 0.91
+    assert point_sum / runs > 2 * p
+
+
+@pytest.mark.parametrize("p", [0.001, 0.01, 0.05, 0.3])
+def test_first_failure_coverage_exact(p: float) -> None:
+    # Sum P(first failure on iteration n) = p (1 - p)^(n - 1) over the n
+    # whose interval holds p, leaving out a tail below 1e-12.
+    last = math.ceil(math.log(1e-12) / math.log1p(-p))
+    covered = math.fsum(
+        p * (1 - p) ** (n - 1)
+        for n in range(1, last + 1)
+        if (bounds := stats.first_failure_interval(n))[0] <= p <= bounds[1]
+    )
+    assert covered >= 0.95
 
 
 class TestStopRule:
@@ -403,4 +495,15 @@ def test_format_lines_whole_percentages_and_long_duration() -> None:
     assert stats.format_lines(stats.rate(tally)) == [
         "2 iterations, 1 reproduction: rate 50% (95% CI 9.5% to 91%)",
         "mean iteration 1h02m, 1/h per worker",
+    ]
+
+
+def test_format_lines_first_failure() -> None:
+    tally = Tally(iterations=412, failures=1)
+    assert stats.format_lines(stats.rate(tally, stopped_on_failure=True)) == [
+        "412 iterations to the first reproduction: rate 0.0061% to 0.89%"
+        " (95%, from iterations to first failure)",
+        "The farm stopped at the first failure, so the interval comes from"
+        " the number of iterations to it and assumes independent"
+        " iterations. For a rate, run with --failures 0 --iterations N.",
     ]

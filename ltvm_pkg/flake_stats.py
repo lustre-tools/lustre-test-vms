@@ -162,26 +162,37 @@ class Tally:
         return math.sqrt(max(0.0, variance))
 
 
+def first_failure_interval(
+    n: int, confidence: float = 0.95
+) -> tuple[float, float]:
+    """Interval for the failure rate from n iterations to the first
+    failure, by inverting the two tails of the geometric distribution."""
+    _check_confidence(confidence)
+    if n < 1:
+        raise ValueError("the first failure needs at least one iteration")
+    tail = (1 - confidence) / 2
+    low = -math.expm1(math.log1p(-tail) / n)
+    high = 1.0 if n == 1 else -math.expm1(math.log(tail) / (n - 1))
+    return low, high
+
+
 def rate(
-    t: Tally, confidence: float = 0.95, stopped_on_failure: bool = False
+    t: Tally,
+    confidence: float = 0.95,
+    stopped_on_failure: bool = False,
+    single_subtest: bool = True,
 ) -> dict[str, Any]:
     iterations = t.iterations
     reproductions = t.reproductions
     counted = min(reproductions, iterations)
-    point = counted / iterations if iterations else None
-    low, high = wilson(counted, iterations, z_for(confidence))
     mean = t.mean_seconds
     stats: dict[str, Any] = {
         "iterations": iterations,
         "reproductions": reproductions,
-        "rate": point,
-        "low": low,
-        "high": high,
         "confidence": confidence,
         "mean_seconds": mean,
         "stdev_seconds": t.stdev_seconds,
         "per_hour": 3600 / mean if mean is not None and mean > 0 else None,
-        "runs_for_95": runs_for(point) if point is not None else None,
     }
     notes = []
     # Only state files written before crashes counted as iterations.
@@ -190,13 +201,36 @@ def rate(
             "Reproductions exceed completed iterations. "
             "The rate and interval cap the count at the number of iterations."
         )
-    if stopped_on_failure and reproductions:
-        notes.append(
-            "The interval assumes a fixed number of iterations, but the "
-            "farm stopped at a failure, so it is approximate and the rate "
-            "is biased high. For a rate, run with no failure limit and an "
-            "iteration cap."
-        )
+    if stopped_on_failure and counted:
+        # The run's length depended on its outcome, so reproductions
+        # over iterations is not a binomial estimate.
+        stats["interval"] = None
+        stats["rate"] = None
+        stats["low"] = stats["high"] = None
+        if counted == 1 and reproductions == 1 and single_subtest:
+            stats["interval"] = "geometric"
+            stats["trials_to_failure"] = iterations
+            stats["low"], stats["high"] = first_failure_interval(
+                iterations, confidence
+            )
+            notes.append(
+                "The farm stopped at the first failure, so the interval "
+                "comes from the number of iterations to it and assumes "
+                "independent iterations."
+            )
+        else:
+            notes.append(
+                "The farm stopped at a failure, so the counts give no rate."
+            )
+        notes.append("For a rate, run with --failures 0 --iterations N.")
+    else:
+        point = counted / iterations if iterations else None
+        low, high = wilson(counted, iterations, z_for(confidence))
+        stats["interval"] = "wilson"
+        stats["rate"] = point
+        stats["low"] = low
+        stats["high"] = high
+        stats["runs_for_95"] = runs_for(point) if point is not None else None
     if notes:
         stats["note"] = " ".join(notes)
     return stats
@@ -282,22 +316,31 @@ def format_lines(stats: dict[str, Any]) -> list[str]:
     reproductions = stats["reproductions"]
     unit = "iteration" if iterations == 1 else "iterations"
     first = f"{iterations} {unit}"
-    if reproductions:
-        unit = "reproduction" if reproductions == 1 else "reproductions"
-        first += f", {reproductions} {unit}"
-    else:
-        first += ", no reproduction"
-
     confidence = f"{100 * stats['confidence']:g}%"
-    if stats["rate"] is None:
-        first += ": rate unavailable"
-    elif reproductions:
-        point = _percent(stats["rate"])
+    if stats.get("interval") == "geometric":
         low = _percent(stats["low"])
         high = _percent(stats["high"])
-        first += f": rate {point} ({confidence} CI {low} to {high})"
+        first += (
+            f" to the first reproduction: rate {low} to {high}"
+            f" ({confidence}, from iterations to first failure)"
+        )
     else:
-        first += f": rate below {_percent(stats['high'])} at {confidence}"
+        if reproductions:
+            unit = "reproduction" if reproductions == 1 else "reproductions"
+            first += f", {reproductions} {unit}"
+        else:
+            first += ", no reproduction"
+        if stats.get("interval") is None and reproductions:
+            first += ": stopped at the failure limit, so no rate"
+        elif stats["rate"] is None:
+            first += ": rate unavailable"
+        elif reproductions:
+            point = _percent(stats["rate"])
+            low = _percent(stats["low"])
+            high = _percent(stats["high"])
+            first += f": rate {point} ({confidence} CI {low} to {high})"
+        else:
+            first += f": rate below {_percent(stats['high'])} at {confidence}"
 
     lines = [first]
     if stats["mean_seconds"] is not None:

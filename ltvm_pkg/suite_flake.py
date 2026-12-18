@@ -1024,7 +1024,10 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     events = state.get("events", [])
     tp = throughput(total.iterations, workers, end - state["started"])
     stats = flake_stats.rate(
-        total, conf, stopped_on_failure=state.get("stop_reason") == "failures"
+        total,
+        conf,
+        stopped_on_failure=state.get("stop_reason") == "failures",
+        single_subtest=len(cfg["subtests"]) == 1,
     )
     # results.yml durations are whole seconds and leave out auster's own
     # time, so a worker's real pace comes from its batch time.

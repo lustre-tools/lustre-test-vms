@@ -1599,7 +1599,9 @@ class TestSummary:
         s = sf.summarize(tmp_path, st)
         rows = {w["machine"]: w["destroy_failed"] for w in s["workers"]}
         assert rows == {"own1": True, "own2": False, "own3": False}
-        assert "stopped at a failure" in s["total"]["note"]
+        assert "stopped at the first failure" in s["total"]["note"]
+        assert s["total"]["interval"] == "geometric"
+        assert "runs_for_95" not in s["total"]
         st["stop_reason"] = "iterations"
         assert "note" not in sf.summarize(tmp_path, st)["total"]
 
