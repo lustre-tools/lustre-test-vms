@@ -147,7 +147,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
     # can mix them, e.g. 4 KiB-page servers with a 16 KiB-page client;
     # --node-kernel VM=KERNEL its own kernel, --node-variant VM=VARIANT
     # its own variant.  None means the cluster's.
-    names = [s.split(":")[1] for s in nodes]
+    names = [s.partition("@")[0].split(":")[1] for s in nodes]
     per_node: dict[str, dict[str, str]] = {}
     for flag, what, items in (
         ("--node-target", "TARGET", args.node_target),

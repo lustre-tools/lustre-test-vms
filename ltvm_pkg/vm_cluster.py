@@ -1887,6 +1887,15 @@ def lnet_graph(cluster: ClusterInfo) -> list[Any]:
             vm = VMInfo.load(n.name)
         except VMNotFound as e:
             die(f"cluster node missing: {e}")
+        # A VM remade under the node's name without its NICs would
+        # otherwise plan its peers' routes away.
+        have = [str(nic) for nic in vm.nics]
+        if n.nics and have != n.nics:
+            die(
+                f"{n.name} has NICs {' '.join(have) or 'none'}, not the "
+                f"{' '.join(n.nics)} its cluster record names: recreate the "
+                f"cluster"
+            )
         nids = tuple(
             (
                 nic.net,
