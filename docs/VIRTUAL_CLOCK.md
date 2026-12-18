@@ -1,0 +1,340 @@
+# Virtual clock for a single VM
+
+The virtual clock is off by default. Without the option, create, suite
+run and the suite queue leave the clock and time services alone. They
+do not build, copy or load the module or record a virtual clock run.
+
+A suite can skip idle time when all the work runs inside one VM.
+This can shorten a recovery test that spends most of its time waiting
+for a timer. A busy test may take longer because the clock adds work
+on idle entry, block I/O, network traffic and time reads.
+
+Use a disposable x86_64 Rocky 9 or Rocky 10 guest under Linux KVM.
+For example, to run a recovery suite on one VM, use the following
+commands.
+
+```bash
+ltvm create co1-clock rocky9 --virtual-clock --vcpus 2 --mem 4096 \
+        --mdt-disks 1 --ost-disks 3
+ltvm deploy-lustre co1-clock --lustre-tree ~/lustre-release
+ltvm suite run co1-clock recovery-small --virtual-clock --wait
+```
+
+The create option sets `nohz=on ibt=off`. The first lets Linux stop the
+periodic tick in idle, including where ltvm normally sets `nohz=off`.
+It costs extra timer programming on busy workloads. The second disables
+kernel indirect branch tracking for this VM. This removes a protection
+against invalid indirect calls. Use it only for disposable test guests.
+Creation loads no module and leaves time sync alone.
+
+The suite option enables jumps for that invocation of auster. It also
+works on an existing VM. If the VM booted with a periodic tick, each
+jump is limited to the next tick. On the published kernels that can
+mean a thousand jumps per guest second. Create a new VM with the option
+for longer jumps. Both options default to off.
+
+A single VM queue sets the create and run options together. Each job
+starts a new clock, even if it reuses the previous job's mount. The
+queue saves the setting for resume. For example, to run a few subtests,
+use the following command.
+
+```bash
+ltvm suite queue recovery-small --lustre-tree ~/lustre-release \
+        --subtests 'recovery-small=1,4,5' --virtual-clock
+```
+
+A queue containing any cluster job is refused. So are a cluster target,
+a member VM of an ltvm cluster and a VM using shared data disks. Do not
+use this with other clients, external targets, or workloads that rely on
+time passing at the same rate as on the host.
+
+## Build and lifetime
+
+The published images do not need to change. On first use ltvm builds
+`virtual_clock/ltvm_clock.c` with Podman in the target's build container,
+mounting the matching kernel artifact's `build-tree` read only. The VM
+must use that artifact's current kernel. A superseded kernel can have
+the same release string but different module versions. The per-user
+cache under `$XDG_CACHE_HOME/ltvm/virtual-clock` (normally
+`~/.cache/ltvm/virtual-clock`) is keyed by the sources, kernel release,
+configuration and Module.symvers. The guest needs neither headers nor a
+compiler. A missing tree, failed build or rejected module fails the run.
+
+The guest needs kvm-clock, kernel tracepoints and kprobes. The supervisor
+checks `/proc/timer_list` for high resolution timers and a local APIC
+device using `hrtimer_interrupt` in one-shot mode on every online CPU.
+It refuses active broadcast timers. Use a VM whose idle states leave
+the local timer running, as on the published microVMs. The module rejects
+a kernel enforcing IBT before looking up any function. Some internal
+functions lack the landing instruction required for an indirect call.
+A temporary kprobe resolves `kallsyms_lookup_name`, as in Lustre. This
+lets the module find `kvm_clock`, `tick_nohz_get_next_hrtimer`,
+`nr_running` and `nr_iowait` without passing addresses on the command
+line. Check their signatures and tracepoints before using another
+kernel. Lockdown or enforced module signing can prevent loading.
+
+After repeated hrtimer callback overruns, `hrtimer_interrupt` can
+program a later retry instead of the requested expiry. The module
+uses that programmed event, so a jump can pass the original expiry
+in this case.
+
+The virtual run takes a guest lock before changing the disk layout or
+timeout configuration. The pre-run cleanup happens on ordinary time.
+Before changing clock settings the supervisor saves the keepalive
+values, service states and wall time target in `/run/ltvm-clock.json`.
+It stops and temporarily masks installed time services it knows about,
+including chronyd, ntpd, systemd-timesyncd and phc2sys. It refuses to
+run if adjtimex still reports a nonzero frequency correction or a
+nonstandard tick, or if the boot command line sets a nonzero
+`ntp_tick_adj`. It also refuses an active masked time service because
+systemd cannot restart that service. It leaves those settings alone.
+
+The supervisor loads the module and selects ltvm for auster's setup,
+tests and cleanup. On stop or exit it revokes the grant, switches to
+kvm-clock, unloads the module and restores both keepalive settings.
+An active clocksource pins the module, so rmmod while selected fails
+as busy. Monotonic time keeps the elapsed interval.
+
+Lustre compares export deadlines with wall time. Stepping the clock
+back while those deadlines are live can postpone eviction. While a
+Lustre mount or the ptlrpc module remains, the supervisor leaves the
+wall clock ahead and time sync suspended. It saves the cumulative
+`wall_ahead_ns` and the target difference between realtime and monotonic.
+After the suite child exits, virtual clock cleanup with no such mount
+and no ptlrpc steps wall time back for all accumulated skips and restores
+the original masks and active services. A mid-run stop leaves the wall
+correction pending until the child exits. A VM kept mounted can stay
+ahead until discarded. Ordinary launches refuse an unrecovered clock
+state or an active clock lock. File timestamps can be
+in the future after the step. Avoid other clock setters, including
+custom daemons, host agents and tests that set time.
+
+## Stopping a run
+
+The guest owns cleanup even for a detached run or a failed test.
+Ctrl-C or SIGTERM during the host's wait requests ordinary time while
+the detached suite continues. The separate `suite run --wait --timeout`
+limits the host wait only. A queue timeout requests a clock stop before
+collecting partial results and replacing the VM.
+
+Stopping a queue saves the stop request for each running attempt before
+contacting the guests. On resume the queue repeats the request, waits
+for the guest to acknowledge it and retries lost contact up to the
+queue's lost VM limit. A cancellation that reserves the run directory
+before launch consumes no attempt. New attempts use the saved queue
+setting.
+
+To stop jumps mid-run in the guest, create
+`/root/ltvm-suite/RUN_ID/clock-stop`. The supervisor writes
+`clock-stopped` after cleanup. A `done` file alone does not acknowledge
+a clock stop. TERM to the supervisor still terminates the test process
+group after this point. A fatal cleanup error also terminates the group.
+The supervisor waits for the child before publishing completion.
+
+If the supervisor dies, the grant expires after three seconds of
+unmodified guest kvm-clock time. The child inherits the lock, so an
+orphan blocks a new virtual run. With no owner, the next virtual run
+repairs interrupted changes under the lock before touching the layout
+or mounts. The saved target lets cleanup retry a wall step without
+subtracting the same interval twice. A failed repair prevents launch.
+Recreate the VM if an orphan or an unresolved error blocks reuse.
+
+## Idle decision and limits
+
+The module observes the kernel's idle tracepoint after NOHZ has had
+the opportunity to stop the tick. Each CPU records the next programmed
+clock event. Remote timer starts and IPI sends set a per-CPU pending
+work flag before a remote CPU can halt. Only that CPU clears its flag
+on idle exit, after processing pending work. The last CPU checks the
+following conditions under a raw spinlock.
+
+* Every online CPU has entered non-polling idle. The other CPUs must
+  still be in a quiescent state, since an interrupt can run before the
+  idle exit tracepoint. There must be no reschedule request on this CPU,
+  runnable task or task counted in I/O wait.
+* No CPU has pending remote work. Timer starts, high resolution timer
+  starts and IPI sends set the flag for their target CPUs. Generic
+  device IRQ entry and softirq entry set it for a CPU marked halted.
+  Call-function, reschedule and irq-work vector entry also set it.
+  A self IPI sets it even before its CPU publishes idle. A flag
+  vetoes the jump. After dropping the lock, the last CPU sends a
+  reschedule interrupt to flagged halted CPUs so they refresh their
+  deadlines. The pending call-function and local irq-work queues are
+  checked as well. Run queues are checked again after those work checks.
+* No tracked block request remains. The module tracks request pointers
+  from insertion or issue through final completion or merge. Partial
+  completion leaves the entry in place. Requeue and reissue keep a
+  single entry. An allocation failure blocks jumps for the rest of the
+  run and sets the overflow flag.
+* A current grant from the guest runner covers the latest network
+  packet. External TCP sockets still connecting also block jumps.
+  The lease runs on unmodified kvm-clock time.
+
+The offset advances to the earliest programmed event, with a maximum
+step of one second. Intervals shorter than 100 microseconds run normally.
+A required tick, disk timeout or kernel housekeeping timer can still
+be the first event. Each jump clears all idle indications and raises
+the local timer vector on every CPU, including the caller. A pending
+interrupt wakes a halted CPU so its ordinary timer handler runs due
+timers and programs the next event. An idle VM can keep a host core
+busy doing this.
+
+The other CPUs' quiescent states are sampled at the decision point.
+An interrupt may change one immediately after that sample.
+
+The clocksource reads kvm-clock plus the shared offset, retrying if
+a jump crossed the read. Its rating of one leaves higher rated sources
+ahead of it. Linux picks the highest rated eligible watchdog. The ltvm
+clock has no vDSO fast mode. On the tested guests `CLOCK_MONOTONIC`
+and gettimeofday fall back to syscalls, so user programs see the jumps.
+`CLOCK_MONOTONIC_COARSE` and `CLOCK_REALTIME_COARSE` read the vDSO data
+page, which the timekeeper updates from the selected clocksource. Both
+coarse IDs advanced by the skipped interval on Rocky 9 and 10.
+In a loop on Rocky 9 and 10,
+four time reads took about
+60 ns on kvm-clock and 332 to 373 ns on ltvm. Task execution time, the
+hardware TSC, the RTC and host time do not advance by the offset.
+Tickless idle time in `/proc/stat` includes skipped time, so CPU
+utilization calculated from it can be misleading.
+
+## External work
+
+Every observed transmit or receive on a non-loopback device invalidates
+the current grant. The guest runner reads the packet counter and checks
+the IPv4 and IPv6 TCP tables on every renewal, even if the packet count
+has stayed the same. This includes SYN_SENT and SYN_RECV.
+A packet racing the scan invalidates the grant. External connections
+hold jumps even while silently waiting for a reply or an acknowledgement.
+Passive half-open handshakes can be missed until the next renewal scan.
+An incoming SYN invalidates the current grant, but a request socket can
+enter SYN_RECV after a scan without an `inet_sock_set_state` event. If
+its SYN-ACK is dropped before the device hook, no transmit counter
+change records it; the next scan finds the request in the TCP table.
+Listeners, closed sockets, TIME_WAIT and connections between identical
+local and peer addresses such as local LNet do not hold jumps.
+An idle ssh session or persistent ssh master can therefore remove the
+speedup. Close it before measuring. Status and queue waiters use short
+ssh probes separated by host sleeps, so they leave the connection closed
+between probes. A dead peer can delay acceleration until TCP closes.
+
+During a run the supervisor temporarily caps the guest's TCP keepalive
+idle time and retry interval at two seconds. This lets sshd notice a
+lost host connection after a memory restore. It affects all guest sockets
+using the system keepalive defaults. A long network outage can therefore
+end a connection sooner. Sockets without keepalive, sockets with their
+own settings and probes scheduled before the run can still take longer.
+The supervisor restores both settings on exit. It cannot restore the
+exact expiry of a keepalive timer already armed on an existing socket.
+
+An interrupt pending on the host is invisible until delivery. From
+the guest this looks like scheduling latency on the target vCPU. A
+remote request or packet that has yet to reach the guest can therefore
+look slow. After a clean scan, a guest waiting for a UDP or ICMP reply
+can jump again. The socket scan covers only the runner's network
+namespace. It cannot see waits on virtio-serial, a guest agent, RDMA,
+shared memory or other devices. A host command over an open ssh
+connection holds jumps. A detached command loses that protection when
+the connection closes.
+
+The block check misses buffered work before a request exists, requests
+already in flight at module load and host work after completion. Flush
+and dispatch paths can bypass the insertion tracepoint, leaving requests
+invisible until issue. A synchronous waiter counted by `nr_iowait` still
+prevents a jump. An asynchronous request can have no such waiter.
+
+Avoid CPU hotplug, migration and suspend during a run. The order of
+concurrent operations can change. Recheck a new timeout or space failure
+on an ordinary VM. The virtual clock does not provide deterministic
+execution or replay.
+
+## Results
+
+`ltvm suite collect` and `suite run --wait` print the time skipped and
+jump count. The run directory contains `virtual-clock.json` with
+`run_id`, `enabled`, `jumps`, `skipped_ns`, `longest_ns`, `vetoes`,
+`nudges`, `overflow` and `wall_ahead_ns`. Vetoes count rejected idle
+decisions due to stale deadlines. Nudges count CPUs asked to refresh
+them. Only the wall time still owed accumulates across jobs.
+
+Collection stages a run and refuses a destination owned by another run
+or another clock mode. It preserves existing files after a failed
+transfer. The JSON
+summary and queue attempts carry the data under `virtual_clock`. The
+queue also saves `virtual_clock_requested` per attempt. An incomplete
+record means final counters were unavailable. Guest durations include
+the skipped time. Queue wall time is measured on the host. Virtual runs
+and failed transfers do not train the ordinary suite timing store.
+After a terminal status, the queue allows 60 seconds to verify and
+collect the same run even if its execution deadline passed. If a
+completed run has a nonzero return code and its results remain
+unavailable, the job fails and the summary names the run and return
+code.
+
+## Memory snapshots
+
+For reuse between jobs, take the post-mount snapshot with no suite
+running, kvm-clock selected and host ssh connections closed. Restore it
+before launching the next job. The guest resumes at snapshot time.
+Its wall clock lags the host by the age of the snapshot. Do not step
+the guest clock forward to compensate. A host comparing readings before
+and after restore can see time go backwards because the later work was
+discarded along with the later RAM and disks.
+
+An active snapshot includes the supervisor, offset, counters, timers
+and network holds. Restoring it continues that same job. Let it finish
+before starting another. The supervisor holds a guest lock to prevent
+another clock run from doing mount cleanup under it. The resumed job
+counts the jumps before the snapshot once, plus those after restore.
+An abandoned timeline's counters do not belong to the restored job.
+
+A restore can also undo an acknowledged clock stop. The restored job
+can jump until the queue reconnects and reissues the saved stop. The
+lease runs on guest kvm-clock, so it does not age while the VM is
+paused. The queue requires a fresh acknowledgement from the restored
+run directory.
+
+Each virtual launch checks actual guest state. It resets an ownerless
+module, including a loaded but disabled one, and repairs any saved
+settings subject to the mounted Lustre rule above. It then loads a
+fresh module with zero counters. An older snapshot can rewind the
+pending wall time correction along with the clock.
+
+## Known limits
+
+Concurrent manual starts on one VM can pass their separate admission
+checks before either publishes its run state. Run one suite at a time
+on that VM.
+
+Interactive `suite run --wait` and `suite collect` do not lock terminal
+verification across the status probe and result transfer. A memory
+restore in that interval can pair an earlier return code with later
+results. The queue verifies terminal collections under its VM lock.
+
+For passive TCP handshakes, a request can enter SYN_RECV after the
+network scan without a state tracepoint event. If its SYN-ACK is
+dropped before the device hook, jumps can continue until the next scan.
+
+## Remote timer test
+
+The separate module in `tests/virtual_clock` measures whether CPU 1
+arming a timer on idle CPU 0 causes a jump past its deadline. Build it
+against the guest kernel with `make -C "$build_tree" M="$test_dir" modules`
+using the absolute test directory. In a disposable two CPU guest with
+HZ=1000, run `taskset -c 1 insmod ./remote.ko` and then `rmmod remote`.
+Run detached with ssh closed so the network check allows jumps.
+
+The `remote: trials=` line in dmesg records how often CPU 0 looked
+halted, the longest interval in nanoseconds, maximum lateness in ticks,
+and counts over 6 and 10 ms. Each timer requests three ticks. Compare
+with ordinary time on the same host because scheduling latency also
+affects these counts. This test module is never shipped to the guest
+by ltvm.
+
+## Clusters
+
+A cluster would need a page shared across the guests to publish each
+node's idle state, next event and a common offset. A coordinator could
+advance it and wake all nodes only after every node was idle and no
+traffic was in flight. That requires accounting for packets in host
+queues and on the wire as well as guest traffic. The single VM checks
+cannot establish that condition.

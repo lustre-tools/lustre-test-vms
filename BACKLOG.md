@@ -9,16 +9,17 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **LNet routers and multi-fabric clusters.**  A router role in
   `cluster create`, nodes on different LNet networks (tcp, o2ib over
   shmrdma) with routes between them, and multi-rail nodes.
-- **Virtual clock (single VM first).**  When every vCPU is idle and no
-  I/O is in flight, jump the guest clock to the next timer, so sleeps,
-  recovery windows and timeouts cost no wall time while the guest sees
-  them pass at full length.  Opt-in.  Fable's prototype ran
-  replay-single 3.3 times and recovery-small about 7 times faster
-  (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
-  nothing on the wire between them.
 
 ## Higher priority
 
+- **Virtual clock for clusters.**  The single VM virtual clock
+  (`docs/VIRTUAL_CLOCK.md`) skips guest time when every vCPU is idle.
+  A cluster needs the offset, each node's idle state and next deadline
+  in a page shared by all nodes (QEMU's ivshmem), a jump only when
+  every node is idle and nothing is on the wire between them, and a
+  doorbell to wake the other nodes after a jump.  The design note is
+  the "Clusters" section of that doc.  The single VM version's open
+  limits are listed under its "Known limits".
 - **Cluster snapshots for `ltvm bisect`.**  Each bisect run, and each
   `bisect subtests` case on its fresh VM, pays create, deploy and mount;
   restoring a mounted snapshot would cut that.
