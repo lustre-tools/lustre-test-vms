@@ -3711,7 +3711,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
     vm = VMInfo.load(args.name)
 
     if not args.tag:
-        print(f"snapshots for {vm.name}:")
+        print(f"snapshots for {vm.name}:", flush=True)
         run(
             [QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)],
             capture_output=False,

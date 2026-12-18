@@ -503,6 +503,35 @@ ltvm cluster stop co2                      # start to bring it back
 ltvm cluster destroy co2
 ```
 
+### Memory snapshots: skip cleanup and setup
+
+A mounted cluster can be saved whole (every node's RAM, devices and
+disks, all paused together) and restored in seconds, as many times as
+wanted.  That replaces the cleanup and setup a test run pays (about 70
+s on a small cluster), and gives a known state to retry a reproduction
+or a bisect step from.
+
+```bash
+ltvm cluster deploy co2 --build <tree> --mount
+ltvm cluster snapshot co2 mounted          # nodes paused ~2 s, then resume
+ltvm cluster restore co2 mounted           # before each run; snapshot kept
+ltvm cluster snapshot co2 --list           # or: cluster restore co2
+ltvm cluster snapshot co2 --delete mounted
+ltvm vm snapshot co1-single base --memory  # one VM that is not a cluster node
+ltvm vm restore co1-single base --memory
+```
+
+- A restore refuses, before stopping anything, if a node's config
+  (vCPUs, memory, NICs, disks, kernel) or the QEMU build changed since
+  the snapshot.  Redeploying is fine: restore puts the old deploy back.
+- Guest wall clocks resume from the snapshot's moment, so they lag the
+  host by the snapshot's age.  Do not step them: Lustre would evict.
+- Refused: shmrdma or shmnet devices, `--p2pmem`, passthrough NICs,
+  NVMe disks, macOS.  Failover pairs are allowed but not yet verified.
+- A failed restore leaves the nodes stopped: restore again.
+- `cluster destroy` and `destroy` delete the snapshots.  Details:
+  docs/CLUSTER_SNAPSHOTS.md in the ltvm repo.
+
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are
 not FULL or IDLE.  `--json` gives the same data under `lustre`.  To wait
