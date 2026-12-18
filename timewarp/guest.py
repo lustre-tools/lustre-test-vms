@@ -19,10 +19,10 @@ from typing import Any
 SOURCE = Path(
     "/sys/devices/system/clocksource/clocksource0/current_clocksource"
 )
-PARAMS = Path("/sys/module/ltvm_clock/parameters")
+PARAMS = Path("/sys/module/ltvm_timewarp/parameters")
 IPV4 = Path("/proc/sys/net/ipv4")
-STATE = Path("/run/ltvm-clock.json")
-ACTIVE = Path("/run/ltvm-clock.active")
+STATE = Path("/run/ltvm-timewarp.json")
+ACTIVE = Path("/run/ltvm-timewarp.active")
 LOCK_FD = 9
 KEEPALIVE = ("tcp_keepalive_time", "tcp_keepalive_intvl")
 SERVICES = {
@@ -56,7 +56,7 @@ def check_timers() -> None:
         r"(?m)^tick_broadcast(?:_oneshot)?_mask: (.+)$", timers
     ):
         if int(mask.replace(",", ""), 16):
-            raise RuntimeError("--virtual-clock cannot use broadcast timers")
+            raise RuntimeError("--timewarp cannot use broadcast timers")
     high = set()
     local = set()
     for block in re.split(r"(?m)^(?=cpu:|Tick Device:)", timers):
@@ -102,7 +102,7 @@ def check_cmdline() -> None:
         if key.replace("-", "_") == "ntp_tick_adj" and not re.fullmatch(
             r"[+-]?(?:0[xX])?0+", value
         ):
-            raise RuntimeError(f"--virtual-clock conflicts with {word}")
+            raise RuntimeError(f"--timewarp conflicts with {word}")
 
 
 def check_rate() -> None:
@@ -112,7 +112,7 @@ def check_rate() -> None:
     tick = 1_000_000 // os.sysconf("SC_CLK_TCK")
     if tx.freq or tx.tick != tick:
         raise RuntimeError(
-            f"--virtual-clock needs adjtimex freq=0 tick={tick}, got freq={tx.freq} tick={tx.tick}"
+            f"--timewarp needs adjtimex freq=0 tick={tick}, got freq={tx.freq} tick={tx.tick}"
         )
 
 
@@ -250,7 +250,7 @@ def cleanup(
     if SOURCE.read_text().strip() == "ltvm":
         select("kvm-clock")
     if SOURCE.read_text().strip() != "kvm-clock":
-        raise RuntimeError("--virtual-clock requires kvm-clock")
+        raise RuntimeError("--timewarp requires kvm-clock")
     stats: dict[str, Any] = {}
     if PARAMS.is_dir():
         stats["skipped_ns"] = int((PARAMS / "skipped_ns").read_text())
@@ -265,9 +265,9 @@ def cleanup(
             state["wall_ahead_ns"] += stats["skipped_ns"]
             state["accounted"] = True
             save(STATE, state)
-        command("rmmod", "ltvm_clock")
+        command("rmmod", "ltvm_timewarp")
         if PARAMS.is_dir():
-            raise RuntimeError("ltvm_clock is still loaded")
+            raise RuntimeError("ltvm_timewarp is still loaded")
     for key, value in state["keepalive"].items():
         path = IPV4 / key
         if path.read_text() != value:
@@ -288,15 +288,15 @@ def cleanup(
         STATE.unlink(missing_ok=True)
         if not keep_active:
             clear_active_if_safe()
-    if directory and not stats and (directory / "virtual-clock.json").exists():
-        stats = json.loads((directory / "virtual-clock.json").read_text())
+    if directory and not stats and (directory / "timewarp.json").exists():
+        stats = json.loads((directory / "timewarp.json").read_text())
     if directory and stats:
         stats.update(
             run_id=directory.name,
             enabled=True,
             wall_ahead_ns=state["wall_ahead_ns"],
         )
-        save(directory / "virtual-clock.json", stats)
+        save(directory / "timewarp.json", stats)
 
 
 def clear_active_if_safe() -> None:
@@ -309,7 +309,7 @@ def reset_clock(*, keep_active: bool = False) -> None:
         if STATE.exists() or PARAMS.is_dir():
             cleanup(keep_active=keep_active)
         if SOURCE.read_text().strip() != "kvm-clock":
-            raise RuntimeError("--virtual-clock requires kvm-clock")
+            raise RuntimeError("--timewarp requires kvm-clock")
     finally:
         if not keep_active:
             clear_active_if_safe()
@@ -328,17 +328,17 @@ def enable(directory: Path) -> None:
         if int(previous) > 2:
             (IPV4 / key).write_text("2")
     try:
-        command("insmod", str(directory / "ltvm_clock.ko"))
+        command("insmod", str(directory / "ltvm_timewarp.ko"))
     except subprocess.CalledProcessError:
-        if "ltvm_clock: kernel IBT is enabled" in command("dmesg"):
+        if "ltvm_timewarp: kernel IBT is enabled" in command("dmesg"):
             raise RuntimeError(
-                "--virtual-clock requires kernel IBT off, create the VM with --virtual-clock"
+                "--timewarp requires kernel IBT off, create the VM with --timewarp"
             ) from None
         raise
     os.sync()
     select("ltvm")
     save(
-        directory / "virtual-clock.json",
+        directory / "timewarp.json",
         {"run_id": directory.name, "enabled": True},
     )
 
@@ -399,7 +399,7 @@ def supervise(directory: Path, argv: list[str]) -> int:
         try:
             if not (directory / "clock-stop").exists() and not interrupted:
                 enable(directory)
-            (directory / "ltvm_clock.ko").unlink()
+            (directory / "ltvm_timewarp.ko").unlink()
             if interrupted:
                 return 128 + interrupted
             child = subprocess.Popen(

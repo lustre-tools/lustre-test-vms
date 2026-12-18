@@ -1008,14 +1008,14 @@ single subtest can be dropped. It first checks that the subtest fails
 after all the candidates and passes alone. The answer is an `ONLY` list
 to rerun.
 
-### Virtual clock for single VM tests
+### Timewarp for single VM tests
 
-`ltvm suite run co1-clock recovery-small --virtual-clock --wait` skips
+`ltvm suite run co1-clock recovery-small --timewarp --wait` skips
 idle time while auster runs on an x86_64 Rocky 9 or 10 KVM guest.
-The clock is off by default. `ltvm create co1-clock rocky9 --virtual-clock`
+The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT in this disposable guest.
-`ltvm suite queue --virtual-clock` sets both options for single VM jobs.
-See [Virtual clock](docs/VIRTUAL_CLOCK.md) for the build requirements,
+`ltvm suite queue --timewarp` sets both options for single VM jobs.
+See [Timewarp](docs/TIMEWARP.md) for the build requirements,
 network holds, timing limits and run counters.
 
 ### Fast networking between VMs: shmrdma

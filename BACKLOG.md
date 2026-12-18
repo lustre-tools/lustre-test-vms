@@ -12,9 +12,9 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## Higher priority
 
-- **Virtual clock for clusters.**  Start once the single VM version
-  is solid in real use.  The single VM virtual clock
-  (`docs/VIRTUAL_CLOCK.md`) skips guest time when every vCPU is idle.
+- **Timewarp for clusters.**  Start once the single VM version
+  is solid in real use.  The single VM timewarp
+  (`docs/TIMEWARP.md`) skips guest time when every vCPU is idle.
   A cluster needs the offset, each node's idle state and next deadline
   in a page shared by all nodes (QEMU's ivshmem), one coordinator
   (probably the host) deciding each jump, and a doorbell to wake the
@@ -96,7 +96,7 @@ not yet done or dropped.
   goal: it will turn up many test-framework and Lustre order
   dependencies, and fixing those is separate work.  When building it,
   only implementation bugs matter; do not chase or report the
-  failures it finds.  Start after the snapshot, virtual clock and
+  failures it finds.  Start after the snapshot, timewarp and
   bisect PRs land, since they touch the same code.
 - **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
   ZFS, MDT count, network type, distro, nodemap, ...) are too many to
@@ -153,7 +153,7 @@ not yet done or dropped.
   of the system run, to change which side of a race usually wins:
   everything uniformly slow (guest time faster than real time), one
   node's clock skewed, jumped or fast, disks only, network only.
-  Builds on the virtual clock module.  Look for prior art first.
+  Builds on the timewarp module.  Look for prior art first.
   Lower priority for now; Patrick has more thoughts on it.
 
 ## Debugging and observability

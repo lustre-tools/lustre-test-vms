@@ -1,8 +1,8 @@
-# Virtual clock for a single VM
+# Timewarp for a single VM
 
-The virtual clock is off by default. Without the option, create, suite
+Timewarp is off by default. Without the option, create, suite
 run and the suite queue leave the clock and time services alone. They
-do not build, copy or load the module or record a virtual clock run.
+do not build, copy or load the module or record a timewarp run.
 
 A suite can skip idle time when all the work runs inside one VM.
 This can shorten a recovery test that spends most of its time waiting
@@ -14,10 +14,10 @@ For example, to run a recovery suite on one VM, use the following
 commands.
 
 ```bash
-ltvm create co1-clock rocky9 --virtual-clock --vcpus 2 --mem 4096 \
+ltvm create co1-clock rocky9 --timewarp --vcpus 2 --mem 4096 \
         --mdt-disks 1 --ost-disks 3
 ltvm deploy-lustre co1-clock --lustre-tree ~/lustre-release
-ltvm suite run co1-clock recovery-small --virtual-clock --wait
+ltvm suite run co1-clock recovery-small --timewarp --wait
 ```
 
 The create option sets `nohz=on ibt=off`. The first lets Linux stop the
@@ -40,7 +40,7 @@ use the following command.
 
 ```bash
 ltvm suite queue recovery-small --lustre-tree ~/lustre-release \
-        --subtests 'recovery-small=1,4,5' --virtual-clock
+        --subtests 'recovery-small=1,4,5' --timewarp
 ```
 
 A queue containing any cluster job is refused. So are a cluster target,
@@ -51,12 +51,12 @@ time passing at the same rate as on the host.
 ## Build and lifetime
 
 The published images do not need to change. On first use ltvm builds
-`virtual_clock/ltvm_clock.c` with Podman in the target's build container,
+`timewarp/ltvm_timewarp.c` with Podman in the target's build container,
 mounting the matching kernel artifact's `build-tree` read only. The VM
 must use that artifact's current kernel. A superseded kernel can have
 the same release string but different module versions. The per-user
-cache under `$XDG_CACHE_HOME/ltvm/virtual-clock` (normally
-`~/.cache/ltvm/virtual-clock`) is keyed by the sources, kernel release,
+cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
+`~/.cache/ltvm/timewarp`) is keyed by the sources, kernel release,
 configuration and Module.symvers. The guest needs neither headers nor a
 compiler. A missing tree, failed build or rejected module fails the run.
 
@@ -78,10 +78,10 @@ program a later retry instead of the requested expiry. The module
 uses that programmed event, so a jump can pass the original expiry
 in this case.
 
-The virtual run takes a guest lock before changing the disk layout or
+The timewarp run takes a guest lock before changing the disk layout or
 timeout configuration. The pre-run cleanup happens on ordinary time.
 Before changing clock settings the supervisor saves the keepalive
-values, service states and wall time target in `/run/ltvm-clock.json`.
+values, service states and wall time target in `/run/ltvm-timewarp.json`.
 It stops and temporarily masks installed time services it knows about,
 including chronyd, ntpd, systemd-timesyncd and phc2sys. It refuses to
 run if adjtimex still reports a nonzero frequency correction or a
@@ -100,7 +100,7 @@ back while those deadlines are live can postpone eviction. While a
 Lustre mount or the ptlrpc module remains, the supervisor leaves the
 wall clock ahead and time sync suspended. It saves the cumulative
 `wall_ahead_ns` and the target difference between realtime and monotonic.
-After the suite child exits, virtual clock cleanup with no such mount
+After the suite child exits, timewarp cleanup with no such mount
 and no ptlrpc steps wall time back for all accumulated skips and restores
 the original masks and active services. A mid-run stop leaves the wall
 correction pending until the child exits. A VM kept mounted can stay
@@ -133,7 +133,7 @@ The supervisor waits for the child before publishing completion.
 
 If the supervisor dies, the grant expires after three seconds of
 unmodified guest kvm-clock time. The child inherits the lock, so an
-orphan blocks a new virtual run. With no owner, the next virtual run
+orphan blocks a new timewarp run. With no owner, the next timewarp run
 repairs interrupted changes under the lock before touching the layout
 or mounts. The saved target lets cleanup retry a wall step without
 subtracting the same interval twice. A failed repair prevents launch.
@@ -244,13 +244,13 @@ prevents a jump. An asynchronous request can have no such waiter.
 
 Avoid CPU hotplug, migration and suspend during a run. The order of
 concurrent operations can change. Recheck a new timeout or space failure
-on an ordinary VM. The virtual clock does not provide deterministic
+on an ordinary VM. Timewarp does not provide deterministic
 execution or replay.
 
 ## Results
 
 `ltvm suite collect` and `suite run --wait` print the time skipped and
-jump count. The run directory contains `virtual-clock.json` with
+jump count. The run directory contains `timewarp.json` with
 `run_id`, `enabled`, `jumps`, `skipped_ns`, `longest_ns`, `vetoes`,
 `nudges`, `overflow` and `wall_ahead_ns`. Vetoes count rejected idle
 decisions due to stale deadlines. Nudges count CPUs asked to refresh
@@ -259,10 +259,10 @@ them. Only the wall time still owed accumulates across jobs.
 Collection stages a run and refuses a destination owned by another run
 or another clock mode. It preserves existing files after a failed
 transfer. The JSON
-summary and queue attempts carry the data under `virtual_clock`. The
-queue also saves `virtual_clock_requested` per attempt. An incomplete
+summary and queue attempts carry the data under `timewarp`. The
+queue also saves `timewarp_requested` per attempt. An incomplete
 record means final counters were unavailable. Guest durations include
-the skipped time. Queue wall time is measured on the host. Virtual runs
+the skipped time. Queue wall time is measured on the host. Timewarp runs
 and failed transfers do not train the ordinary suite timing store.
 After a terminal status, the queue allows 60 seconds to verify and
 collect the same run even if its execution deadline passed. If a
@@ -293,7 +293,7 @@ lease runs on guest kvm-clock, so it does not age while the VM is
 paused. The queue requires a fresh acknowledgement from the restored
 run directory.
 
-Each virtual launch checks actual guest state. It resets an ownerless
+Each timewarp launch checks actual guest state. It resets an ownerless
 module, including a loaded but disabled one, and repairs any saved
 settings subject to the mounted Lustre rule above. It then loads a
 fresh module with zero counters. An older snapshot can rewind the
@@ -316,7 +316,7 @@ dropped before the device hook, jumps can continue until the next scan.
 
 ## Remote timer test
 
-The separate module in `tests/virtual_clock` measures whether CPU 1
+The separate module in `tests/timewarp` measures whether CPU 1
 arming a timer on idle CPU 0 causes a jump past its deadline. Build it
 against the guest kernel with `make -C "$build_tree" M="$test_dir" modules`
 using the absolute test directory. In a disposable two CPU guest with

@@ -110,7 +110,7 @@ class TestReadCommand:
         assert got["env"] == {"X": "1"}
         assert got["suite"] == "sanity"
 
-    def test_virtual_supervisor_preserves_auster_record(self) -> None:
+    def test_timewarp_supervisor_preserves_auster_record(self) -> None:
         args = dict(
             run_id="run",
             libdir=LIBDIR,
@@ -119,9 +119,7 @@ class TestReadCommand:
             env=["SHARED_KEY=same", "T32IMAGE=/tmp/image"],
         )
         ordinary = rr.read_command(suite_run.run_script(**args))
-        virtual = rr.read_command(
-            suite_run.run_script(**args, virtual_clock=True)
-        )
+        virtual = rr.read_command(suite_run.run_script(**args, timewarp=True))
         assert ordinary == virtual
         assert ordinary["env"]["SHARED_KEY"] == "same"
         for record in (ordinary, virtual):

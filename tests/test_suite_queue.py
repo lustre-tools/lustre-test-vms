@@ -168,8 +168,7 @@ class FakeOps(sq.Ops):
                 "done",
                 rc=s.get("rc", 0),
                 clock_stopped=bool(
-                    self.cfg.get("virtual_clock")
-                    and s.get("clock_stopped", True)
+                    self.cfg.get("timewarp") and s.get("clock_stopped", True)
                 ),
             )
         if v == "crash":

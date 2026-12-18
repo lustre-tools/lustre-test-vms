@@ -278,7 +278,7 @@ def run_script(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
     layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
@@ -320,13 +320,13 @@ def run_script(
         *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
         f"echo $$ > {d}/pid",
     ]
-    if virtual_clock:
+    if timewarp:
         # A snapshot may include a supervisor and its still running suite.
         lines += [
-            "exec 9>/run/ltvm-clock.lock",
-            "flock -n 9 || { echo 'another virtual clock run is active' >&2; "
+            "exec 9>/run/ltvm-timewarp.lock",
+            "flock -n 9 || { echo 'another timewarp run is active' >&2; "
             f"echo rc=125 > {d}/done; exit 125; }}",
-            "touch /run/ltvm-clock.active",
+            "touch /run/ltvm-timewarp.active",
             "(",
             "set -e",
             f"python3 {d}/guest.py --reset --keep-active",
@@ -374,7 +374,7 @@ def run_script(
             f" auster > {d}/auster",
         ]
     run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
-    if virtual_clock:
+    if timewarp:
         lines.append(
             f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
         )
@@ -387,7 +387,7 @@ def launch_command(
     run_id: str,
     boots: dict[str, str] | None = None,
     *,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
 ) -> str:
     """Install run.sh from stdin and start it detached.
 
@@ -410,10 +410,10 @@ def launch_command(
         [
             "set -e",
             f"mkdir -p {SUITE_ROOT}",
-            *(active_run_check().splitlines() if virtual_clock else []),
+            *(active_run_check().splitlines() if timewarp else []),
             f"mkdir {d}",
-            f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/clock-requested"
-            if virtual_clock
+            f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/timewarp-requested"
+            if timewarp
             else f"cat > {d}/run.sh",
             f"date +%s > {d}/started",
             *keep,
@@ -429,7 +429,7 @@ def launch_command(
     )
 
 
-def probe_script(run_id: str | None, *, virtual_clock: bool = False) -> str:
+def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
     """Shell that reports the node's clock, uptime and boot_id, then one
     tab-separated line per run: id, rc (empty until done), whether
     run.sh is alive, start time, the last `== test` line, and the
@@ -437,20 +437,20 @@ def probe_script(run_id: str | None, *, virtual_clock: bool = False) -> str:
     ids = run_id if run_id else "*"
     exists = (
         "[[ -e $id/started || -e $id/run.sh || -e $id/pid || -e $id/done ]]"
-        if virtual_clock
+        if timewarp
         else "[[ -d $id ]]"
     )
     stopped = (
         "stopped=0\n\t[[ -e $id/clock-stopped ]] && stopped=1\n\t"
-        if virtual_clock
+        if timewarp
         else ""
     )
     fmt = (
         "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
-        if virtual_clock
+        if timewarp
         else "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
     )
-    ack = ' "$stopped"' if virtual_clock else ""
+    ack = ' "$stopped"' if timewarp else ""
     return f"""\
 printf 'node\\t%s\\t%s\\t%s\\n' "$(date +%s)" "$(cut -d. -f1 /proc/uptime)" \\
 	"$(cat {BOOT_ID} 2>/dev/null)"
@@ -475,11 +475,11 @@ done
 
 
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
-VIRTUAL_RUN_SUFFIX = "-vclock"
+TIMEWARP_RUN_SUFFIX = "-timewarp"
 
 
-def is_virtual_run_id(run_id: str) -> bool:
-    return run_id.endswith(VIRTUAL_RUN_SUFFIX)
+def is_timewarp_run_id(run_id: str) -> bool:
+    return run_id.endswith(TIMEWARP_RUN_SUFFIX)
 
 
 def _int(text: str) -> int | None:
@@ -659,13 +659,13 @@ def query(
     t: SuiteTarget,
     run_id: str | None = None,
     report_done: bool = False,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
 ) -> list[RunStatus]:
     """The state of one run, or of every run, on the target.
     *report_done* checks a finished run's nodes for a reboot too."""
     r = _ssh(
         t.exec_node,
-        probe_script(run_id, virtual_clock=virtual_clock),
+        probe_script(run_id, timewarp=timewarp),
         timeout=60,
     )
     if r.returncode != 0:
@@ -742,7 +742,7 @@ def _results_files(root: Path) -> list[Path]:
 
 _STAGE_PREFIX = ".ltvm-collect-"
 _STAGE_MARKER = ".ltvm-stage"
-RESULT_CLOCK_MARKER = ".ltvm-virtual-clock"
+RESULT_CLOCK_MARKER = ".ltvm-timewarp"
 
 
 def is_stage(path: Path) -> bool:
@@ -763,18 +763,18 @@ def prune_stages(directory: str, dirs: list[str]) -> None:
 
 def _discover_results(root: Path) -> tuple[list[Path], bool]:
     files: list[Path] = []
-    virtual = False
+    warped = False
     for directory, dirs, names in os.walk(root):
         prune_stages(directory, dirs)
         if "results.yml" in names:
             files.append(Path(directory) / "results.yml")
-        virtual |= "clock-requested" in names or "virtual-clock.json" in names
-    return sorted(files), virtual
+        warped |= "timewarp-requested" in names or "timewarp.json" in names
+    return sorted(files), warped
 
 
 def _clock_present(root: Path) -> bool:
-    return (root / "clock-requested").exists() or (
-        root / "virtual-clock.json"
+    return (root / "timewarp-requested").exists() or (
+        root / "timewarp.json"
     ).exists()
 
 
@@ -788,8 +788,8 @@ def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
         "wall_ahead_ns",
     )
     try:
-        marker = (root / "clock-requested").read_text().strip()
-        stats = json.loads((root / "virtual-clock.json").read_text())
+        marker = (root / "timewarp-requested").read_text().strip()
+        stats = json.loads((root / "timewarp.json").read_text())
         if (
             marker
             and (run_id is None or marker == run_id)
@@ -807,9 +807,7 @@ def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
     return {"incomplete": True}
 
 
-def summarize(
-    root: Path, *, virtual_clock: bool | None = None
-) -> dict[str, Any]:
+def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
     """Counts by status, the failures, and the subtests that never got
     a status (the suite stopped during them), from every results.yml
     under *root*.
@@ -825,9 +823,9 @@ def summarize(
     unfinished: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []
     parsed: list[dict[str, Any]] = []
-    if virtual_clock is None:
-        virtual_clock = _clock_present(root)
-    if virtual_clock:
+    if timewarp is None:
+        timewarp = _clock_present(root)
+    if timewarp:
         files = [] if inside_stage(root) else _discover_results(root)[0]
     else:
         files = _results_files(root)
@@ -867,8 +865,8 @@ def summarize(
         ),
         "results_files": [str(p) for p in files],
     }
-    if virtual_clock:
-        summary["virtual_clock"] = clock_stats(root)
+    if timewarp:
+        summary["timewarp"] = clock_stats(root)
     return summary
 
 
@@ -930,14 +928,12 @@ def _publish_results(src: Path, dest: Path) -> None:
 def _check_collection(src: Path, dest: Path, run_id: str) -> None:
     incoming = _clock_present(src)
     existing = [p for p in dest.iterdir() if p != src]
-    incoming_marker = src / "clock-requested"
+    incoming_marker = src / "timewarp-requested"
     if (
         not incoming_marker.is_file()
         or incoming_marker.read_text().strip() != run_id
     ):
-        die(
-            f"Collected virtual clock results belong to another run, not {run_id}."
-        )
+        die(f"Collected timewarp results belong to another run, not {run_id}.")
     owner = dest / "ltvm-run-id"
     if owner.is_file():
         if owner.read_text().strip() != run_id:
@@ -945,18 +941,19 @@ def _check_collection(src: Path, dest: Path, run_id: str) -> None:
                 f"{dest} contains results from another run. Use a fresh results directory."
             )
     elif (
-        _discover_results(dest)[0] and not (dest / "clock-requested").is_file()
+        _discover_results(dest)[0]
+        and not (dest / "timewarp-requested").is_file()
     ):
         die(f"{dest} contains ordinary results. Use a fresh results directory.")
     if _clock_present(dest):
-        marker = dest / "clock-requested"
+        marker = dest / "timewarp-requested"
         if (
             not incoming
             or not marker.is_file()
             or marker.read_text().strip() != run_id
         ):
             die(
-                f"{dest} contains virtual clock results. Use a fresh results directory."
+                f"{dest} contains timewarp results. Use a fresh results directory."
             )
         if any(
             not (src / p.relative_to(dest)).is_file()
@@ -969,7 +966,7 @@ def _check_collection(src: Path, dest: Path, run_id: str) -> None:
             dest, run_id
         ).get("incomplete"):
             die(
-                f"Incomplete virtual clock results for {run_id}. Use a fresh results directory."
+                f"Incomplete timewarp results for {run_id}. Use a fresh results directory."
             )
     elif incoming and owner.is_file() and any(p != owner for p in existing):
         die(f"{dest} contains ordinary results. Use a fresh results directory.")
@@ -981,7 +978,7 @@ def _check_collection(src: Path, dest: Path, run_id: str) -> None:
             f"{dest} contains results missing from this run. Use a fresh results directory."
         )
     if incoming and clock_stats(src, run_id).get("incomplete"):
-        (src / "virtual-clock.json").write_text('{"incomplete": true}\n')
+        (src / "timewarp.json").write_text('{"incomplete": true}\n')
 
 
 class TerminalChanged(Exception):
@@ -989,7 +986,7 @@ class TerminalChanged(Exception):
 
 
 class CollectionRejected(SystemExit):
-    """An ordinary collection found virtual clock results at its destination."""
+    """An ordinary collection found timewarp results at its destination."""
 
 
 def _rsync(
@@ -1027,17 +1024,17 @@ def collect(
     debug_logs: bool = False,
     timeout: float | None = None,
     terminal: RunStatus | None = None,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
     were and they could be counted.  With *timeout*, rsync gives up
     after that long, or after 5 minutes without I/O
     (subprocess.TimeoutExpired)."""
     dest.mkdir(parents=True, exist_ok=True)
-    if not virtual_clock:
-        if (dest / "clock-requested").is_file():
+    if not timewarp:
+        if (dest / "timewarp-requested").is_file():
             print(
-                f"error: {dest} contains virtual clock results. "
+                f"error: {dest} contains timewarp results. "
                 "Use a fresh results directory.",
                 file=sys.stderr,
             )
@@ -1120,7 +1117,7 @@ def collected_dir(target: str, run_id: str) -> Path | None:
 def check_dest(
     dest: Path,
     run_id: str | None = None,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
     *,
     check_marker: bool = True,
 ) -> None:
@@ -1134,10 +1131,10 @@ def check_dest(
         die(f"results dir {dest}: {d} is not writable")
     if d != dest:
         return
-    if not virtual_clock:
-        if check_marker and (dest / "clock-requested").is_file():
+    if not timewarp:
+        if check_marker and (dest / "timewarp-requested").is_file():
             die(
-                f"{dest} contains virtual clock results. Use a fresh results directory."
+                f"{dest} contains timewarp results. Use a fresh results directory."
             )
         return
     if run_id is None:
@@ -1150,7 +1147,7 @@ def check_dest(
     if _discover_results(dest)[0] and not _clock_present(dest):
         die(f"{dest} contains ordinary results. Use a fresh results directory.")
     if _clock_present(dest):
-        marker = dest / "clock-requested"
+        marker = dest / "timewarp-requested"
         if not marker.is_file() or marker.read_text().strip() != run_id:
             die(
                 f"{dest} contains results from another run. Use a fresh results directory."
@@ -1171,11 +1168,11 @@ def print_summary(
     print(f"{status.run_id}: {status.label()}, results in {dest}")
     for w in status.warnings():
         print(f"  warning: {w}")
-    clock = summary.get("virtual_clock")
+    clock = summary.get("timewarp")
     if clock is not None:
         if "skipped_ns" in clock:
             print(
-                f"  virtual clock skipped {clock['skipped_ns'] / 1e9:.3f}s "
+                f"  timewarp skipped {clock['skipped_ns'] / 1e9:.3f}s "
                 f"in {clock['jumps']} jumps"
             )
             if clock.get("overflow"):
@@ -1183,7 +1180,7 @@ def print_summary(
                     "  warning: clock stopped skipping after an I/O tracking allocation failed"
                 )
         else:
-            print("  virtual clock statistics incomplete")
+            print("  timewarp statistics incomplete")
     c = summary["counts"]
     other = sum(n for s, n in c.items() if s not in ("PASS", "SKIP"))
     print(f"  {c.get('PASS', 0)} pass, {other} fail, {c.get('SKIP', 0)} skip")
@@ -1254,9 +1251,9 @@ def _emit(data: dict[str, Any]) -> None:
 
 
 _CHECK_CLOCK = """\
-if [[ -e /run/ltvm-clock.json || -e /run/ltvm-clock.active ]]; then
-    echo 'Virtual clock active or unrecovered.' >&2
-    echo 'Wait for the suite to exit, then use --virtual-clock to recover or recreate the VM.' >&2
+if [[ -e /run/ltvm-timewarp.json || -e /run/ltvm-timewarp.active ]]; then
+    echo 'Timewarp active or unrecovered.' >&2
+    echo 'Wait for the suite to exit, then use --timewarp to recover or recreate the VM.' >&2
     exit 125
 fi
 """
@@ -1332,7 +1329,7 @@ def _start_unlocked(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
@@ -1345,22 +1342,20 @@ def _start_unlocked(
     """
     from .vm_commands import _os_family_for_vm
 
-    if virtual_clock and (t.kind != "vm" or t.nodes != [t.exec_node]):
-        raise RuntimeError(
-            "--virtual-clock requires a single VM, not a cluster"
-        )
+    if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
+        raise RuntimeError("--timewarp requires a single VM, not a cluster")
     exec_vm = VMInfo.load(t.exec_node)
-    if virtual_clock:
-        from .virtual_clock import check_guest, payload
+    if timewarp:
+        from .timewarp import check_guest, payload
 
         check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
     boots = {}
-    if virtual_clock:
+    if timewarp:
         boots = boot_ids(t.nodes, before=active_run_check())
     layout = ""
-    if virtual_clock:
+    if timewarp:
         from .deploy import test_disks_script
 
         layout = test_disks_script(
@@ -1384,14 +1379,14 @@ def _start_unlocked(
         reformat=reformat,
         slow=slow,
         short_timeouts=short_timeouts,
-        virtual_clock=virtual_clock,
+        timewarp=timewarp,
         layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
         stop_on_error=stop_on_error,
         mount_only=mount_only,
     )
-    if virtual_clock:
+    if timewarp:
         script = payload(exec_vm, script)
     else:
         boots = boot_ids(
@@ -1401,7 +1396,7 @@ def _start_unlocked(
         )
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boots, virtual_clock=virtual_clock),
+        launch_command(run_id, boots, timewarp=timewarp),
         stdin=script,
         timeout=60,
     )
@@ -1501,14 +1496,14 @@ def start(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
     mount_only: bool = False,
 ) -> None:
     lock = (
         vm_claim.deploy_lock(t.exec_node, required=True)
-        if virtual_clock
+        if timewarp
         else contextlib.nullcontext()
     )
     with lock:
@@ -1525,7 +1520,7 @@ def start(
             reformat=reformat,
             slow=slow,
             short_timeouts=short_timeouts,
-            virtual_clock=virtual_clock,
+            timewarp=timewarp,
             keep_mounted=keep_mounted,
             reuse=reuse,
             mount_only=mount_only,
@@ -1588,7 +1583,7 @@ def learn(
     fstype: str | None = None,
     shape_tag: str = "",
     skip: set[str] | None = None,
-    virtual_clock: bool | None = None,
+    timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
@@ -1604,9 +1599,9 @@ def learn(
 
     if short_timeouts_run(dest):
         return 0
-    if virtual_clock is None:
-        virtual_clock = (dest / "clock-requested").is_file()
-    if virtual_clock:
+    if timewarp is None:
+        timewarp = (dest / "timewarp-requested").is_file()
+    if timewarp:
         # Keep the timing store on the default profile.
         return 0
     files = _results_files(dest)
@@ -1645,7 +1640,7 @@ def learn(
 
 
 def cmd_suite_run(args: argparse.Namespace) -> int:
-    if not getattr(args, "virtual_clock", False):
+    if not getattr(args, "timewarp", False):
         return _run_suite(args)
     # An external timeout sends TERM. Stop the clock as on Ctrl-C.
     old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -1710,12 +1705,12 @@ def _run_suite(args: argparse.Namespace) -> int:
     require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
-    virtual_clock = getattr(args, "virtual_clock", False)
-    if virtual_clock and t.kind != "vm":
-        die("--virtual-clock requires a single VM, not a cluster")
+    timewarp = getattr(args, "timewarp", False)
+    if timewarp and t.kind != "vm":
+        die("--timewarp requires a single VM, not a cluster")
     vm_claim.require_all(t.nodes, "run a suite on")
     _require_up(t, t.nodes)
-    if not virtual_clock:
+    if not timewarp:
         try:
             busy = [s for s in query(t) if s.state == "running"]
         except Unreachable as e:
@@ -1728,12 +1723,12 @@ def _run_suite(args: argparse.Namespace) -> int:
             )
 
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
-    if virtual_clock:
-        run_id += VIRTUAL_RUN_SUFFIX
+    if timewarp:
+        run_id += TIMEWARP_RUN_SUFFIX
     dest = results_dest(results_dir, t.name, run_id)
     if args.wait:
-        if virtual_clock:
-            check_dest(dest, run_id, virtual_clock)
+        if timewarp:
+            check_dest(dest, run_id, timewarp)
         else:
             check_dest(dest, run_id, check_marker=False)
     requested = requested_subtests(t, args.suite, sel) if sel else None
@@ -1750,14 +1745,14 @@ def _run_suite(args: argparse.Namespace) -> int:
             reformat=not args.no_reformat,
             slow=args.slow,
             short_timeouts=getattr(args, "short_timeouts", False),
-            virtual_clock=virtual_clock,
+            timewarp=timewarp,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     except RuntimeError as e:
         die(str(e))
     except KeyboardInterrupt:
-        if virtual_clock:
+        if timewarp:
             stop_clock(t.exec_node, run_id)
         raise
     if requested:
@@ -1780,7 +1775,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 f"started on {t.exec_node}:{run_dir(run_id)}; "
                 f"`ltvm suite status {t.name} {run_id}`, then "
                 f"`ltvm suite collect {t.name} {run_id}"
-                f"{' --virtual-clock' if virtual_clock else ''}`, which puts "
+                f"{' --timewarp' if timewarp else ''}`, which puts "
                 f"the results in {dest}",
                 file=sys.stderr,
             )
@@ -1798,10 +1793,10 @@ def _run_suite(args: argparse.Namespace) -> int:
             getattr(args, "debug_logs", False),
             requested=requested,
             require=require,
-            virtual_clock=virtual_clock,
+            timewarp=timewarp,
         )
     except KeyboardInterrupt:
-        if virtual_clock:
+        if timewarp:
             stop_clock(t.exec_node, run_id)
         raise
 
@@ -1827,7 +1822,7 @@ def stop_clock(node: str, run_id: str) -> bool:
         return True
     except (OSError, RuntimeError, VMNotFound) as e:
         print(
-            f"warning: could not stop virtual clock on {node}: {e}",
+            f"warning: could not stop timewarp on {node}: {e}",
             file=sys.stderr,
         )
         return False
@@ -1889,7 +1884,7 @@ def _wait_and_collect(
     *,
     requested: dict[str, Any] | None = None,
     require: str | None = None,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -1899,8 +1894,8 @@ def _wait_and_collect(
         now = time.monotonic()
         try:
             found = (
-                query(t, run_id, virtual_clock=True)
-                if virtual_clock
+                query(t, run_id, timewarp=True)
+                if timewarp
                 else query(t, run_id)
             )
         except Unreachable as e:
@@ -1934,27 +1929,27 @@ def _wait_and_collect(
                 file=sys.stderr,
             )
             return EXIT_TIMEOUT
-        if virtual_clock:
+        if timewarp:
             # An open SSH connection holds the guest clock.
             time.sleep(10)
         else:
             _pause(t, run_id, POLL_SECONDS)
 
-    if virtual_clock:
-        skipped = collect(t, run_id, dest, debug_logs, virtual_clock=True)
+    if timewarp:
+        skipped = collect(t, run_id, dest, debug_logs, timewarp=True)
     else:
         skipped = collect(t, run_id, dest, debug_logs)
     run_record.write(t, run_id, dest)
     if requested:
         suite_require.save(dest, requested)
-    if not virtual_clock:
-        learn(dest, virtual_clock=False)
-    summary = summarize(dest, virtual_clock=virtual_clock)
+    if not timewarp:
+        learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
     )
     if use_json:
-        data = _collect_json(t, status, summary, dest, skipped, virtual_clock)
+        data = _collect_json(t, status, summary, dest, skipped, timewarp)
         if require and summary["requested"]:
             data["require"] = require
             data["unmet"] = unmet
@@ -1977,25 +1972,23 @@ def _collect_json(
     summary: dict[str, Any],
     dest: Path,
     skipped: tuple[int, int] | None = None,
-    virtual_clock: bool = False,
+    timewarp: bool = False,
 ) -> dict[str, Any]:
     rec = run_record.load(dest) or {}
     return {
         "target": t.name,
         "node": t.exec_node,
         "dest": str(dest),
-        "status": status_json(status, virtual_clock),
+        "status": status_json(status, timewarp),
         "debug_logs_skipped": skipped[0] if skipped else 0,
         "lustre_from": rec.get("lustre_from"),
         **summary,
     }
 
 
-def status_json(
-    status: RunStatus, virtual_clock: bool = False
-) -> dict[str, Any]:
+def status_json(status: RunStatus, timewarp: bool = False) -> dict[str, Any]:
     data = asdict(status)
-    if not virtual_clock:
+    if not timewarp:
         data.pop("clock_stopped")
     return data
 
@@ -2007,8 +2000,8 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
     _require_up(t, [t.exec_node])
     try:
         found = (
-            query(t, args.run_id, virtual_clock=True)
-            if args.run_id and is_virtual_run_id(args.run_id)
+            query(t, args.run_id, timewarp=True)
+            if args.run_id and is_timewarp_run_id(args.run_id)
             else query(t, args.run_id)
         )
     except Unreachable as e:
@@ -2027,7 +2020,7 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
                     {
                         **status_json(
                             s,
-                            is_virtual_run_id(s.run_id)
+                            is_timewarp_run_id(s.run_id)
                             if args.run_id
                             else False,
                         ),
@@ -2061,13 +2054,13 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     check_name("run id", args.run_id)
     t = resolve_target(args.target)
     _require_up(t, [t.exec_node])
-    virtual_clock = getattr(args, "virtual_clock", False) or is_virtual_run_id(
+    timewarp = getattr(args, "timewarp", False) or is_timewarp_run_id(
         args.run_id
     )
     try:
         found = (
-            query(t, args.run_id, virtual_clock=True)
-            if virtual_clock
+            query(t, args.run_id, timewarp=True)
+            if timewarp
             else query(t, args.run_id)
         )
     except Unreachable as e:
@@ -2076,18 +2069,18 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
         die(f"no run {args.run_id} on {t.exec_node}", EXIT_NOT_FOUND)
     status = found[0]
     dest = results_dest(args.results_dir, t.name, args.run_id)
-    if virtual_clock:
-        check_dest(dest, args.run_id, virtual_clock)
+    if timewarp:
+        check_dest(dest, args.run_id, timewarp)
     else:
         check_dest(dest, args.run_id, check_marker=False)
     _note(f"collecting {args.run_id} to {dest}", args.json)
-    if virtual_clock:
+    if timewarp:
         skipped = collect(
             t,
             args.run_id,
             dest,
             getattr(args, "debug_logs", False),
-            virtual_clock=True,
+            timewarp=True,
         )
     else:
         skipped = collect(
@@ -2098,11 +2091,11 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
         )
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
-        if not virtual_clock:
-            learn(dest, virtual_clock=False)
-    summary = summarize(dest, virtual_clock=virtual_clock)
+        if not timewarp:
+            learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
     if args.json:
-        _emit(_collect_json(t, status, summary, dest, skipped, virtual_clock))
+        _emit(_collect_json(t, status, summary, dest, skipped, timewarp))
     else:
         print_summary(status, summary, dest, skipped)
         if status.state == "running":

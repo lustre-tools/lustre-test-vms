@@ -948,12 +948,12 @@ that only skips on the shape stops the farm.  `--prep SCRIPT` runs a
 script on every node first (a fail_loc hook, a test of your own).
 docs/FLAKE_FARM.md has the details.
 
-`--virtual-clock` on a single VM queue (or `create` plus `suite run`)
+`--timewarp` on a single VM queue (or `create` plus `suite run`)
 skips guest time while the VM is idle: recovery-small ran about 5
 times faster and replay-single about 3.5 times, with the same results.
 Off by default; single x86_64 Rocky 9 or 10 VMs only, no clusters.
 Results record the skipped time, and its runs stay out of the timing
-store.  Read `docs/VIRTUAL_CLOCK.md` before relying on it.
+store.  Read `docs/TIMEWARP.md` before relying on it.
 
 `--dial PCT` (try it with `--dry-run` first) runs only the subtests
 with the most bugs caught per GB-hour of VM RAM (by Autotest's last

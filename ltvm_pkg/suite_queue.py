@@ -348,8 +348,8 @@ class Ops:
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
-        if c.get("virtual_clock"):
-            argv.append("--virtual-clock")
+        if c.get("timewarp"):
+            argv.append("--timewarp")
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
@@ -817,7 +817,7 @@ class Ops:
                 env=env,
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
-                virtual_clock=bool(self.cfg.get("virtual_clock")),
+                timewarp=bool(self.cfg.get("timewarp")),
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
             )
@@ -825,18 +825,18 @@ class Ops:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
 
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
-        if self.cfg.get("virtual_clock"):
+        if self.cfg.get("timewarp"):
             time.sleep(min(seconds, 10))
             return None
         return suite_run.wait_for(self._t(vm), run_id, seconds, progress=True)
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
-        if self.cfg.get("virtual_clock"):
+        if self.cfg.get("timewarp"):
             found = suite_run.query(
                 self._t(vm),
                 run_id,
                 report_done=True,
-                virtual_clock=True,
+                timewarp=True,
             )
         else:
             found = suite_run.query(self._t(vm), run_id, report_done=True)
@@ -851,7 +851,7 @@ class Ops:
         terminal: RunStatus | None = None,
     ) -> bool:
         try:
-            if self.cfg.get("virtual_clock"):
+            if self.cfg.get("timewarp"):
                 suite_run.collect(
                     self._t(vm),
                     run_id,
@@ -859,7 +859,7 @@ class Ops:
                     bool(self.cfg.get("debug_logs")),
                     timeout=timeout,
                     terminal=terminal,
-                    virtual_clock=True,
+                    timewarp=True,
                 )
             else:
                 suite_run.collect(
@@ -1254,7 +1254,7 @@ class Queue:
     def stop(self) -> None:
         with self.lock:
             running = []
-            if self.cfg.get("virtual_clock"):
+            if self.cfg.get("timewarp"):
                 for job in self.jobs():
                     if job.get("vm") and job["state"] == "running":
                         att = job["attempts"][-1]
@@ -1262,7 +1262,7 @@ class Queue:
                         running.append((job["vm"], att["run_id"]))
             if not self.save(force=True) and running:
                 print(
-                    "warning: virtual clock stop intent was not saved; "
+                    "warning: timewarp stop intent was not saved; "
                     "a resumed queue will stop adopted runs",
                     file=sys.stderr,
                     flush=True,
@@ -1728,16 +1728,14 @@ class Queue:
         # An attempt a dead runner or failed worker dropped may have
         # left results here.
         shutil.rmtree(self.dest(job, n), ignore_errors=True)
-        if self.cfg.get("virtual_clock"):
-            run_id += suite_run.VIRTUAL_RUN_SUFFIX
+        if self.cfg.get("timewarp"):
+            run_id += suite_run.TIMEWARP_RUN_SUFFIX
         att: dict[str, Any] = {
             "n": n,
             "vm": vm,
             "shape": job_shape(job),
             **(
-                {"virtual_clock_requested": True}
-                if self.cfg.get("virtual_clock")
-                else {}
+                {"timewarp_requested": True} if self.cfg.get("timewarp") else {}
             ),
             "run_id": run_id,
             "only": job.get("only"),
@@ -1746,7 +1744,7 @@ class Queue:
             "verdict": None,
             **(
                 {}
-                if self.cfg.get("virtual_clock")
+                if self.cfg.get("timewarp")
                 else {"dest": str(self.dest(job, n).relative_to(self.qdir))}
             ),
         }
@@ -1757,7 +1755,7 @@ class Queue:
         except RestoreLost as e:
             return self.restore_lost(vm, job, str(e))
         with self.lock:
-            if self.stopping and self.cfg.get("virtual_clock"):
+            if self.stopping and self.cfg.get("timewarp"):
                 return Outcome("stopped", rebuild=False)
             job["attempts"].append(att)
             job["state"] = "running"
@@ -2120,7 +2118,7 @@ class Queue:
             return True
 
         if (seen := att.get("seen_done")) is not None and not att.get(
-            "virtual_clock_requested"
+            "timewarp_requested"
         ):
             # prepare_resume saw the run end; contact may be gone now.
             status = RunStatus(rid, "done", rc=seen.get("rc"))
@@ -2135,7 +2133,7 @@ class Queue:
                 continue
             if needs_stop:
                 if (
-                    att.get("virtual_clock_requested")
+                    att.get("timewarp_requested")
                     and stop_attempted
                     and verification_expired()
                 ):
@@ -2234,7 +2232,7 @@ class Queue:
                     f"{job['id']}"
                 )
             if status.state == "done":
-                if att.get("virtual_clock_requested"):
+                if att.get("timewarp_requested"):
                     if terminal_deadline is None:
                         terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
                     try:
@@ -2379,9 +2377,7 @@ class Queue:
             verdict = "evicted"
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
-        requested = att.get(
-            "virtual_clock_requested", self.cfg.get("virtual_clock")
-        )
+        requested = att.get("timewarp_requested", self.cfg.get("timewarp"))
         if requested and verdict == "timeout":
             with self.lock:
                 att["clock_stop_requested"] = True
@@ -2469,7 +2465,7 @@ class Queue:
                     )
                     att.pop("dest", None)
                     att["collection_error"] = (
-                        "destination contains virtual clock results"
+                        "destination contains timewarp results"
                     )
                     dest = None
                     verdict = "collection-rejected"
@@ -2498,7 +2494,7 @@ class Queue:
                             shutil.rmtree(dest, ignore_errors=True)
                             verdict = "collection-failed"
         summary = (
-            suite_run.summarize(dest, virtual_clock=bool(requested))
+            suite_run.summarize(dest, timewarp=bool(requested))
             if dest is not None
             and dest.is_dir()
             and (collected or not requested)
@@ -2506,7 +2502,7 @@ class Queue:
         )
         crashed = bool(att.get("rebooted"))
         rows = (
-            result_rows(dest, virtual_clock=bool(requested))
+            result_rows(dest, timewarp=bool(requested))
             if dest is not None and (collected or not requested)
             else []
         )
@@ -2531,7 +2527,7 @@ class Queue:
                 "zfs" if self.cfg.get("zfs") else None,
                 suite_shape.tag(self.ops.spec(job_shape(job)), self.cfg),
                 skip=omitted,
-                virtual_clock=False,
+                timewarp=False,
             )
         ran = sum(
             1
@@ -2587,8 +2583,8 @@ class Queue:
             att["rc"] = status.rc if status else None
             att["counts"] = summary["counts"]
             if requested:
-                stats = summary.get("virtual_clock", {})
-                att["virtual_clock"] = (
+                stats = summary.get("timewarp", {})
+                att["timewarp"] = (
                     stats
                     if collected and stats.get("run_id") == att["run_id"]
                     else {"incomplete": True}
@@ -2794,8 +2790,8 @@ class Queue:
             att["paused_s"] = round(paused, 1)
             att["ended"] = t
             att["verdict"] = "evicted"
-            if att.get("virtual_clock_requested"):
-                att["virtual_clock"] = {"incomplete": True}
+            if att.get("timewarp_requested"):
+                att["timewarp"] = {"incomplete": True}
             att["lost_s"] = round(max(0.0, killed - att["started"] - paused), 1)
             att["counts"] = {}
             job["evictions"] = int(job.get("evictions") or 0) + 1
@@ -2832,7 +2828,7 @@ class Queue:
         ):
             return only, None
         recorded = dict(rows)
-        if verdict == "cleanup-failed" and att.get("virtual_clock_requested"):
+        if verdict == "cleanup-failed" and att.get("timewarp_requested"):
             return [t for t in tests if not recorded.get(t)], None
         stopped = next(
             (
@@ -3789,7 +3785,7 @@ def subname(name: str) -> str:
 
 
 def result_rows(
-    dest: Path, *, virtual_clock: bool = False
+    dest: Path, *, timewarp: bool = False
 ) -> list[tuple[str, str | None]]:
     """(subtest, status) for every row of the results under *dest*."""
     if not dest.is_dir():
@@ -3798,7 +3794,7 @@ def result_rows(
         (subname(t["name"]), t.get("status"))
         for p in (
             suite_run._discover_results(dest)[0]
-            if virtual_clock
+            if timewarp
             else suite_run._results_files(dest)
         )
         for s in suite_run.parse_results(p.read_text(errors="replace"))
@@ -3880,11 +3876,11 @@ def prepare_resume(q: Queue) -> None:
                         if st.rebooted:
                             att["rebooted"] = list(st.rebooted)
             if alive and vm:
-                if q.cfg.get("virtual_clock") and att is not None:
+                if q.cfg.get("timewarp") and att is not None:
                     att["clock_stop_requested"] = True
                     adopted_clock = True
                     q.log(
-                        f"{vm}: stopping adopted virtual clock run {att['run_id']}"
+                        f"{vm}: stopping adopted timewarp run {att['run_id']}"
                     )
                 keep.add(vm)
                 continue
@@ -3894,7 +3890,7 @@ def prepare_resume(q: Queue) -> None:
             q.log(f"{job['id']}: its VM or run is gone; pending again")
     if not q.save() and adopted_clock:
         print(
-            "warning: adopted virtual clock stop intent was not saved; "
+            "warning: adopted timewarp stop intent was not saved; "
             "the resumed queue will stop the run",
             file=sys.stderr,
             flush=True,
@@ -3927,13 +3923,12 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for att in job["attempts"]:
         excluded = others | set(retry_exclusions(job, att.get("only")))
         if att.get("dest") and (
-            not att.get("virtual_clock_requested")
-            or not att.get("collection_error")
+            not att.get("timewarp_requested") or not att.get("collection_error")
         ):
             dest = qdir / att["dest"]
             files = (
                 suite_run._discover_results(dest)[0]
-                if att.get("virtual_clock_requested")
+                if att.get("timewarp_requested")
                 else suite_run._results_files(dest)
             )
             for p in files:
@@ -3954,7 +3949,7 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
                                 "job": job["id"],
                             }
                         if (
-                            att.get("virtual_clock_requested")
+                            att.get("timewarp_requested")
                             and att.get("verdict") == "cleanup-failed"
                             and t.get("status") not in (None, "PASS", "SKIP")
                         ):
@@ -4238,16 +4233,16 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             else {}
                         ),
                         **(
-                            {"virtual_clock_requested": True}
+                            {"timewarp_requested": True}
                             if a.get(
-                                "virtual_clock_requested",
-                                state["config"].get("virtual_clock"),
+                                "timewarp_requested",
+                                state["config"].get("timewarp"),
                             )
                             else {}
                         ),
                         **(
-                            {"virtual_clock": a["virtual_clock"]}
-                            if "virtual_clock" in a
+                            {"timewarp": a["timewarp"]}
+                            if "timewarp" in a
                             else {}
                         ),
                         **(
@@ -4869,11 +4864,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
-        **(
-            {"virtual_clock": True}
-            if getattr(args, "virtual_clock", False)
-            else {}
-        ),
+        **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
@@ -5749,10 +5740,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "snapshots"
         ):
             die("--resume keeps the queue's own --snapshots setting")
-        if getattr(args, "virtual_clock", False) and not saved["config"].get(
-            "virtual_clock"
+        if getattr(args, "timewarp", False) and not saved["config"].get(
+            "timewarp"
         ):
-            die("--resume keeps the queue's clock setting")
+            die("--resume keeps the queue's own --timewarp setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
@@ -5845,14 +5836,14 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die(str(e))
     if not jobs:
         die("the selections leave no subtest to run")
-    if cfg.get("virtual_clock"):
+    if cfg.get("timewarp"):
         from .cli.util import arch_for
-        from .virtual_clock import check_platform
+        from .timewarp import check_platform
         from .vm_state import DEFAULT_TARGET
 
         if any(j["kind"] != suite_shape.SINGLE for j in jobs):
             die(
-                "--virtual-clock requires single VM jobs, but the queue includes a cluster"
+                "--timewarp requires single VM jobs, but the queue includes a cluster"
             )
         ops = Ops(cfg, Path("."))
         for name in {job_shape(j) for j in jobs}:
@@ -6546,13 +6537,13 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
     shape = getattr(args, "shape", None) or ""
     fstype = suite_shape.store_key(args.fs, "" if shape == "single" else shape)
     added = 0
-    skipped_virtual = 0
+    skipped_timewarp = 0
     for d in args.import_dirs or []:
         root = Path(os.path.expanduser(d))
         if not root.is_dir():
             die(f"{root} is not a directory")
         paths, skipped = _import_results(root)
-        skipped_virtual += skipped
+        skipped_timewarp += skipped
         for p in paths:
             suites = suite_run.parse_results(p.read_text(errors="replace"))
             added += store.record(fstype, suites)
@@ -6580,8 +6571,8 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
                     "fstype": fstype,
                     "added": added,
                     **(
-                        {"skipped_virtual": skipped_virtual}
-                        if skipped_virtual
+                        {"skipped_timewarp": skipped_timewarp}
+                        if skipped_timewarp
                         else {}
                     ),
                     "suites": out,
@@ -6592,8 +6583,8 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
         return EXIT_OK
     if args.import_dirs:
         print(f"added {added} durations to {store.path}")
-        if skipped_virtual:
-            print(f"skipped {skipped_virtual} virtual clock results files")
+        if skipped_timewarp:
+            print(f"skipped {skipped_timewarp} timewarp results files")
     if not out:
         print(f"no {fstype} timings in {store.path}")
     for s in out:

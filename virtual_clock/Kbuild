@@ -1,1 +1,0 @@
-obj-m := ltvm_clock.o

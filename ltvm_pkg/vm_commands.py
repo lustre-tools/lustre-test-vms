@@ -1993,13 +1993,13 @@ def cmd_create(args: argparse.Namespace) -> None:
     except ValueError as e:
         die(str(e))
     kernel_args = getattr(args, "kernel_args", None)
-    if getattr(args, "virtual_clock", False):
-        from .virtual_clock import tickless_args
+    if getattr(args, "timewarp", False):
+        from .timewarp import tickless_args
 
         if getattr(args, "share_disks", False) or getattr(
             args, "disks_from", ""
         ):
-            die("--virtual-clock cannot run with shared data disks")
+            die("--timewarp cannot run with shared data disks")
         try:
             kernel_args = tickless_args(kernel_args or "")
         except ValueError as e:
@@ -2061,8 +2061,8 @@ def cmd_create(args: argparse.Namespace) -> None:
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
-    if getattr(args, "virtual_clock", False):
-        from .virtual_clock import check_platform
+    if getattr(args, "timewarp", False):
+        from .timewarp import check_platform
 
         try:
             check_platform(os_target, os_arts.arch)

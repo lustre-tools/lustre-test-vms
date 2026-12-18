@@ -18,8 +18,8 @@ from .target_config import TargetConfig
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo
 from .zfs_build import user_cache_root
 
-SRC = Path(__file__).resolve().parents[1] / "virtual_clock"
-FILES = ("Kbuild", "ltvm_clock.c")
+SRC = Path(__file__).resolve().parents[1] / "timewarp"
+FILES = ("Kbuild", "ltvm_timewarp.c")
 
 
 def tickless_args(args: str) -> str:
@@ -28,15 +28,13 @@ def tickless_args(args: str) -> str:
         if key.replace("-", "_") == "ntp_tick_adj" and not re.fullmatch(
             r"[+-]?(?:0[xX])?0+", value
         ):
-            raise ValueError(
-                f"--virtual-clock conflicts with --kernel-args {word}"
-            )
+            raise ValueError(f"--timewarp conflicts with --kernel-args {word}")
     for required in ("nohz=on", "ibt=off"):
         key = required.split("=")[0] + "="
         modes = [arg for arg in args.split() if arg.startswith(key)]
         if modes and modes[-1] != required:
             raise ValueError(
-                f"--virtual-clock conflicts with --kernel-args {modes[-1]}"
+                f"--timewarp conflicts with --kernel-args {modes[-1]}"
             )
         if not modes:
             args = f"{args} {required}".strip()
@@ -51,14 +49,14 @@ def check_platform(target: str, arch: str) -> None:
         or platform.system() != "Linux"
     ):
         raise RuntimeError(
-            "--virtual-clock requires an x86_64 Rocky 9 or 10 KVM guest"
+            "--timewarp requires an x86_64 Rocky 9 or 10 KVM guest"
         )
 
 
 def check_guest(vm: VMInfo) -> None:
     check_platform(vm.os_id, vm.arch)
     if vm.share_disks or vm.disks_from:
-        raise RuntimeError("--virtual-clock cannot run with shared data disks")
+        raise RuntimeError("--timewarp cannot run with shared data disks")
     for name in ClusterInfo.all_names():
         try:
             nodes = ClusterInfo.load(name).get_nodes()
@@ -66,7 +64,7 @@ def check_guest(vm: VMInfo) -> None:
             continue
         if any(n.name == vm.name for n in nodes):
             raise RuntimeError(
-                f"--virtual-clock cannot run on a member of cluster {name}"
+                f"--timewarp cannot run on a member of cluster {name}"
             )
 
 
@@ -80,12 +78,12 @@ def build(vm: VMInfo) -> Path:
         or not kernel_store._same_file(kernel.stat(), current.stat())
     ):
         raise RuntimeError(
-            "--virtual-clock needs the current kernel's matching build tree"
+            "--timewarp needs the current kernel's matching build tree"
         )
     release = tree / "include/config/kernel.release"
     if not release.is_file() or release.read_text().strip() != vm.kver:
         raise RuntimeError(
-            f"--virtual-clock needs a build tree for {vm.kver} at {tree}"
+            f"--timewarp needs a build tree for {vm.kver} at {tree}"
         )
     digest = hashlib.sha256()
     for path in [
@@ -95,8 +93,8 @@ def build(vm: VMInfo) -> Path:
     ]:
         digest.update(path.read_bytes())
     digest.update(vm.kver.encode())
-    out = user_cache_root() / "virtual-clock" / digest.hexdigest()
-    ko = out / "ltvm_clock.ko"
+    out = user_cache_root() / "timewarp" / digest.hexdigest()
+    ko = out / "ltvm_timewarp.ko"
     with shmrdma._kmod_lock(out):
         if not ko.is_file():
             out.mkdir(exist_ok=True)
@@ -126,7 +124,7 @@ def build(vm: VMInfo) -> Path:
                 )
                 if result.returncode:
                     raise RuntimeError(
-                        f"ltvm_clock build failed: {result.stdout}{result.stderr}"
+                        f"ltvm_timewarp build failed: {result.stdout}{result.stderr}"
                     )
                 (Path(tmp) / ko.name).replace(ko)
     return ko
@@ -146,4 +144,4 @@ def payload(vm: VMInfo, script: str) -> str:
             archive.addfile(info, io.BytesIO(data))
         return base64.b64encode(buf.getvalue()).decode()
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        raise RuntimeError(f"could not prepare --virtual-clock: {e}") from e
+        raise RuntimeError(f"could not prepare --timewarp: {e}") from e

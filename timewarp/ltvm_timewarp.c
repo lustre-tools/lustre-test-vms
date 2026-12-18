@@ -437,7 +437,7 @@ static int __init clock_init(void)
 	int i, rc;
 
 	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
-		pr_err("ltvm_clock: kernel IBT is enabled, boot with ibt=off\n");
+		pr_err("ltvm_timewarp: kernel IBT is enabled, boot with ibt=off\n");
 		return -EOPNOTSUPP;
 	}
 	rc = register_kprobe(&kp);
@@ -484,4 +484,4 @@ static void __exit clock_exit(void)
 module_init(clock_init);
 module_exit(clock_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("ltvm single guest virtual clock");
+MODULE_DESCRIPTION("ltvm single guest timewarp");
