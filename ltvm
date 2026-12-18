@@ -2035,6 +2035,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--kdump",
+        dest="kdump",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Collect crashes with kdump in the guest, as before: "
+            "crashkernel memory reserved and a crash kernel loaded.  "
+            "Off by default: QEMU dumps the guest's memory from the host "
+            "when it panics.  --kdump overrides [crash] kdump in "
+            "/etc/ltvm.conf; `ltvm vm set --kdump` changes it on a "
+            "stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--page-reporting",
         dest="page_reporting",
         action=argparse.BooleanOptionalAction,
@@ -2355,7 +2369,7 @@ def build_parser() -> argparse.ArgumentParser:
     vnp = vm_sub.add_parser(
         "nmi",
         parents=[common],
-        help="Inject NMI into a VM (triggers kernel panic + kdump)",
+        help="Inject NMI into a VM (kernel panic, then a dump and a reboot)",
     )
     _vnp_name = vnp.add_argument("name", help="VM name")
     _vnp_name.completer = complete_vms  # type: ignore[attr-defined]
@@ -2454,6 +2468,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Guest memory reclaim ('default' for [memory] guest_reclaim "
         "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
+    )
+    vsetp.add_argument(
+        "--kdump",
+        dest="kdump",
+        choices=["on", "off", "default"],
+        default=None,
+        help="In-guest kdump ('default' for [crash] kdump in "
+        "/etc/ltvm.conf), as `ltvm create --kdump`",
     )
     vsetp.add_argument(
         "--page-reporting",
@@ -3230,6 +3252,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Guest memory reclaim on every node, as "
         "`ltvm create --guest-reclaim`",
+    )
+    ccp.add_argument(
+        "--kdump",
+        dest="kdump",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="In-guest kdump on every node, as `ltvm create --kdump`",
     )
     ccp.add_argument(
         "--page-reporting",

@@ -60,6 +60,7 @@ from typing import Any
 from . import (
     disk_floor,
     disk_reserve,
+    host_dump,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -98,8 +99,8 @@ DISK_POLL_S = 10
 # One blocking wait in the guest lasts this long, so the runner looks at
 # the job's time limit in between.
 WAIT_WINDOW = 120
-# How long a node may not answer before its job is lost.  A crash with
-# kdump is back well inside it.
+# How long a node may not answer before its job is lost.  A crash,
+# dumped and rebooted, is back well inside it.
 LOST_SECONDS = 600
 RETRY_PAUSE = 10
 MAX_ATTEMPTS = 2
@@ -779,14 +780,32 @@ class Ops:
         return [(n, dest / n) for n in t.nodes]
 
     def save_crash(self, vm: str, dest: Path) -> None:
-        """The newest vmcore-dmesg's tail, and /var/crash itself, before
-        the machine is destroyed with them: every node's, on a cluster."""
+        """The newest vmcore-dmesg's tail, and the dumps themselves,
+        before the machine is destroyed with them: every node's, on a
+        cluster.  The host's dumps of the VM, and its /var/crash, where
+        kdump in the guest writes them."""
         for node, d in self._per_node(vm, dest):
             self._save_crash_node(node, d)
 
     @staticmethod
     def _save_crash_node(vm: str, dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
+        host_dumps = host_dump.dumps(vm)
+        for src in host_dumps:
+            try:
+                host_dump.copy_dump(src, dest / "crash" / src.name)
+            except OSError:
+                pass
+        if host_dumps:
+            try:
+                lines = (
+                    (host_dumps[-1] / host_dump.DMESG)
+                    .read_text(errors="replace")
+                    .splitlines(keepends=True)
+                )
+                (dest / "crash-dmesg.txt").write_text("".join(lines[-200:]))
+            except OSError:
+                pass
         try:
             r = suite_run._ssh(
                 vm,
@@ -794,9 +813,10 @@ class Ops:
                 '[[ -n "$d" ]] && tail -200 "$d/vmcore-dmesg.txt"',
                 timeout=60,
             )
-            (dest / "crash-dmesg.txt").write_text(
-                r.stdout or "(no vmcore-dmesg)\n"
-            )
+            if not host_dumps:
+                (dest / "crash-dmesg.txt").write_text(
+                    r.stdout or "(no vmcore-dmesg)\n"
+                )
             ip = VMInfo.load(vm).ip
             ssh = " ".join(
                 [

@@ -37,7 +37,7 @@ _GUEST_SCRIPT = "/root/ltvm-failover-facets"
 HOWS = {
     "umount": "unmount the targets (a planned move)",
     "kill": "SIGKILL the QEMU process (power loss)",
-    "panic": "crash the kernel; kdump saves a vmcore, then the node reboots",
+    "panic": "crash the kernel; a vmcore is saved, then the node reboots",
     "freeze": "SIGSTOP the QEMU process (a hung node); resumed after the "
     "takeover.  Linux hosts only",
     "split-brain": "take the link down while the node runs, then try the "

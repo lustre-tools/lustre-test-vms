@@ -20,6 +20,7 @@ from typing import Any
 
 from . import (
     guest_reclaim,
+    host_dump,
     kernel_store,
     numa_dist,
     p2pmem,
@@ -275,7 +276,19 @@ CRASH_KERNEL_WAIT = 180
 def _wait_crash_kernel(vm: VMInfo) -> None:
     """Wait until the guest has a crash kernel loaded, so a crash fired
     now leaves a vmcore.  Immediate when it is already loaded; a note on
-    stderr, never a failure, when it is not or the guest cannot say."""
+    stderr, never a failure, when it is not or the guest cannot say.
+
+    A guest the host dumps needs its watcher instead, which runs from
+    the start; a warning when it does not."""
+    if host_dump.booted_with(vm):
+        if host_dump.watcher_pid(vm.name) is None:
+            print(
+                f"warning: no crash dump watcher runs for '{vm.name}', so "
+                f"the crash will not leave a vmcore (`ltvm stop "
+                f"{vm.name} && ltvm start {vm.name}` starts one)",
+                file=sys.stderr,
+            )
+        return
     script = (
         f"for i in $(seq {CRASH_KERNEL_WAIT}); do "
         '[ "$(cat /sys/kernel/kexec_crash_loaded 2>/dev/null)" = 1 ] '
@@ -436,6 +449,23 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
     """
     if not vm.kernel:
         return
+    setup = "".join(
+        f"{{ {step}; }} >/dev/null 2>&1; "
+        for step in (_nmi_panic_script(vm), _console_level_script(vm))
+        if step
+    )
+    if host_dump.booted_with(vm):
+        # The host takes the dump: no kdump to start.
+        if setup:
+            try:
+                run_ssh(vm.ip, setup + "true", timeout=KDUMP_PROBE_TIMEOUT)
+            except Exception as e:  # noqa: BLE001 - best-effort step
+                print(
+                    f"warning: could not set up '{vm.name}' for crash "
+                    f"dumps: {e}",
+                    file=sys.stderr,
+                )
+        return
 
     if not vm.kver:
         raise RuntimeError(
@@ -475,11 +505,6 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         # `start` is a no-op for a service already active or starting,
         # so the boot's own run carries on; one that failed is retried.
         # --no-block returns once the job is queued.
-        setup = "".join(
-            f"{{ {step}; }} >/dev/null 2>&1; "
-            for step in (_nmi_panic_script(vm), _console_level_script(vm))
-            if step
-        )
         probe = run_ssh(
             vm.ip,
             f"test -f /boot/vmlinuz-{kver} && test -f {initrd_path}; "
@@ -1106,6 +1131,7 @@ def _allocate_and_persist_vm(
             pin=getattr(args, "pin", None),
             page_reporting=getattr(args, "page_reporting", None),
             guest_reclaim=getattr(args, "guest_reclaim", None),
+            kdump=getattr(args, "kdump", None),
             p2pmem=str(p2pmem.parse(args.p2pmem))
             if getattr(args, "p2pmem", "")
             else "",
@@ -1225,6 +1251,7 @@ def _print_create_plan(
         "pin": getattr(args, "pin", None),
         "page_reporting": getattr(args, "page_reporting", None),
         "guest_reclaim": getattr(args, "guest_reclaim", None),
+        "kdump": getattr(args, "kdump", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
         "disk_dir": getattr(args, "disk_dir", "") or "",
@@ -1263,6 +1290,8 @@ def _print_create_plan(
         print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
     if plan["guest_reclaim"] is not None:
         print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
+    if plan["kdump"] is not None:
+        print(f"  kdump:   {host_dump.label(plan['kdump'])}")
     if getattr(args, "disks_from", None):
         print(f"  disks:   those of {args.disks_from}, shared")
     else:
@@ -2331,8 +2360,10 @@ def _destroy_vm_artifacts(name: str) -> None:
         vm = None
     if vm is not None and vm.disk_dir and vm.disk_dir_path != OVERLAYS:
         targets += _disk_dir_files(vm.disk_dir_path, name)
-    for ext in ("qmp", "pid", "info", "log"):
+    for ext in ("qmp", "watch.qmp", "pid", "info", "log"):
         targets.append(SOCKETS / f"{name}.{ext}")
+    # The host's crash dumps go with the VM, as /var/crash in its disk did.
+    host_dump.remove_all(name)
     targets.append(SOCKETS / f".{name}.info.lock")
 
     sudo_fallback: list[Path] = []
@@ -2663,6 +2694,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "pin": vm.pin,
                 "page_reporting": vm.page_reporting,
                 "guest_reclaim": vm.guest_reclaim,
+                "kdump": vm.kdump,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
@@ -3228,7 +3260,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
                 return _handler_error(args, err)
         print(
             f"crash triggered on '{args.name}' via sysrq "
-            f"({vm.arch} has no NMI; expect panic + kdump reboot)"
+            f"({vm.arch} has no NMI; expect {_after_panic(vm)})"
         )
         return EXIT_OK
     # Ensure the injected NMI causes a panic.  QEMU microVM delivers
@@ -3280,8 +3312,14 @@ def cmd_nmi(args: argparse.Namespace) -> int:
         return _handler_error(
             args, f"failed to inject NMI into '{args.name}': {e}"
         )
-    print(f"NMI injected into '{args.name}' (expect panic + kdump reboot)")
+    print(f"NMI injected into '{args.name}' (expect {_after_panic(vm)})")
     return EXIT_OK
+
+
+def _after_panic(vm: VMInfo) -> str:
+    if host_dump.booted_with(vm):
+        return "panic, a dump on the host, then a reboot"
+    return "panic + kdump reboot"
 
 
 def _booted_with_nmi_panic(vm: VMInfo) -> bool:
@@ -3359,20 +3397,27 @@ def _vm_kernel_build_id(vm: VMInfo) -> str | None:
 # ── crash-collect ────────────────────────────────────────
 
 
+# How long `crash-collect --trigger` waits for the host to write a dump.
+HOST_DUMP_WAIT = 600
+
+
 def cmd_crash_collect(args: argparse.Namespace) -> int:
     vm_claim.require(args.name, "collect a crash from")
     vm = VMInfo.load(args.name)
     raw_outdir = getattr(args, "outdir", None)
     outdir = Path(raw_outdir) if raw_outdir else Path.home() / "ltvm-crashes"
     outdir.mkdir(parents=True, exist_ok=True)
+    running = is_running(vm)
+    host = running and host_dump.booted_with(vm)
 
     if args.trigger:
-        if not is_running(vm):
+        if not running:
             return _handler_error(
                 args, f"VM '{args.name}' not running, can't trigger crash"
             )
         _wait_crash_kernel(vm)
         print(f"triggering crash on {args.name}...")
+        fired = time.time()
         # The trigger's expected success case is ssh dying mid-command
         # as the kernel panics: a timeout, or ssh's 255 with the
         # connection reset (_sysrq_trigger_error).  Any other failure
@@ -3389,7 +3434,24 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
             if err := _sysrq_trigger_error(args.name, r):
                 return _handler_error(args, err)
 
-        print("waiting for kdump + reboot...", end="", flush=True)
+        if host:
+            print("waiting for the host to dump it...", end="", flush=True)
+            deadline = time.monotonic() + HOST_DUMP_WAIT
+            while host_dump.latest(args.name, since=fired) is None:
+                if time.monotonic() > deadline:
+                    return _handler_error(
+                        args,
+                        f"\nno dump of '{args.name}' after "
+                        f"{HOST_DUMP_WAIT}s; see `ltvm vm console-log "
+                        f"{args.name}`",
+                        EXIT_TIMEOUT,
+                    )
+                print(".", end="", flush=True)
+                time.sleep(1)
+            print(" done")
+            print("waiting for reboot...", end="", flush=True)
+        else:
+            print("waiting for kdump + reboot...", end="", flush=True)
         time.sleep(5)
         for i in range(args.wait):
             try:
@@ -3408,7 +3470,10 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
                 f"\nVM '{args.name}' did not come back after {args.wait + 5}s",
                 EXIT_TIMEOUT,
             )
-    elif not is_running(vm):
+
+    # A dump the host wrote needs no guest to fetch it from.
+    host_dir = host_dump.latest(args.name)
+    if not running and host_dir is None:
         return _handler_error(args, f"VM '{args.name}' not running")
 
     # GNU build ID of the kernel the VM is actually running.  The
@@ -3417,8 +3482,33 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
     # the same "uname -r" as this VM while being a different binary.
     # drgn matches on build ID alone, so capture it here and compare
     # below rather than handing triage a vmlinux that cannot work.
-    running_build_id = _vm_kernel_build_id(vm)
+    # The QEMU that dumped a guest still runs the kernel it crashed.
+    running_build_id = _vm_kernel_build_id(vm) if running else None
 
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    local_dir = outdir / f"crash-{args.name}-{ts}"
+    local_vmcore = local_dir / "vmcore"
+    if host_dir is not None and (host or not running):
+        size = (host_dir / host_dump.VMCORE).stat().st_size
+        print(f"found: {host_dir / host_dump.VMCORE} ({size >> 20} MiB)")
+        try:
+            host_dump.copy_dump(host_dir, local_dir)
+        except OSError as e:
+            return _handler_error(args, f"failed to copy {host_dir}: {e}")
+        print(f"vmcore: {local_vmcore}")
+    else:
+        rc = _fetch_guest_vmcore(args, vm, local_dir)
+        if rc is not None:
+            return rc
+
+    return _triage_vmcore(args, vm, local_dir, running_build_id)
+
+
+def _fetch_guest_vmcore(
+    args: argparse.Namespace, vm: VMInfo, local_dir: Path
+) -> int | None:
+    """Copy the newest vmcore kdump left in the guest's /var/crash into
+    *local_dir*; None when done, else the exit code."""
     print("finding vmcore...")
     # Support both RHEL format (/var/crash/*/vmcore) and
     # Ubuntu kdump-tools format (/var/crash/<ts>/dump.<ts>)
@@ -3451,8 +3541,6 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
     r = run_ssh(vm.ip, f"ls -lh {vmcore_path}", timeout=5)
     print(f"found: {r.stdout.strip()}")
 
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    local_dir = outdir / f"crash-{args.name}-{ts}"
     local_dir.mkdir(parents=True, exist_ok=True)
     local_vmcore = local_dir / "vmcore"
 
@@ -3482,6 +3570,18 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
     local_vmcore.chmod(0o644)
 
     print(f"vmcore: {local_vmcore}")
+    return None
+
+
+def _triage_vmcore(
+    args: argparse.Namespace,
+    vm: VMInfo,
+    local_dir: Path,
+    running_build_id: str | None,
+) -> int:
+    """Pair the collected vmcore with its vmlinux, and triage it with
+    --mod-dir."""
+    local_vmcore = local_dir / "vmcore"
 
     # Resolve vmlinux: prefer the freshly-built vmlinux from artifacts/, then
     # look next to vm.kernel (which usually points to vmlinuz).  We always
@@ -3765,6 +3865,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     pin = getattr(args, "pin", None)
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
+    kdump = getattr(args, "kdump", None)
     if host_node is not None:
         problem = host_node_problem(host_node)
         if problem:
@@ -3787,13 +3888,14 @@ def cmd_set(args: argparse.Namespace) -> None:
         and pin is None
         and reporting is None
         and reclaim is None
+        and kdump is None
         and speed_arg is None
     ):
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
             "--p2pmem, --ksm, --pin, --page-reporting, --guest-reclaim, "
-            "--eth0-speed and/or --current-kernel"
+            "--kdump, --eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -3873,6 +3975,13 @@ def cmd_set(args: argparse.Namespace) -> None:
                 f" -> {guest_reclaim.label(want)}"
             )
             vm.guest_reclaim = want
+    if kdump is not None:
+        want = {"on": True, "off": False, "default": None}[kdump]
+        if want != vm.kdump:
+            changes.append(
+                f"kdump {host_dump.label(vm.kdump)} -> {host_dump.label(want)}"
+            )
+            vm.kdump = want
     if ksm is not None and (ksm == "off") != vm.no_ksm:
         changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
         vm.no_ksm = ksm == "off"

@@ -59,6 +59,8 @@ def _seed_vm(tmp_vmdir: Path, name: str, **kw) -> VMInfo:
         arch="x86_64",
         kernel=str(tmp_vmdir / "kernels" / "5.14" / "vmlinuz"),
         kver="5.14.0-test",
+        # The guest's own kdump; TestHostDumps has the host's dumps.
+        kdump=True,
     )
     defaults.update(kw)
     vm = VMInfo(name=name, **defaults)
@@ -808,3 +810,126 @@ class TestSysrqTriggerError:
         assert bool(err) == failed
         if failed:
             assert f"rc={rc}" in err
+
+
+# ── dumps the host wrote ─────────────────────────────────
+
+
+class TestHostDumps:
+    """A guest the host dumps: the vmcore is on the host already."""
+
+    def _setup(self, tmp_path: Path) -> MagicMock:
+        kdir = tmp_path / "kernels" / "5.14"
+        kdir.mkdir(parents=True)
+        (kdir / "vmlinuz").write_bytes(b"bz")
+        (kdir / "vmlinux").write_bytes(b"ELF")
+        arts = MagicMock()
+        arts.kernel = kdir / "vmlinuz"
+        return arts
+
+    def _dump(self, name: str) -> Path:
+        from ltvm_pkg import host_dump
+
+        d = host_dump.new_dump_dir(name)
+        (d / "vmcore").write_bytes(b"KDUMP   core")
+        (d / "vmcore-dmesg.txt").write_text("Kernel panic - not syncing\n")
+        return d
+
+    def test_collects_from_a_stopped_vm(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """No guest to ask: the dump is taken from the host as it is."""
+        arts = self._setup(tmp_path)
+        _seed_vm(tmp_vmdir, "hd-stopped", kdump=None)
+        self._dump("hd-stopped")
+        outdir = tmp_path / "out"
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=False),
+            patch("ltvm_pkg.vm_commands.run_ssh") as ssh,
+            patch(
+                "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
+            ),
+        ):
+            rc = vm_commands.cmd_crash_collect(
+                _args("hd-stopped", outdir=str(outdir))
+            )
+        assert rc == EXIT_OK
+        ssh.assert_not_called()
+        (got,) = outdir.glob("crash-hd-stopped-*")
+        assert (got / "vmcore").read_bytes() == b"KDUMP   core"
+        assert (got / "vmcore-dmesg.txt").exists()
+        ids = (got / "kernel-build-id.txt").read_text()
+        assert "vmcore_kernel_build_id=unknown" in ids
+        assert "crash-tool recipes lustre" in capsys.readouterr().out
+
+    def test_trigger_waits_for_the_host_dump(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """--trigger fires the panic, waits for the watcher's dump and the
+        reboot, and collects that dump rather than the guest's /var/crash."""
+        arts = self._setup(tmp_path)
+        _seed_vm(tmp_vmdir, "hd-trig", kdump=None)
+        old = self._dump("hd-trig")
+        os.utime(old / "vmcore", (1000, 1000))
+        calls: list[str] = []
+
+        def _ssh(ip, cmd, **kw):
+            calls.append(cmd)
+            if "sysrq-trigger" in cmd:
+                self._dump("hd-trig")
+                raise subprocess.TimeoutExpired("ssh", 5)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        outdir = tmp_path / "out"
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.host_dump.booted_with", return_value=True),
+            patch("ltvm_pkg.host_dump.watcher_pid", return_value=123),
+            patch("ltvm_pkg.vm_commands.run_ssh", side_effect=_ssh),
+            patch("ltvm_pkg.vm_commands.time.sleep"),
+            patch(
+                "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
+            ),
+        ):
+            rc = vm_commands.cmd_crash_collect(
+                _args("hd-trig", outdir=str(outdir), trigger=True)
+            )
+        assert rc == EXIT_OK
+        assert not any("find /var/crash" in c for c in calls)
+        assert not any("kexec_crash_loaded" in c for c in calls)
+        out = capsys.readouterr().out
+        assert "waiting for the host to dump it... done" in out
+        assert f"found: {old}/vmcore" not in out
+        assert "found: " in out
+
+    def test_trigger_times_out_without_a_dump(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _seed_vm(tmp_vmdir, "hd-none", kdump=None)
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.host_dump.booted_with", return_value=True),
+            patch("ltvm_pkg.host_dump.watcher_pid", return_value=None),
+            patch(
+                "ltvm_pkg.vm_commands.run_ssh",
+                side_effect=subprocess.TimeoutExpired("ssh", 5),
+            ),
+            patch("ltvm_pkg.vm_commands.HOST_DUMP_WAIT", 0),
+            patch("ltvm_pkg.vm_commands.time.sleep"),
+        ):
+            rc = vm_commands.cmd_crash_collect(
+                _args("hd-none", outdir=str(tmp_path / "out"), trigger=True)
+            )
+        assert rc == EXIT_TIMEOUT
+        err = capsys.readouterr().err
+        assert "no crash dump watcher runs" in err
+        assert "no dump of 'hd-none'" in err

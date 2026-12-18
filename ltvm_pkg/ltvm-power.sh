@@ -7,6 +7,8 @@
 # client, not from the host.  "off" crashes NODE with kdump unloaded, so
 # it stops at once with no flush, as a power cut does.  The kernel then
 # reboots it after LTVM_POWER_OFF_SECS: a fence that reboots the node.
+# The line it logs to the console first tells the host's crash dump
+# watcher (host_dump.POWER_OFF) to leave this panic alone.
 # The time must be longer than the 10 s in which shutdown_node_hard
 # expects the node to stop answering ping.  "on" waits for ssh.
 #
@@ -28,6 +30,7 @@ off)
 	# node stops.
 	ssh "${ssh_opts[@]}" "$node" "kexec -p -u 2>/dev/null
 		sysctl -qw kernel.sysrq=1 kernel.panic=$off_secs
+		echo '<2>ltvm-power: off' > /dev/kmsg
 		nohup sh -c 'sleep 1; echo c > /proc/sysrq-trigger' \
 			> /dev/null 2>&1 < /dev/null &"
 	;;

@@ -1050,7 +1050,7 @@ ltvm host capacity --json              # room to admit now, and each
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted
-during the run (a crash: look in `/var/crash`).  One suite at a time per
+during the run (a crash: `ltvm vm crash-collect <node>`).  One suite at a time per
 VM or cluster; `run` refuses a second.
 
 A suite that passes ends unmounted, on ldiskfs and ZFS alike: auster
@@ -1178,18 +1178,27 @@ CONFIG=/root/one-mdt.sh ONLY=42a bash /usr/lib64/lustre/tests/sanity.sh
 
 ## Crashes and hangs
 
-VMs boot with `crashkernel=512M`, and the image ships kexec-tools, crash
-and drgn with the kernel and initramfs pre-baked. After a panic kdump
-writes a vmcore to `/var/crash/<ip>-<date>/` and reboots, about 15
+When a guest panics, QEMU dumps its memory from the host: the guest
+reserves no crashkernel memory and runs no kdump. A watcher that starts
+with each VM sees the panic (a pvpanic event on x86, else the console),
+writes a vmcore to `/opt/qemu-vms/crash/<vm>/<date>/` with the console's
+panic in `vmcore-dmesg.txt` beside it, and reboots the guest, in a few
 seconds. `ltvm vm nmi` triggers one from the host; `echo c >
-/proc/sysrq-trigger` from inside the VM does the same.
+/proc/sysrq-trigger` from inside the VM does the same. The dumps go with
+the VM when it is destroyed; `crash-collect` copies one out first.
+
+`--kdump` on `create` or `cluster create` (or `ltvm vm set <vm> --kdump
+on` on a stopped VM, or `[crash] kdump = on` in /etc/ltvm.conf for every
+VM) boots the old way instead: `crashkernel=512M` reserved, kdump in the
+guest writing to `/var/crash/<ip>-<date>/`. Use it only when the dump
+must come from the guest.
 
 ```bash
 ltvm vm console-log co1-single
 ltvm vm snapshot co1-single before-test
 ltvm vm restore co1-single [tag]
 ltvm vm exec co1-single lctl dl               # run a command; exit = its rc
-ltvm vm nmi co1-single                        # NMI -> panic + kdump
+ltvm vm nmi co1-single                        # NMI -> panic + dump
 ltvm vm crash-collect co1-single --mod-dir <build>
 ltvm vm crash-collect co1-single --trigger --mod-dir <build>
 ```
@@ -1198,11 +1207,13 @@ A command whose ssh drops mid-run (`vm exec` exits 255) may mean the
 guest panicked: `vm exec` says so and names `console-log` and
 `crash-collect` for it.
 
-`crash-collect` resolves the matching vmlinux itself and verifies its ELF
-build-id against the running kernel, exiting non-zero when it cannot find
-one. Pass the `.ko` directory of the build that **crashed** -- a
-`git checkout` does not rebuild, so the modules on disk are whatever was
-built last. For reading the dump afterwards, see the crash triage skill.
+`crash-collect` takes the newest dump (from the host, or from the
+guest's `/var/crash` under `--kdump`), resolves the matching vmlinux
+itself and verifies its ELF build-id against the running kernel, exiting
+non-zero when it cannot find one. A host dump is collected from a
+stopped VM too. Pass the `.ko` directory of the build that **crashed**
+-- a `git checkout` does not rebuild, so the modules on disk are
+whatever was built last. For reading the dump afterwards, see the crash triage skill.
 
 ## Compatibility gate
 

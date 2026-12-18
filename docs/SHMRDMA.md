@@ -461,7 +461,7 @@ reset returns the daemon no longer touches the guest's memory.  The
 price is that the reset holds QEMU until the daemon answers: a daemon
 that is stopped or stuck freezes the whole VM, every vCPU and its ssh
 included, until it answers again, and on x86 a freeze that long trips
-the guest's watchdog, which panics it into kdump once the daemon comes
+the guest's watchdog, which panics it (and the host dumps it) once the daemon comes
 back.  A daemon that has died has closed its socket, and QEMU fails the
 reset at once instead of waiting.  The guest then completes everything outstanding, and
 anything posted later, with a flush error in software (as mlx5 does

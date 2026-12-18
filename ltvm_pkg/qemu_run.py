@@ -26,6 +26,7 @@ from typing import Any, NoReturn
 
 from . import (
     guest_reclaim,
+    host_dump,
     host_ksm,
     launch_waits,
     mem_packing,
@@ -1989,7 +1990,6 @@ def _start_qemu(vm: VMInfo) -> None:
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 
-    crashkernel = "512M" if vm.mem >= 2048 else "256M"
     # Thread the list of extra NIC *types* onto the kernel cmdline as
     # fc_nics=<csv>.  rc.local uses this to drive per-type setup for
     # each extra interface (eth1, eth2, ...).  The mgmt NIC (eth0) is
@@ -2045,7 +2045,7 @@ def _start_qemu(vm: VMInfo) -> None:
                 for (_i, nic, _t, _m) in extra_nics
             )
     boot_args = (
-        f"console={console} reboot=k panic=1 crashkernel={crashkernel} "
+        f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
         f"root=/dev/vda rw fc_ip={vm.ip} fc_gw={GATEWAY} "
@@ -2466,6 +2466,7 @@ def _start_qemu(vm: VMInfo) -> None:
             "num-request-queues=2,queue-size=256" + _rdma_bus("eth0"),
         ]
 
+    qemu_args += host_dump.qemu_args(vm)
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
@@ -2498,6 +2499,7 @@ def _start_qemu(vm: VMInfo) -> None:
                 and _scope_refused(vm.log_path, logged)
             ):
                 r = subprocess.run(argv, stdout=log, stderr=log)
+                scope = []
         if r.returncode != 0:
             die(
                 f"QEMU failed to start for '{vm.name}' "
@@ -2536,13 +2538,17 @@ def _start_qemu(vm: VMInfo) -> None:
         # for a VM created under sudo), so a world-writable socket in
         # the 0755 SOCKETS dir is local code execution as that owner.
         try:
+            sockets = [vm.socket_path]
+            if host_dump.watch_socket(vm.name).exists():
+                sockets.append(host_dump.watch_socket(vm.name))
             if owner is not None:
                 sudo_run(
-                    ["chown", f"{owner[0]}:{owner[1]}", str(vm.socket_path)],
+                    ["chown", f"{owner[0]}:{owner[1]}", *map(str, sockets)],
                     check=False,
                     quiet=True,
                 )
-            os.chmod(vm.socket_path, 0o600)
+            for sock in sockets:
+                os.chmod(sock, 0o600)
         except OSError:
             pass
     except BaseException:
@@ -2565,6 +2571,9 @@ def _start_qemu(vm: VMInfo) -> None:
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
+    if not host_dump.kdump_wanted(vm):
+        # QEMU's file chardev truncated the console log, so from 0.
+        host_dump.start_watcher(vm, 0, _guest_scope(vm) if scope else [])
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
 

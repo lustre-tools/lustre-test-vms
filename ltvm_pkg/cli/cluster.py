@@ -255,6 +255,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             pin=getattr(args, "pin", None),
             page_reporting=getattr(args, "page_reporting", None),
             guest_reclaim=getattr(args, "guest_reclaim", None),
+            kdump=getattr(args, "kdump", None),
             p2pmem=args.p2pmem,
             owner_id=args.owner_id,
             dry_run=args.dry_run,

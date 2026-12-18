@@ -485,8 +485,8 @@ a data disk that shows none before a `zpool import`.
 
 A cluster can run `FAILURE_MODE=HARD`. Its `local.sh` sets `POWER_DOWN` and
 `POWER_UP` to `/usr/sbin/ltvm-power`. `off` crashes the node with kdump
-unloaded, and the kernel reboots it after `LTVM_POWER_OFF_SECS` (30 by
-default). `on` waits for ssh. `off` logs the node in `/root/ltvm-suite/power`
+unloaded and tells the host not to dump it, and the kernel reboots it
+after `LTVM_POWER_OFF_SECS` (30 by default). `on` waits for ssh. `off` logs the node in `/root/ltvm-suite/power`
 on the node that drives the suite, so `suite status` does not report that
 reboot as a crash:
 
@@ -519,7 +519,7 @@ exits 1:
 |---------|-------------|--------------------|
 | `umount` | Unmounts its targets | Runs |
 | `kill` | QEMU gets SIGKILL: power loss | Is down |
-| `panic` | Crashes; kdump saves a vmcore | Reboots |
+| `panic` | Crashes; the host saves a vmcore | Reboots |
 | `freeze` | QEMU gets SIGSTOP: a hung node (Linux hosts only) | Resumes (`--hold`: stays frozen) |
 | `split-brain` | QMP `set_link off`: still runs, and MMP must refuse the takeover | Gets its link back (`--hold`: stays cut off) |
 
@@ -559,15 +559,27 @@ failback` command to run.
 ```
 ltvm vm console-log   <name>    Show QEMU serial log (-f to keep streaming;
                                 picks up the new log when the VM reboots)
-ltvm vm crash-collect <name>    Pull vmcore + run lustre_triage
+ltvm vm crash-collect <name>    Collect the newest vmcore + run lustre_triage
 ltvm vm exec          <name> CMD  Run a command in the VM (ssh; its exit status)
-ltvm vm nmi           <name>    Inject NMI (panic + kdump)
+ltvm vm nmi           <name>    Inject NMI (panic, dump, reboot)
 ltvm vm snapshot      <name>    Snapshot overlay disk
 ltvm vm restore       <name>    Restore to a snapshot
 ltvm vm set           <name>    Change --vcpus/--mem/--numa-nodes/
                                 --numa-dist/--disk-cache/--ksm of a
                                 stopped VM
 ```
+
+When a guest panics, QEMU dumps its memory from the host: the guest
+reserves no crashkernel memory and runs no kdump, which gives a 2 GB
+guest 512 MB more RAM.  A watcher started with the VM sees the panic (a
+pvpanic event on x86, the console elsewhere), writes the vmcore to
+`/opt/qemu-vms/crash/<vm>/<date>/` and reboots the guest; `vm
+crash-collect` copies the newest one out, even from a stopped VM, and
+the dumps go when the VM is destroyed.  The dump opens in crash, drgn
+and lustre-crash.  `--kdump` on `create` or `cluster create`, `ltvm vm
+set <vm> --kdump on`, or `[crash] kdump = on` in /etc/ltvm.conf boots a
+guest the old way instead: `crashkernel=512M` and kdump writing to the
+guest's `/var/crash`.
 
 `vm` also answers for the top-level VM commands -- `create`, `destroy`,
 `start`, `stop`, `list`, `deploy-lustre`, `llmount`, `llumount` and
