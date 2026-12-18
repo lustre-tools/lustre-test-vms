@@ -434,10 +434,13 @@ def _create(
     # a tag, and the qcow2 holds both.
     root_id = f"{tag}.{secrets.token_hex(3)}"
     work = final.with_name(final.name + PARTIAL)
+    try:
+        mapped = all(qmp.mapped_ram_supported(vm) for vm in vms)
+    except (RuntimeError, OSError) as e:
+        raise SnapshotError(f"cannot ask QEMU about its migration: {e}")
     if work.exists():
         shutil.rmtree(work)
     _mkdir(work)
-    mapped = all(qmp.mapped_ram_supported(vm) for vm in vms)
     disks = data_disks(vms)
     ram = {vm.name: work / f"{vm.name}.ram" for vm in vms}
     copies = {path: work / path.name for _o, path in disks}
@@ -447,7 +450,11 @@ def _create(
     timings: dict[str, float] = {}
 
     t0 = time.monotonic()
-    qmp.pause_all(vms)
+    try:
+        qmp.pause_all(vms)
+    except qmp.SnapshotQmpError as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise SnapshotError(f"could not pause every node:\n{e}") from e
     paused = time.monotonic()
     try:
         errors = _parallel(vms, lambda vm: _root_create(vm, root_id, rooted))
@@ -474,7 +481,13 @@ def _create(
         shutil.rmtree(work, ignore_errors=True)
         raise SnapshotError(f"snapshot failed: {e}") from e
     timings["paused_s"] = round(time.monotonic() - paused, 2)
-    qmp.resume_all(vms)
+    # A node that will not resume does not spoil a complete snapshot:
+    # publish it, then report the node.
+    stuck: qmp.SnapshotQmpError | None = None
+    try:
+        qmp.resume_all(vms)
+    except qmp.SnapshotQmpError as e:
+        stuck = e
     timings["total_s"] = round(time.monotonic() - t0, 2)
 
     manifest: dict[str, Any] = {
@@ -507,12 +520,24 @@ def _create(
             "nodes": [n.name for n in cluster.get_nodes()],
             **{k: getattr(cluster, k) for k in _CLUSTER_DEPLOY},
         }
-    (work / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     t_sync = time.monotonic()
-    _fsync_tree(work)
-    os.replace(work, final)
-    _fsync_dir(final.parent)
+    try:
+        (work / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+        _fsync_tree(work)
+        os.replace(work, final)
+        _fsync_dir(final.parent)
+    except OSError as e:
+        for vm in rooted:
+            with contextlib.suppress(RuntimeError, OSError):
+                qmp.root_snapshot_delete(vm, root_id)
+        shutil.rmtree(work, ignore_errors=True)
+        raise SnapshotError(f"snapshot failed writing {work}: {e}") from e
     timings["sync_s"] = round(time.monotonic() - t_sync, 2)
+    if stuck is not None:
+        raise SnapshotError(
+            f"snapshot {tag!r} is saved, but these nodes stay paused, "
+            f"QMP cont failed:\n{stuck}"
+        )
     manifest["bytes"] = du(final)
     log(
         f"snapshot '{tag}' of {name}: {len(vms)} node(s), "
