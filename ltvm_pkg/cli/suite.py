@@ -7,6 +7,7 @@ import argparse
 from typing import Any
 
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_NOT_FOUND, _emit_error, _error
+from ltvm_pkg.vm_state import VMNotFound
 
 
 def _call(name: str, args: argparse.Namespace) -> int:
@@ -48,6 +49,18 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
 def cmd_suite_queue(args: argparse.Namespace) -> int:
     """Run suites over short-lived VMs, split by local timings."""
     return _call("cmd_suite_queue", args)
+
+
+def cmd_suite_flake(args: argparse.Namespace) -> int:
+    """Run a subtest until it fails and freeze the failing machine."""
+    from ltvm_pkg import suite_flake
+
+    try:
+        return int(suite_flake.cmd_suite_flake(args))
+    except SystemExit as e:
+        return int(e.code) if e.code is not None else EXIT_ERROR
+    except (VMNotFound, RuntimeError) as e:
+        return _error(str(e), args.json)
 
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:

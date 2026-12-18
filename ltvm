@@ -317,6 +317,7 @@ try:
         cmd_status,
         cmd_suite_collect,
         cmd_suite_dial,
+        cmd_suite_flake,
         cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
@@ -4315,6 +4316,215 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(func=cmd_suite_queue)
+
+    sfp = suite_sub.add_parser(
+        "flake",
+        parents=[common],
+        help="Run a subtest over and over on many VMs until it fails, "
+        "and keep the failing machine frozen for debugging",
+        description=(
+            "Run SUITE's SUBTESTS on --workers machines made for the "
+            "purpose (or --on machines already deployed), in batches of "
+            "--batch iterations (auster ONLY_REPEAT, no remount between "
+            "them), until the stop rule is met.  A machine that fails or "
+            "crashes stops at once: its run, lctl dk, dmesg and any crash "
+            "are saved, it is paused (QMP stop) and, with --dump, each "
+            "node's memory is written to a vmcore.  A machine that dies or "
+            "loses ssh is infrastructure trouble, counted apart and "
+            "remade.  --status, --collect, --stop, --thaw and --release "
+            "act on a farm's directory."
+        ),
+    )
+    sfp.add_argument("suite", nargs="?", help="Suite (sanity)")
+    sfp.add_argument(
+        "subtests",
+        nargs="*",
+        metavar="SUBTEST",
+        help="Subtests to repeat (56x, or 56x,56y); a list runs each "
+        "--batch times in turn",
+    )
+    _sfp_tree = sfp.add_argument(
+        "--lustre-tree",
+        "--build",
+        dest="lustre_tree",
+        default=None,
+        metavar="DIR",
+        help="Built Lustre tree to deploy on the machines the farm makes",
+    )
+    _sfp_tree.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.add_argument(
+        "--on",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="Run on this deployed VM or cluster instead of making "
+        "machines (repeatable; one worker each).  Never destroyed: "
+        "--release thaws it",
+    )
+    sfp.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Machines at once (default 2); each made with create --wait, "
+        "so the host memory budget applies",
+    )
+    sfp.add_argument(
+        "--shape",
+        default=None,
+        metavar="SHAPE",
+        help="single (default), cluster, a preset (ipv6, interop...) or a "
+        "SPEC as for suite queue --shape: cluster:clients=1,servers=combined",
+    )
+    sfp.add_argument(
+        "--failures",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Stop after N reproductions over all workers (default 1); "
+        "until then the others run on.  0: no failure limit",
+    )
+    sfp.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Stop after N iterations in total",
+    )
+    sfp.add_argument(
+        "--time",
+        type=float,
+        default=None,
+        metavar="MIN",
+        help="Stop after MIN minutes",
+    )
+    sfp.add_argument(
+        "--batch",
+        type=int,
+        default=20,
+        metavar="N",
+        help="Iterations per batch, as ONLY_REPEAT (default 20)",
+    )
+    sfp.add_argument(
+        "--batch-minutes",
+        dest="batch_minutes",
+        type=int,
+        default=10,
+        metavar="M",
+        help="Bound a batch to M minutes per subtest (ONLY_MINUTES, "
+        "default 10)",
+    )
+    sfp.add_argument(
+        "--dump",
+        nargs="?",
+        const="elf",
+        default=None,
+        choices=["elf", "kdump-zlib"],
+        help="Also write each frozen node's memory to a vmcore with QMP "
+        "dump-guest-memory (default format elf, which drgn and lustre-crash "
+        "open directly; kdump-zlib is smaller and needs drgn --architecture)",
+    )
+    sfp.add_argument(
+        "--no-pause",
+        dest="no_pause",
+        action="store_true",
+        help="Leave a failing machine running instead of pausing it",
+    )
+    sfp.add_argument(
+        "--prep",
+        default=None,
+        metavar="SCRIPT",
+        help="A bash script run as root on every node before the first "
+        "batch (install a test, set a fail_loc hook)",
+    )
+    sfp.add_argument(
+        "--env",
+        action="append",
+        default=None,
+        metavar="VAR=VAL",
+        help="Environment for auster (repeatable)",
+    )
+    sfp.add_argument("--slow", action="store_true", help="SLOW=yes")
+    sfp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="As for suite run",
+    )
+    sfp.add_argument(
+        "--max-remakes",
+        dest="max_remakes",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Remake a worker's machine after infrastructure trouble up "
+        "to N times (default 2)",
+    )
+    sfp.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence of the rate's interval (default 0.95)",
+    )
+    _sfp_dir = sfp.add_argument(
+        "--dir",
+        default=None,
+        metavar="DIR",
+        help="Farm directory (default ./ltvm-suite/flake-SUITE-<time>)",
+    )
+    _sfp_dir.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.add_argument(
+        "--prefix",
+        default=None,
+        help="Machine names: PREFIX1... or PREFIX-cl1... (default ltvmf)",
+    )
+    _sfp_target = sfp.add_argument(
+        "--target", dest="os_target", default=None, help="OS target"
+    )
+    _sfp_target.completer = complete_targets  # type: ignore[attr-defined]
+    sfp.add_argument("--kernel", default=None, help="Kernel for the VMs")
+    sfp.add_argument("--vcpus", type=int, default=None)
+    sfp.add_argument("--mem", type=int, default=None, help="MiB per VM")
+    sfp.add_argument("--mdt-disks", dest="mdt_disks", type=int, default=None)
+    sfp.add_argument("--ost-disks", dest="ost_disks", type=int, default=None)
+    sfp.add_argument("--disk-size", dest="disk_size", default=None)
+    sfp.add_argument("--no-ksm", dest="no_ksm", action="store_true")
+    sfp.add_argument("--zfs", action="store_true")
+    sfp.add_argument(
+        "--create-wait",
+        dest="create_wait",
+        type=int,
+        default=1800,
+        metavar="S",
+        help="How long create waits for host memory (default 1800)",
+    )
+    for flag, dest in (
+        ("--create-opt", "create_opt"),
+        ("--deploy-opt", "deploy_opt"),
+        ("--cluster-create-opt", "cluster_create_opt"),
+        ("--cluster-deploy-opt", "cluster_deploy_opt"),
+    ):
+        sfp.add_argument(
+            flag,
+            dest=dest,
+            action="append",
+            default=None,
+            metavar="OPT",
+            help="As for suite queue",
+        )
+    for flag, what in (
+        ("--status", "Print where the farm in DIR stands"),
+        ("--collect", "Write and print the farm's summary.json again"),
+        (
+            "--stop",
+            "Stop the farm in DIR: runs stop, machines go, frozen ones stay",
+        ),
+        ("--thaw", "QMP cont the farm's frozen machines, to ssh in"),
+        ("--release", "Destroy the farm's frozen machines (thaw --on ones)"),
+    ):
+        a = sfp.add_argument(flag, default=None, metavar="DIR", help=what)
+        a.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.set_defaults(func=cmd_suite_flake)
 
     sdp = suite_sub.add_parser(
         "dial",
