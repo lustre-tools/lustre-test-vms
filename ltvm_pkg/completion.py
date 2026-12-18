@@ -341,7 +341,7 @@ def complete_node_nvme(
     **kwargs: Any,
 ) -> list[str]:
     names = [
-        spec.split(":", 2)[1]
+        spec.partition("@")[0].split(":", 2)[1]
         for spec in getattr(parsed_args, "specs", None) or []
         if ":" in spec
     ]
