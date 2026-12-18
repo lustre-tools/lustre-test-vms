@@ -14,6 +14,7 @@ Qmp = Callable[[VMInfo, str, dict[str, Any] | None, float], Any]
 
 ROOT_DEVICE = "rootfs"
 _QMP_TIMEOUT = 5.0
+_CANCEL_WAIT = 30.0
 _MAX_BANDWIDTH = 10 * 1024**3
 _MULTIFD_CHANNELS = 4
 
@@ -85,14 +86,18 @@ def _failures(results: dict[str, BaseException | None]) -> dict[str, str]:
 
 
 def pause_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
-    """Pause all nodes, resuming confirmed stops if any stop fails."""
+    """Pause all nodes, resuming every one if any stop fails.
+
+    A stop whose reply was lost may still have paused its node, and cont
+    on a running node does nothing, so all of them are resumed.
+    """
     nodes = list(vms)
     failures = _failures(
         run_parallel(nodes, lambda vm: qmp(vm, "stop", None, _QMP_TIMEOUT))
     )
     if failures:
         try:
-            resume_all((vm for vm in nodes if vm.name not in failures), qmp=qmp)
+            resume_all(nodes, qmp=qmp)
         except SnapshotQmpError as error:
             failures.update(
                 (name, f"resume after failed pause: {detail}")
@@ -221,6 +226,17 @@ def save_ram(
             raise TimeoutError(
                 f"{error} (migrate_cancel failed: {cancel_error})"
             ) from error
+        # Resuming while the migration still runs is refused, so wait
+        # for the cancel to finish.
+        settle = clock() + _CANCEL_WAIT
+        while clock() < settle:
+            try:
+                status = qmp(vm, "query-migrate", None, _QMP_TIMEOUT)["status"]
+            except (OSError, RuntimeError, KeyError, TypeError):
+                break
+            if status not in ("setup", "active", "cancelling", "device"):
+                break
+            sleep(poll)
         raise
     return path.stat().st_size
 

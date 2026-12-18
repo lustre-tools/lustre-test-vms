@@ -40,7 +40,7 @@ from .vm_state import (
 
 FORMAT = 1
 MANIFEST = "manifest.json"
-PARTIAL = ".partial"
+PARTIAL = ".partial"  # staging is ".<tag>.partial", which no tag can name
 CLUSTER = "cluster"
 VM = "vm"
 
@@ -118,6 +118,18 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
     return out
 
 
+def effective_of(vm: VMInfo) -> dict[str, Any]:
+    """What the host's settings, not the .info, put on the QEMU command
+    line in ways a migration stream depends on."""
+    from . import page_reporting
+    from .vm_state import qemu_machine_for_arch
+
+    return {
+        "machine": qemu_machine_for_arch(vm.arch or "x86_64"),
+        "page_reporting": page_reporting.wanted(vm),
+    }
+
+
 def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
     """What differs between the snapshot's record of a node and *vm* now."""
     now = config_of(vm)
@@ -169,21 +181,53 @@ def unsupported(vm: VMInfo) -> list[str]:
     return why
 
 
+def host_problems() -> list[str]:
+    """Why this host cannot take or restore memory snapshots.
+
+    The QEMUs, the snapshot files and the disks they replace must all
+    belong to the user: a root QEMU writes its RAM file 0600 as root,
+    and on a classic host the overlays directory is root's.
+    """
+    from . import rootless
+    from .host_setup import is_macos
+
+    if is_macos():
+        return ["memory snapshots are not supported on macOS hosts yet"]
+    if os.geteuid() == 0:
+        return ["run memory snapshots as the VMs' owner, not under sudo"]
+    if not rootless.ready():
+        return [
+            "memory snapshots need a host set up for VMs without sudo "
+            "(sudo ltvm install); see ltvm doctor"
+        ]
+    return []
+
+
+def run_state(vm: VMInfo) -> str | None:
+    from .vm_commands import run_state as _run_state
+
+    return _run_state(vm)
+
+
 def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
     """Every reason the snapshot of *vms* is refused, one line each."""
-    from .host_setup import is_macos
     from .qemu_run import _cluster_nodes, is_running
 
-    out = []
+    out = host_problems()
     clustered = _cluster_nodes() if single else set()
-    if is_macos():
-        out.append("memory snapshots are not supported on macOS hosts yet")
     names = {vm.name for vm in vms}
     for vm in vms:
         for why in unsupported(vm):
             out.append(f"{vm.name}: {why}")
         if not is_running(vm):
             out.append(f"{vm.name}: not running")
+        else:
+            state = run_state(vm)
+            if state != "running":
+                out.append(
+                    f"{vm.name}: QEMU reports {state or 'no answer'}, not "
+                    f"running; resume it (or wait for whoever paused it)"
+                )
         if single and vm.name in clustered:
             out.append(
                 f"{vm.name}: is a cluster node, and restoring it alone "
@@ -342,6 +386,31 @@ def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
     return {arch: qemu_build(arch) for arch in sorted({vm.arch for vm in vms})}
 
 
+_VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
+
+
+def _version_problems(vms: list[VMInfo]) -> list[str]:
+    """A node whose QEMU is older than the installed one cannot be
+    restored by the installed one: refuse it now rather than then."""
+    out = []
+    for vm in vms:
+        m = _VERSION_RE.search(qemu_build(vm.arch))
+        if not m:
+            continue
+        try:
+            v = qmp.default_qmp(vm, "query-version")["qemu"]
+        except (RuntimeError, OSError, KeyError, TypeError) as e:
+            out.append(f"{vm.name}: cannot ask its QEMU's version: {e}")
+            continue
+        running = (v.get("major"), v.get("minor"), v.get("micro"))
+        if running != tuple(int(x) for x in m.groups()):
+            out.append(
+                f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, but "
+                f"{m.group(0)} is installed; stop and start it first"
+            )
+    return out
+
+
 @contextlib.contextmanager
 def _locked(vms: list[VMInfo]) -> Any:
     """Hold every node's deploy lock, so no deploy writes into a node
@@ -414,9 +483,12 @@ def create(
         raise SnapshotError(
             "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
         )
-    space = _space_problem(vms, floor)
+    space = _space_problem(vms, floor) if floor > 0 else None
     if space:
         raise SnapshotError(space)
+    versions = _version_problems(vms)
+    if versions:
+        raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
     with _locked(vms):
         return _create(kind, name, vms, tag, final, cluster, log)
 
@@ -433,7 +505,7 @@ def _create(
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
     root_id = f"{tag}.{secrets.token_hex(3)}"
-    work = final.with_name(final.name + PARTIAL)
+    work = final.with_name(f".{final.name}{PARTIAL}")
     try:
         mapped = all(qmp.mapped_ram_supported(vm) for vm in vms)
     except (RuntimeError, OSError) as e:
@@ -471,15 +543,16 @@ def _create(
         t_ram = time.monotonic()
         sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
         timings["ram_s"] = round(time.monotonic() - t_ram, 2)
-    except (SnapshotError, RuntimeError, OSError) as e:
+    except BaseException as e:
+        # Interrupted too: never leave the guests paused.
         _resume_after_failure(vms)
         for vm in rooted:
-            try:
+            with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
-            except (RuntimeError, OSError):
-                pass
         shutil.rmtree(work, ignore_errors=True)
-        raise SnapshotError(f"snapshot failed: {e}") from e
+        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+            raise SnapshotError(f"snapshot failed: {e}") from e
+        raise
     timings["paused_s"] = round(time.monotonic() - paused, 2)
     # A node that will not resume does not spoil a complete snapshot:
     # publish it, then report the node.
@@ -505,12 +578,18 @@ def _create(
                 "ram": ram[vm.name].name,
                 "ram_bytes": sizes.get(vm.name, 0),
                 "config": config_of(vm),
+                "effective": effective_of(vm),
                 "deploy": {k: getattr(vm, k) for k in _DEPLOY},
             }
             for vm in vms
         },
         "disks": [
-            {"owner": owner, "path": str(path), "copy": copies[path].name}
+            {
+                "owner": owner,
+                "path": str(path),
+                "copy": copies[path].name,
+                "bytes": copies[path].stat().st_size,
+            }
             for owner, path in disks
         ],
         "timings": timings,
@@ -579,6 +658,19 @@ def load_manifest(kind: str, name: str, tag: str) -> dict[str, Any]:
             f"{data.get('format') if isinstance(data, dict) else '?'}; "
             f"this ltvm reads {FORMAT}"
         )
+    if (data.get("kind"), data.get("name"), data.get("tag")) != (
+        kind,
+        name,
+        tag,
+    ):
+        raise SnapshotError(
+            f"{path} is the manifest of {data.get('kind')} "
+            f"{data.get('name')} {data.get('tag')!r}, not of this snapshot"
+        )
+    files = [n.get("ram", "") for n in data.get("nodes", {}).values()]
+    files += [d.get("copy", "") for d in data.get("disks", [])]
+    if any(not f or Path(f).name != f or f.startswith(".") for f in files):
+        raise SnapshotError(f"{path} names a file outside its directory")
     return data
 
 
@@ -590,9 +682,19 @@ def restore_problems(
     tags: Callable[[VMInfo], set[str]] | None = None,
 ) -> list[str]:
     """Every reason *manifest* cannot be restored onto *vms*."""
+    from .image_store import check_backing
+    from .kernel_store import check_kernel
+
     tags = tags or overlay_tags
     out = []
     where = snapshot_dir(manifest["kind"], manifest["name"], manifest["tag"])
+    expected = {str(p) for _o, p in data_disks(vms)}
+    saved_disks = {d["path"] for d in manifest["disks"]}
+    if saved_disks != expected:
+        out.append(
+            f"the nodes' data disks are now {', '.join(sorted(expected))}; "
+            f"the snapshot has {', '.join(sorted(saved_disks))}"
+        )
     saved = manifest["nodes"]
     names = [vm.name for vm in vms]
     if sorted(saved) != sorted(names):
@@ -610,6 +712,16 @@ def restore_problems(
             continue
         for change in config_changes(node["config"], vm):
             out.append(f"{vm.name}: {change}")
+        for key, was in (node.get("effective") or {}).items():
+            here = effective_of(vm).get(key)
+            if here != was:
+                out.append(
+                    f"{vm.name}: {key} is {here!r} on this host now, "
+                    f"{was!r} at the snapshot"
+                )
+        why = check_backing(vm) or check_kernel(vm)
+        if why:
+            out.append(f"{vm.name}: {why}")
         ram = where / node["ram"]
         if not ram.is_file():
             out.append(f"{vm.name}: RAM file {node['ram']} is missing")
@@ -627,8 +739,14 @@ def restore_problems(
                 f"{manifest['root_snapshot']!r}"
             )
     for disk in manifest["disks"]:
-        if not (where / disk["copy"]).is_file():
+        copy = where / disk["copy"]
+        if not copy.is_file():
             out.append(f"disk copy {disk['copy']} is missing")
+        elif "bytes" in disk and copy.stat().st_size != disk["bytes"]:
+            out.append(
+                f"disk copy {disk['copy']} is {copy.stat().st_size} bytes, "
+                f"the snapshot wrote {disk['bytes']}"
+            )
     for arch, built in (manifest.get("qemu") or {}).items():
         running = qemu_build(arch)
         if running != built:
@@ -656,7 +774,7 @@ def restore(
                 "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
             )
         timings = _restore(manifest, vms, wait_seconds)
-    _record_deploy(manifest, vms, cluster)
+        _record_deploy(manifest, vms, cluster)
     log(
         f"restored {manifest['name']} to '{manifest['tag']}' in "
         f"{timings['total_s']}s"
@@ -705,11 +823,9 @@ def _restore(
     timings["disks_s"] = round(time.monotonic() - t, 2)
 
     t = time.monotonic()
-    started = []
     try:
         for vm in vms:
             launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
-            started.append(vm)
         timings["launch_s"] = round(time.monotonic() - t, 2)
         t = time.monotonic()
         qmp.load_all(
@@ -721,15 +837,31 @@ def _restore(
         )
         timings["ram_s"] = round(time.monotonic() - t, 2)
         qmp.resume_all(vms)
-    except (SnapshotError, RuntimeError, OSError, SystemExit) as e:
-        for vm in started:
+    except BaseException as e:
+        # Interrupted too: a node half loaded is stopped, not left paused.
+        alive = []
+        for vm in vms:
             try:
                 kill_qemu(vm)
             except SystemExit:
                 pass
-        raise SnapshotError(
-            f"restore failed, the nodes are stopped: {e}"
-        ) from e
+            if is_running(vm):
+                alive.append(vm.name)
+        state = (
+            f"these nodes could not be stopped: {', '.join(alive)}"
+            if alive
+            else "the nodes are stopped; restore again"
+        )
+        if isinstance(e, SystemExit):
+            # launch_qemu has printed why (host memory, most often).
+            raise SnapshotError(
+                f"restore failed, {state} (a node's QEMU did not start; "
+                f"--wait SECONDS waits for host memory)"
+            ) from e
+        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+            raise SnapshotError(f"restore failed, {state}: {e}") from e
+        print(f"error: restore interrupted, {state}", file=sys.stderr)
+        raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
     return timings
 
@@ -773,7 +905,7 @@ def list_snapshots(kind: str, name: str) -> list[dict[str, Any]]:
     if not base.is_dir():
         return out
     for d in sorted(base.iterdir()):
-        if not d.is_dir() or d.name.endswith(PARTIAL):
+        if not d.is_dir() or d.name.startswith("."):
             continue
         try:
             m = json.loads((d / MANIFEST).read_text())
@@ -818,9 +950,13 @@ def _age(seconds: float) -> str:
     return f"{s // 86400}d"
 
 
-def delete(kind: str, name: str, tag: str, vms: list[VMInfo]) -> list[str]:
-    """Remove snapshot *tag* and each node's internal root snapshot;
-    return warnings about nodes it could not clean."""
+def delete(kind: str, name: str, tag: str) -> None:
+    """Remove snapshot *tag* and its nodes' internal root snapshots.
+
+    The nodes are the snapshot's own, from its manifest: one destroyed
+    since has nothing left to clean.  When a root snapshot cannot be
+    deleted, the snapshot stays, so a retry still knows its name.
+    """
     from .qemu_run import is_running
 
     check_tag(tag)
@@ -828,32 +964,49 @@ def delete(kind: str, name: str, tag: str, vms: list[VMInfo]) -> list[str]:
     if not d.is_dir():
         raise SnapshotError(f"no snapshot {tag!r} of {name}")
     try:
-        root_id = json.loads((d / MANIFEST).read_text()).get("root_id", tag)
+        m = json.loads((d / MANIFEST).read_text())
+        root_id = m.get("root_id", tag)
+        names = list(m.get("nodes", {}))
     except (OSError, ValueError):
-        root_id = tag
-    warnings = []
-    for vm in vms:
+        root_id, names = tag, []
+    vms = []
+    for n in names:
         try:
-            if is_running(vm):
-                qmp.root_snapshot_delete(vm, root_id)
-            elif vm.overlay_path.exists():
-                snap = qmp.root_snapshot_name(root_id)
-                if snap in overlay_tags(vm):
+            vms.append(VMInfo.load(n))
+        except (VMNotFound, ValueError):
+            continue
+    snap = qmp.root_snapshot_name(root_id)
+    failed = []
+    with _locked(vms):
+        for vm in vms:
+            try:
+                if is_running(vm):
+                    qmp.root_snapshot_delete(vm, root_id)
+                elif vm.overlay_path.exists() and snap in overlay_tags(vm):
                     r = _qemu_img(
                         ["snapshot", "-d", snap, str(vm.overlay_path)]
                     )
                     if r.returncode != 0:
                         raise RuntimeError((r.stderr or "").strip())
-        except (RuntimeError, OSError) as e:
-            warnings.append(
-                f"{vm.name}: could not delete its root snapshot: {e}"
+            except (RuntimeError, OSError) as e:
+                failed.append(f"{vm.name}: {e}")
+        if failed:
+            raise SnapshotError(
+                f"kept snapshot {tag!r}: could not delete the root disk "
+                f"snapshot {snap!r} of\n" + "\n".join(f"  {f}" for f in failed)
             )
-    shutil.rmtree(d)
-    return warnings
+        shutil.rmtree(d)
 
 
 def remove_scope(kind: str, name: str) -> None:
     """Delete every snapshot of a scope whose VMs are going away."""
     d = scope_dir(kind, name)
-    if d.is_dir():
-        shutil.rmtree(d, ignore_errors=True)
+    if not d.is_dir():
+        return
+    try:
+        shutil.rmtree(d)
+    except OSError as e:
+        print(
+            f"warning: could not remove the memory snapshots in {d}: {e}",
+            file=sys.stderr,
+        )

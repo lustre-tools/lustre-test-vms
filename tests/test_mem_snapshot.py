@@ -4,7 +4,10 @@ the QMP layer (which tests/test_mem_snapshot_qmp.py covers)."""
 from __future__ import annotations
 
 import json
+import shutil
+import sys
 from pathlib import Path
+from shutil import copyfile
 from typing import Any
 
 import pytest
@@ -30,11 +33,23 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
     monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.qemu_run._cluster_nodes", lambda: set())
+    monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
+    monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(ms, "run_state", lambda vm: "running")
+    monkeypatch.setattr(ms, "_version_problems", lambda vms: [])
+    monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
+    monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
+    # GNU cp's --reflink and --sparse are not on macOS; one test below
+    # runs the real copy where they are.
+    monkeypatch.setattr(
+        ms, "_copy", lambda src, dst, sparse: copyfile(src, dst)
+    )
     return tmp_path
 
 
 def _vm(name: str, *, disks: int = 0, **kw: Any) -> VMInfo:
     vm = VMInfo(name=name, ip="192.168.100.5", mem=256, ost_disks=disks, **kw)
+    vm.save()
     vm.overlay_path.write_bytes(b"qcow2")
     for p in vm.disk_paths():
         p.write_bytes(b"blocks of " + name.encode())
@@ -248,7 +263,7 @@ class TestCreate:
     def test_two_snapshots_never_share_a_root_name(self, fake: FakeQmp) -> None:
         vms = [_vm("co1-a")]
         first = _snap(vms, "t")
-        ms.delete(ms.CLUSTER, "co1", "t", vms)
+        ms.delete(ms.CLUSTER, "co1", "t")
         assert _snap(vms, "t")["root_id"] != first["root_id"]
 
     def test_a_failed_save_resumes_and_leaves_nothing(
@@ -324,6 +339,11 @@ class Host:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, tags: set[str]) -> None:
         self.calls: list[tuple[str, str]] = []
         self.tags = tags
+        self.killed: set[str] = set()
+        monkeypatch.setattr(
+            "ltvm_pkg.qemu_run.is_running",
+            lambda vm: vm.name not in self.killed,
+        )
         monkeypatch.setattr("ltvm_pkg.qemu_run.kill_qemu", self.kill)
         monkeypatch.setattr("ltvm_pkg.qemu_run.launch_qemu", self.launch)
         monkeypatch.setattr(ms, "overlay_tags", lambda vm: self.tags)
@@ -337,10 +357,12 @@ class Host:
 
     def kill(self, vm: VMInfo) -> None:
         self.calls.append(("kill", vm.name))
+        self.killed.add(vm.name)
 
     def launch(self, vm: VMInfo, *, wait_seconds: int, incoming: bool) -> None:
         assert incoming
         self.calls.append(("launch", vm.name))
+        self.killed.discard(vm.name)
 
     def qemu_img(self, args: list[str]) -> Any:
         self.calls.append(("qemu-img", " ".join(args[:3])))
@@ -453,7 +475,7 @@ class TestLifecycle:
     def test_list_shows_committed_snapshots_only(self, fake: FakeQmp) -> None:
         vms = [_vm("co1-a")]
         _snap(vms, "one")
-        ms.scope_dir(ms.CLUSTER, "co1").joinpath("two.partial").mkdir()
+        ms.scope_dir(ms.CLUSTER, "co1").joinpath(".two.partial").mkdir()
         (got,) = ms.list_snapshots(ms.CLUSTER, "co1")
         assert got["tag"] == "one" and got["nodes"] == ["co1-a"]
         assert "one" in ms.format_list("co1", [got])
@@ -462,7 +484,7 @@ class TestLifecycle:
     def test_delete_removes_the_root_snapshot_too(self, fake: FakeQmp) -> None:
         vms = [_vm("co1-a")]
         m = _snap(vms)
-        assert ms.delete(ms.CLUSTER, "co1", "mounted", vms) == []
+        ms.delete(ms.CLUSTER, "co1", "mounted")
         assert ("root-delete", ("co1-a", m["root_id"])) in fake.calls
         assert ms.list_snapshots(ms.CLUSTER, "co1") == []
 
@@ -473,7 +495,7 @@ class TestLifecycle:
         m = _snap(vms)
         host = Host(monkeypatch, {m["root_snapshot"]})
         monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: False)
-        ms.delete(ms.CLUSTER, "co1", "mounted", vms)
+        ms.delete(ms.CLUSTER, "co1", "mounted")
         assert ("qemu-img", f"snapshot -d {m['root_snapshot']}") in host.calls
 
     def test_remove_scope(self, fake: FakeQmp) -> None:
@@ -491,6 +513,10 @@ def test_disk_restore_refuses_a_memory_snapshots_root_tag() -> None:
     _refuse_memory_tag("plain", "restore")
     with pytest.raises(SystemExit):
         _refuse_memory_tag("ltvm-mem.mounted.abc123", "restore")
+    # qemu-img reads a number as an ID first, which may be a memory
+    # snapshot's root.
+    with pytest.raises(SystemExit):
+        _refuse_memory_tag("1", "restore")
 
 
 # -- the command line --------------------------------------------------------
@@ -610,3 +636,163 @@ class TestCompletion:
         )
         ns = argparse.Namespace(name="co1-a")
         assert completion.complete_snapshot_tags(parsed_args=ns) == ["clean"]
+
+
+# -- checks added after review ---------------------------------------------
+
+
+class TestReviewChecks:
+    def test_sudo_and_classic_hosts_are_refused(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ms.os, "geteuid", lambda: 0)
+        assert "sudo" in ms.host_problems()[0]
+        monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
+        monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: False)
+        assert "without sudo" in ms.host_problems()[0]
+
+    def test_a_paused_guest_is_not_taken_or_resumed(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ms, "run_state", lambda vm: "paused")
+        with pytest.raises(ms.SnapshotError, match="reports paused"):
+            _snap([_vm("co1-a")])
+        assert fake.calls == []
+
+    def test_a_tag_ending_in_partial_is_its_own_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        vms = [_vm("co1-a")]
+        _snap(vms, "base.partial")
+        _snap(vms, "base")
+        tags = [s["tag"] for s in ms.list_snapshots(ms.CLUSTER, "co1")]
+        assert tags == ["base", "base.partial"]
+
+    def test_an_interrupted_snapshot_resumes_the_guests(
+        self, fake: FakeQmp
+    ) -> None:
+        fake.fail["save"] = KeyboardInterrupt()  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt):
+            _snap([_vm("co1-a")])
+        assert "resume" in fake.order()
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
+    def test_floor_zero_skips_the_space_check(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            ms.disk_floor, "free_bytes", lambda path, statvfs=None: 0
+        )
+        _snap([_vm("co1-a")])
+
+    def test_a_short_disk_copy_is_refused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a", disks=1)]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        (d / "co1-a-disk1.img").write_bytes(b"")
+        assert "is 0 bytes" in " ".join(ms.restore_problems(m, vms))
+
+    def test_disks_that_moved_are_refused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a", disks=1)]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        m["disks"][0]["path"] = "/old/store/co1-a-disk1.img"
+        assert "data disks are now" in " ".join(ms.restore_problems(m, vms))
+
+    def test_the_host_default_for_page_reporting_counts(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a")]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        was = m["nodes"]["co1-a"]["effective"]["page_reporting"]
+        monkeypatch.setattr(
+            "ltvm_pkg.page_reporting.wanted", lambda vm: not was
+        )
+        assert "page_reporting" in " ".join(ms.restore_problems(m, vms))
+
+    def test_a_manifest_in_the_wrong_place_is_refused(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")], "one")
+        src = ms.snapshot_dir(ms.CLUSTER, "co1", "one")
+        dst = ms.snapshot_dir(ms.CLUSTER, "co1", "two")
+        shutil.copytree(src, dst)
+        with pytest.raises(ms.SnapshotError, match="not of this snapshot"):
+            ms.load_manifest(ms.CLUSTER, "co1", "two")
+
+    def test_a_manifest_naming_a_file_elsewhere_is_refused(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")])
+        path = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted") / "manifest.json"
+        m = json.loads(path.read_text())
+        m["nodes"]["co1-a"]["ram"] = "../../elsewhere.ram"
+        path.write_text(json.dumps(m))
+        with pytest.raises(ms.SnapshotError, match="outside its directory"):
+            ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+
+    def test_an_interrupted_restore_stops_every_node(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a"), _vm("co1-b")]
+        m = _snap(vms)
+        host = Host(monkeypatch, {m["root_snapshot"]})
+        fake.fail["load"] = KeyboardInterrupt()  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt):
+            ms.restore(ms.load_manifest(ms.CLUSTER, "co1", "mounted"), vms)
+        assert host.killed == {"co1-a", "co1-b"}
+
+    def test_a_failed_root_delete_keeps_the_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")])
+        fake.fail["root-delete"] = RuntimeError("image is locked")
+        with pytest.raises(ms.SnapshotError, match="kept snapshot"):
+            ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ms.snapshot_dir(ms.CLUSTER, "co1", "mounted").is_dir()
+
+    def test_delete_skips_a_node_destroyed_since(self, fake: FakeQmp) -> None:
+        vm = _vm("co1-a")
+        _snap([vm])
+        vm.info_path.unlink()
+        ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ms.list_snapshots(ms.CLUSTER, "co1") == []
+
+    def test_running_qemu_older_than_installed(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            ms, "qemu_build", lambda arch: "QEMU emulator version 9.2.2"
+        )
+        monkeypatch.setattr(
+            qmp,
+            "default_qmp",
+            lambda vm, cmd, args=None, timeout=5.0: {
+                "qemu": {"major": 9, "minor": 1, "micro": 0}
+            },
+        )
+        vm = VMInfo(name="co1-a", ip="192.168.100.5")
+        (why,) = ms._version_problems([vm])
+        assert "runs QEMU 9.1.0" in why
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="GNU cp options"
+)
+def test_the_real_copy_keeps_holes(tmp_path: Path) -> None:
+    src = tmp_path / "disk.img"
+    with open(src, "wb") as f:
+        f.truncate(64 * 1024 * 1024)
+        f.write(b"superblock")
+    dst = tmp_path / "copy.img"
+    ms._copy(src, dst, sparse=True)
+    assert dst.stat().st_size == src.stat().st_size
+    assert dst.stat().st_blocks * 512 < 1024 * 1024
+    assert dst.read_bytes()[:10] == b"superblock"

@@ -49,13 +49,10 @@ def _list(kind: str, name: str, use_json: bool) -> int:
     return EXIT_OK
 
 
-def _delete(
-    kind: str, name: str, tag: str, vms: list[Any], use_json: bool
-) -> int:
+def _delete(kind: str, name: str, tag: str, use_json: bool) -> int:
     from ltvm_pkg import mem_snapshot
 
-    for w in mem_snapshot.delete(kind, name, tag, vms):
-        print(f"warning: {w}", file=sys.stderr)
+    mem_snapshot.delete(kind, name, tag)
     _output(
         {"deleted": tag, "name": name}
         if use_json
@@ -154,13 +151,15 @@ def cmd_cluster_snapshot(args: argparse.Namespace) -> int:
     def go() -> int:
         if args.list:
             return _list(CLUSTER, args.name, use_json)
+        if args.delete:
+            # The snapshot's own nodes, which may have gone since.
+            from ltvm_pkg.vm_state import ClusterInfo
+
+            names = [n.name for n in ClusterInfo.load(args.name).get_nodes()]
+            err = _claim_error(names, "delete a snapshot of", use_json)
+            return err or _delete(CLUSTER, args.name, args.delete, use_json)
         cluster, vms = _cluster_vms(args.name)
         names = [vm.name for vm in vms]
-        if args.delete:
-            err = _claim_error(names, "delete a snapshot of", use_json)
-            return err or _delete(
-                CLUSTER, args.name, args.delete, vms, use_json
-            )
         err = _claim_error(names, "snapshot", use_json)
         return err or _create(CLUSTER, args.name, args.tag, vms, cluster, args)
 
@@ -193,10 +192,10 @@ def cmd_vm_snapshot_memory(args: argparse.Namespace) -> int:
     def go() -> int:
         if getattr(args, "list", False):
             return _list(VM, args.name, use_json)
-        vm = VMInfo.load(args.name)
         if args.delete:
-            err = _claim_error([vm.name], "delete a snapshot of", use_json)
-            return err or _delete(VM, vm.name, args.delete, [vm], use_json)
+            err = _claim_error([args.name], "delete a snapshot of", use_json)
+            return err or _delete(VM, args.name, args.delete, use_json)
+        vm = VMInfo.load(args.name)
         err = _claim_error([vm.name], "snapshot", use_json)
         return err or _create(VM, vm.name, args.tag, [vm], None, args)
 
