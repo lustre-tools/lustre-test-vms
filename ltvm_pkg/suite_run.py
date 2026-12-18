@@ -277,6 +277,7 @@ def run_script(
     short_timeouts: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
+    stop_on_error: str | None = None,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -300,6 +301,10 @@ def run_script(
         auster += ["--start-at", start_at]
     if stop_at:
         auster += ["--stop-at", stop_at]
+    if stop_on_error:
+        # The suite exits at once, without cleanup, when one of these
+        # fails (auster's STOP_NOW_RC): the state stays for debugging.
+        auster += ["--stop-on-error", stop_on_error]
     lines = [
         "#!/bin/bash",
         *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
@@ -757,17 +762,27 @@ def count_debug_logs(t: SuiteTarget, run_id: str) -> tuple[int, int] | None:
 
 
 def collect(
-    t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    debug_logs: bool = False,
+    timeout: float | None = None,
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
-    were and they could be counted."""
+    were and they could be counted.  With *timeout*, rsync gives up
+    after that long, or after 5 minutes without I/O
+    (subprocess.TimeoutExpired)."""
     dest.mkdir(parents=True, exist_ok=True)
+    argv = rsync_argv(t, run_id, dest, debug_logs)
+    if timeout is not None:
+        argv.insert(1, "--timeout=300")
     try:
         r = subprocess.run(
-            rsync_argv(t, run_id, dest, debug_logs),
+            argv,
             capture_output=True,
             text=True,
             start_new_session=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         die("rsync is not installed on this host")
@@ -978,6 +993,7 @@ def start(
     short_timeouts: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
+    stop_on_error: str | None = None,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -1008,6 +1024,7 @@ def start(
         short_timeouts=short_timeouts,
         keep_mounted=keep_mounted,
         reuse=reuse,
+        stop_on_error=stop_on_error,
     )
     boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(
@@ -1559,6 +1576,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_queue as run
 
     return run(args)
+
+
+def cmd_suite_flake(args: argparse.Namespace) -> int:
+    from .suite_flake import cmd_suite_flake as flake
+
+    return flake(args)
 
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:

@@ -163,6 +163,7 @@ from ltvm_pkg.cli.setup import (  # noqa: E402
 from ltvm_pkg.cli.suite import (  # noqa: E402
     cmd_suite_collect,
     cmd_suite_dial,
+    cmd_suite_flake,
     cmd_suite_queue,
     cmd_suite_run,
     cmd_suite_status,
@@ -313,6 +314,7 @@ __all__ = [
     "cmd_status",
     "cmd_suite_collect",
     "cmd_suite_dial",
+    "cmd_suite_flake",
     "cmd_suite_queue",
     "cmd_suite_run",
     "cmd_suite_status",

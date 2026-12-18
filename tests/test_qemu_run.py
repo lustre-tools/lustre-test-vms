@@ -320,6 +320,17 @@ class TestLaunchQemuCommand:
         assert "virtio-rng-pci" in joined
         assert "virtio-blk-device" not in joined
 
+    @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
+    def test_vmcoreinfo_device_for_memory_dumps(
+        self, tmp_vmdir: Path, arch: str
+    ) -> None:
+        vm = _make_vm(tmp_vmdir, arch=arch, mem=2048)
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        args = h.qemu_args or []
+        devices = [args[i + 1] for i, a in enumerate(args) if a == "-device"]
+        assert devices.count("vmcoreinfo") == 1
+
     def test_boot_args_contains_ip_name_gateway(self, tmp_vmdir: Path) -> None:
         """The -append arg wires IP/gateway/name into the kernel cmdline."""
         vm = _make_vm(tmp_vmdir)

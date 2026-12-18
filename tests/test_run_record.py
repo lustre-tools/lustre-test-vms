@@ -265,6 +265,8 @@ class TestStaging:
         subprocess.run(
             [cc, "-c", "-Wl,--build-id", str(src), "-o", str(ko)], check=True
         )
+        if ko.read_bytes()[:4] != b"\x7fELF":
+            pytest.skip("the C compiler does not make ELF objects (macOS)")
         from ltvm_pkg.lustre_build import elf_build_id
 
         bid = elf_build_id(ko)

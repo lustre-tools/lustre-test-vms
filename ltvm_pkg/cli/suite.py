@@ -50,6 +50,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return _call("cmd_suite_queue", args)
 
 
+def cmd_suite_flake(args: argparse.Namespace) -> int:
+    """Run a subtest until it fails and freeze the failing machine."""
+    return _call("cmd_suite_flake", args)
+
+
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     """Show or import the local subtest timings the queue plans by."""
     return _call("cmd_suite_timings", args)

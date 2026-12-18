@@ -220,6 +220,23 @@ class TestRunScript:
         argv = shlex.split(line)
         assert argv[-2:] == ["--only", "42a 39r"]
 
+    def test_stop_on_error_follows_the_suite(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            only="56x 56y",
+            stop_on_error="56x,56y",
+        )
+        argv = shlex.split(_auster_line(s))
+        assert argv[-5:] == [
+            "sanity",
+            "--only",
+            "56x 56y",
+            "--stop-on-error",
+            "56x,56y",
+        ]
+
     def test_range_and_except_are_auster_options(self) -> None:
         s = suite_run.run_script(
             RID,

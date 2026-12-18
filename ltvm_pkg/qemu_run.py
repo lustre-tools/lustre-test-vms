@@ -2320,6 +2320,10 @@ def _start_qemu(vm: VMInfo) -> None:
         "rng-random,id=rng0,filename=/dev/urandom",
         "-device",
         f"{rng_driver},rng=rng0",
+        # Puts the guest's VMCOREINFO in dump-guest-memory output, which
+        # drgn and crash need to read the dump.
+        "-device",
+        "vmcoreinfo",
         "-serial",
         "chardev:serial0",
         "-chardev",
