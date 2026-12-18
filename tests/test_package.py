@@ -586,6 +586,47 @@ class TestSnapshotLustreVariant:
         assert dest == kdir / "lustre-artifacts" / "mofed"
         assert (dest / ".ltvm-snapshot.json").exists()
 
+    @pytest.mark.parametrize("inside_repo", [False, True])
+    def test_tree_that_is_not_a_git_checkout(
+        self, tmp_path: Path, inside_repo: bool
+    ) -> None:
+        """A copied or `git archive` exported tree snapshots with no
+        commit, and never takes the commit of a repository around it."""
+        from tests.conftest import make_fake_ko
+
+        out = _make_fake_output(tmp_path)
+        outer = tmp_path / "outer"
+        tree = outer / "lustre-release"
+        staging = tree / ".ltvm-staging" / "rocky9" / "x86_64" / "5.14-rhel9.7"
+        modules = staging / "lib" / "modules" / "5.14.0-611.test" / "extra"
+        modules.mkdir(parents=True)
+        (modules / "lustre.ko").write_bytes(
+            make_fake_ko({"vermagic": "5.14.0-611.test SMP mod_unload"})
+        )
+        if inside_repo:
+            subprocess.run(["git", "init", "-q", str(outer)], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(outer),
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ],
+                check=True,
+            )
+
+        dest = snapshot_lustre(tree, out, "rocky9", kernel="5.14-rhel9.7")
+        meta = json.loads((dest / ".ltvm-snapshot.json").read_text())
+        assert meta["lustre_commit"] is None
+        assert meta["ko_count"] == 1
+
 
 # ---------------------------------------------------------------------------
 # ZFS asset

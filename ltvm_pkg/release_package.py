@@ -742,6 +742,35 @@ def export_build_container(
 # ---------------------------------------------------------------------------
 
 
+def _lustre_commit(lustre_tree: Path) -> str | None:
+    """The HEAD commit of *lustre_tree*, or None when the tree is not a
+    git checkout (a copy or a ``git archive`` export)."""
+    if not (lustre_tree / ".git").exists():
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(lustre_tree), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as e:
+        raise RuntimeError(
+            f"git not found; cannot record lustre_commit for {lustre_tree}"
+        ) from e
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"git rev-parse HEAD failed for {lustre_tree} "
+            f"(rc={r.returncode}): {(r.stderr or '').strip()}"
+        )
+    commit = r.stdout.strip()
+    if not commit:
+        raise RuntimeError(
+            f"git rev-parse HEAD returned empty output for {lustre_tree}"
+        )
+    return commit
+
+
 def snapshot_lustre(
     lustre_tree: str | Path,
     output_dir: str | Path,
@@ -841,27 +870,7 @@ def snapshot_lustre(
         check=True,
     )
 
-    try:
-        r = subprocess.run(
-            ["git", "-C", str(lustre_tree), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError as e:
-        raise RuntimeError(
-            f"git not found; cannot record lustre_commit for {lustre_tree}"
-        ) from e
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"git rev-parse HEAD failed for {lustre_tree} "
-            f"(rc={r.returncode}): {(r.stderr or '').strip()}"
-        )
-    lustre_commit = r.stdout.strip()
-    if not lustre_commit:
-        raise RuntimeError(
-            f"git rev-parse HEAD returned empty output for {lustre_tree}"
-        )
+    lustre_commit = _lustre_commit(lustre_tree)
 
     # Which ZFS this Lustre was built against, if any.  build_lustre
     # records it in the staging meta, which the rsync above copied in;
@@ -885,7 +894,10 @@ def snapshot_lustre(
     (dest / ".ltvm-snapshot.json").write_text(
         json.dumps(snap_meta, indent=2) + "\n"
     )
-    print(f"    Lustre commit: {lustre_commit[:12]}")
+    print(
+        f"    Lustre commit: "
+        f"{lustre_commit[:12] if lustre_commit else 'none (not a git checkout)'}"
+    )
     if zfs_version:
         print(f"    ZFS:           {zfs_version}")
     return dest
