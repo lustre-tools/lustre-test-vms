@@ -777,6 +777,12 @@ class _LtvmParser(argparse.ArgumentParser):
         return ns, extras
 
 
+def _random_seed(text: str) -> int:
+    from ltvm_pkg.random_order import parse_seed
+
+    return parse_seed(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Common flags accepted by all subcommands
     common = argparse.ArgumentParser(add_help=False)
@@ -3923,6 +3929,23 @@ def build_parser() -> argparse.ArgumentParser:
         "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
     )
     srp.add_argument(
+        "--random-order",
+        dest="random_order",
+        action="store_true",
+        help="Run the selected subtests (or the whole suite) in a random "
+        "order; ltvm picks a seed, records it and prints the command that "
+        "replays the same order",
+    )
+    srp.add_argument(
+        "--random-seed",
+        dest="random_seed",
+        type=_random_seed,
+        default=None,
+        metavar="SEED",
+        help="Random order from SEED (implies --random-order): the same "
+        "seed puts the same subtests in the same order",
+    )
+    srp.add_argument(
         "--no-reformat",
         dest="no_reformat",
         action="store_true",
@@ -4312,6 +4335,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Patch-level timeouts for every job (see `suite run "
         "--short-timeouts`); --resume keeps it",
+    )
+    sqp.add_argument(
+        "--random-order",
+        dest="random_order",
+        action="store_true",
+        help="Run each job's subtests in a random order (within the job: "
+        "chunking, --dial and --must-run choose the subtests first); ltvm "
+        "picks one seed for the queue, records it and prints the command "
+        "that replays it; --resume keeps it",
+    )
+    sqp.add_argument(
+        "--random-seed",
+        dest="random_seed",
+        type=_random_seed,
+        default=None,
+        metavar="SEED",
+        help="Random order from SEED (implies --random-order)",
     )
     sqp.add_argument(
         "--snapshots",
