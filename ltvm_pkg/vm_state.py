@@ -1169,6 +1169,9 @@ class ClusterNode:
     # For a failover partner (`cluster create --failover`): the node
     # whose disks this one attaches and whose targets it can mount.
     failover_for: str = ""
+    # Canonical --nic specs of the node's own NICs, from the node spec's
+    # @NET list (docs/LNET_ROUTING.md); empty for the cluster-wide --nic.
+    nics: list[str] = field(default_factory=list)
 
     @property
     def is_server(self) -> bool:
@@ -1193,6 +1196,10 @@ class ClusterNode:
     @property
     def is_client(self) -> bool:
         return "client" in self.roles
+
+    @property
+    def is_router(self) -> bool:
+        return "router" in self.roles
 
 
 @dataclass
@@ -1347,6 +1354,9 @@ class ClusterInfo:
 
     def client_nodes(self) -> list[ClusterNode]:
         return [n for n in self.get_nodes() if n.is_client]
+
+    def router_nodes(self) -> list[ClusterNode]:
+        return [n for n in self.get_nodes() if n.is_router]
 
     def node(self, name: str) -> ClusterNode:
         for n in self.get_nodes():

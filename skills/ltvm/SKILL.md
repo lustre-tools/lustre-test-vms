@@ -521,6 +521,23 @@ facets.  `cluster deploy --mdt-placement consecutive` gives the old
 layout, each node's MDTs in a run (mds1 and mds2 on the first), and
 later deploys keep it until `--mdt-placement round-robin`.
 
+**LNet routers and multi-net clusters.**  End a node spec with
+`@NET,...` to give it one LNet NIC per item on that net, and add a
+`router` node (a role of its own, on two nets or more) between them.
+Every node then needs a list.  A net named twice is multi-rail:
+
+```bash
+ltvm cluster create co4 mgs+mds+oss:co4-srv:1:2@tcp1 \
+    router:co4-rtr@tcp1,tcp2 client:co4-c1@tcp2
+ltvm cluster deploy co4 --build <tree> --mount
+ltvm cluster exec co4 client 'lnetctl route show -v'
+```
+
+`o2ibN` items are shmrdma NICs (`o2ib1/softroce` for SoftRoCE).
+Deploy writes the routes; they come back on every LNet load.
+lnet-selftest, sanity-lnet and `--failover` do not work on such a
+cluster; see docs/LNET_ROUTING.md.
+
 `cluster create` and `cluster destroy` need `sudo` in front on a host
 that is not set up for unprivileged VMs (see Root).
 

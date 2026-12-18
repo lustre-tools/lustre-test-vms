@@ -954,8 +954,12 @@ def start(
     _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
+        from .vm_cluster import start_routers
 
-        require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+        cluster = ClusterInfo.load(t.name)
+        require_no_moved_facets(cluster, "start a suite")
+        # A router's LNet is not the framework's to load.
+        start_routers(cluster)
     script = run_script(
         run_id,
         libdir,
