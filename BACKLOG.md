@@ -24,34 +24,43 @@ here starts, say so in its entry; when it lands, delete the entry.
   replay-single 3.3 times and recovery-small about 7 times faster
   (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
   nothing on the wire between them.
+- **Host-side crash dumps by default.**  QEMU dumps a panicked guest
+  (vmcoreinfo, pvpanic, panic pauses instead of rebooting), so guests
+  stop reserving `crashkernel` (a sixth of a 3 GB VM) and running
+  kdump.  In-guest kdump stays behind an option.
+- **Stock clusters from the image's Lustre.**  A mounted cluster from
+  the Lustre packages in the published images, no checkout or build,
+  for reference runs and quick checks.
 
 ## Higher priority
 
-- **Slow-world debugging mode.**  Run guest time uniformly faster than
-  real time, so all work (CPU, disk, network) looks k times slower to
-  Lustre and to the tests.  This does not save time; it shakes out
-  code and tests that assume something "always finishes" within a
-  timeout instead of waiting for it.  Later: slow one component at a
-  time (one node's clock, disks only, network only) to change which
-  side of a race usually wins.  Builds on the virtual clock module.
-  Patrick has more thoughts on this one.
-- **Coverage builds.**  Build Lustre with gcov (or kcov) and record
-  which code each subtest touches.  Feeds the test-selection work
-  directly: which subtests cover a patch's lines, and which subtests
-  add nothing the others do not.
 - **`ltvm bisect`.**  The N-way parallel bisect we now run by hand:
   several commits per round, each built and tested on its own VM,
   spread over this host and Sookie.  An 8 way split finds the culprit
   in 3,000 commits in about 4 rounds instead of 12.  Cluster snapshots
-  make each step cheaper.
+  make each step cheaper.  A second mode searches subtests instead of
+  commits: find the earlier subtests a failure needs (857 fails only
+  after 51f), on the same parallel machinery.
+- **Debug and coverage builds.**  One line of work: kernels and
+  Lustre builds that find more bugs and say what ran.
+  - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,
+    KFENCE and KCSAN (KCSAN builds as a target entry; never run on
+    Lustre yet).
+  - Coverage builds: Lustre with gcov, per node first (KCOV follows a
+    task and misses server threads), recording which code each subtest
+    reaches.  Feeds test selection: which subtests cover a patch's
+    lines, and which add nothing the others do not.
+  - Until those exist, a cheap check that a test reached the functions
+    it names, through tracefs.
+- **shmrdma with per-device adapter limits.**  Let each shmrdma device
+  advertise its own queue and work request limits, so o2ib's queue
+  sizing and its fallbacks run against more than one adapter shape.
 
 ## Test time
 
 From `lustre_design_docs/plans/ltvm-test-time/ANGLES.md`, the angles
 not yet done or dropped.
 
-- **Retest only the failed subtests** of a run, not whole sessions
-  (A27).  Autotest spends 8% of review hours in failed sessions.
 - **Parallel-safe subtests at once on one mounted VM** (A17).  A trial
   ran 17 at a time, ~3,100 passes, no failures; large for subtests
   that mostly sleep.
@@ -67,6 +76,11 @@ not yet done or dropped.
 - **Density mode** (A26): pack VMs by measured host memory (KSM, free
   page reporting) instead of reserved size, opt-in on dedicated test
   hosts only.
+- **Skipped and unexercised test audit.**  Which subtests skip in
+  ltvm runs and in autotest, and why, and which run but never reach
+  the code they are named for (sanity 77n passes with T10 checksums on
+  the client while osd-ldiskfs's integrity path never runs, because no
+  test disk carries protection information).
 - **Distro coverage** (A24): Autotest runs its groups across many
   client and server distro pairings; an ltvm run uses one target.
 
@@ -79,7 +93,13 @@ not yet done or dropped.
   ldiskfs and ZFS recovery, `last_rcvd`, llogs and replay against real
   crash states.  The same layer can give misbehaving disks: torn,
   misdirected or dropped writes, and EIO on chosen sectors.  Host side
-  because the guest must not be able to tell.
+  because the guest must not be able to tell.  With it, check that
+  every write a client saw acknowledged survives recovery.
+- **NVMe protection information on OSTs.**  QEMU NVMe namespaces with
+  T10 PI metadata as ldiskfs OSTs, so osd-ldiskfs passes guard tags to
+  the device; the default disk wrapping (dm-flakey) hides the
+  capability.  Fable and Astra both got it working; mixed OSTs exposed
+  the sanity 77k to 77n test bug now in the garage.
 - **Disk performance profiles.**  Latency and bandwidth models for
   targets (seeking disk, stalling SSD, one slow OST), so NRS,
   readahead, grant and stragglers behave as on real systems.  Needs a
@@ -98,9 +118,18 @@ not yet done or dropped.
 - **RISC-V clients.**  A riscv64 client target.  Same byte order as
   x86, so this is about architecture coverage (memory ordering, atomics,
   a third arch's build), not byte swapping.
-- **Per-node clock control.**  Skew, jump or speed up one node's clock,
-  for lock and request timeouts, recovery windows and cross-node time
-  comparisons.  Needs a careful plan: which behaviour each case checks.
+- **One-way fabric degradation.**  Slow, drop or corrupt traffic in
+  one direction only between chosen nodes, for asymmetric failures
+  such as LU-21058 and LU-20626.
+- **Node freeze and stall.**  `vm freeze NODE --for SECONDS` (QMP stop
+  and cont), as cloud live migration does; also widens race windows
+  for the flake farm.
+- **Timing injection.**  A family of modes that change how fast parts
+  of the system run, to change which side of a race usually wins:
+  everything uniformly slow (guest time faster than real time), one
+  node's clock skewed, jumped or fast, disks only, network only.
+  Builds on the virtual clock module.  Look for prior art first.
+  Lower priority for now; Patrick has more thoughts on it.
 
 ## Debugging and observability
 
@@ -118,8 +147,9 @@ not yet done or dropped.
   hook in the daemon.
 - **Merged debug logs.**  `lctl dk` from every node merged into one
   timeline.
-- **More debug kernel variants.**  lockdep, kmemleak and KFENCE,
-  beside rocky10-kasan.
+- **Performance gate on counts.**  Compare RPCs per MiB and kernel
+  instruction counts between builds instead of wall time: instruction
+  counts varied 1.3% between runs where wall time varied 24%.
 
 ## Lifecycle
 
@@ -130,6 +160,12 @@ not yet done or dropped.
   x86_64 servers with aarch64 clients on another machine.
 - **Vanilla kernels** (issue #3): build Lustre against an unpatched
   upstream kernel, as Lustre supports for clients and some servers.
+- **Configure probe audit** in `ltvm build check`: find configure
+  probes that give the wrong answer for the kernel being built.  Its
+  first run found the ldiskfs dir_rec_len probe bug (in the garage).
+- **Mainline release candidate canary.**  Build Lustre against each
+  mainline rc as it comes out, so kernel API breaks show up before
+  the release.
 - **Trim unused drivers from the kernel config** (issue #30): GPU,
   sound, media, wireless and staging, at the next deliberate kernel
   hash bump.
