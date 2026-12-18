@@ -1632,10 +1632,9 @@ def test_start_serializes_on_vm_lock(
         entered.set()
         assert release.wait(5)
 
-    monkeypatch.setattr(suite_run, "_start_unlocked", held)
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     worker = threading.Thread(
-        target=suite_run.start,
+        target=suite_run._timewarp_locked(held),
         args=(target, "a", "sanity"),
         kwargs={"timewarp": True},
     )
@@ -1657,12 +1656,12 @@ def test_timewarp_start_requires_reservation(
         vm_claim, "deploy_lock_path", lambda vm: tmp_path / "missing" / "lock"
     )
     entered = Mock()
-    monkeypatch.setattr(suite_run, "_start_unlocked", entered)
+    start = suite_run._timewarp_locked(entered)
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     with pytest.raises(vm_claim.ClaimError, match="cannot reserve"):
-        suite_run.start(target, "warped", "sanity", timewarp=True)
+        start(target, "warped", "sanity", timewarp=True)
     entered.assert_not_called()
-    suite_run.start(target, "ordinary", "sanity")
+    start(target, "ordinary", "sanity")
     entered.assert_called_once()
 
 
@@ -1683,7 +1682,7 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch.setattr(suite_run, "_ssh", changed)
     monkeypatch.setattr(suite_run, "_ensure_layout", changed)
     with pytest.raises(RuntimeError, match="busy"):
-        suite_run._start_unlocked(target, "run", "sanity", timewarp=True)
+        suite_run.start.__wrapped__(target, "run", "sanity", timewarp=True)  # type: ignore[attr-defined]
     changed.assert_not_called()
 
 

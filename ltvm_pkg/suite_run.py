@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import re
@@ -41,9 +42,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec
 
 from . import mount_state, run_record, suite_require, vm_claim
 from .qemu_run import die, is_running
@@ -1316,7 +1318,29 @@ def _ensure_layout(
         )
 
 
-def _start_unlocked(
+P = ParamSpec("P")
+
+
+def _timewarp_locked(
+    fn: Callable[Concatenate[SuiteTarget, P], None],
+) -> Callable[Concatenate[SuiteTarget, P], None]:
+    """*fn* under the VM's deploy lock when it starts a timewarp run."""
+
+    @functools.wraps(fn)
+    def locked(t: SuiteTarget, /, *args: P.args, **kwargs: P.kwargs) -> None:
+        lock = (
+            vm_claim.deploy_lock(t.exec_node, required=True)
+            if kwargs.get("timewarp")
+            else contextlib.nullcontext()
+        )
+        with lock:
+            fn(t, *args, **kwargs)
+
+    return locked
+
+
+@_timewarp_locked
+def start(
     t: SuiteTarget,
     run_id: str,
     suite: str,
@@ -1480,51 +1504,6 @@ def deployed_subtests(t: SuiteTarget, suite: str) -> list[str] | None:
             parse_scripts(r.stdout, tests_dir)
             name = suite_plan.wrapped_suite(tree, name)
         return suite_plan.list_subtests(tree, suite)
-
-
-def start(
-    t: SuiteTarget,
-    run_id: str,
-    suite: str,
-    *,
-    only: str | None = None,
-    except_: str | None = None,
-    start_at: str | None = None,
-    stop_at: str | None = None,
-    stop_on_error: str | None = None,
-    env: list[str] | None = None,
-    reformat: bool = True,
-    slow: bool = False,
-    short_timeouts: bool = False,
-    timewarp: bool = False,
-    keep_mounted: bool = False,
-    reuse: bool = False,
-    mount_only: bool = False,
-) -> None:
-    lock = (
-        vm_claim.deploy_lock(t.exec_node, required=True)
-        if timewarp
-        else contextlib.nullcontext()
-    )
-    with lock:
-        _start_unlocked(
-            t,
-            run_id,
-            suite,
-            only=only,
-            except_=except_,
-            start_at=start_at,
-            stop_at=stop_at,
-            stop_on_error=stop_on_error,
-            env=env,
-            reformat=reformat,
-            slow=slow,
-            short_timeouts=short_timeouts,
-            timewarp=timewarp,
-            keep_mounted=keep_mounted,
-            reuse=reuse,
-            mount_only=mount_only,
-        )
 
 
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
