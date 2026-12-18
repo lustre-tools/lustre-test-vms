@@ -6,9 +6,6 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## In progress
 
-- **LNet routers and multi-fabric clusters.**  A router role in
-  `cluster create`, nodes on different LNet networks (tcp, o2ib over
-  shmrdma) with routes between them, and multi-rail nodes.
 - **Flake farm.**  Run one subtest many times across many VMs until it
   fails, freeze the failing nodes, capture logs and a live memory dump,
   and report the failure rate.
@@ -31,6 +28,13 @@ here starts, say so in its entry; when it lands, delete the entry.
   nodes (the daemon's RDMA state would have to be saved too); take the
   deploy lock in start, stop and set, and write the cluster record
   before cluster deploy releases its node locks.
+
+- **LNet routing follow-ups** (docs/LNET_ROUTING.md).  lnet-selftest
+  on routed clusters (its groups match NIDs on the single NETTYPE, so
+  they come out empty); `--failover` with @NET lists (the framework
+  gives targets a failover NID on the management network); routed
+  IPv6 (every net shares one /64); restoring routes after a test runs
+  `lnetctl lnet unconfigure` in place.
 
 ## Test time
 
