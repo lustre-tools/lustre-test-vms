@@ -176,8 +176,17 @@ class FakeOps(sq.Ops):
         return RunStatus(run_id, "running", current=s.get("current", ""))
 
     def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+        """A script's collect_fails fails the copy, after a partial one
+        if it also has partial; done_rc is the done file the copy
+        brings back (the run ended between the last poll and it)."""
         _, s = self.runs[run_id]
+        if vm in self.unreachable or (
+            s.get("collect_fails") and not s.get("partial")
+        ):
+            return False
         (dest / "logs").mkdir(parents=True, exist_ok=True)
+        if s.get("done_rc") is not None:
+            (dest / "done").write_text(f"rc={s['done_rc']}\n")
         rows = s.get("results", [])
         text = results_yml(s.get("suite", "sanity"), rows, run_id)
         if s.get("suite_status"):
@@ -187,7 +196,7 @@ class FakeOps(sq.Ops):
         if s.get("unfinished"):
             text += f"        -\n            name: test_{s['unfinished']}\n"
         (dest / "logs" / "results.yml").write_text(text)
-        return True
+        return not s.get("collect_fails")
 
     def record(
         self, vm: str, run_id: str, dest: Path, probe: bool = True
@@ -868,6 +877,156 @@ class TestResume:
         sq.prepare_resume(q)
         assert jobs[0]["state"] == "pending"
         assert jobs[0]["attempts"] == []
+
+
+class TestCollection:
+    """A result counts only if this attempt's copy brought it back."""
+
+    def test_a_failed_copy_does_not_score_an_old_result(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        # Left by an attempt a dead runner dropped.
+        stale = tmp_path / "jobs" / "sanity" / "logs"
+        stale.mkdir(parents=True)
+        (stale / "results.yml").write_text(
+            results_yml("sanity", [("1", "PASS", 3)], "old")
+        )
+        failed = {"verdict": "done", "collect_fails": True, "record": {}}
+        ops = FakeOps({"sanity": [dict(failed), dict(failed)]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed",
+            "collection-failed",
+        ]
+        assert jobs[0]["state"] == "failed"
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "collection-failed"
+        assert s["suites"][0]["pass"] == 0
+        assert not (tmp_path / "jobs" / "sanity" / "inputs.json").exists()
+        assert not sp.TimingStore().durations("ldiskfs", "sanity")
+
+    def test_a_partial_copy_is_not_scored_and_the_job_retries(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        partial = {
+            "verdict": "done",
+            "collect_fails": True,
+            "partial": True,
+            "results": [("1", "PASS", 3)],
+        }
+        ops = FakeOps({"sanity": [partial, _pass(["1", "2"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed",
+            "done",
+        ]
+        assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
+        assert not (tmp_path / "jobs" / "sanity").exists()
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "pass"
+        assert sp.TimingStore().durations("ldiskfs", "sanity") == {
+            "1": [3],
+            "2": [3],
+        }
+
+    def test_an_uncollected_failed_run_is_not_retried(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        failed = {"verdict": "done", "rc": 1, "collect_fails": True}
+        ops = FakeOps({"sanity": [failed, _pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed"
+        ]
+        assert jobs[0]["attempts"][0]["rc"] == 1
+        assert jobs[0]["state"] == "failed"
+        assert len(ops.scripts["sanity"]) == 1
+
+    def test_a_run_that_ends_after_the_timeout_poll_is_done(
+        self, tmp_path: Path
+    ) -> None:
+        job = _job("sanity", [], 60, only=False)
+        job["tests"] = None
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "hang",
+                        "results": [("1", "FAIL", 3)],
+                        "done_rc": 1,
+                    },
+                    _pass(["1"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, [job], ops, max_vms=1, job_timeout=0.0001)
+        q.run()
+        assert [a["verdict"] for a in job["attempts"]] == ["done"]
+        assert job["attempts"][0]["rc"] == 1
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert ("save_crash", "tt-q1") not in ops.calls
+
+    def test_an_adopted_run_keeps_its_rc_after_contact_is_lost(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = FakeOps({"a": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        t0 = sq.now()
+        q.state["vms"] = [
+            {
+                "name": "tt-q1",
+                "index": 1,
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "vcpus": 2,
+                "mem": 3072,
+                "result": "up",
+            }
+        ]
+        ops.vms = {"tt-q1"}
+        jobs[0].update(state="running", vm="tt-q1")
+        jobs[0]["attempts"] = [
+            {
+                "n": 1,
+                "vm": "tt-q1",
+                "run_id": "a.1",
+                "only": ["1"],
+                "started": t0 - 7200,
+                "ended": None,
+                "verdict": None,
+                "dest": "jobs/a",
+            }
+        ]
+        ops.runs["a.1"] = (
+            "tt-q1",
+            {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
+        )
+        sq.prepare_resume(q)
+        ops.unreachable = {"tt-q1"}
+        destroy = ops.destroy
+
+        def remade(vm: str, shape: str = "single") -> bool:
+            # The retry's machine answers.
+            ops.unreachable.discard(vm)
+            return destroy(vm, shape)
+
+        ops.destroy = remade  # type: ignore[method-assign]
+        q.run()
+        att = jobs[0]["attempts"]
+        assert [a["verdict"] for a in att] == ["collection-failed"]
+        assert att[0]["rc"] == 1
+        assert jobs[0]["state"] == "failed"
+        assert len(ops.scripts["a"]) == 1
 
 
 class TestSummary:

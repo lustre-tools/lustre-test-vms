@@ -43,6 +43,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1371,6 +1372,9 @@ class Queue:
         not start."""
         n = len(job["attempts"]) + 1
         run_id = f"{job['id']}.{time.strftime('%Y%m%d-%H%M%S')}"
+        # An attempt a dead runner or failed worker dropped may have
+        # left results here.
+        shutil.rmtree(self.dest(job, n), ignore_errors=True)
         att: dict[str, Any] = {
             "n": n,
             "vm": vm,
@@ -1436,7 +1440,11 @@ class Queue:
 
         status: RunStatus | None = None
         verdict = ""
-        while True:
+        if (seen := att.get("seen_done")) is not None:
+            # prepare_resume saw the run end; contact may be gone now.
+            status = RunStatus(rid, "done", rc=seen.get("rc"))
+            verdict = "done"
+        while not verdict:
             if self.evicted(vm):
                 verdict = "evicted"
                 break
@@ -1547,12 +1555,25 @@ class Queue:
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
         if verdict not in ("lost", "launch-failed"):
-            if not self.ops.collect(vm, att["run_id"], dest):
+            if self.ops.collect(vm, att["run_id"], dest):
+                rec = self.ops.record(
+                    vm, att["run_id"], dest, probe=verdict != "vanished"
+                )
+                self.compare_inputs(vm, job, att, rec)
+                ended, rc = collected_done(dest)
+                if verdict == "timeout" and ended:
+                    self.log(
+                        f"{vm}: {att['run_id']} ended rc={rc} before "
+                        "its results were copied"
+                    )
+                    verdict = "done"
+                    status = RunStatus(att["run_id"], "done", rc=rc)
+            else:
                 self.log(f"{vm}: could not collect {att['run_id']}")
-            rec = self.ops.record(
-                vm, att["run_id"], dest, probe=verdict != "vanished"
-            )
-            self.compare_inputs(vm, job, att, rec)
+                if verdict == "done":
+                    # What a failed copy left is not the run's result.
+                    shutil.rmtree(dest, ignore_errors=True)
+                    verdict = "collection-failed"
         summary = (
             suite_run.summarize(dest)
             if dest.is_dir()
@@ -1600,6 +1621,7 @@ class Queue:
             "died",
             "timeout",
             "vanished",
+            "collection-failed",
         ):
             if crashed or verdict in ("crash", "timeout"):
                 self.ops.save_crash(vm, dest)
@@ -1681,11 +1703,16 @@ class Queue:
             )
             for a in job["attempts"]
         )
+        # A retry that passes would hide the failure.
+        uncollected_failure = verdict == "collection-failed" and bool(att["rc"])
         with self.lock:
             if advanced and interrupted:
                 att["interrupted"] = interrupted
             job["vm"] = None
-            if rest != [] and (advanced or counted < MAX_ATTEMPTS):
+            if uncollected_failure:
+                job["state"] = "failed"
+                note = f"failed (rc={att['rc']}, results not collected)"
+            elif rest != [] and (advanced or counted < MAX_ATTEMPTS):
                 job["state"] = "pending"
                 job["only"] = rest
                 if rest is not None and job.get("weights"):
@@ -1774,7 +1801,10 @@ class Queue:
         interrupted subtest after a reboot. None selects the whole job."""
         only: list[str] | None = att.get("only")
         tests: list[str] | None = only or job.get("tests")
-        if verdict in ("setup-fail", "launch-failed") or not tests:
+        if (
+            verdict in ("setup-fail", "launch-failed", "collection-failed")
+            or not tests
+        ):
             return only, None
         recorded = dict(rows)
         stopped = next(
@@ -2701,6 +2731,18 @@ def result_rows(dest: Path) -> list[tuple[str, str | None]]:
     ]
 
 
+def collected_done(dest: Path) -> tuple[bool, int | None]:
+    """Whether the copy holds the run's done file, and its rc.  The
+    file is written after the suite ends, so a copy that has it has
+    every result."""
+    try:
+        text = (dest / "done").read_text(errors="replace")
+    except OSError:
+        return False, None
+    m = re.match(r"rc=(-?\d+)", text.strip())
+    return True, int(m[1]) if m else None
+
+
 def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
     """Siblings a retry's bare number would include from the original job."""
     selected = set(only or [])
@@ -2744,9 +2786,15 @@ def prepare_resume(q: Queue) -> None:
                     q.ops.resume(vm, q.shape_of(vm))
                     q.log(f"{vm}: resumed after the last runner")
                 try:
-                    alive = q.ops.status(vm, att["run_id"]) is not None
+                    st = q.ops.status(vm, att["run_id"])
                 except Unreachable:
                     alive = True
+                else:
+                    alive = st is not None
+                    if st is not None and st.state == "done":
+                        att["seen_done"] = {"rc": st.rc}
+                        if st.rebooted:
+                            att["rebooted"] = list(st.rebooted)
             if alive and vm:
                 keep.add(vm)
                 continue
