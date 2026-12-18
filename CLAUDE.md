@@ -889,6 +889,8 @@ ltvm vm nmi co1-single                # inject NMI -> panic + dump
 ltvm vm snapshot co1-single [tag]     # snapshot the overlay disk
 ltvm vm snapshot co1-single --delete tag
 ltvm vm restore co1-single [tag]      # restore (no tag: list them)
+ltvm vm snapshot co1-single t --memory   # RAM + devices + disks
+ltvm cluster snapshot co1 t; ltvm cluster restore co1 t   # whole cluster
 ltvm vm set co1-single --vcpus 2 --mem 4096   # resize a stopped VM
 ltvm create co1-hdd --disk-dir /mnt/hdd --disk-cache none --disk-prealloc
 ltvm vm crash-collect co1-single --mod-dir $CO/1
@@ -911,6 +913,15 @@ The VM commands answer under `vm` too: `ltvm vm create` is `ltvm
 create`, and likewise for `destroy`, `start`, `stop`, `list`,
 `deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
 registered under both groups, so there is nothing to keep in sync.
+
+**Memory snapshots** (`ltvm_pkg/mem_snapshot.py`, QMP half in
+`mem_snapshot_qmp.py`): every node paused, RAM saved by QMP migrate to a
+file, root overlay by an internal qcow2 snapshot (a random suffix keeps
+VM and cluster tags apart), raw data disks copied; restore starts each
+QEMU with `launch_qemu(incoming=True)` (`-S -incoming defer`) and resumes
+all together.  The manifest's `.info` fields must match before anything
+is stopped.  Design, measurements and the refusals:
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md).
 
 **Owner/session metadata:** New VMs persist an advisory opaque `owner_id`.
 Agent controllers should export `LTVM_OWNER_ID=<durable-session-id>` before

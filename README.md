@@ -403,6 +403,10 @@ ltvm cluster llmount <name>     Mount Lustre across the cluster
 ltvm cluster llumount <name>    Unmount it and unload the modules
 ltvm cluster status <name>      Nodes, targets, recovery and client imports
                                 (--wait-recovery SECS waits until ready)
+ltvm cluster snapshot <name> [tag]  Save the running cluster whole (RAM,
+                                devices, disks); --list, --delete TAG
+ltvm cluster restore <name> <tag>   Bring it back to that moment, mounted
+                                (--wait-recovery SECS waits for recovery)
 ltvm cluster failover <name> <node> [--how H]   Fault a server, mount on partner
 ltvm cluster failback <name> <node>             Restore it, move targets back
 ltvm cluster exec <name> <role> <cmd>...   Run on every node with that role
@@ -562,8 +566,9 @@ ltvm vm console-log   <name>    Show QEMU serial log (-f to keep streaming;
 ltvm vm crash-collect <name>    Collect the newest vmcore + run lustre_triage
 ltvm vm exec          <name> CMD  Run a command in the VM (ssh; its exit status)
 ltvm vm nmi           <name>    Inject NMI (panic, dump, reboot)
-ltvm vm snapshot      <name>    Snapshot overlay disk
-ltvm vm restore       <name>    Restore to a snapshot
+ltvm vm snapshot      <name>    Snapshot overlay disk (--memory: RAM too)
+ltvm vm restore       <name>    Restore to a snapshot (--memory for one
+                                with RAM)
 ltvm vm set           <name>    Change --vcpus/--mem/--numa-nodes/
                                 --numa-dist/--disk-cache/--ksm of a
                                 stopped VM
@@ -610,6 +615,20 @@ of the host's short name (`buildhost` is `bl`, `testnode` is `ts`), so a name
 in a report says which machine the VM is on and two hosts never hand out
 the same one: `bl1-single`, `ts2-mds`, `ts2-oss`.  The number need only
 be unused on that host.  Never bare names like `testvm`.
+
+### Memory snapshots: skip setup
+
+`ltvm cluster snapshot co2 mounted` pauses every node, saves its RAM,
+device state and disks, and resumes it; `ltvm cluster restore co2
+mounted` brings the whole cluster back to that moment, Lustre still
+mounted, in a few seconds (about 1 s per VM on QEMU 9, 6 to 8 s for a
+two node cluster on QEMU 8.2), against about 70 s for a cleanup and
+setup.  A snapshot can be restored any number of times, so take one
+after `cluster deploy --mount` and restore it before each run.
+`ltvm vm snapshot NAME TAG --memory` does the same for a single VM.
+VMs with shmrdma, shmnet, p2pmem, passthrough or NVMe devices are
+refused.  Design, clocks, limits and timings:
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md).
 
 ### Host memory
 
