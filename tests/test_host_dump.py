@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,12 @@ class TestSettings:
             stdin=subprocess.PIPE,
         )
         try:
+            # Until the child has exec'd, /proc shows the parent's argv.
+            cmdline = Path(f"/proc/{p.pid}/cmdline")
+            deadline = time.monotonic() + 10
+            while sock.encode() not in cmdline.read_bytes():
+                assert time.monotonic() < deadline, "child never exec'd"
+                time.sleep(0.01)
             assert host_dump.booted_with(_vm(pid=p.pid, kdump=True))
         finally:
             p.communicate(b"")
