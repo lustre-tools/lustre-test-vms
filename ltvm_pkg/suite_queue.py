@@ -4054,13 +4054,18 @@ def print_summary(summary: dict[str, Any]) -> None:
                 else "warning: mandatory subtest not passed"
             )
             print(f"  {loud}: {mandatory_line(m)}; {'; '.join(m['why'])}")
+    sn = summary.get("snapshots")
     for m in summary.get("mount_state_changes") or []:
         left = "; ".join(
             f"{c['name']} {c['was']} to {c['now']}" for c in m["changed"]
         )
         hint = f" (ltsh: {', '.join(m['suspects'])})" if m["suspects"] else ""
-        print(f"  {m['job']} passed but left {left}{hint}; mount not reused")
-    sn = summary.get("snapshots")
+        after = (
+            "the next job restored the snapshot"
+            if sn and m["vm"] not in sn["without"]
+            else "mount not reused"
+        )
+        print(f"  {m['job']} passed but left {left}{hint}; {after}")
     if sn:
         how = ", ".join(f"{n} {k}" for k, n in sorted(sn["starts"].items()))
         print(
