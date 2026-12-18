@@ -586,8 +586,9 @@ EXIT_ERROR = 1
 EXIT_NOT_FOUND = 2
 EXIT_TIMEOUT = 3
 EXIT_UNREACHABLE = 4
-# suite run --require: nothing failed, but a requested subtest did not
-# pass (or, with --require ran, did not run).
+# suite run with a selection, or a queue's mandatory subtests: nothing
+# failed, but a requested subtest did not pass (or, with --require ran,
+# did not run).
 EXIT_UNMET = 5
 
 

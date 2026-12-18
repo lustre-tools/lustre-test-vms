@@ -305,7 +305,7 @@ def _args(**kw: Any) -> argparse.Namespace:
 
 
 class TestCmdRun:
-    def test_without_require_warns_and_exits_zero(
+    def test_by_default_every_requested_subtest_must_pass(
         self,
         vm_target: suite_run.SuiteTarget,
         monkeypatch: pytest.MonkeyPatch,
@@ -314,8 +314,11 @@ class TestCmdRun:
     ) -> None:
         guest = _wait_run(monkeypatch, tmp_path, SOME_SKIP)
         rc = suite_run.cmd_suite_run(_args(only=["0a 24H 77n 100 99999"]))
-        assert rc == suite_run.EXIT_OK
+        assert rc == suite_run.EXIT_UNMET
         out = capsys.readouterr()
+        assert "--require pass: 3 requested subtest(s) not met; exit 5" in (
+            out.out
+        )
         assert "warning: sanity has no subtest 99999" in out.err
         assert "2 pass, 0 fail, 2 skip" in out.out
         assert "requested: 2 of 5 passed" in out.out
@@ -330,6 +333,22 @@ class TestCmdRun:
         ]
         assert saved and saved[0]["tests"] == ["0a", "24H", "77n", "100"]
 
+    def test_require_none_only_reports(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _wait_run(monkeypatch, tmp_path, SOME_SKIP)
+        rc = suite_run.cmd_suite_run(
+            _args(only=["0a 24H 77n 100 99999"], require="none")
+        )
+        assert rc == suite_run.EXIT_OK
+        out = capsys.readouterr().out
+        assert "3 requested subtest(s) did not pass" in out
+        assert "exit 5" not in out
+
     def test_json_names_what_did_not_pass(
         self,
         vm_target: suite_run.SuiteTarget,
@@ -338,7 +357,9 @@ class TestCmdRun:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         _wait_run(monkeypatch, tmp_path, ALL_SKIP)
-        rc = suite_run.cmd_suite_run(_args(only=["24H 100 99999"], json=True))
+        rc = suite_run.cmd_suite_run(
+            _args(only=["24H 100 99999"], json=True, require="none")
+        )
         assert rc == suite_run.EXIT_OK
         data = json.loads(capsys.readouterr().out)
         assert data["counts"] == {"SKIP": 2}
@@ -349,7 +370,7 @@ class TestCmdRun:
             "100",
             "99999",
         ]
-        assert "require" not in data
+        assert data["require"] == "none" and data["unmet"] == []
 
     def test_require_fails_with_its_own_code(
         self,
@@ -412,8 +433,18 @@ class TestCmdRun:
         tmp_path: Path,
     ) -> None:
         _wait_run(monkeypatch, tmp_path, ALL_SKIP, rc=1)
-        rc = suite_run.cmd_suite_run(_args(only=["24H"], require="pass"))
+        rc = suite_run.cmd_suite_run(_args(only=["24H"]))
         assert rc == suite_run.EXIT_ERROR
+
+    def test_a_range_run_is_as_before(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        _wait_run(monkeypatch, tmp_path, ALL_SKIP)
+        rc = suite_run.cmd_suite_run(_args(start_at="5", stop_at="200"))
+        assert rc == suite_run.EXIT_OK
 
     def test_a_whole_suite_run_is_as_before(
         self,
@@ -437,6 +468,17 @@ class TestCmdRun:
             suite_run.cmd_suite_run(
                 _run_args(only=["0a"], require="pass", wait=False)
             )
+
+    def test_require_none_goes_with_anything(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        _wait_run(monkeypatch, tmp_path, ALL_SKIP)
+        assert (
+            suite_run.cmd_suite_run(_args(require="none")) == suite_run.EXIT_OK
+        )
 
     def test_collect_reports_the_saved_selection(
         self,

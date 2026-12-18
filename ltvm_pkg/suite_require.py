@@ -15,6 +15,9 @@ its lettered subtests, N-M a numeric span), narrows it by --except,
 judge() joins it to the parsed results: each requested subtest passed,
 failed, skipped (with the framework's reason) or is missing (no row:
 a name the suite does not have, or the run stopped before it).
+Unless --require none, a run whose requested subtests are not met
+exits 5.  `suite queue` judges its mandatory subtests with the same
+outcome, tally and unmet.
 """
 
 from __future__ import annotations
@@ -32,9 +35,11 @@ FRAMEWORK_ROWS = frozenset({"setup", "cleanup"})
 
 REQUESTED_FILE = "requested.json"
 
-# --require: "pass" wants every requested subtest to pass; "ran" lets
-# one skip (the framework said why) but not fail or go missing.
-REQUIRE_MODES = ("pass", "ran")
+# --require: "pass" (the default) wants every requested subtest to
+# pass; "ran" lets one skip (the framework said why) but not fail or go
+# missing; "none" only reports.
+REQUIRE_MODES = ("pass", "ran", "none")
+DEFAULT_MODE = "pass"
 
 PASSED, FAILED, SKIPPED, MISSING = "passed", "failed", "skipped", "missing"
 
@@ -151,7 +156,8 @@ def _matches(word: str, name: str) -> bool:
     return bool(suite_plan.framework_only([name], word))
 
 
-def _verdict(rows: list[dict[str, Any]]) -> tuple[str, str | None]:
+def verdict(rows: list[dict[str, Any]]) -> tuple[str, str | None]:
+    """One subtest's result and reason from its results rows."""
     if not rows:
         return MISSING, "no result: the run ended before it"
     for r in rows:
@@ -184,12 +190,11 @@ def judge(
             mine = [r for r in rows if r["name"] == name]
         else:
             mine = [r for r in rows if _matches(name, r["name"])]
-        result, reason = _verdict(mine)
-        if result == MISSING and not requested.get("listed", True):
-            reason = "no result (the suite's subtests could not be listed)"
-        entry: dict[str, Any] = {"name": name, "result": result}
-        if reason:
-            entry["reason"] = reason
+        entry = outcome(name, mine)
+        if entry["result"] == MISSING and not requested.get("listed", True):
+            entry["reason"] = (
+                "no result (the suite's subtests could not be listed)"
+            )
         tests.append(entry)
     for word in requested.get("unknown", []):
         tests.append(
@@ -208,11 +213,26 @@ def judge(
                 "and --stop-at",
             }
         )
+    return {"selection": requested["only"], **tally(tests)}
+
+
+def outcome(name: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """*name*'s entry in a report: its result, and the reason unless it
+    passed."""
+    result, reason = verdict(rows)
+    entry: dict[str, Any] = {"name": name, "result": result}
+    if reason:
+        entry["reason"] = reason
+    return entry
+
+
+def tally(tests: list[dict[str, Any]]) -> dict[str, Any]:
+    """A report of *tests* (outcome entries): them, counts by result,
+    and the ones that did not pass."""
     counts = {k: 0 for k in (PASSED, FAILED, SKIPPED, MISSING)}
     for t in tests:
         counts[t["result"]] += 1
     return {
-        "selection": requested["only"],
         "tests": tests,
         "counts": counts,
         "not_passed": [t for t in tests if t["result"] != PASSED],
@@ -220,8 +240,8 @@ def judge(
 
 
 def unmet(report: dict[str, Any] | None, mode: str) -> list[dict[str, Any]]:
-    """The requested subtests that do not meet --require *mode*."""
-    if report is None:
+    """The subtests of *report* that do not meet --require *mode*."""
+    if report is None or mode == "none":
         return []
     return [
         t

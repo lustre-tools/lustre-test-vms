@@ -2033,14 +2033,16 @@ missing (an unknown name, or the run ended first), its counts and
 `not_passed`; the text summary prints `requested: N of M passed` and a
 warning listing the rest.  A suite whose subtests cannot be listed
 takes each word as a name and matches rows as the framework would.
-`--require [pass|ran]` (with `--wait`; refused without a selection)
-exits 5 (`EXIT_UNMET`) when the requested subtests are not met: `pass`
-(the default) wants every one passed, `ran` accepts a skip but not a
-missing one.  A failed subtest, a died run or a failed setup still
-exits 1, as before.  JSON adds `require` and `unmet`.  Runs without a
+A `--wait` run with a selection exits 5 (`EXIT_UNMET`) when the
+requested subtests are not met, by default: `--require pass` (the
+default) wants every one passed, `--require ran` accepts a skip but
+not a missing one, and `--require none` only reports (the exit status
+before this check).  `--require pass` or `ran` given explicitly is
+refused without `--wait` or without a selection.  A failed subtest, a
+died run or a failed setup still exits 1, which wins over 5.  JSON
+adds `require` and `unmet` to a run with a selection.  Runs without a
 selection (whole suites, spans) behave as before: their skips are
-legal.  The queue has its own check (planned subtests with no result
-fail it) and takes no `--require`.
+legal.
 
 Collected results go to `./ltvm-suite/<target>/<run-id>/` under the
 working directory (`suite_run.results_root()`), where people look for
@@ -2635,6 +2637,25 @@ record (`subtests` with reasons and specs, `not_planned` with why,
 dry run and queue.json as `must_run` (older queues wrote `required`,
 which `must_run_record` still reads); a `--must-run` name not in the
 plan is refused.  Neither option goes with `--resume`.
+
+**Mandatory subtests are checked in the run** (`mandatory_report`,
+which uses `suite_require.outcome`, `tally` and `unmet`).  For each
+mandatory subtest and each queued selection (spec tag) that runs it,
+the summary judges the last word of the jobs that hold it: passed,
+failed, skipped (with the reason; a suite that skipped itself counts
+as skipped) or missing.  Each job's outcome is logged when the job
+ends (`mandatory 123ac skipped (...); the queue fails`), and
+summary.json carries `mandatory` (`require`, `tests`, `counts`,
+`not_passed`, `unmet`) and each job's own under `jobs[].mandatory`.
+The queue's `--require` (`pass` by default, `ran`, `none`; kept in
+`config.require`, and `--resume` may change it) says what fails: an
+unmet one adds `mandatory subtest not passed` to `fail_reasons`, and a
+skip allowed by `ran` is still printed as a warning.  summary.json's
+`result` is `fail` when `fail_reasons` holds anything (`a job failed`,
+a placed skip, or the mandatory check); the queue exits 5 when the
+mandatory check is the only reason and 1 otherwise (`queue_exit`).
+Ordinary planned subtests keep their handling: a skip is legal, no
+result fails the job.
 
 **The plan's cost** (`plan_cost`, `cost_lines`).  The plan prints, and
 the `--json` dry run carries as `plan_cost`, the whole queue's estimate

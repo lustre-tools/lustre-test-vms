@@ -65,6 +65,7 @@ from . import (
     run_record,
     suite_changes,
     suite_plan,
+    suite_require,
     suite_run,
     suite_shape,
 )
@@ -73,6 +74,7 @@ from .suite_run import RunStatus, SuiteTarget, Unreachable
 from .vm_state import (
     EXIT_ERROR,
     EXIT_OK,
+    EXIT_UNMET,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
@@ -1617,6 +1619,7 @@ class Queue:
                 job["vm"] = None
                 self.save()
             self.log(f"{vm}: {job['id']} skipped itself after {took}")
+            self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
         if verdict == "done":
             fails = len(summary["failures"]) + len(summary["unfinished"])
@@ -1662,6 +1665,7 @@ class Queue:
                     else ""
                 )
             )
+            self.log_mandatory(vm, job)
             # Every subtest has its result; a machine a node crashed in
             # is not reused.
             return Outcome("done", rebuild=crashed)
@@ -1702,7 +1706,30 @@ class Queue:
                 note = "failed"
             self.save()
         self.log(f"{vm}: {job['id']} {verdict} after {took}; {note}")
+        if job["state"] == "failed":
+            self.log_mandatory(vm, job)
         return Outcome(verdict, rebuild=True)
+
+    def log_mandatory(self, vm: str, job: dict[str, Any]) -> None:
+        """Log the outcome of each mandatory subtest *job* ran."""
+        try:
+            with self.lock:
+                rep = mandatory_report(self.qdir, self.state, job=job)
+        except (OSError, ValueError) as e:
+            self.log(f"{vm}: {job['id']}: cannot judge mandatory subtests: {e}")
+            return
+        if rep is None:
+            return
+        for m in rep["tests"]:
+            if m in rep["unmet"]:
+                tail = "; the queue fails"
+            elif m["result"] != suite_require.PASSED:
+                tail = f"; allowed by --require {rep['require']}"
+            else:
+                tail = ""
+            self.log(
+                f"{vm}: {job['id']} mandatory {suite_require.describe(m)}{tail}"
+            )
 
     def compare_inputs(
         self,
@@ -2862,6 +2889,78 @@ def placed_skip(job: dict[str, Any], r: dict[str, Any]) -> bool:
     )
 
 
+# Why a queue failed (summary.json's fail_reasons).
+JOB_FAILED = "a job failed"
+PLACED_SKIPPED = "a subtest skipped on the shape it was placed on"
+MANDATORY_UNMET = "mandatory subtest not passed"
+
+
+def mandatory_report(
+    qdir: Path,
+    state: dict[str, Any],
+    results: dict[str, dict[str, dict[str, Any]]] | None = None,
+    job: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Each mandatory subtest's outcome (suite_require's report) in
+    every queued selection that runs it, only *job*'s with *job*, and
+    those that do not meet the queue's --require; None for a queue
+    without mandatory subtests.  *results* is job_results by job id."""
+    rec = must_run_record(state)
+    if not rec or not rec.get("subtests"):
+        return None
+    mode = (state.get("config") or {}).get(
+        "require"
+    ) or suite_require.DEFAULT_MODE
+    cache = dict(results or {})
+    tests: list[dict[str, Any]] = []
+    for m in rec["subtests"]:
+        name = m["subtest"]
+        for tag in m.get("jobs") or []:
+            runs = [
+                j
+                for j in state["jobs"]
+                if j.get("tag", j["suite"]) == tag
+                and (j.get("tests") is None or name in j["tests"])
+            ]
+            if job is not None and all(j is not job for j in runs):
+                continue
+            rows = []
+            for j in runs:
+                if j["id"] not in cache:
+                    cache[j["id"]] = job_results(qdir, j)
+                if name in cache[j["id"]]:
+                    rows.append(cache[j["id"]][name])
+            entry = suite_require.outcome(name, rows)
+            if not rows and any(
+                j["attempts"] and j["attempts"][-1].get("verdict") == "skip"
+                for j in runs
+            ):
+                entry.update(
+                    result=suite_require.SKIPPED,
+                    reason="the suite skipped itself",
+                )
+            elif not rows:
+                entry["reason"] = "no result: its job did not reach it"
+            tests.append(
+                {
+                    "suite": m["suite"],
+                    "tag": tag,
+                    **entry,
+                    "jobs": [j["id"] for j in runs],
+                    "why": m.get("reasons") or [],
+                }
+            )
+    if not tests:
+        return None
+    report = {"require": mode, **suite_require.tally(tests)}
+    report["unmet"] = suite_require.unmet(report, mode)
+    return report
+
+
+def mandatory_line(m: dict[str, Any]) -> str:
+    return f"{m['tag']} {suite_require.describe(m)}"
+
+
 def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     suites: dict[str, dict[str, Any]] = {}
     jobs_out: list[dict[str, Any]] = []
@@ -2869,8 +2968,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     placed_skips: list[dict[str, Any]] = []
     check_placed = bool((state.get("config") or {}).get("placed_skips_fail"))
     busy: dict[str, float] = {}
+    results: dict[str, dict[str, dict[str, Any]]] = {}
     for job in state["jobs"]:
-        res = job_results(qdir, job)
+        res = results[job["id"]] = job_results(qdir, job)
         missing = not_run(job, res)
         label = job_label(job, res, missing)
         tag = job.get("tag", job["suite"])
@@ -2981,6 +3081,15 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 ],
             }
         )
+    mandatory = mandatory_report(qdir, state, results)
+    for j in jobs_out:
+        mine = [
+            m
+            for m in (mandatory or {}).get("tests", [])
+            if j["id"] in m["jobs"]
+        ]
+        if mine:
+            j["mandatory"] = mine
     t_end = state.get("finished") or now()
     cost = _cost(state, busy, t_end)
     started = state.get("started")
@@ -3021,6 +3130,17 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     must_run = must_run_record(state)
     if must_run:
         out["must_run"] = must_run
+    if mandatory:
+        out["mandatory"] = mandatory
+    reasons = []
+    if not all(j["result"] in ("pass", "skip") for j in jobs_out):
+        reasons.append(JOB_FAILED)
+    if placed_skips:
+        reasons.append(PLACED_SKIPPED)
+    if mandatory and mandatory["unmet"]:
+        reasons.append(MANDATORY_UNMET)
+    out["result"] = "fail" if reasons else "pass"
+    out["fail_reasons"] = reasons
     cfg = state.get("config") or {}
     if cfg.get("interop"):
         out["interop"] = {
@@ -3208,6 +3328,21 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  SKIP@{f['shape']} {f['suite']} {f['name']} ({f['job']}): "
             f"{f['error']}"
         )
+    mand = summary.get("mandatory")
+    if mand:
+        c = mand["counts"]
+        print(
+            f"  mandatory: {c['passed']} of {len(mand['tests'])} passed "
+            f"(--require {mand['require']})"
+        )
+        unmet = mand["unmet"]
+        for m in mand["not_passed"]:
+            loud = (
+                "MANDATORY NOT PASSED"
+                if m in unmet
+                else "warning: mandatory subtest not passed"
+            )
+            print(f"  {loud}: {mandatory_line(m)}; {'; '.join(m['why'])}")
     for m in summary.get("mount_state_changes") or []:
         left = "; ".join(
             f"{c['name']} {c['was']} to {c['now']}" for c in m["changed"]
@@ -3249,6 +3384,8 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  dial {d['pct']}%: {d['left_out']} subtests left out of this "
             f"run, listed in {where}"
         )
+    if summary.get("fail_reasons"):
+        print(f"  result: fail ({'; '.join(summary['fail_reasons'])})")
 
 
 # -- the command ---------------------------------------------------------
@@ -3372,6 +3509,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
+        "require": getattr(args, "require", None) or suite_require.DEFAULT_MODE,
         "weight": _weight_arg(getattr(args, "weight", None)),
         "disk_floor": (
             None
@@ -4199,6 +4337,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved["config"]["max_clusters"] = args.max_clusters
         if getattr(args, "placed_skips_fail", None) is not None:
             saved["config"]["placed_skips_fail"] = args.placed_skips_fail
+        if getattr(args, "require", None) is not None:
+            saved["config"]["require"] = args.require
         if getattr(args, "weight", None) is not None:
             saved["config"]["weight"] = _weight_arg(args.weight)
         if getattr(args, "disk_floor", None) is not None:
@@ -4453,8 +4593,16 @@ def _run_held(q: Queue, held: Any) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print_summary(summary)
-    ok = all(j["result"] in ("pass", "skip") for j in summary["jobs"])
-    return EXIT_OK if ok and not summary["placed_skips"] else EXIT_ERROR
+    return queue_exit(summary)
+
+
+def queue_exit(summary: dict[str, Any]) -> int:
+    """EXIT_UNMET when nothing failed but a mandatory subtest did not
+    meet --require; a failed job or placed skip is EXIT_ERROR."""
+    reasons = summary.get("fail_reasons") or []
+    if not reasons:
+        return EXIT_OK
+    return EXIT_UNMET if reasons == [MANDATORY_UNMET] else EXIT_ERROR
 
 
 # -- ltvm suite dial --------------------------------------------------------

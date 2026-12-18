@@ -1216,8 +1216,9 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             "--debug-logs only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
-    require = getattr(args, "require", None)
-    if require and not args.wait:
+    # None is the default: "pass" for a run with an explicit selection.
+    asked = getattr(args, "require", None)
+    if asked not in (None, "none") and not args.wait:
         die("--require only applies with --wait")
     chosen = {
         "only": " ".join(args.only) if args.only else None,
@@ -1247,11 +1248,12 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
         chosen["stop_at"],
         env,
     )
-    if require and sel is None:
+    if asked not in (None, "none") and sel is None:
         die(
             f"--require needs subtests to require: --only, or ONLY= or "
             f"{args.suite.replace('-', '_')}_ONLY= in --env"
         )
+    require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
     vm_claim.require_all(t.nodes, "run a suite on")
@@ -1433,23 +1435,25 @@ def _wait_and_collect(
         suite_require.save(dest, requested)
     learn(dest)
     summary = summarize(dest)
-    unmet = suite_require.unmet(summary["requested"], require or "pass")
+    unmet = (
+        suite_require.unmet(summary["requested"], require) if require else []
+    )
     if use_json:
         data = _collect_json(t, status, summary, dest, skipped)
-        if require:
+        if require and summary["requested"]:
             data["require"] = require
             data["unmet"] = unmet
         _emit(data)
     else:
         print_summary(status, summary, dest, skipped)
-        if require and unmet:
+        if unmet:
             print(
                 f"  --require {require}: {len(unmet)} requested subtest(s) "
                 f"not met; exit {EXIT_UNMET}"
             )
     if failed(status, summary):
         return EXIT_ERROR
-    return EXIT_UNMET if require and unmet else EXIT_OK
+    return EXIT_UNMET if unmet else EXIT_OK
 
 
 def _collect_json(

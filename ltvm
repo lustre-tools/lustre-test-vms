@@ -3772,10 +3772,11 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         const="pass",
         default=None,
-        choices=("pass", "ran"),
-        help="With --wait and --only, exit 5 unless every requested "
-        "subtest passed (pass, the default) or ran without failing, a "
-        "skip allowed (ran); a missing subtest fails both",
+        choices=("pass", "ran", "none"),
+        help="With --wait and an explicit selection (--only, ONLY=), the "
+        "run exits 5 unless every requested subtest passed (pass, the "
+        "default) or ran without failing, a skip allowed (ran); a "
+        "missing subtest fails both.  none only reports them",
     )
     _srp_results = srp.add_argument(
         "--results-dir",
@@ -4202,6 +4203,15 @@ def build_parser() -> argparse.ArgumentParser:
         "those named by ONLY in the Test-Parameters of its commits; --dial "
         "ranks only the rest.  The plan says which and why, and lists "
         "changed helpers without making their callers mandatory",
+    )
+    sqp.add_argument(
+        "--require",
+        default=None,
+        choices=("pass", "ran", "none"),
+        help="What the mandatory subtests (--changed-since, --must-run) "
+        "must do: pass (the default), or run without failing, a skip "
+        "allowed (ran); none only reports them.  One that does not fails "
+        "the queue (exit 5 when nothing else failed)",
     )
     sqp.add_argument(
         "--must-run",

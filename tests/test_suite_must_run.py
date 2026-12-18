@@ -511,3 +511,153 @@ class TestMustRunRecord:
         assert sq.must_run_record({"must_run": rec}) == rec
         assert sq.must_run_record({"required": rec}) == rec
         assert sq.must_run_record({}) is None
+
+
+def _mandatory_queue(
+    tmp_path: Path,
+    rows: list[tuple[str, str, int]],
+    require: str | None = None,
+    key: str = "must_run",
+) -> tuple[Any, Any]:
+    """A queue of one sanity job of 1 2 3, 2 mandatory, whose run gives
+    *rows*; run to its end."""
+    from tests.test_suite_queue import FakeOps, _job, _queue
+
+    jobs = [_job("sanity", ["1", "2", "3"], 60)]
+    ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
+    cfg = {"require": require} if require else {}
+    q = _queue(tmp_path, jobs, ops, max_vms=1, **cfg)
+    q.state[key] = {
+        "subtests": [
+            {
+                "suite": "sanity",
+                "subtest": "2",
+                "jobs": ["sanity"],
+                "reasons": ["--must-run"],
+            }
+        ]
+    }
+    q.run()
+    return q, sq.summarize(tmp_path, q.state)
+
+
+class TestMandatoryChecked:
+    """The queue checks its mandatory subtests' outcomes, as suite run
+    checks the subtests it was asked for."""
+
+    def test_a_pass_passes(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path, [("1", "PASS", 1), ("2", "PASS", 1), ("3", "SKIP", 1)]
+        )
+        assert s["result"] == "pass" and s["fail_reasons"] == []
+        assert s["mandatory"]["counts"]["passed"] == 1
+        assert s["jobs"][0]["mandatory"][0]["result"] == "passed"
+        assert sq.queue_exit(s) == sq.EXIT_OK
+
+    def test_a_skip_fails_the_queue(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        q, s = _mandatory_queue(
+            tmp_path, [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)]
+        )
+        # The job itself passed; only the mandatory check fails it.
+        assert s["jobs"][0]["result"] == "pass"
+        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+        assert [m["name"] for m in s["mandatory"]["unmet"]] == ["2"]
+        assert sq.queue_exit(s) == sq.EXIT_UNMET
+        sq.print_summary(s)
+        out = capsys.readouterr().out
+        assert "mandatory: 0 of 1 passed (--require pass)" in out
+        assert "MANDATORY NOT PASSED: sanity 2 skipped" in out
+        assert "result: fail (mandatory subtest not passed)" in out
+        log = (tmp_path / sq.LOG).read_text()
+        assert "sanity mandatory 2 skipped; the queue fails" in log
+
+    def test_require_ran_allows_the_skip_loudly(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        q, s = _mandatory_queue(
+            tmp_path,
+            [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
+            require="ran",
+        )
+        assert s["result"] == "pass" and sq.queue_exit(s) == sq.EXIT_OK
+        sq.print_summary(s)
+        out = capsys.readouterr().out
+        assert "warning: mandatory subtest not passed: sanity 2 skipped" in out
+        log = (tmp_path / sq.LOG).read_text()
+        assert "mandatory 2 skipped; allowed by --require ran" in log
+
+    def test_require_ran_still_wants_a_result(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path, [("1", "PASS", 1), ("3", "PASS", 1)], require="ran"
+        )
+        assert s["mandatory"]["unmet"][0]["result"] == "missing"
+        assert sq.MANDATORY_UNMET in s["fail_reasons"]
+
+    def test_require_none_only_reports(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path,
+            [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
+            require="none",
+        )
+        assert s["mandatory"]["not_passed"] and s["result"] == "pass"
+
+    def test_a_failure_wins(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path, [("1", "FAIL", 1), ("2", "SKIP", 1), ("3", "PASS", 1)]
+        )
+        assert s["fail_reasons"] == [sq.JOB_FAILED, sq.MANDATORY_UNMET]
+        assert sq.queue_exit(s) == sq.EXIT_ERROR
+
+    def test_a_failed_mandatory_subtest(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path, [("1", "PASS", 1), ("2", "FAIL", 1), ("3", "PASS", 1)]
+        )
+        assert s["mandatory"]["unmet"][0]["result"] == "failed"
+        assert sq.queue_exit(s) == sq.EXIT_ERROR
+
+    def test_an_old_queue_is_checked_too(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path,
+            [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
+            key="required",
+        )
+        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+
+    def test_ordinary_skips_keep_their_handling(self, tmp_path: Path) -> None:
+        _, s = _mandatory_queue(
+            tmp_path, [("1", "SKIP", 1), ("2", "PASS", 1), ("3", "SKIP", 1)]
+        )
+        assert s["result"] == "pass"
+
+    def test_a_suite_that_skipped_itself(self, tmp_path: Path) -> None:
+        from tests.test_suite_queue import FakeOps, _job, _queue
+
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        ops = FakeOps({"sanity": [{"verdict": "done", "suite_status": "SKIP"}]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.state["must_run"] = {
+            "subtests": [
+                {
+                    "suite": "sanity",
+                    "subtest": "2",
+                    "jobs": ["sanity"],
+                    "reasons": ["changed"],
+                }
+            ]
+        }
+        q.run()
+        s = sq.summarize(tmp_path, q.state)
+        m = s["mandatory"]["tests"][0]
+        assert (m["result"], m["reason"]) == (
+            "skipped",
+            "the suite skipped itself",
+        )
+        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+
+    def test_the_option(self, tmp_path: Path) -> None:
+        args = TestCommand()._args(tmp_path, "--require", "ran")
+        assert args.require == "ran"
+        args = TestCommand()._args(tmp_path)
+        assert args.require is None
