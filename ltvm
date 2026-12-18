@@ -3540,8 +3540,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-recovery",
         type=int,
         metavar="SECS",
-        help="Wait up to SECS for every target to end recovery; exit 1 "
-        "if one has not",
+        help="Wait up to SECS for the cluster to be ready after a "
+        "failover: every target mounted once and out of recovery, every "
+        "client and MDT import FULL or IDLE, and no node unreachable "
+        "but a failed primary whose partner holds its targets.  Exit 1, "
+        "with what blocked it and when, if it is not",
     )
     csp.set_defaults(func=cmd_cluster_status)
 

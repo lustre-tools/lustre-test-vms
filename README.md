@@ -399,7 +399,7 @@ ltvm cluster deploy <name>      Build + deploy Lustre to every node
 ltvm cluster llmount <name>     Mount Lustre across the cluster
 ltvm cluster llumount <name>    Unmount it and unload the modules
 ltvm cluster status <name>      Nodes, targets, recovery and client imports
-                                (--wait-recovery SECS waits for recovery)
+                                (--wait-recovery SECS waits until ready)
 ltvm cluster failover <name> <node> [--how H]   Fault a server, mount on partner
 ltvm cluster failback <name> <node>             Restore it, move targets back
 ltvm cluster exec <name> <role> <cmd>...   Run on every node with that role
@@ -491,7 +491,12 @@ framework on the first client. Thus the framework's record of the
 active node stays correct for `cluster failback` and the next failover.
 It returns when the mounts finish or fail. It does not wait for
 recovery, because in a test recovery may never end. To wait, use
-`cluster status --wait-recovery SECS`:
+`cluster status --wait-recovery SECS`. It waits until every target is
+mounted on one node and out of recovery, and every client and MDT
+import is FULL or IDLE. A node that does not answer passes only as the
+failed primary whose partner holds its targets. If SECS pass first, it
+prints what blocked the cluster at each change, with the time, and
+exits 1:
 
 | `--how` | The primary | After the takeover |
 |---------|-------------|--------------------|

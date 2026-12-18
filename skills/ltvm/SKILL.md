@@ -506,8 +506,10 @@ ltvm cluster destroy co2
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are
 not FULL or IDLE.  `--json` gives the same data under `lustre`.  To wait
-for recovery, add `--wait-recovery SECS`.  The command then exits 1
-if a target still recovers after SECS.  A node that does not answer in
+until the cluster is ready, add `--wait-recovery SECS`: every target
+mounted once and out of recovery, every client and MDT import FULL or
+IDLE.  The command then exits 1 if it is not ready after SECS, and
+prints what blocked it at each change.  A node that does not answer in
 10 seconds shows as unreachable.
 
 With more than one MDS node, `cluster deploy` places the MDTs
@@ -768,7 +770,9 @@ reboot) or `freeze` (SIGSTOP, Linux hosts only).  The `split-brain`
 method cuts the link of a primary that runs.  It then checks that MMP
 refuses the takeover: exit 0 means MMP refused it.  Neither action waits for
 recovery.  `cluster status --wait-recovery SECS` waits, and exits 1
-if a target still recovers after SECS.  A suite deletes the framework's record of where each facet is.  Thus
+if the cluster is not ready after SECS.  A failed primary that stays
+down passes when its partner holds its targets; any other node that
+does not answer, and a client import in REPLAY_WAIT, do not.  A suite deletes the framework's record of where each facet is.  Thus
 `suite run` and `cluster llmount`/`llumount` refuse while a target is
 on its partner, and name the failback to run.
 

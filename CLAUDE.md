@@ -1923,7 +1923,12 @@ does the rest: `--failnode` (MMP on) and the move on `fail <facet>`.
   it, init_test_env deletes `$TMP/*active` and probes the dead node.
   It runs from a file, detached: pdsh's ssh eats a script on stdin.
 - Neither action waits for recovery.  `cluster status
-  --wait-recovery` waits on request.
+  --wait-recovery` waits on request, for `not_ready()` in
+  `cluster_lustre_state.py`: expected targets from `node_facets`, one
+  holder each, out of recovery; client and MDT OSP imports FULL or
+  IDLE.  An unreachable node passes only as the failed half of a pair
+  whose partner holds all its targets.  Plain `cluster status` only
+  shows the state, for tests that watch recovery itself.
 - `failover-facets.sh drop` takes the pool name from `zpool_name`:
   an MDT pool is `lustre-mdt1`, not `lustre-<facet>`.
 - `require_no_moved_facets` gates `suite run` and `_run_llmount`.

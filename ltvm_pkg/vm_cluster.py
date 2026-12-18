@@ -3008,15 +3008,17 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     nodes = cluster.get_nodes()
     from .cluster_lustre_state import (
         lustre_state,
+        print_history,
         print_lustre_state,
         wait_recovery,
     )
 
     wait = getattr(args, "wait_recovery", None)
+    history: list[dict[str, Any]] = []
     if wait is None:
         lustre, recovered = lustre_state(cluster), None
     else:
-        lustre, recovered = wait_recovery(cluster, wait)
+        lustre, recovered, history = wait_recovery(cluster, wait)
 
     states = [_node_status(node.name) for node in nodes]
     facets: dict[str, list[str]] = {}
@@ -3047,7 +3049,11 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                         for node, (state, sizes) in zip(nodes, states)
                     ],
                     "lustre": lustre,
-                    **({} if recovered is None else {"recovered": recovered}),
+                    **(
+                        {}
+                        if recovered is None
+                        else {"recovered": recovered, "history": history}
+                    ),
                 },
                 indent=2,
             )
@@ -3087,7 +3093,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         )
     print_lustre_state(lustre)
     if recovered is False:
-        die(f"recovery did not end in {wait}s")
+        print_history(history)
+        die(f"cluster not ready after {wait}s")
 
 
 def cmd_cluster_ssh(args: argparse.Namespace) -> None:
