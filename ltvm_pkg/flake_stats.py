@@ -86,8 +86,16 @@ class Tally:
             self.iter_seconds += seconds
             self.iter_sq += seconds * seconds
 
-    def add_crash(self) -> None:
+    def add_crash(self, subtest: str | None = None) -> None:
+        """Count a crash as a trial that reproduced."""
         self.crashes += 1
+        self.iterations += 1
+        if subtest is not None:
+            counts = self.by_subtest.setdefault(
+                subtest, {"iterations": 0, "failures": 0}
+            )
+            counts["iterations"] += 1
+            counts["failures"] += 1
 
     def add_infra(self) -> None:
         self.infra += 1
@@ -154,7 +162,9 @@ class Tally:
         return math.sqrt(max(0.0, variance))
 
 
-def rate(t: Tally, confidence: float = 0.95) -> dict[str, Any]:
+def rate(
+    t: Tally, confidence: float = 0.95, stopped_on_failure: bool = False
+) -> dict[str, Any]:
     iterations = t.iterations
     reproductions = t.reproductions
     counted = min(reproductions, iterations)
@@ -173,11 +183,22 @@ def rate(t: Tally, confidence: float = 0.95) -> dict[str, Any]:
         "per_hour": 3600 / mean if mean is not None and mean > 0 else None,
         "runs_for_95": runs_for(point) if point is not None else None,
     }
+    notes = []
+    # Only state files written before crashes counted as iterations.
     if reproductions > iterations:
-        stats["note"] = (
+        notes.append(
             "Reproductions exceed completed iterations. "
             "The rate and interval cap the count at the number of iterations."
         )
+    if stopped_on_failure and reproductions:
+        notes.append(
+            "The interval assumes a fixed number of iterations, but the "
+            "farm stopped at a failure, so it is approximate and the rate "
+            "is biased high. For a rate, run with no failure limit and an "
+            "iteration cap."
+        )
+    if notes:
+        stats["note"] = " ".join(notes)
     return stats
 
 

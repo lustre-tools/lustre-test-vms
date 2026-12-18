@@ -10,7 +10,7 @@ while the node still holds it:
 - freeze and thaw stop and continue the guest through QMP, which pauses
   its clock too: nothing times out or evicts while it is stopped;
 - dump_memory has QEMU write the guest's memory to a file without
-  killing the guest, and leaves it in the run state it was in.  The VM
+  killing the guest; QEMU restores the guest's run state.  The VM
   needs QEMU's vmcoreinfo device (launch_qemu adds it) for drgn or
   crash to read the dump.
 """
@@ -52,9 +52,11 @@ _QMP_ERRORS = (OSError, RuntimeError, ValueError)
 # Lustre's buffer, with its settings first; the dk is the step that
 # matters, so the settings never fail it.
 _LCTL_PARAMS = "lctl get_param debug subsystem_debug debug_mb 2>&1"
+# Exits 3 when there is no crash dir, 4 when the newest has no dmesg.
 _CRASH_DMESG = (
     "d=$(ls -td /var/crash/*/ 2>/dev/null | head -1); "
     '[[ -n "$d" ]] || exit 3; '
+    '[[ -f "$d/vmcore-dmesg.txt" ]] || { echo "$d"; exit 4; }; '
     f'tail -{CRASH_DMESG_LINES} "$d/vmcore-dmesg.txt"'
 )
 
@@ -135,8 +137,9 @@ def capture_node(node: str, dest: Path, timeout: int = 300) -> dict[str, Any]:
 
     Writes lctl-dk.log (and lctl-params.txt), dmesg.txt,
     uptime-boot.txt, and, when the node crashed into kdump during the
-    run, crash-dmesg.txt and crash/.  Every step runs whatever the
-    others did.  *timeout* bounds the whole capture.
+    run, crash/ and crash-dmesg.txt.  /var/crash is copied whenever it
+    holds a crash dir, with or without its vmcore-dmesg.txt.  Every
+    step runs whatever the others did.  *timeout* bounds the whole capture.
 
     Returns {"node", "dest", "files": {name: bytes}, "errors": {step:
     message}, "bytes", "seconds"}.  A failed step's file is kept and
@@ -177,8 +180,21 @@ def capture_node(node: str, dest: Path, timeout: int = 300) -> dict[str, Any]:
         rc, err = _ssh_to_file(node, _CRASH_DMESG, crash_out, left())
     except (Unreachable, VMNotFound, OSError) as e:
         rc, err = -1, str(e)
+    # 3: no /var/crash entry, the usual case.  Any other answer from
+    # the node means the script found a crash dir.
+    crashed = rc not in (-1, 3, 255)
     if rc == 0:
         files[crash_out.name] = crash_out.stat().st_size
+    else:
+        if rc == 4:
+            where = crash_out.read_text(errors="replace").strip()
+            errors["crash_dmesg"] = f"no vmcore-dmesg.txt in {where}"
+        elif crashed:
+            errors["crash_dmesg"] = _ssh_failed(rc, err)
+        elif rc != 3:
+            errors["crash"] = err if rc < 0 else _ssh_failed(rc, err)
+        crash_out.unlink(missing_ok=True)
+    if crashed:
         cerr = _copy_crash(node, dest, left())
         if cerr is None:
             files["crash"] = sum(
@@ -188,11 +204,6 @@ def capture_node(node: str, dest: Path, timeout: int = 300) -> dict[str, Any]:
             )
         else:
             errors["crash"] = cerr
-    else:
-        crash_out.unlink(missing_ok=True)
-        # 3: no /var/crash entry, the usual case.
-        if rc != 3:
-            errors["crash"] = err if rc < 0 else _ssh_failed(rc, err)
     # A failed lctl params is noise when lctl dk says the same thing.
     if "lctl_dk" in errors:
         errors.pop("lctl_params", None)
@@ -260,37 +271,22 @@ def _give_back(path: Path) -> str | None:
     return None
 
 
-def _restore(info: VMInfo, before: str) -> tuple[str | None, str | None]:
-    """Put the guest back in run state *before*; (state, error)."""
-    now = run_state(info)
-    want = None
-    if before == "running" and now != "running":
-        want = "cont"
-    elif before != "running" and now == "running":
-        want = "stop"
-    if want is not None:
-        try:
-            qmp_execute(info.socket_path, want)
-        except _QMP_ERRORS as e:
-            return now, f"{want} after dump: {e}"
-        now = run_state(info)
-    return now, None
-
-
 def dump_memory(
     node: str, path: Path, fmt: str = "elf", timeout: float = 1800
 ) -> dict[str, Any]:
     """Write the guest's memory to *path* with QMP dump-guest-memory.
 
-    The guest is not killed, and ends in the run state it had before:
-    paused stays paused, running runs.  *fmt* is a QMP dump format
+    The guest is not killed.  QEMU puts it back in the run state it had
+    before the dump; this never stops or continues it, so a guest
+    someone pauses meanwhile stays paused.  *fmt* is a QMP dump format
     (DUMP_FORMATS); anything else raises ValueError.  Refuses when
     *path* exists or its file system has less free space than the
     guest's memory plus 10%.
 
     Returns {"node", "path", "format", "bytes", "seconds", "state",
-    "errors"}: "state" is the run state after the dump, and the dump is
-    good only when "errors" is empty.
+    "errors"}: "state" is the run state after the dump, a state other
+    than the one before is an error, and the dump is good only when
+    "errors" is empty.
     """
     if fmt not in DUMP_FORMATS:
         raise ValueError(
@@ -389,10 +385,8 @@ def dump_memory(
         return result
     if status != "completed" and not errors:
         errors.append(f"dump {status or 'status unknown'}")
-    state, err = _restore(info, before)
+    state = run_state(info)
     result["state"] = state
-    if err:
-        errors.append(err)
     if state != before:
         errors.append(f"{node}: was {before}, now {state}")
     if qemu_uid == 0 and os.geteuid() != 0 and path.exists():

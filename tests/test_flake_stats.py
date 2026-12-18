@@ -80,7 +80,7 @@ class TestTally:
         tally.add_crash()
         tally.add_infra()
 
-        assert tally.iterations == 2
+        assert tally.iterations == 3
         assert (
             tally.failures == tally.crashes == tally.skips == tally.infra == 1
         )
@@ -100,6 +100,28 @@ class TestTally:
         assert tally.by_subtest == {"42a": {"iterations": 1, "failures": 1}}
         assert tally.crashes == tally.skips == tally.infra == 0
         assert tally.mean_seconds == 1.5
+
+    def test_a_crash_is_a_reproducing_iteration(self) -> None:
+        tally = Tally()
+        tally.add_iteration("42a", "PASS", 10)
+        tally.add_crash("42a")
+        tally.add_crash()
+
+        assert tally.iterations == 3
+        assert tally.crashes == 2
+        assert tally.failures == 0
+        assert tally.reproductions == 2
+        assert tally.by_subtest == {"42a": {"iterations": 2, "failures": 1}}
+        assert tally.timed == 1
+
+    def test_pass_then_crash_is_half(self) -> None:
+        tally = Tally()
+        tally.add_iteration("42a", "PASS", 10)
+        tally.add_crash("42a")
+        result = stats.rate(tally)
+        assert result["iterations"] == 2
+        assert result["rate"] == 0.5
+        assert "note" not in result
 
     def test_timing_uses_only_timed_iterations(self) -> None:
         tally = Tally()
@@ -131,7 +153,7 @@ class TestTally:
 
         merged = first.merge(second)
         assert merged == Tally(
-            iterations=4,
+            iterations=5,
             failures=1,
             crashes=1,
             skips=1,
@@ -147,7 +169,8 @@ class TestTally:
         )
         merged.add_iteration("42b", "FAIL", None)
         merged.add_iteration("42c", "FAIL", None)
-        assert first.iterations == second.iterations == 2
+        assert first.iterations == 2
+        assert second.iterations == 3
         assert first.by_subtest["42a"] == {"iterations": 1, "failures": 0}
         assert first.by_subtest["42b"]["failures"] == 0
         assert second.by_subtest["42c"]["failures"] == 0
@@ -216,6 +239,7 @@ def test_rate_with_zero_duration() -> None:
 
 
 def test_rate_caps_reproductions() -> None:
+    # A state file from before crashes counted as iterations.
     tally = Tally(crashes=2)
     empty = stats.rate(tally)
     assert empty["reproductions"] == 2
@@ -233,6 +257,27 @@ def test_rate_caps_reproductions() -> None:
     )
     assert result["runs_for_95"] == 1
     assert stats.format_lines(result)[-1] == result["note"]
+
+
+def test_rate_stopped_on_failure() -> None:
+    tally = Tally()
+    tally.add_iteration("42a", "PASS", None)
+    tally.add_iteration("42a", "FAIL", None)
+    result = stats.rate(tally, stopped_on_failure=True)
+    assert result["rate"] == 0.5
+    assert "farm stopped at a failure" in result["note"]
+    assert "biased high" in result["note"]
+    assert stats.format_lines(result)[-1] == result["note"]
+    assert "note" not in stats.rate(tally)
+
+    passes = Tally(iterations=10)
+    assert "note" not in stats.rate(passes, stopped_on_failure=True)
+
+
+def test_rate_stopped_on_failure_extends_the_cap_note() -> None:
+    result = stats.rate(Tally(iterations=1, crashes=2), stopped_on_failure=True)
+    assert result["note"].startswith("Reproductions exceed")
+    assert "farm stopped at a failure" in result["note"]
 
 
 class TestStopRule:

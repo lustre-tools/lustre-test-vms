@@ -203,6 +203,61 @@ class TestCaptureNode:
         assert "crash-dmesg.txt" in r["files"]
         assert "crash" not in r["files"]
 
+    def test_crash_without_dmesg_is_still_copied(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        answers = dict(GOOD)
+        answers["/var/crash"] = (4, "", "/var/crash/127.0.0.1-x/\n")
+        r, g = _capture(monkeypatch, tmp_path, answers)
+        assert g.crash_copied
+        assert r["errors"] == {
+            "crash_dmesg": "no vmcore-dmesg.txt in /var/crash/127.0.0.1-x/"
+        }
+        assert r["files"]["crash"] == len("core")
+        assert "crash-dmesg.txt" not in r["files"]
+        assert not (tmp_path / "cap" / "crash-dmesg.txt").exists()
+
+    def test_failed_dmesg_tail_still_copies_the_crash(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        answers = dict(GOOD)
+        answers["/var/crash"] = (1, "tail: Permission denied", "")
+        r, g = _capture(monkeypatch, tmp_path, answers)
+        assert g.crash_copied
+        assert r["errors"] == {"crash_dmesg": "rc=1: tail: Permission denied"}
+        assert r["files"]["crash"] == len("core")
+
+    def test_unreachable_crash_probe_copies_nothing(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        answers = dict(GOOD)
+        answers["/var/crash"] = (255, "Connection refused", "")
+        r, g = _capture(monkeypatch, tmp_path, answers)
+        assert not g.crash_copied
+        assert r["errors"] == {"crash": "ssh failed: Connection refused"}
+
+    def test_crash_dmesg_command_exit_codes(self, tmp_path: Path) -> None:
+        import subprocess
+
+        def run(root: Path) -> subprocess.CompletedProcess[str]:
+            cmd = fc._CRASH_DMESG.replace("/var/crash", str(root))
+            return subprocess.run(
+                ["bash", "-c", cmd], capture_output=True, text=True
+            )
+
+        root = tmp_path / "crash"
+        root.mkdir()
+        assert run(root).returncode == 3
+        (root / "127.0.0.1-x").mkdir()
+        (root / "127.0.0.1-x" / "vmcore").write_text("core")
+        r = run(root)
+        assert r.returncode == 4
+        assert r.stdout.strip() == f"{root}/127.0.0.1-x/"
+        (root / "127.0.0.1-x" / "vmcore-dmesg.txt").write_text("panic\n")
+        r = run(root)
+        assert r.returncode == 0
+        assert r.stdout == "panic\n"
+
     def test_ssh_to_file_timeout_is_unreachable(
         self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -354,16 +409,18 @@ class TestDumpMemory:
         assert "stop" not in qemu.commands()
         assert "cont" not in qemu.commands()
 
-    def test_a_guest_left_paused_is_continued(
+    def test_a_guest_left_paused_is_not_continued(
         self, qemu: FakeQemu, tmp_path: Path
     ) -> None:
+        # The operator paused it during the dump, or QEMU did not resume it.
         qemu.restores = False
         r = fc.dump_memory("n1", tmp_path / "vmcore")
-        assert r["errors"] == []
-        assert r["state"] == "running"
-        assert qemu.commands()[-1] == "cont"
+        assert r["state"] == "paused"
+        assert r["errors"] == ["n1: was running, now paused"]
+        assert "cont" not in qemu.commands()
+        assert "stop" not in qemu.commands()
 
-    def test_a_paused_guest_left_running_is_stopped(
+    def test_a_paused_guest_left_running_is_not_stopped(
         self, qemu: FakeQemu, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         qemu.default = "paused"
@@ -377,9 +434,22 @@ class TestDumpMemory:
 
         monkeypatch.setattr(fc, "qmp_execute", resumes)
         r = fc.dump_memory("n1", tmp_path / "vmcore")
+        assert r["state"] == "running"
+        assert r["errors"] == ["n1: was paused, now running"]
+        assert "stop" not in qemu.commands()
+
+    def test_query_dump_failure_leaves_the_guest_alone(
+        self, qemu: FakeQemu, tmp_path: Path
+    ) -> None:
+        qemu.fail["query-dump"] = OSError("Connection reset")
+        r = fc.dump_memory("n1", tmp_path / "vmcore")
+        # The dump is still running, so QEMU has the guest paused.
         assert r["state"] == "paused"
-        assert qemu.commands()[-1] == "stop"
-        assert r["errors"] == []
+        assert r["errors"] == [
+            "query-dump: Connection reset",
+            "n1: was running, now paused",
+        ]
+        assert "cont" not in qemu.commands()
 
     def test_failed_dump(self, qemu: FakeQemu, tmp_path: Path) -> None:
         qemu.dump_polls = ["active", "failed"]
