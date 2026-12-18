@@ -213,7 +213,8 @@ and a new file written and read:
   arch_sys_counter clock continued from the snapshot as kvm-clock does.
 
 A failover pair whose LNet runs on a data NIC does not fail over, with
-or without a snapshot: the test framework formats the targets with the
+or without a snapshot, unless the Lustre tree has LU-21336 (Gerrit
+71489): without it the test framework formats the targets with the
 partner's NIDs from `hostname -I`, and the client tries the partner's
 eth0 address, which LNet cannot reach.
 

@@ -2027,10 +2027,15 @@ does the rest: `--failnode` (MMP on) and the move on `fail <facet>`.
   `cluster llmount`.  An odd number of `fail`s in a suite leaves the
   targets on the partner (fb-46a5ae8c6b1c).
 - With LNet on a data NIC (`--nic tcp:net=...`) a pair does not fail
-  over: the framework's `--failnode` takes the partner's NIDs from
-  `hostname -I`, eth0's first, and the client keeps retrying that
-  address, which LNet cannot reach, so recovery never completes.  Seen
-  2026-12-18; not fixed.
+  over on a Lustre tree without LU-21336 (Gerrit 71489, open): the
+  framework's `--failnode` takes the partner's NIDs from `hostname -I`,
+  eth0's first, and the client keeps retrying that address, which LNet
+  cannot reach, so recovery never completes.  It is a test framework
+  bug: no local.sh setting gives a facet's failover NID except an IP in
+  `<facet>failover_HOST`, which breaks the name lookups.  With 71489
+  the NIDs come from `lctl list_nids` on the partner (LNet is up there
+  when llmount formats), and `cluster failover --how kill` recovered
+  with the client FULL over the data NIC (2026-12-18).
 - `split-brain` must fail to take over.  Its exit status is 0 only
   when MMP refused every mount.
 - `freeze` refuses macOS.  There, SIGSTOP stalls socket_vmnet for every
