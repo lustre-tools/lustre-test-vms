@@ -83,12 +83,19 @@ class Machine:
     root: int
     data_dir: Path
     data: int
+    # Memory snapshots (mem_snapshot): the machine's own snapshot
+    # directory, and what its snapshots are expected to hold there.
+    snap_dir: Path | None = None
+    snap: int = 0
 
     def new(self) -> list[tuple[Path, int]]:
-        return [(self.root_dir, self.root), (self.data_dir, self.data)]
+        out = [(self.root_dir, self.root), (self.data_dir, self.data)]
+        if self.snap_dir is not None and self.snap:
+            out.append((self.snap_dir, self.snap))
+        return out
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "name": self.name,
             "nodes": list(self.nodes),
             "root_dir": str(self.root_dir),
@@ -96,11 +103,16 @@ class Machine:
             "data_dir": str(self.data_dir),
             "data": self.data,
         }
+        if self.snap_dir is not None and self.snap:
+            d["snap_dir"] = str(self.snap_dir)
+            d["snap"] = self.snap
+        return d
 
     @classmethod
     def of(cls, d: Any) -> Machine | None:
         try:
             nodes = tuple(str(n) for n in d["nodes"])
+            snap = max(0, int(d.get("snap") or 0))
             return cls(
                 str(d["name"]),
                 nodes,
@@ -108,9 +120,23 @@ class Machine:
                 max(0, int(d["root"])),
                 Path(str(d["data_dir"])),
                 max(0, int(d["data"])),
+                Path(str(d["snap_dir"]))
+                if snap and d.get("snap_dir")
+                else None,
+                snap,
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             return None
+
+
+def snapshot_files(snap_dir: Path | None) -> list[Path]:
+    """The files under a machine's snapshot directory, at any depth."""
+    if snap_dir is None:
+        return []
+    out: list[Path] = []
+    for top, _dirs, files in os.walk(snap_dir):
+        out += [Path(top) / f for f in files]
+    return out
 
 
 @dataclass
@@ -210,6 +236,10 @@ def scan(
             datas = [p for d in present for p in d.datas]
             out.running.append((m.root_dir, m.root, roots))
             out.running.append((m.data_dir, m.data, datas))
+            if m.snap_dir is not None and m.snap:
+                out.running.append(
+                    (m.snap_dir, m.snap, snapshot_files(m.snap_dir))
+                )
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()

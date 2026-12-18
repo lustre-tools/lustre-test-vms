@@ -49,6 +49,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -211,7 +212,11 @@ class Ops:
         args: list[str],
         timeout: float,
         extra_env: dict[str, str] | None = None,
+        out: list[str] | None = None,
     ) -> bool:
+        """Run `ltvm ARGS` for machine *name*, its output in the
+        machine's log.  With *out*, stdout is kept apart and appended
+        to *out* (a --json result), stderr still to the log."""
         from .vm_cluster import _ltvm
 
         # The queue's own owner, whatever the caller's: it is how a
@@ -229,12 +234,15 @@ class Ops:
             # A full filesystem must not stop a destroy, which is what
             # frees it: run without the log.
             f = open(os.devnull, "w")
-        with f:
+        with f, contextlib.ExitStack() as stack:
             _note(f, f"\n$ ltvm {' '.join(args)}\n")
+            stdout: Any = f
+            if out is not None:
+                stdout = stack.enter_context(tempfile.TemporaryFile("w+"))
             p = subprocess.Popen(
                 [*_ltvm(), *args],
-                stdout=f,
-                stderr=subprocess.STDOUT,
+                stdout=stdout,
+                stderr=f if out is not None else subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 env=env,
                 # Out of the runner's process group: a Ctrl-C there
@@ -255,6 +263,11 @@ class Ops:
             finally:
                 if self.on_child:
                     self.on_child(name, None)
+                if out is not None:
+                    stdout.seek(0)
+                    text = stdout.read()
+                    out.append(text)
+                    _note(f, text)
             _note(f, f"(rc={rc})\n")
         return rc == 0
 
@@ -651,6 +664,73 @@ class Ops:
                     pass
         return ok
 
+    # Memory snapshots (--snapshots; mem_snapshot).
+    def snapshot_refusal(self, name: str, shape: str) -> str | None:
+        """Why machine *name* cannot run from a memory snapshot of its
+        mount, or None."""
+        from . import mem_snapshot
+
+        why = snapshot_shape_refusal(self.cfg, self.spec(shape))
+        if why:
+            return why
+        for info in self._infos(name, shape):
+            found = mem_snapshot.unsupported(info)
+            if found:
+                return f"{info.name} has {found[0]}"
+        return None
+
+    def mount(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+        """Start the run that formats and mounts Lustre as *job* would,
+        and stops there (suite_run.run_script's mount_only)."""
+        spec = self.spec(job_shape(job))
+        env, _sel = suite_run.split_selection(
+            suite_shape.env(spec) + list(job.get("env") or [])
+        )
+        try:
+            suite_run.start(
+                self._t(vm),
+                run_id,
+                job["suite"],
+                env=env,
+                slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                short_timeouts=bool(self.cfg.get("short_timeouts")),
+                keep_mounted=True,
+                mount_only=True,
+            )
+        except SystemExit as e:
+            raise RuntimeError(f"could not start {run_id} on {vm}") from e
+
+    def _snapshot_argv(self, name: str, shape: str, what: str) -> list[str]:
+        if self.is_cluster(shape):
+            return ["cluster", what, name, SNAPSHOT_TAG, "--json"]
+        return ["vm", what, name, SNAPSHOT_TAG, "--memory", "--json"]
+
+    def _json_of(self, name: str, argv: list[str], timeout: float) -> Any:
+        out: list[str] = []
+        if not self._ltvm(name, argv, timeout, out=out):
+            return None
+        try:
+            return json.loads("".join(out) or "{}")
+        except ValueError:
+            return {}
+
+    def snapshot(self, name: str, shape: str) -> dict[str, Any] | None:
+        """Save the machine as SNAPSHOT_TAG: what `snapshot --json`
+        prints, or None when it failed.  The queue reserved the room
+        with the machine (DiskWatch), so the command checks no floor of
+        its own."""
+        argv = self._snapshot_argv(name, shape, "snapshot")
+        got = self._json_of(name, [*argv, "--disk-floor", "0"], 1800)
+        return got if isinstance(got, dict) else None
+
+    def restore(self, name: str, shape: str) -> dict[str, Any] | None:
+        """Restore the machine to SNAPSHOT_TAG: what `restore --json`
+        prints, or None when it failed."""
+        wait = int(self.cfg.get("create_wait", 1800))
+        argv = self._snapshot_argv(name, shape, "restore")
+        got = self._json_of(name, [*argv, "--wait", str(wait)], wait + 1800)
+        return got if isinstance(got, dict) else None
+
     # The disk watch's view (disk_floor).
     def disk_files(
         self, name: str, shape: str
@@ -958,6 +1038,55 @@ def job_shape(job: dict[str, Any]) -> str:
     return str(job.get("shape") or job.get("kind") or "single")
 
 
+# The tag of the memory snapshot each machine of a --snapshots queue
+# takes of its first mount.
+SNAPSHOT_TAG = "queue-mounted"
+# The longest a mount for a snapshot may take: a format and mount, as
+# at the start of a job.
+MOUNT_TIMEOUT = 1800
+# What --snapshots cannot save (mem_snapshot.unsupported), as `ltvm
+# create` options a queue passes through --create-opt.
+_SNAPSHOT_OPTS = {
+    "shmrdma": "shmrdma devices or NICs",
+    "shmnet": "shmnet NICs",
+    "passthrough": "passthrough NICs",
+    "--p2pmem": "--p2pmem",
+    "--nvme": "local NVMe disks",
+}
+
+
+def snapshot_shape_refusal(
+    cfg: dict[str, Any], spec: dict[str, Any]
+) -> str | None:
+    """Why machines of shape *spec* cannot run from a memory snapshot,
+    by the queue's settings alone, or None."""
+    if not keeps_mounted(cfg, spec):
+        if spec.get("failover"):
+            return "failover pairs (a target may be on either node)"
+        return "--no-keep-mounted"
+    opts = (
+        cfg.get("cluster_create_opts")
+        if spec["kind"] == suite_shape.CLUSTER
+        else cfg.get("create_opts")
+    ) or []
+    for opt in opts:
+        for word, what in _SNAPSHOT_OPTS.items():
+            if word in str(opt):
+                return what
+    return None
+
+
+def snapshot_key(job: dict[str, Any]) -> list[str]:
+    """What a mount depends on beyond the machine: the job's
+    environment.  Jobs of any suite with the same one start from the
+    same snapshot."""
+    return sorted(job.get("env") or [])
+
+
+class RestoreLost(Exception):
+    """A restore failed and left the machine stopped or unknown."""
+
+
 # -- the queue -----------------------------------------------------------
 
 
@@ -1013,6 +1142,10 @@ class Queue:
         # job ends.
         self.slots: dict[str, set[int]] = {}
         self.threads: list[threading.Thread] = []
+        # --snapshots: restores that left a machine stopped, per shape,
+        # and the shapes that run without snapshots after too many.
+        self.snap_failures: dict[str, int] = {}
+        self.snap_off: dict[str, str] = {}
         # Set while the state could not be written (a full filesystem):
         # the next save tries again.
         self.unsaved = False
@@ -1128,14 +1261,36 @@ class Queue:
     ) -> list[dict[str, Any]]:
         """The pending jobs of *shape* that *vm* may take: not a fresh
         one (mark_fresh) once it has run a job."""
-        ran = bool((self.live_record(vm) or {}).get("ran"))
+        rec = self.live_record(vm) or {}
+        ran = bool(rec.get("ran"))
+        snap = self.usable_snapshot(rec, shape)
         return [
             j
             for j in self.jobs()
             if j["state"] == "pending"
             and job_shape(j) == shape
-            and not (ran and j.get("fresh"))
+            and not (
+                ran
+                and j.get("fresh")
+                # A restore brings back the guest as it was before any
+                # job ran.
+                and not (snap and snap["key"] == snapshot_key(j))
+            )
         ]
+
+    def usable_snapshot(
+        self, rec: dict[str, Any] | None, shape: str
+    ) -> dict[str, Any] | None:
+        """The machine's snapshot, when its jobs start from it."""
+        if (
+            not rec
+            or not self.cfg.get("snapshots")
+            or rec.get("snapshot_off")
+            or shape in self.snap_off
+        ):
+            return None
+        snap: dict[str, Any] | None = rec.get("snapshot")
+        return snap
 
     def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
         """Reserve the longest pending job of *shape* for *vm*'s worker,
@@ -1151,7 +1306,8 @@ class Queue:
             job = next((j for j in order if j.get("fresh")), order[0])
             rec = self.live_record(vm)
             last = rec.get("mounted") if rec else None
-            if last:
+            # Every job a snapshot fits starts from it alike.
+            if last and not self.usable_snapshot(rec, shape):
                 same = [j for j in order if run_key(j) == last]
                 if same and 2 * same[0]["est"] >= job["est"]:
                     job = same[0]
@@ -1516,6 +1672,12 @@ class Queue:
             "verdict": None,
             "dest": str(self.dest(job, n).relative_to(self.qdir)),
         }
+        # Before the attempt counts as running, so the memory watcher
+        # leaves a restore or a snapshot alone.
+        try:
+            start = self.snapshot_start(vm, job, att)
+        except RestoreLost as e:
+            return self.restore_lost(vm, job, str(e))
         with self.lock:
             job["attempts"].append(att)
             job["state"] = "running"
@@ -1523,18 +1685,27 @@ class Queue:
             self.save()
         with self.lock:
             rec = self.live_record(vm)
-            reuse = bool(rec and rec.get("mounted") == run_key(job))
+            if start is None:
+                reuse = bool(rec and rec.get("mounted") == run_key(job))
+            else:
+                reuse = start
             if rec is not None:
                 # whatever this run leaves, until it ends clean
                 rec["mounted"] = None
                 rec["ran"] = True
+                rec["at_snapshot"] = False
             if reuse:
                 att["reuse"] = True
-                if rec and rec.get("state_base"):
+                if start is None and rec and rec.get("state_base"):
                     att["state_base"] = rec["state_base"]
+            att.setdefault("start", {"from": "mounted" if reuse else "format"})
             self.save()
         est = _fmt(job["est"])
-        again = ", on the mounted Lustre" if reuse else ""
+        again = {
+            "mounted": ", on the mounted Lustre",
+            "restore": ", from its restored snapshot",
+            "snapshot": ", on the mount its snapshot holds",
+        }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
         try:
             self.ops.start(vm, job, run_id, reuse=reuse)
@@ -1542,6 +1713,253 @@ class Queue:
             self.log(f"{vm}: {job['id']} did not start: {e}")
             return self.finish_attempt(vm, job, "launch-failed", None, None)
         return None
+
+    # -- memory snapshots (--snapshots)
+
+    def snapshot_start(
+        self, vm: str, job: dict[str, Any], att: dict[str, Any]
+    ) -> bool | None:
+        """Bring *vm* to its snapshot for *job*, taking the snapshot on
+        the machine's first job.  True: the job runs on the mount it
+        holds; False: it cleans up and formats; None: no snapshot
+        applies, and the job starts as without --snapshots.  Raises
+        RestoreLost when the machine must be remade."""
+        if not self.cfg.get("snapshots"):
+            return None
+        shape = job_shape(job)
+        with self.lock:
+            rec = self.live_record(vm)
+            if rec is None:
+                return None
+            snap = self.usable_snapshot(rec, shape)
+            dirty = bool(rec.get("dirty"))
+            fresh = rec.get("snapshot") is None and not rec.get("snapshot_off")
+        if dirty and snap is None:
+            raise RestoreLost("its snapshot is not used any more")
+        if snap is None:
+            if fresh and shape not in self.snap_off:
+                return self.first_mount(vm, job, att, rec)
+            return None
+        fits = bool(snap["key"] == snapshot_key(job))
+        if not fits and not dirty:
+            return None
+        if fits and rec.get("at_snapshot"):
+            att["start"] = {"from": "snapshot", "tag": snap["tag"]}
+            att["state_base"] = snap.get("base")
+            return True
+        if not self.restore_machine(vm, shape, att, rec):
+            return False
+        if fits:
+            att["state_base"] = snap.get("base")
+        return fits
+
+    def first_mount(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        rec: dict[str, Any],
+    ) -> bool | None:
+        """Format and mount Lustre as *job* would, and save the machine
+        as its snapshot.  A machine that cannot be saved runs its jobs
+        as without --snapshots."""
+        shape = job_shape(job)
+        why = self.ops.snapshot_refusal(vm, shape)
+        if why:
+            with self.lock:
+                rec["snapshot_off"] = why
+                self.save()
+            self.log(
+                f"{vm}: no memory snapshot ({why}); its jobs clean up "
+                "and format"
+            )
+            return None
+        run_id = f"{job['id']}.mount.{time.strftime('%Y%m%d-%H%M%S')}"
+        self.log(f"{vm}: formatting and mounting Lustre for its snapshot")
+        t0 = now()
+        base = self.mount_for_snapshot(vm, job, run_id)
+        mount_s = round(now() - t0, 1)
+        if base is None:
+            with self.lock:
+                rec["snapshot_off"] = "the mount for it failed"
+                self.save()
+            self.log(
+                f"{vm}: the mount for its snapshot failed (see "
+                f"{self.qdir / 'mounts' / vm / run_id}); its jobs clean up "
+                "and format"
+            )
+            att["start"] = {"from": "format", "mount_failed": True}
+            return False
+        t1 = now()
+        got = self.ops.snapshot(vm, shape)
+        save_s = round(now() - t1, 1)
+        if got is None:
+            if not self.all_running(vm, shape):
+                raise RestoreLost("the snapshot failed and left it stopped")
+            with self.lock:
+                rec["snapshot_off"] = "the snapshot failed"
+                self.save()
+            self.log(
+                f"{vm}: the snapshot failed (see "
+                f"{self.qdir / 'vms' / (vm + '.log')}); this job runs on "
+                "the new mount, the next ones clean up and format"
+            )
+            att["start"] = {"from": "mounted", "snapshot_failed": True}
+            att["state_base"] = base or None
+            return True
+        timings = got.get("timings") or {}
+        snap = {
+            "tag": SNAPSHOT_TAG,
+            "key": snapshot_key(job),
+            "base": base or None,
+            "taken": now(),
+            "mount_s": mount_s,
+            "save_s": save_s,
+            "paused_s": timings.get("paused_s"),
+            "bytes": got.get("bytes"),
+        }
+        with self.lock:
+            rec["snapshot"] = snap
+            rec["at_snapshot"] = True
+            self.save()
+        size = (
+            f", {disk_floor.fmt(float(got['bytes']))}"
+            if got.get("bytes")
+            else ""
+        )
+        self.log(
+            f"{vm}: mounted in {_fmt(mount_s)}, snapshot saved in "
+            f"{_fmt(save_s)}{size}"
+        )
+        att["start"] = {
+            "from": "snapshot",
+            "tag": SNAPSHOT_TAG,
+            "mount_s": mount_s,
+            "save_s": save_s,
+        }
+        att["state_base"] = base or None
+        return True
+
+    def mount_for_snapshot(
+        self, vm: str, job: dict[str, Any], run_id: str
+    ) -> str | None:
+        """Run the mount (Ops.mount) and collect it to
+        mounts/<vm>/<run_id>.  The settings sample it took, relative to
+        the queue directory ("" without one), or None when it failed."""
+        dest = self.qdir / "mounts" / vm / run_id
+        try:
+            self.ops.mount(vm, job, run_id)
+        except (Unreachable, RuntimeError, OSError) as e:
+            self.log(f"{vm}: the mount did not start: {e}")
+            return None
+        deadline = now() + MOUNT_TIMEOUT
+        status: RunStatus | None = None
+        while not self.stopping and now() < deadline:
+            left = max(1, int(deadline - now()))
+            try:
+                self.ops.wait(vm, run_id, min(WAIT_WINDOW, left))
+                status = self.ops.status(vm, run_id)
+            except Unreachable:
+                status = None
+                self.sleep(RETRY_PAUSE)
+                continue
+            if status is None or status.state != "running":
+                break
+        ok = status is not None and status.state == "done" and status.rc == 0
+        if not self.ops.collect(vm, run_id, dest):
+            self.log(f"{vm}: could not collect {run_id}")
+        if not ok:
+            return None
+        start = dest / mount_state.START
+        return str(start.relative_to(self.qdir)) if start.is_file() else ""
+
+    def all_running(self, vm: str, shape: str) -> bool:
+        nodes = self.ops.nodes(vm, shape)
+        states = self.ops.run_states(vm, shape)
+        return bool(nodes) and all(states.get(n) == "running" for n in nodes)
+
+    def restore_machine(
+        self,
+        vm: str,
+        shape: str,
+        att: dict[str, Any],
+        rec: dict[str, Any],
+    ) -> bool:
+        """Restore *vm* to its snapshot.  False when the restore failed
+        but changed nothing, on a machine no job left broken: the job
+        then cleans up and formats, as do the machine's later ones.
+        Raises RestoreLost otherwise."""
+        t0 = now()
+        got = self.ops.restore(vm, shape)
+        took = round(now() - t0, 1)
+        if got is not None:
+            with self.lock:
+                rec["at_snapshot"] = True
+                rec["dirty"] = False
+                rec["restores"] = int(rec.get("restores") or 0) + 1
+                self.save()
+            att["start"] = {
+                "from": "restore",
+                "tag": rec["snapshot"]["tag"],
+                "restore_s": took,
+            }
+            timings = got.get("timings")
+            if timings:
+                att["start"]["timings"] = timings
+            self.log(f"{vm}: restored its snapshot in {_fmt(took)}")
+            return True
+        log = self.qdir / "vms" / f"{vm}.log"
+        with self.lock:
+            rec["snapshot_off"] = "a restore failed"
+            dirty = bool(rec.get("dirty"))
+            self.save()
+        if not dirty and self.all_running(vm, shape):
+            self.log(
+                f"{vm}: the restore failed before it stopped anything "
+                f"(see {log}); its jobs clean up and format from now"
+            )
+            att["start"] = {"from": "format", "restore_failed": True}
+            return False
+        raise RestoreLost(f"the restore failed (see {log})")
+
+    def restore_lost(self, vm: str, job: dict[str, Any], why: str) -> Outcome:
+        """The machine has to be remade: the job goes back to pending,
+        not counted.  Past MAX_SETUP_FAILURES of these, the shape's
+        machines run without snapshots."""
+        shape = job_shape(job)
+        with self.lock:
+            n = self.snap_failures[shape] = self.snap_failures.get(shape, 0) + 1
+            off = n >= MAX_SETUP_FAILURES and shape not in self.snap_off
+            if off:
+                self.snap_off[shape] = f"{n} snapshots or restores failed"
+            job["state"] = "pending"
+            job["vm"] = None
+            self.save()
+        self.log(
+            f"{vm}: {why}; {job['id']} back to pending, not counted, and "
+            "the machine is remade"
+        )
+        if off:
+            self.log(
+                f"{shape}: {n} snapshots or restores failed; its machines "
+                "clean up and format from now"
+            )
+        return Outcome("restore-failed", rebuild=True)
+
+    def keep_for_restore(self, vm: str, shape: str, outcome: Outcome) -> bool:
+        """With a snapshot, a machine a job left crashed, hung or lost
+        is restored before its next job rather than remade."""
+        if outcome.verdict in ("evicted", "restore-failed"):
+            return False
+        with self.lock:
+            rec = self.live_record(vm)
+            if rec is None or not self.usable_snapshot(rec, shape):
+                return False
+            rec["dirty"] = True
+            rec["at_snapshot"] = False
+            self.save()
+        self.log(f"{vm}: kept, to restore its snapshot before the next job")
+        return True
 
     def follow(self, vm: str, job: dict[str, Any]) -> Outcome:
         """Wait for the running attempt to end, collect it, and decide.
@@ -1689,6 +2107,9 @@ class Queue:
                 rec = self.ops.record(
                     vm, att["run_id"], dest, probe=verdict != "vanished"
                 )
+                if rec is not None and att.get("start"):
+                    rec["start"] = att["start"]
+                    run_record.note(dest, "start", att["start"])
                 self.compare_inputs(vm, job, att, rec)
                 ended, rc = collected_done(dest)
                 if verdict == "timeout" and ended:
@@ -1795,9 +2216,14 @@ class Queue:
                     rec["state_base"] = (state or {}).get("base")
                 self.save()
             if state and state.get("changed"):
+                after = (
+                    "the next job restores the snapshot"
+                    if self.usable_snapshot(rec, job_shape(job))
+                    else "the next job formats"
+                )
                 self.log(
                     f"{vm}: {job['id']} left {mount_state.describe(state)}; "
-                    "the next job formats"
+                    + after
                     + (
                         f" (ltsh says {', '.join(state['suspects'])} change"
                         " settings)"
@@ -2032,7 +2458,9 @@ class Queue:
                 if job is not None:
                     outcome = self.follow(vm, job)
                     job = None
-                    if outcome.rebuild:
+                    if outcome.rebuild and not self.keep_for_restore(
+                        vm, shape, outcome
+                    ):
                         if not self.tear_down(vm, shape):
                             return
                         up = False
@@ -2093,7 +2521,9 @@ class Queue:
                     continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
-                if outcome.rebuild:
+                if outcome.rebuild and not self.keep_for_restore(
+                    vm, shape, outcome
+                ):
                     if not self.tear_down(vm, shape):
                         return
                     up = False
@@ -2659,6 +3089,11 @@ class DiskWatch:
                 roots, datas = [], []
             running.append((self.root_dir, grow.root, roots))
             running.append((self.data_dir(sh), grow.data, datas))
+            snap_dir, snap = self.snapshot_room(name, sh)
+            if snap_dir is not None:
+                running.append(
+                    (snap_dir, snap, disk_reserve.snapshot_files(snap_dir))
+                )
             mine.update(self._nodes(name, sh))
         # Every other admitter's on the host; a VM of the queue's own
         # that an older runner of it reserved counts once.
@@ -2674,13 +3109,43 @@ class DiskWatch:
             if shape is not None
             else []
         )
+        if shape is not None:
+            snap_dir, snap = self.snapshot_room(exclude or "", shape)
+            if snap_dir is not None:
+                new.append((snap_dir, snap))
+        watch = [self.root_dir, *self.data_dirs.values()]
+        if q.cfg.get("snapshots"):
+            from .mem_snapshot import root as snapshot_root
+
+            watch.append(snapshot_root())
         return disk_floor.room(
             self.floor,
             new,
             running,
-            watch=[self.root_dir, *self.data_dirs.values()],
+            watch=watch,
             statvfs=self.statvfs,
         )
+
+    def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
+        """Where machine *name*'s memory snapshot goes and the most it
+        holds (each node's RAM and its data disks' expected fill), or
+        (None, 0) when the queue takes none of the shape."""
+        q = self.q
+        spec = q.ops.spec(shape)
+        if not q.cfg.get("snapshots") or snapshot_shape_refusal(q.cfg, spec):
+            return None, 0
+        from . import mem_snapshot
+
+        nodes, _vcpus, mb = suite_shape.size(spec)
+        kind = (
+            mem_snapshot.CLUSTER
+            if spec["kind"] == suite_shape.CLUSTER
+            else mem_snapshot.VM
+        )
+        grow = disk_floor.Growth.of(spec)
+        return mem_snapshot.scope_dir(
+            kind, name
+        ), mb * disk_floor.MIB + grow.data
 
     def _nodes(self, name: str, shape: str) -> list[str]:
         nodes = getattr(self.q.ops, "nodes", None)
@@ -2704,6 +3169,7 @@ class DiskWatch:
         machines = []
         for name, sh in recs:
             grow = disk_floor.Growth.of(q.ops.spec(sh))
+            snap_dir, snap = self.snapshot_room(name, sh)
             machines.append(
                 disk_reserve.Machine(
                     name,
@@ -2712,6 +3178,8 @@ class DiskWatch:
                     grow.root,
                     self.data_dir(sh),
                     grow.data,
+                    snap_dir,
+                    snap,
                 )
             )
         try:
@@ -3252,6 +3720,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             if a.get("mount_state")
                             else {}
                         ),
+                        **({"start": a["start"]} if a.get("start") else {}),
                     }
                     for a in job["attempts"]
                 ],
@@ -3301,6 +3770,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         ],
         "cost": cost,
     }
+    snaps = _snapshot_summary(state)
+    if snaps:
+        out["snapshots"] = snaps
     if state.get("dial"):
         out["dial"] = state["dial"]
     must_run = must_run_record(state)
@@ -3328,6 +3800,43 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             "client_kernel": cfg.get("kernel"),
         }
     return out
+
+
+def _snapshot_summary(state: dict[str, Any]) -> dict[str, Any] | None:
+    """How the attempts of a --snapshots queue started, and what the
+    snapshots and restores took."""
+    if not (state.get("config") or {}).get("snapshots"):
+        return None
+    starts: dict[str, int] = {}
+    restore_s: list[float] = []
+    for j in state["jobs"]:
+        for a in j["attempts"]:
+            st = a.get("start") or {}
+            how = str(st.get("from") or "unknown")
+            starts[how] = starts.get(how, 0) + 1
+            if st.get("restore_s") is not None:
+                restore_s.append(float(st["restore_s"]))
+    taken = [r["snapshot"] for r in state["vms"] if r.get("snapshot")]
+    off = {
+        r["name"]: r["snapshot_off"]
+        for r in state["vms"]
+        if r.get("snapshot_off")
+    }
+
+    def mean(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 1) if xs else None
+
+    return {
+        "starts": starts,
+        "taken": len(taken),
+        "mount_s": mean([float(t.get("mount_s") or 0) for t in taken]),
+        "save_s": mean([float(t.get("save_s") or 0) for t in taken]),
+        "bytes": mean([float(t.get("bytes") or 0) for t in taken]),
+        "restores": len(restore_s),
+        "restore_s": mean(restore_s),
+        "restore_max_s": max(restore_s) if restore_s else None,
+        "without": off,
+    }
 
 
 def _watch_summary(
@@ -3551,6 +4060,16 @@ def print_summary(summary: dict[str, Any]) -> None:
         )
         hint = f" (ltsh: {', '.join(m['suspects'])})" if m["suspects"] else ""
         print(f"  {m['job']} passed but left {left}{hint}; mount not reused")
+    sn = summary.get("snapshots")
+    if sn:
+        how = ", ".join(f"{n} {k}" for k, n in sorted(sn["starts"].items()))
+        print(
+            f"  snapshots: {sn['taken']} taken (mount {_fmt(sn['mount_s'])}, "
+            f"save {_fmt(sn['save_s'])} each), {sn['restores']} restores "
+            f"({_fmt(sn['restore_s'])} each); jobs started by {how}"
+        )
+        for name, why in sorted(sn["without"].items()):
+            print(f"  {name} ran without a snapshot: {why}")
     c = summary["cost"]
     shapes = c.get("shapes") or {}
     if len(shapes) > 1:
@@ -3804,6 +4323,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "keep_mounted": not getattr(args, "no_keep_mounted", False),
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
+        "snapshots": bool(getattr(args, "snapshots", False)),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
@@ -4572,6 +5092,8 @@ def print_plan(
         )
     for line in interop_lines(cfg) + image_lustre_lines(cfg):
         print(line)
+    for line in snapshot_lines(cfg, sorted(by)):
+        print(line)
     for line in must_run_lines(must_run) if must_run else []:
         print(line)
     for line in dial_lines(dial) if dial else []:
@@ -4589,6 +5111,35 @@ def image_lustre_lines(cfg: dict[str, Any]) -> list[str]:
         f"lustre: {img['version']}, the image's ({img['target']} "
         f"{img['kernel']}); no tree is deployed"
     ]
+
+
+def snapshot_lines(cfg: dict[str, Any], shapes: list[str]) -> list[str]:
+    """With --snapshots, which shapes start their jobs from a memory
+    snapshot and which clean up and format, for the plan."""
+    if not cfg.get("snapshots"):
+        return []
+    specs = cfg.get("shapes") or {}
+    on: list[str] = []
+    off: list[str] = []
+    for name in shapes:
+        spec = specs.get(name) or suite_shape.single_default(cfg)
+        why = snapshot_shape_refusal(cfg, spec)
+        if why:
+            off.append(f"{name} ({why})")
+        else:
+            on.append(name)
+    out = []
+    if on:
+        out.append(
+            f"snapshots: {', '.join(on)} mount once per machine, save it, "
+            "and restore it before each later job"
+        )
+    if off:
+        out.append(
+            f"snapshots: not for {', '.join(off)}; these clean up and "
+            "format as without --snapshots"
+        )
+    return out
 
 
 def interop_lines(cfg: dict[str, Any]) -> list[str]:
@@ -4644,6 +5195,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
         except (OSError, ValueError) as e:
             die(f"cannot read {qdir / STATE}: {e}")
+        if getattr(args, "snapshots", False) and not saved["config"].get(
+            "snapshots"
+        ):
+            die("--resume keeps the queue's own --snapshots setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
@@ -4783,6 +5338,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             print_plan(jobs, cfg, record, needed, cost)
         return EXIT_OK
     check_variants(cfg, jobs)
+    if cfg.get("snapshots"):
+        from .mem_snapshot import host_problems
+
+        problems = host_problems()
+        if problems:
+            die(f"--snapshots: {problems[0]}")
 
     qdir = (
         Path(os.path.abspath(os.path.expanduser(args.queue_dir)))

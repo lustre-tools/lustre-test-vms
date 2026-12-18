@@ -4271,6 +4271,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--short-timeouts`); --resume keeps it",
     )
     sqp.add_argument(
+        "--snapshots",
+        action="store_true",
+        help="Save each machine's first mount as a memory snapshot and "
+        "restore it before every later job, instead of cleaning up and "
+        "formatting (see docs/CLUSTER_SNAPSHOTS.md); --resume keeps it",
+    )
+    sqp.add_argument(
         "--no-keep-mounted",
         dest="no_keep_mounted",
         action="store_true",

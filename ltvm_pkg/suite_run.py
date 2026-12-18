@@ -278,13 +278,18 @@ def run_script(
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
+    mount_only: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
     *keep_mounted* leaves Lustre mounted when the suite passes, for the
     next run of the same suite to *reuse*, as Autotest runs a whole
-    suite on one setup.
+    suite on one setup.  *mount_only* stops auster right after its
+    setup has formatted and mounted Lustre and the settings are
+    sampled, running no suite: the mount the suite queue snapshots.
     """
+    if mount_only and not keep_mounted:
+        raise ValueError("mount_only needs keep_mounted")
     d = run_dir(run_id)
     auster = [f"{d}/auster" if keep_mounted else "./auster", "-k", "-v"]
     if slow:
@@ -340,7 +345,7 @@ def run_script(
             mount_state.SAMPLE.rstrip("\n"),
             "LTVM_STATE",
             "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
-            f". {d}/state.sh {start}|'"
+            f". {d}/state.sh {start}{'; exit 0' if mount_only else ''}|'"
             " -e 's|^([[:space:]]*)cleanup_if_needed[[:space:]]*$|"
             f"\\1. {d}/state.sh {end}|'"
             f" auster > {d}/auster",
@@ -993,6 +998,7 @@ def start(
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
+    mount_only: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -1024,6 +1030,7 @@ def start(
         keep_mounted=keep_mounted,
         reuse=reuse,
         stop_on_error=stop_on_error,
+        mount_only=mount_only,
     )
     boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(

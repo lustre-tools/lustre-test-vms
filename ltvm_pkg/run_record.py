@@ -626,6 +626,21 @@ def describe_lustre(rec: dict[str, Any]) -> str | None:
     )
 
 
+def note(dest: Path, key: str, value: Any) -> None:
+    """Add *key* to the record in *dest*, if there is one.  Never
+    raises."""
+    rec = load(dest)
+    if rec is None:
+        return
+    rec[key] = value
+    try:
+        tmp = dest / f".{RECORD}.tmp"
+        tmp.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+        tmp.replace(dest / RECORD)
+    except OSError:
+        pass
+
+
 def load(dest: Path) -> dict[str, Any] | None:
     try:
         data = json.loads((dest / RECORD).read_text())
@@ -641,6 +656,9 @@ def _inputs(rec: dict[str, Any]) -> dict[str, Any]:
         "ltvm": rec.get("ltvm"),
         "backend": rec.get("backend"),
         "short_timeouts": rec.get("short_timeouts"),
+        # How the queue brought the machine to the run's start: a
+        # format, a kept mount, or a memory snapshot (--snapshots).
+        "start": (rec.get("start") or {}).get("from"),
     }
     for k, v in (rec.get("env") or {}).items():
         flat[f"env.{k}"] = v

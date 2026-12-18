@@ -80,6 +80,37 @@ class TestRunScript:
         assert "setup_if_needed" in out
         subprocess.run(["bash", "-n", str(tmp_path / "out")], check=True)
 
+    def test_mount_only_stops_auster_after_its_setup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            mount_only=True,
+        )
+        d = f"/root/ltvm-suite/{RID}"
+        assert "llmountcleanup.sh" in s
+        assert s.splitlines()[-2].startswith(f"bash {d}/auster -k -v -r")
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        first = (tmp_path / "out").read_text().splitlines()[0]
+        assert first == (
+            f"setup_if_needed; . {d}/state.sh {d}/state.start; exit 0"
+        )
+        with pytest.raises(ValueError):
+            suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+
     def test_reuse_checks_then_falls_back_to_the_cleanup(self) -> None:
         s = suite_run.run_script(
             RID,

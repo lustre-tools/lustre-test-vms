@@ -348,19 +348,44 @@ def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
 # -- create --------------------------------------------------------------
 
 
-def _space_problem(vms: list[VMInfo], floor: int) -> str | None:
+def snapshot_bytes(vms: list[VMInfo]) -> int:
+    """The most a snapshot of *vms* writes: each guest's RAM and the
+    blocks its data disks hold."""
     need = sum(vm.mem for vm in vms) * 1024 * 1024
-    need += disk_floor.allocated(p for _o, p in data_disks(vms))
+    return need + disk_floor.allocated(p for _o, p in data_disks(vms))
+
+
+def _space_problem(
+    kind: str, name: str, vms: list[VMInfo], floor: int
+) -> str | None:
+    """Reserve the snapshot's room host wide (disk_reserve), or say why
+    the snapshot directory's filesystem would keep less than *floor*.
+    The reservation names the snapshot, not its nodes, so it adds to
+    what their own reservations hold; it lasts while this process
+    runs, which covers the write."""
+    from . import disk_reserve
+
+    need = snapshot_bytes(vms)
     where = root()
-    free = disk_floor.free_bytes(disk_floor._existing(where))
-    if free - need < floor:
-        return (
-            f"not enough space for the snapshot in {where}: it needs up "
-            f"to {disk_floor.fmt(need)}, {disk_floor.fmt(free)} is free, "
-            f"and the disk floor keeps {disk_floor.fmt(floor)} "
-            f"(--disk-floor)"
-        )
-    return None
+    r = disk_reserve.admit(
+        floor,
+        disk_reserve.Machine(
+            f"snapshot:{kind}-{name}",
+            (f"snapshot:{kind}-{name}",),
+            where,
+            0,
+            where,
+            0,
+            scope_dir(kind, name),
+            need,
+        ),
+    )
+    if r is None or r.ok:
+        return None
+    return (
+        f"not enough space for the snapshot in {where}: it needs up to "
+        f"{disk_floor.fmt(need)}; {r.reason} (--disk-floor)"
+    )
 
 
 def qemu_build(arch: str) -> str:
@@ -483,7 +508,7 @@ def create(
         raise SnapshotError(
             "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
         )
-    space = _space_problem(vms, floor) if floor > 0 else None
+    space = _space_problem(kind, name, vms, floor)
     if space:
         raise SnapshotError(space)
     versions = _version_problems(vms)
