@@ -205,6 +205,31 @@ class TestSnapshotStarts:
         assert [w for w, _ in ops.calls].count("create") == 1
         assert _starts(jobs) == ["snapshot", "restore"]
 
+    def test_fresh_jobs_of_one_suite_restore_every_time(
+        self, tmp_path: Path
+    ) -> None:
+        # As ltvm bisect queues the repeats of one commit: a passing run
+        # leaves its mount, but a fresh job never takes it.
+        jobs = [_job(f"sanity.r{i}", ["1"], 600 - i) for i in range(3)]
+        for j in jobs:
+            j["fresh"] = True
+        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        _run(tmp_path, jobs, ops)
+        assert [w for w, _ in ops.calls].count("create") == 1
+        assert _starts(jobs) == ["snapshot", "restore", "restore"]
+
+    def test_fresh_jobs_without_a_snapshot_get_new_machines(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job(f"sanity.r{i}", ["1"], 600 - i) for i in range(2)]
+        for j in jobs:
+            j["fresh"] = True
+        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops.refusal = "local NVMe disks"
+        _run(tmp_path, jobs, ops)
+        assert [w for w, _ in ops.calls].count("create") == 2
+        assert _starts(jobs) == ["format", "format"]
+
     def test_another_environment_formats(self, tmp_path: Path) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanity.2", ["2"], 500)]
         jobs[1]["env"] = ["SHARED_KEY=true"]
@@ -426,3 +451,40 @@ class TestRecord:
             "snapshot",
             "restore",
         ]
+
+
+class TestResumeOnAHostWithout:
+    def test_snapshots_go_off_with_a_note(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        (tmp_path / sq.STATE).write_text(
+            json.dumps({"config": {"snapshots": True}, "jobs": []})
+        )
+        logged: list[str] = []
+        seen: list[dict[str, Any]] = []
+
+        def init(
+            self: sq.Queue, qdir: Path, state: dict, ops: sq.Ops, j: bool
+        ) -> None:
+            self.ops = ops
+            self.log = logged.append  # type: ignore[method-assign]
+
+        def run(queue: sq.Queue, held: Any) -> int:
+            seen.append(queue.ops.cfg)
+            return 0
+
+        monkeypatch.setattr(sq, "_lock", lambda d: None)
+        monkeypatch.setattr(sq, "prepare_resume", lambda queue: None)
+        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(sq.Queue, "__init__", init)
+        monkeypatch.setattr(
+            mem_snapshot, "host_problems", lambda: ["no rootless VMs"]
+        )
+        args = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(tmp_path)]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        assert seen[0]["snapshots"] is False
+        assert any("snapshots: off (no rootless VMs)" in m for m in logged)

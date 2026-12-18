@@ -2548,7 +2548,9 @@ happen in `launch` before the attempt is `running`, so the memory
 watcher leaves them alone; the attempt's time includes them.  A
 machine a job crashed, hung or lost is kept and restored rather than
 remade (`keep_for_restore`; not an evicted one), and `fresh` jobs may
-take a restored machine.  Failover shapes, `--no-keep-mounted`, and
+take a restored machine.  A queue resumed on a host `mem_snapshot.host_problems` refuses (one a
+remote `ltvm bisect` wrote) runs without snapshots, with a note.
+Failover shapes, `--no-keep-mounted`, and
 shmrdma, shmnet, passthrough, p2pmem or NVMe create options run as
 without the flag (`snapshot_shape_refusal`; the plan prints
 `snapshots:` lines), as does a machine `mem_snapshot.unsupported`
@@ -2894,7 +2896,22 @@ into the first's outcome; `prepare_resume` keeps such a job's attempt
 once it has a verdict, rather than run it again), `keep_mounted` is off
 (each run formats), and `--fresh-vm`, or `--fail-rate`, marks them
 `fresh`: runs that share a boot are not the independent trials the
-confidence assumes.  The deploys get no `--configure` (the build had
+confidence assumes.  **Fresh runs start from a memory snapshot** by
+default (`Bisect.snapshot_refusal`, `--no-snapshots` turns it off): the
+queue gets `snapshots` and `keep_mounted`, so each machine (one per
+commit's shape) formats and mounts on its first job, saves itself, and
+restores before every later job of that commit, as `--snapshots` does
+for any queue.  A fresh job never takes a kept mount, so every run
+after the first starts from a restore.  Restores of one snapshot do
+not repeat the guest's random numbers: /dev/urandom read after each of
+two restores differed on rocky8 and rocky9 guests.  Runs that may share a VM (no `--fresh-vm` or `--fail-rate`,
+`subtests --reuse-vm`) take no snapshot.  A shape `snapshot_shape_refusal`
+refuses (failover, NVMe, shmrdma and the rest) or a local host
+`mem_snapshot.host_problems` refuses runs as before, with one note in
+bisect.log; a remote host that cannot take snapshots turns them off in
+its queue on `--resume`, with a note in the queue's log, and a machine
+the queue refuses formats as in any queue.  A state from before
+`snapshots` resumes without them.  The deploys get no `--configure` (the build had
 it; deploy given any `--configure` builds again on every job, which
 would also drop a `--script`).  Deploy rebuilds only staging that is
 stale or for another kernel; a rebuild there would use the target's
@@ -3070,7 +3087,10 @@ lettered subtests a bare number would also run put in EXCEPT
 run records carry it (`case`, from the job's `bisect.case`), and
 `Deps.tallies` counts by it.  Each run is on a fresh VM unless
 `--reuse-vm`: a VM that ran a case keeps its cache and its debris
-(refused with `--fail-rate`, whose bound assumes independent runs).  The
+(refused with `--fail-rate`, whose bound assumes independent runs).
+Every case runs on the one commit, so after a machine's first job each
+case starts from a restore of its snapshot (the commit bisect's
+snapshots above) rather than a new VM.  The
 commit is built once (`build_key` is `sha@host`), in the same worktree
 each round.  It runs on one `--host`: a failure one host shows and
 another does not would make cases disagree, and nothing checks that

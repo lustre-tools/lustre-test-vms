@@ -163,6 +163,24 @@ class TestRun:
             bd.case_key(()),
         }
 
+    def test_snapshots_unless_vms_are_reused(
+        self, tmp_path: Path, lrepo: tuple[Path, str], dfake: DepFake
+    ) -> None:
+        r, _ = lrepo
+        bi.cmd_bisect_subtests(_sargs(tmp_path, r))
+        cfg = json.loads(Path(dfake.queues[0], "queue.json").read_text())[
+            "config"
+        ]
+        assert cfg["snapshots"] is True and cfg["keep_mounted"] is True
+        dfake.queues.clear()
+        bi.cmd_bisect_subtests(
+            _sargs(tmp_path, r, reuse_vm=True, dir=str(tmp_path / "b2"))
+        )
+        cfg = json.loads(Path(dfake.queues[0], "queue.json").read_text())[
+            "config"
+        ]
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+
     def test_fails_alone(
         self, tmp_path: Path, lrepo: tuple[Path, str], dfake: DepFake
     ) -> None:

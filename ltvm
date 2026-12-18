@@ -4911,6 +4911,14 @@ def build_parser() -> argparse.ArgumentParser:
             help="Leave the worktrees when done",
         )
         bp.add_argument(
+            "--no-snapshots",
+            dest="no_snapshots",
+            action="store_true",
+            help="Create, deploy and mount a VM for every fresh run, rather "
+            "than restore a memory snapshot of the commit's first mount "
+            "(the default where the shape and host allow it)",
+        )
+        bp.add_argument(
             "--dry-run",
             dest="dry_run",
             action="store_true",

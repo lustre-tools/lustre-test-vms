@@ -15,8 +15,8 @@ import pytest
 
 from ltvm_pkg import bisect as bi
 from ltvm_pkg import bisect_hosts as bh
+from ltvm_pkg import mem_snapshot, suite_run
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run
 from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
 from tests.test_suite_plan import results_yml
 
@@ -384,6 +384,8 @@ class Fake:
         # The host's own rsync and flock are not under test (macOS has
         # no flock).
         mp.setattr(bh, "have_rsync_flock", lambda: None)
+        # Whether this host can take memory snapshots is not under test.
+        mp.setattr(mem_snapshot, "host_problems", lambda: [])
         mp.setattr(bh.Git, "ensure", lambda g, shas: None)
         mp.setattr(
             bh.Git, "worktree", lambda g, p, s: self.trees.__setitem__(p, s)
@@ -472,6 +474,7 @@ def _args(tmp: Path, repo: Path, **kw: Any) -> argparse.Namespace:
         dir=str(tmp / "bisect"),
         worktree_dir=str(tmp / "wt"),
         keep_worktrees=False,
+        no_snapshots=False,
         dry_run=False,
         json=True,
     )
@@ -573,7 +576,9 @@ class TestRun:
         q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
         cfg = q["config"]
         assert cfg["lustre_tree"].endswith("each-shape-has-its-own-tree")
-        assert cfg["prefix"] == "co110-b" and cfg["keep_mounted"] is False
+        assert cfg["prefix"] == "co110-b"
+        # Fresh runs start from a restore of the commit's first mount.
+        assert cfg["snapshots"] is True and cfg["keep_mounted"] is True
         # The builds took --configure; a deploy given it would build again.
         assert cfg["deploy_opts"] == []
         job = q["jobs"][0]
@@ -581,6 +586,88 @@ class TestRun:
         assert job["only"] == ["64d", "64e"]
         assert "ONLY_REPEAT=3" in job["env"]
         assert all("lustre_tree" in s for s in cfg["shapes"].values())
+
+    def _queue_cfg(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake, **kw
+    ) -> dict[str, Any]:
+        r, shas = repo
+        bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1], **kw)
+        )
+        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        cfg: dict[str, Any] = q["config"]
+        return cfg
+
+    def _log(self, tmp_path: Path) -> str:
+        return (tmp_path / "bisect" / bi.LOG).read_text()
+
+    def test_snapshots_by_default_for_fresh_runs(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        cfg = self._queue_cfg(tmp_path, repo, fake, fail_rate=0.5)
+        assert cfg["snapshots"] is True and cfg["keep_mounted"] is True
+        assert "saved after its first mount" in self._log(tmp_path)
+
+    def test_no_snapshots(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        cfg = self._queue_cfg(
+            tmp_path, repo, fake, fail_rate=0.5, no_snapshots=True
+        )
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+        log = self._log(tmp_path)
+        assert "memory snapshots" not in log and "first mount" not in log
+
+    def test_runs_that_share_a_vm_take_none(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        cfg = self._queue_cfg(tmp_path, repo, fake)
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+
+    def test_a_shape_without_snapshots_falls_back(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        cfg = self._queue_cfg(
+            tmp_path,
+            repo,
+            fake,
+            fresh_vm=True,
+            shape="cluster:mds=1,failover=mds",
+        )
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+        log = self._log(tmp_path)
+        assert "local: no memory snapshots (failover pairs" in log
+        assert "each run creates, deploys and mounts" in log
+        assert log.count("no memory snapshots") == 1
+
+    def test_a_host_without_snapshots_falls_back(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            mem_snapshot, "host_problems", lambda: ["no rootless VMs"]
+        )
+        cfg = self._queue_cfg(tmp_path, repo, fake, fresh_vm=True)
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+        assert "no memory snapshots (no rootless VMs)" in self._log(tmp_path)
+
+    def test_an_older_state_resumes_without_snapshots(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        b = bi.Bisect(
+            tmp_path,
+            {
+                "id": "x",
+                "repo": str(repo[0]),
+                "hosts": [bh.parse_host("local", 2, "t").to_dict()],
+                "config": {"fresh_vm": True, "shape": {"kind": "single"}},
+            },
+            True,
+        )
+        assert b.snapshot_refusal(b.hosts[0]) == "--no-snapshots"
 
     def test_a_build_failure_leaves_a_range(
         self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake

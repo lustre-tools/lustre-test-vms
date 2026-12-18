@@ -992,7 +992,12 @@ the test fails on the good one or passes on the bad one. With
 good only after enough passes, each on a fresh VM, and the last good
 commit gets more runs at the end so that the answer holds with
 `--confidence` (0.95) over the whole search, given one regression in
-the range. Everything goes in the
+the range. A fresh run after a commit's first starts from a memory
+snapshot of that commit's machine, saved right after its first mount,
+rather than creating, deploying and mounting a new VM (see
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md));
+`--no-snapshots` turns that off, and shapes or hosts that cannot take
+snapshots run as before. Everything goes in the
 bisect directory: `bisect.json`, `bisect.log`, `builds/`, each round's
 queue under `rounds/`, and `report.json` (`ltvm bisect status DIR
 --json`). Exit 0 means one first bad commit was found; 4 a range, or a
@@ -1004,7 +1009,7 @@ to be resumed.
 machinery: a subtest fails in a long run and passes alone, so which
 earlier subtests does it need? It runs cases (some of the earlier
 subtests, then the failing one, in the suite's order, each on a fresh
-VM), several a round, and narrows the set by delta debugging until no
+VM or a restore of the commit's snapshot), several a round, and narrows the set by delta debugging until no
 single subtest can be dropped. It first checks that the subtest fails
 after all the candidates and passes alone. The answer is an `ONLY` list
 to rerun.

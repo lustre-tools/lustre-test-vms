@@ -5765,6 +5765,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         held = _lock(qdir)
         q = Queue(qdir, saved, Ops(saved["config"], qdir), use_json)
         q.log(f"resuming {qdir}")
+        if saved["config"].get("snapshots"):
+            from .mem_snapshot import host_problems
+
+            problems = host_problems()
+            if problems:
+                # A queue another tool wrote (ltvm bisect on a remote
+                # host) asks for snapshots without knowing the host.
+                saved["config"]["snapshots"] = False
+                q.log(
+                    f"snapshots: off ({problems[0]}); machines clean up "
+                    "and format"
+                )
         prepare_resume(q)
         return _run(q, held)
 

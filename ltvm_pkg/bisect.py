@@ -472,6 +472,8 @@ class Bisect:
         }
         self.sleep = time.sleep
         self.stopping = False
+        # The notes already logged, so each is said once a runner.
+        self.noted: set[str] = set()
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -855,6 +857,36 @@ class Bisect:
             for sha, tree in built.items()
         ]
 
+    def snapshot_refusal(self, h: Host) -> str | None:
+        """Why the runs on *h* cannot start from a memory snapshot of
+        their machine's first mount, or None when they can.  A restore
+        brings back the mount as it was before any run, so it stands in
+        for a fresh VM; runs that may share a VM have none to stand in
+        for."""
+        c = self.cfg
+        if not c.get("snapshots"):
+            return "--no-snapshots"
+        if not c.get("fresh_vm"):
+            return "runs may share a VM"
+        why = suite_queue.snapshot_shape_refusal(
+            {"keep_mounted": True, "create_opts": c.get("create_opts")},
+            c["shape"],
+        )
+        if why:
+            return why
+        if not h.remote:
+            from .mem_snapshot import host_problems
+
+            problems = host_problems()
+            if problems:
+                return problems[0]
+        return None
+
+    def note_once(self, msg: str) -> None:
+        if msg not in self.noted:
+            self.noted.add(msg)
+            self.log(msg)
+
     def make_queue(
         self, h: Host, rnd: dict[str, Any], built: dict[str, str]
     ) -> tuple[dict[str, Any], str]:
@@ -898,6 +930,17 @@ class Bisect:
                     }
                 )
         cluster = shape0["kind"] == suite_shape.CLUSTER
+        no_snap = self.snapshot_refusal(h)
+        if no_snap is None:
+            self.note_once(
+                f"{h.name}: each machine is saved after its first mount, "
+                "and restored for every later run"
+            )
+        elif c.get("snapshots") and c.get("fresh_vm"):
+            self.note_once(
+                f"{h.name}: no memory snapshots ({no_snap}); each run "
+                "creates, deploys and mounts"
+            )
         cfg = {
             # Deploys take each shape's own tree.  An ltvm that does not
             # know that deploys this, which does not exist, and fails.
@@ -922,7 +965,11 @@ class Bisect:
             "target_minutes": None,
             "prefix": h.prefix,
             "slow": bool(c.get("slow")),
-            "keep_mounted": False,
+            # With snapshots every run starts from a restore: its jobs
+            # are fresh, and a fresh job never takes a kept mount.
+            # Without, each run formats.
+            "keep_mounted": no_snap is None,
+            "snapshots": no_snap is None,
             "debug_logs": bool(c.get("debug_logs")),
             "short_timeouts": bool(c.get("short_timeouts")),
             "job_timeout": c.get("job_timeout"),
@@ -1579,6 +1626,7 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
             else None
         ),
         "keep_worktrees": args.keep_worktrees,
+        "snapshots": not getattr(args, "no_snapshots", False),
         **base,
     }
 
