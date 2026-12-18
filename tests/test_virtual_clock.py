@@ -2328,3 +2328,20 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     assert outcome.verdict in ("lost", "verification-failed")
     assert att["uncollected_failure"]
     assert jobs[0]["state"] == "failed"
+
+
+def test_reap_orphans_leaves_the_suite_child() -> None:
+    def zombie() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen(["true"])
+        stat = Path(f"/proc/{p.pid}/stat")
+        for _ in range(200):
+            if stat.read_text().rsplit(")", 1)[-1].split()[0] == "Z":
+                return p
+            time.sleep(0.01)
+        raise AssertionError("child did not exit")
+
+    suite, orphan = zombie(), zombie()
+    guest.reap_orphans(suite)
+    assert not Path(f"/proc/{orphan.pid}").exists()
+    assert Path(f"/proc/{suite.pid}").exists()
+    assert suite.wait() == 0

@@ -357,6 +357,26 @@ def terminate(child: subprocess.Popen[bytes]) -> None:
             os.waitpid(-child.pid, 0)
 
 
+def reap_orphans(child: subprocess.Popen[bytes] | None) -> None:
+    """As subreaper, reap the zombies of orphaned descendants (daemons
+    a test started and killed), so pgrep no longer sees them."""
+    me = os.getpid()
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        pid = int(p.name)
+        if child is not None and pid == child.pid:
+            continue
+        try:
+            stat = (p / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) > 1 and fields[0] == "Z" and int(fields[1]) == me:
+            with suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+
 def supervise(directory: Path, argv: list[str]) -> int:
     interrupted = 0
     stop_clock = False
@@ -389,6 +409,7 @@ def supervise(directory: Path, argv: list[str]) -> int:
                 if (directory / "clock-stop").exists():
                     break
                 renew()
+                reap_orphans(child)
                 time.sleep(0.5)
         finally:
             if STATE.exists():
@@ -396,6 +417,7 @@ def supervise(directory: Path, argv: list[str]) -> int:
                 cleanup(directory, defer_wall=deferred)
             (directory / "clock-stopped").touch()
         while child.poll() is None and not interrupted:
+            reap_orphans(child)
             time.sleep(0.2)
         finished = not interrupted
     finally:
