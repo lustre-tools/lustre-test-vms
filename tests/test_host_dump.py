@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,17 +18,21 @@ import pytest
 
 from ltvm_pkg import host_dump
 from ltvm_pkg.vm_state import VMInfo
+from tests.host_marks import needs_proc
 
 
 @pytest.fixture
 def sockets(tmp_path: Path) -> Iterator[Path]:
-    d = tmp_path / "sockets"
-    d.mkdir()
-    with (
-        patch("ltvm_pkg.vm_state.SOCKETS", d),
-        patch("ltvm_pkg.vm_state.VM_DIR", tmp_path),
-    ):
-        yield d
+    # Under /tmp: macOS's tmp_path is too long for a unix socket path.
+    d = Path(tempfile.mkdtemp(prefix="ltvm-hd-", dir="/tmp"))
+    try:
+        with (
+            patch("ltvm_pkg.vm_state.SOCKETS", d),
+            patch("ltvm_pkg.vm_state.VM_DIR", tmp_path),
+        ):
+            yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _vm(**kw: Any) -> VMInfo:
@@ -65,11 +71,14 @@ class TestSettings:
         conf.write_text("[crash]\nkdump = maybe\n")
         assert not host_dump.kdump_wanted(_vm())
 
+    @needs_proc
     def test_booted_with_reads_qemu_cmdline(self, tmp_path: Path) -> None:
         """The running QEMU decides, not the setting changed since."""
         vm = _vm(pid=os.getpid(), kdump=False)
         # This process's command line has no vmcoreinfo device.
         assert not host_dump.booted_with(vm)
+
+    def test_booted_with_falls_back_to_setting(self) -> None:
         # No such process: the setting stands in for it.
         assert host_dump.booted_with(_vm(pid=0))
         assert not host_dump.booted_with(_vm(pid=0, kdump=True))
@@ -256,7 +265,7 @@ class FakeQemu:
             self.dump_format = req["arguments"]["format"]
             assert req["arguments"]["protocol"] == "fd:ltvm-dump"
             assert self.fd is not None
-            _kdump_file(Path(f"/proc/self/fd/{self.fd}"))
+            _kdump_file(Path(f"/dev/fd/{self.fd}"))
             os.close(self.fd)
             self._reply({})
         elif cmd == "query-dump":
