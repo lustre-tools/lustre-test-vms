@@ -83,12 +83,13 @@ dump of a 2 GB guest takes about a second and 2 GB of disk; kdump-zlib
 takes 4 to 10 s and 160 to 900 MB, depending on how much of the guest's
 memory is in use.
 
-`lustre-crash recipes overview --vmlinux <vmlinux> --vmcore vmcore` and
-`drgn -c vmcore -s <vmlinux>` read an ELF dump directly.  The vmlinux
-is the target's kernel artifact,
-`artifacts/<target>/<arch>/kernels/<kver>/vmlinux`.  A kdump-zlib dump
-needs `drgn --architecture x86_64`, since QEMU leaves the machine name
-empty in its header; `crash` opens both.  This needs QEMU's
+`lustre-crash recipes overview --vmlinux <vmlinux> --vmcore vmcore`
+reads either format, and so does `crash`.  The vmlinux is the target's
+kernel artifact, `artifacts/<target>/<arch>/kernels/<kver>/vmlinux`.
+`drgn -c vmcore -s <vmlinux>` reads an ELF dump directly, but a
+kdump-zlib dump needs `drgn --architecture x86_64`, since QEMU leaves
+the machine name empty in its header (lustre-crash takes the
+architecture from the vmlinux).  Reading any dump needs QEMU's
 `vmcoreinfo` device, which every ltvm VM now has: a VM started before
 that change must be restarted before its dump is readable.
 

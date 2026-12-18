@@ -53,10 +53,8 @@ here starts, say so in its entry; when it lands, delete the entry.
   advertise its own queue and work request limits, so o2ib's queue
   sizing and its fallbacks run against more than one adapter shape.
 - **Flake farm follow-ups** (docs/FLAKE_FARM.md).  Spread one farm
-  over two hosts (the suite queue cannot either); have lustre-crash
-  open kdump-format dumps (it does not pass the arch to drgn; ELF works);
-  stop an iteration cap exactly instead of up to one batch per worker
-  over.
+  over two hosts (the suite queue cannot either); stop an iteration
+  cap exactly instead of up to one batch per worker over.
 - **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Run
   failover pairs, SoftRoCE and extra NICs, aarch64 and preallocated
   disks, which are allowed but untested; support shmrdma and p2pmem
