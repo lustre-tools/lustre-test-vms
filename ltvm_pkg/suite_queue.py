@@ -52,7 +52,7 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ from typing import Any
 from . import (
     disk_floor,
     disk_reserve,
+    launch_waits,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -118,6 +119,24 @@ _EXCLUDED_SKIP = re.compile(r"^skipping ((ALWAYS )?excluded|SLOW) test ")
 
 def now() -> float:
     return time.time()
+
+
+# Why a machine's create was held before its VM booted: the queue's own
+# gates, and the holds launch_qemu records inside create (launch_waits).
+WAIT_LABELS = {
+    "disk": "disk space",
+    "memory": "host memory",
+    "cpu": "host CPUs",
+    "share": "fair share",
+    "stagger": "create stagger",
+    "cluster_lock": "another cluster's create",
+    "create": "making the VM",
+    "unknown": "not broken down",
+}
+
+
+def wait_label(reason: str) -> str:
+    return WAIT_LABELS.get(reason, reason)
 
 
 def _fmt(seconds: float | None) -> str:
@@ -185,12 +204,19 @@ class Ops:
         return bool(self.spec(shape)["kind"] == suite_shape.CLUSTER)
 
     # Lifecycle, through the checkout's own ltvm.
-    def _ltvm(self, name: str, args: list[str], timeout: float) -> bool:
+    def _ltvm(
+        self,
+        name: str,
+        args: list[str],
+        timeout: float,
+        extra_env: dict[str, str] | None = None,
+    ) -> bool:
         from .vm_cluster import _ltvm
 
         # The queue's own owner, whatever the caller's: it is how a
         # worker tells its VMs from another queue's of the same names.
         env = dict(os.environ, LTVM_NO_UPDATE="1", LTVM_OWNER_ID=self.owner)
+        env.update(extra_env or {})
         env[queue_share.MACHINE_ENV] = name
         log = self.qdir / "vms" / f"{name}.log"
         try:
@@ -365,9 +391,20 @@ class Ops:
         return [single + list(c.get("deploy_opts") or [])]
 
     def create(self, name: str, shape: str = "single") -> bool:
+        waits = self.waits_path(name)
+        with contextlib.suppress(OSError):
+            waits.unlink()
         return self._ltvm(
-            name, self.create_argv(name, shape), self.create_timeout(shape)
+            name,
+            self.create_argv(name, shape),
+            self.create_timeout(shape),
+            {launch_waits.ENV: str(waits)},
         )
+
+    def waits_path(self, name: str) -> Path:
+        """Where create's launch_qemu records why it held the
+        machine's nodes back (launch_waits)."""
+        return self.qdir / "vms" / f"{name}.waits"
 
     def create_timeout(self, shape: str) -> float:
         """create's own --wait for memory, and the boot.  A cluster with
@@ -1130,6 +1167,8 @@ class Queue:
                 "vcpus": None,
                 "mem": None,
                 "result": "creating",
+                "waiting": None,
+                "waits": {},
             }
             self.state["vms"].append(rec)
             self.save()
@@ -1175,10 +1214,23 @@ class Queue:
             raise
         self.log(f"{vm}: creating{what}")
         if kind == suite_shape.CLUSTER:
-            with self.cluster_create:
-                ok = self.ops.create(vm, shape)
+            if not self.cluster_create.acquire(blocking=False):
+                with self.held(vm, "cluster_lock"):
+                    self.cluster_create.acquire()
+            try:
+                with self.held(vm, "create"):
+                    ok = self.ops.create(vm, shape)
+            finally:
+                self.cluster_create.release()
         else:
-            ok = self.ops.create(vm, shape)
+            with self.held(vm, "create"):
+                ok = self.ops.create(vm, shape)
+        if ok:
+            got, _ = launch_waits.read(self.ops.waits_path(vm))
+            with self.lock:
+                for reason, secs in got.items():
+                    self._add_wait(rec, reason, secs)
+                self.save()
         if ok and self.ops.owned(vm, shape) is False:
             # create found a VM of that name, someone else's, and
             # converged on it.  Leave it alone.
@@ -1209,12 +1261,45 @@ class Queue:
             rec["up"] = now()
             rec["result"] = "up"
             self.save()
-        waited = (rec["booted"] or rec["created"]) - rec["created"]
+        waits = {r: s for r, s in rec["waits"].items() if s >= 1}
+        waited = sum(waits.values())
+        why = ", ".join(
+            f"{_fmt(s)} {wait_label(r)}"
+            for r, s in sorted(waits.items(), key=lambda w: -w[1])
+        )
         self.log(
             f"{vm}: up after {_fmt(rec['up'] - rec['created'])}"
-            + (f" ({_fmt(waited)} waiting for memory)" if waited >= 5 else "")
+            + (f" (held {_fmt(waited)}: {why})" if waited >= 5 else "")
         )
         return True
+
+    @staticmethod
+    def _add_wait(rec: dict[str, Any], reason: str, secs: float) -> None:
+        w = rec.setdefault("waits", {})
+        w[reason] = round(w.get(reason, 0.0) + secs, 1)
+
+    @contextlib.contextmanager
+    def held(self, vm: str, reason: str) -> Iterator[None]:
+        """Say, in the machine's record, that its create is held for
+        *reason* (WAIT_LABELS) while the block runs, and add the time
+        to its waits; "create" is ltvm create itself, whose own holds
+        launch_waits records."""
+        rec = self.live_record(vm)
+        if rec is None:
+            yield
+            return
+        t0 = now()
+        with self.lock:
+            rec["waiting"] = {"reason": reason, "since": t0}
+            self.save()
+        try:
+            yield
+        finally:
+            with self.lock:
+                rec["waiting"] = None
+                if reason != "create":
+                    self._add_wait(rec, reason, now() - t0)
+                self.save()
 
     def gate(self, vm: str, shape: str = "single") -> None:
         """Under pooled packing, hold a machine's create while the
@@ -1227,19 +1312,19 @@ class Queue:
         w = self.watch
         if w is None:
             return
-        waited = False
-        while not self.stopping and not w.admitting():
-            if self.over_limit(kind):
-                raise Retire(vm)
-            if not waited:
-                self.log(f"{vm}: waiting, host memory {w.level()}")
-                waited = True
-            w.changed.wait(mem_watch.POLL_S)
+        if not self.stopping and not w.admitting():
+            self.log(f"{vm}: waiting, host memory {w.level()}")
+            with self.held(vm, "memory"):
+                while not self.stopping and not w.admitting():
+                    if self.over_limit(kind):
+                        raise Retire(vm)
+                    w.changed.wait(mem_watch.POLL_S)
         self.share_hold(vm, shape)
         with self.stagger:
             pause = self.next_create - now()
             if pause > 0:
-                time.sleep(pause)
+                with self.held(vm, "stagger"):
+                    time.sleep(pause)
             self.next_create = now() + w.packing.stagger
 
     def disk_hold(self, vm: str, shape: str) -> None:
@@ -1253,16 +1338,18 @@ class Queue:
             return
         kind = self.kind_of(shape)
         since: float | None = None
-        while not self.stopping:
-            r = d.admit(vm, shape)
-            if r.ok:
-                break
-            if self.over_limit(kind):
-                raise Retire(vm)
-            if since is None:
-                since = now()
-                self.log(f"{vm}: waiting for disk space: {r.reason}")
-            d.wait(DISK_POLL_S)
+        with contextlib.ExitStack() as hold:
+            while not self.stopping:
+                r = d.admit(vm, shape)
+                if r.ok:
+                    break
+                if self.over_limit(kind):
+                    raise Retire(vm)
+                if since is None:
+                    since = now()
+                    hold.enter_context(self.held(vm, "disk"))
+                    self.log(f"{vm}: waiting for disk space: {r.reason}")
+                d.wait(DISK_POLL_S)
         if since is not None:
             self.log(f"{vm}: held {_fmt(now() - since)} for disk space")
 
@@ -1294,6 +1381,7 @@ class Queue:
             return
         held: queue_share.Held | None = None
         since = now()
+        hold = contextlib.ExitStack()
         try:
             while not self.stopping:
                 other = self.ops.share_yield(shape)
@@ -1315,6 +1403,7 @@ class Queue:
                     held = queue_share.wait_marker(
                         self.ops.owner, nodes * mb, nodes * cpus
                     )
+                    hold.enter_context(self.held(vm, "share"))
                     self.log(
                         f"{vm}: waiting for "
                         f"{other.info.get('queue_dir') or other.owner}, "
@@ -1322,6 +1411,7 @@ class Queue:
                     )
                 self.sleep(mem_watch.POLL_S)
         finally:
+            hold.close()
             if held is not None:
                 held.close()
                 self.log(f"{vm}: held {_fmt(now() - since)} for fair share")
@@ -3273,6 +3363,7 @@ def _cost(
     def acc(shape: str) -> dict[str, float]:
         return per.setdefault(shape, {k: 0.0 for k in keys})
 
+    by_reason: dict[str, dict[str, float]] = {}
     for rec in state["vms"]:
         shape = str(rec.get("shape") or "single")
         nodes = int(rec.get("nodes") or 1)
@@ -3284,7 +3375,18 @@ def _cost(
         born = rec.get("booted") or (rec["up"] and rec["created"])
         if not born:
             continue
-        a["wait"] += max(0.0, born - rec["created"])
+        waited = max(0.0, born - rec["created"])
+        a["wait"] += waited
+        r = by_reason.setdefault(shape, {})
+        waits = rec.get("waits")
+        if waits is None:
+            r["unknown"] = r.get("unknown", 0.0) + waited
+        else:
+            for reason, secs in waits.items():
+                r[reason] = r.get(reason, 0.0) + float(secs)
+            rest = waited - sum(float(v) for v in waits.values())
+            if rest > 0:
+                r["create"] = r.get("create", 0.0) + rest
         life = max(0.0, end - born)
         a["machine"] += life
         a["vm"] += life * nodes
@@ -3295,7 +3397,9 @@ def _cost(
     for shape, b in busy.items():
         acc(shape)["busy"] += b
 
-    def out(a: dict[str, float], m: list[int]) -> dict[str, Any]:
+    def out(
+        a: dict[str, float], m: list[int], why: dict[str, float]
+    ) -> dict[str, Any]:
         return {
             "machines_made": m[0],
             "vms_made": m[1],
@@ -3311,7 +3415,12 @@ def _cost(
             "busy_share": (
                 round(a["busy"] / a["machine"], 3) if a["machine"] else None
             ),
+            # All of the wait before boot, whatever held it, as
+            # wait_hours_by_reason splits it.
             "memory_wait_hours": round(a["wait"] / 3600, 3),
+            "wait_hours_by_reason": {
+                k: round(v / 3600, 3) for k, v in why.items() if v > 0
+            },
         }
 
     total = {k: sum(a[k] for a in per.values()) for k in keys}
@@ -3319,9 +3428,14 @@ def _cost(
         sum(m[0] for m in made.values()),
         sum(m[1] for m in made.values()),
     ]
-    cost = out(total, m_total)
+    why_total: dict[str, float] = {}
+    for r in by_reason.values():
+        for k, v in r.items():
+            why_total[k] = why_total.get(k, 0.0) + v
+    cost = out(total, m_total, why_total)
     cost["shapes"] = {
-        shape: out(a, made.get(shape, [0, 0])) for shape, a in per.items()
+        shape: out(a, made.get(shape, [0, 0]), by_reason.get(shape, {}))
+        for shape, a in per.items()
     }
     return cost
 
@@ -3432,9 +3546,14 @@ def print_summary(summary: dict[str, Any]) -> None:
             + (f"; {builds} builds killed" if builds else "")
         )
     if c["memory_wait_hours"]:
+        why = c.get("wait_hours_by_reason") or {}
+        parts = ", ".join(
+            f"{h:.2f} h {wait_label(r)}"
+            for r, h in sorted(why.items(), key=lambda w: -w[1])
+        )
         print(
-            f"  create waited {c['memory_wait_hours']:.2f} h for host "
-            "memory (not counted)"
+            f"  machines waited {c['memory_wait_hours']:.2f} h before "
+            "boot (not counted)" + (f": {parts}" if parts else "")
         )
     d = summary.get("dial")
     if d:
@@ -4945,6 +5064,24 @@ def queue_status(
             machines[kind] = machines.get(kind, 0) + 1
             vms += int(rec.get("nodes") or 1)
     alive = runner_alive(qdir) and not state.get("finished")
+    held: list[dict[str, Any]] = []
+    for rec in state.get("vms") or [] if alive else []:
+        w = rec.get("waiting")
+        if not w or rec.get("destroyed") is not None or rec.get("booted"):
+            continue
+        reason = str(w["reason"])
+        if reason == "create":
+            _, inside = launch_waits.read(qdir / "vms" / f"{rec['name']}.waits")
+            reason = inside or reason
+        held.append(
+            {
+                "machine": rec["name"],
+                "reason": reason,
+                "label": wait_label(reason),
+                "since": w["since"],
+                "held_s": round(t - float(w["since"])),
+            }
+        )
     eta_s: float | None = 0.0
     for kind, work in left.items():
         have = machines.get(kind, 0)
@@ -4987,6 +5124,7 @@ def queue_status(
             ),
         },
         "pending_set": pending_control(qdir) if alive else None,
+        "held": held,
         "disk": disk_status(cfg, state),
     }
     if target and started and alive:
@@ -5054,6 +5192,11 @@ def print_status(st: dict[str, Any]) -> None:
         f"({m['vms']} VMs in all)"
     )
     print(f"  work left: {w['vm_minutes']:g} VM-minutes{eta}")
+    for h in st.get("held") or []:
+        print(
+            f"  {h['machine']} held {_fmt(h['held_s'])} for {h['label']}"
+            + (", not yet booted" if h["reason"] == "create" else "")
+        )
     lim = st.get("limits") or {}
     if lim:
         line = (

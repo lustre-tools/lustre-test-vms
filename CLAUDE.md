@@ -1285,6 +1285,18 @@ kind that has work, or the runner stopped) and, with a target,
 `machines_for_target` per kind (null when the longest job does not fit
 the time left).  With no DIR it lists every queue in the registry.
 
+`held` lists the machines not yet booted and why (`reason`, `label`,
+`since`, `held_s`): `disk`, `memory` (the watcher, or create's own
+memory check), `cpu`, `share` (fair share), `stagger`, `cluster_lock`
+(another cluster's create), or `create` (making the VM).  The queue's
+gates set `waiting` in the machine's record (`Queue.held`) and add the
+time to its `waits`; inside `ltvm create`, `launch_qemu` appends each
+change of reason to `vms/<name>.waits`, named by `LTVM_LAUNCH_WAITS`
+([ltvm_pkg/launch_waits.py](ltvm_pkg/launch_waits.py)).  The "up after"
+log line and the summary's `wait_hours_by_reason` split the wait the
+same way; `memory_wait_hours` keeps its old meaning, all of the time
+before boot, whatever held it.
+
 An eviction is the `evicted` verdict: `evict_attempt` requeues the
 attempt's whole subtest list (nothing is collected from the killed
 machine), `job["evictions"]` counts it, `tries()` leaves it out of

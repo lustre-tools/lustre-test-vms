@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run
+from ltvm_pkg import launch_waits, qemu_run
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.qemu_run import KVM_TICK_ARGS, NMI_PANIC_ARGS
 from ltvm_pkg.vm_state import VMInfo
@@ -1949,6 +1949,47 @@ class TestLaunchWaitsForMemory:
         err = capsys.readouterr().err
         assert "waiting up to 60s" in err
         assert err.count("waiting up to") == 1
+
+    def test_a_wait_records_why_it_held_the_vm(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A suite queue's create learns that host CPUs, not memory,
+        held the VM, and for how long."""
+        waits = tmp_path / "waits"
+        monkeypatch.setenv(launch_waits.ENV, str(waits))
+        cpu = iter([self.FULL, self.FULL, None])
+        clock = [1000.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        vm = _make_vm(tmp_vmdir)
+        with (
+            patch("ltvm_pkg.qemu_run.is_running", return_value=False),
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch(
+                "ltvm_pkg.qemu_run._cpu_shortfall",
+                side_effect=lambda *a: next(cpu),
+            ),
+            patch("ltvm_pkg.qemu_run._share_shortfall", return_value=None),
+            patch("ltvm_pkg.qemu_run._start_qemu"),
+            patch(
+                "ltvm_pkg.qemu_run.time.monotonic", side_effect=lambda: clock[0]
+            ),
+            patch("ltvm_pkg.qemu_run.time.sleep", side_effect=sleep),
+            patch(
+                "ltvm_pkg.launch_waits.time.time", side_effect=lambda: clock[0]
+            ),
+        ):
+            qemu_run.launch_qemu(vm, wait_seconds=60)
+        assert launch_waits.read(waits) == (
+            {"cpu": 2 * qemu_run._MEMORY_POLL_SECONDS},
+            None,
+        )
 
     def test_a_wait_gives_up_at_its_deadline(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]

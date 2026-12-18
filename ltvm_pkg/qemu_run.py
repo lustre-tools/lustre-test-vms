@@ -27,6 +27,7 @@ from typing import Any, NoReturn
 from . import (
     guest_reclaim,
     host_ksm,
+    launch_waits,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -1807,6 +1808,7 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
     deadline = time.monotonic() + wait_seconds
     waited = False
     marker: queue_share.Held | None = None
+    held_for: str | None = None
     try:
         while True:
             # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
@@ -1819,14 +1821,23 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
             )
             busy = mem_packing.cpu_busy() if evict else None
             with _launch_lock():
-                shortfall = (
-                    _memory_shortfall(vm)
-                    or _cpu_shortfall(vm, busy, evict)
-                    or _share_shortfall(vm, busy, evict)
-                )
+                reason = "memory"
+                shortfall = _memory_shortfall(vm)
                 if shortfall is None:
+                    reason = "cpu"
+                    shortfall = _cpu_shortfall(vm, busy, evict)
+                if shortfall is None:
+                    reason = "share"
+                    shortfall = _share_shortfall(vm, busy, evict)
+                if shortfall is None:
+                    if held_for:
+                        launch_waits.note(vm.name, None)
+                        held_for = None
                     _start_qemu(vm)
                     return
+            if reason != held_for:
+                launch_waits.note(vm.name, reason)
+                held_for = reason
             if evict and marker is None and wait_seconds and vm.owner_id:
                 # Other queues' creates hold back for this one while it
                 # is further below its share (queue_share).
@@ -1842,6 +1853,8 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
             _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
             waited = True
     finally:
+        if held_for:
+            launch_waits.note(vm.name, None)
         if marker is not None:
             marker.close()
 
