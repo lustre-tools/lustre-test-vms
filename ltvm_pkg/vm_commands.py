@@ -3463,7 +3463,8 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
             )
         _wait_crash_kernel(vm)
         print(f"triggering crash on {args.name}...")
-        fired = time.time()
+        # File times come from the kernel's coarse clock, which lags this.
+        fired = time.time() - 1
         # The trigger's expected success case is ssh dying mid-command
         # as the kernel panics: a timeout, or ssh's 255 with the
         # connection reset (_sysrq_trigger_error).  Any other failure
