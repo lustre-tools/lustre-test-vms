@@ -312,7 +312,7 @@ def complete_fetch_filter(
 
 
 # Roles a node spec accepts, per vm_cluster.parse_node_spec.
-CLUSTER_ROLES = ("mgs", "mds", "oss", "client")
+CLUSTER_ROLES = ("mgs", "mds", "oss", "client", "router")
 NVME_SIZES = (
     "64M",
     "128M",
