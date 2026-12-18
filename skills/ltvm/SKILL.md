@@ -851,6 +851,10 @@ subtests of the commits' Test-Parameters.  `--require SUITE=LIST` names
 more.  Mandatory subtests run whatever `--dial` does, and the dial
 ranks only the rest; the plan lists each with its reason, and changed
 helpers with their callers (not made mandatory).
+The plan ends with the whole queue's estimated cost in GB-hours of
+guest RAM: what the dial ranked and kept, mandatory subtests, those
+that always run, and each job's fixed setup.  The dial's own share is
+only the first of these.
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two

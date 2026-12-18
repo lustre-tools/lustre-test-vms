@@ -2558,6 +2558,16 @@ record (`subtests` with reasons and specs, `not_planned` with why,
 dry run and queue.json as `required`; a `--require` name not in the
 plan is refused.  Neither option goes with `--resume`.
 
+**The plan's cost** (`plan_cost`, `cost_lines`).  The plan prints, and
+the `--json` dry run carries as `plan_cost`, the whole queue's estimate
+in GB-hours of guest RAM (each job's `est` times its shape's memory
+over all nodes), split into the subtests the dial ranked and kept, the
+mandatory ones, those that always run (all the rest without a dial),
+and the jobs' fixed setup (`JOB_OVERHEAD_SECONDS` each); each shape's
+line gives its own total.  The dial's own line counts only the ranked
+share: at `--dial 25` the ldiskfs split review plan ranks and keeps
+9.3 of the 25.2 GB-hours the queue costs (54.9 at `--dial 100`).
+
 ## Target Configuration
 
 Targets live in [targets/targets.yaml](targets/targets.yaml).

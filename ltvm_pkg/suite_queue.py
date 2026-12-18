@@ -3886,11 +3886,97 @@ def chunk_for_target(
     return (None if notes else room), notes
 
 
+def plan_cost(
+    jobs: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    dial_rows: list[dict[str, Any]] | None = None,
+    required: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The plan's estimated cost in GB-hours of guest RAM (each job's
+    estimate times its shape's memory over all nodes), split into the
+    subtests the dial ranked and kept, the mandatory ones, the ones
+    that always run (no catch data, whole suites; all the rest without
+    a dial), and each job's fixed setup (JOB_OVERHEAD_SECONDS); in all
+    and per shape."""
+    shapes = cfg.get("shapes") or {}
+    need = {
+        (x["suite"], x["subtest"]) for x in (required or {}).get("subtests", [])
+    }
+    over = suite_plan.JOB_OVERHEAD_SECONDS
+    per: dict[str, dict[str, Any]] = {}
+    mandatory = 0.0
+    for j in jobs:
+        shape = job_shape(j)
+        spec = shapes.get(shape) or suite_shape.single_default(cfg)
+        gb = suite_shape.size(spec)[2] / 1024
+        p = per.setdefault(
+            shape, {"jobs": 0, "subtests": 0.0, "fixed": 0.0, "total": 0.0}
+        )
+        p["jobs"] += 1
+        p["subtests"] += max(0.0, j["est"] - over) * gb / 3600
+        p["fixed"] += min(over, j["est"]) * gb / 3600
+        p["total"] += j["est"] * gb / 3600
+        mandatory += math.fsum(
+            w * gb / 3600
+            for t, w in (j.get("weights") or {}).items()
+            if (j["suite"], t) in need
+        )
+    subtests = math.fsum(p["subtests"] for p in per.values())
+    ranked = (
+        math.fsum(
+            r["cost_gb_h"] or 0.0
+            for r in dial_rows
+            if r["decision"] in (suite_plan.KEPT, suite_plan.ROTATED_IN)
+        )
+        if dial_rows is not None
+        else None
+    )
+    return {
+        "unit": "GB-hours of guest RAM",
+        "job_overhead_s": over,
+        "jobs": len(jobs),
+        "total": round(math.fsum(p["total"] for p in per.values()), 3),
+        "ranked": round(ranked, 3) if ranked is not None else None,
+        "mandatory": round(mandatory, 3),
+        "always": round(max(0.0, subtests - mandatory - (ranked or 0.0)), 3),
+        "fixed": round(math.fsum(p["fixed"] for p in per.values()), 3),
+        "shapes": {
+            k: {
+                x: round(v, 3) if isinstance(v, float) else v
+                for x, v in p.items()
+            }
+            for k, p in per.items()
+        },
+    }
+
+
+def cost_lines(c: dict[str, Any]) -> list[str]:
+    """The plan's cost in a line or two."""
+    parts = []
+    if c["ranked"] is not None:
+        parts.append(f"{c['ranked']:.1f} ranked and kept by the dial")
+    if c["mandatory"]:
+        parts.append(f"{c['mandatory']:.1f} mandatory")
+    parts.append(
+        f"{c['always']:.1f} "
+        + ("always run" if c["ranked"] is not None else "subtests")
+    )
+    parts.append(
+        f"{c['fixed']:.1f} fixed setup ({c['jobs']} jobs x "
+        f"{c['job_overhead_s']:.0f} s)"
+    )
+    return [
+        f"cost by ltvm's estimate: {c['total']:.1f} GB-hours of guest RAM: "
+        + ", ".join(parts)
+    ]
+
+
 def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
     dial: dict[str, Any] | None = None,
     required: dict[str, Any] | None = None,
+    cost: dict[str, Any] | None = None,
 ) -> None:
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
@@ -3917,16 +4003,20 @@ def print_plan(
         what = ("cluster" if kind == suite_shape.CLUSTER else "VM") + (
             "" if n == 1 else "s"
         )
+        gbh = ((cost or {}).get("shapes") or {}).get(shape)
         print(
             f"{shape} ({suite_shape.describe(spec)}): {len(js)} jobs, "
-            f"{_fmt(total)} by estimate; about {_fmt(total / n if n else 0)} "
-            f"on {n} {what}"
+            f"{_fmt(total)} by estimate"
+            + (f", {gbh['total']:.1f} GB-hours" if gbh else "")
+            + f"; about {_fmt(total / n if n else 0)} on {n} {what}"
         )
     for line in interop_lines(cfg):
         print(line)
     for line in required_lines(required) if required else []:
         print(line)
     for line in dial_lines(dial) if dial else []:
+        print(line)
+    for line in cost_lines(cost) if cost else []:
         print(line)
 
 
@@ -4098,6 +4188,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 "suite, or widen its selection"
             )
     record = dial.record if dial else None
+    cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
@@ -4108,6 +4199,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 "jobs": jobs,
                 "unclassified": stray,
             }
+            out["plan_cost"] = cost
             if needed:
                 out["required"] = needed
             if dial:
@@ -4115,7 +4207,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 out["dial_table"] = dial.rows
             print(json.dumps(out, indent=2))
         else:
-            print_plan(jobs, cfg, record, needed)
+            print_plan(jobs, cfg, record, needed, cost)
         return EXIT_OK
     check_variants(cfg, jobs)
 
@@ -4162,7 +4254,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     held = _lock(qdir)
     q.save()
     if not use_json:
-        print_plan(jobs, cfg, record, needed)
+        print_plan(jobs, cfg, record, needed, cost)
     q.log(f"queue in {qdir}")
     return _run(q, held)
 

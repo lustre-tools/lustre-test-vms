@@ -16,6 +16,7 @@ import pytest
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import suite_shape as ss
 
 FIX = Path(__file__).parent / "fixtures" / "suite" / "lu20869"
 # The subtests the fixture's run_test lines name.
@@ -438,3 +439,67 @@ class TestCommand:
         with pytest.raises(SystemExit):
             sq.cmd_suite_queue(args)
         assert "--resume keeps the queue's own plan" in capsys.readouterr().err
+
+
+class TestPlanCost:
+    """The dry run's cost: ranked, mandatory, always run and the jobs'
+    fixed setup, in GB-hours of guest RAM."""
+
+    def test_parts_add_up_to_the_jobs(self) -> None:
+        cfg: dict[str, Any] = {"vcpus": 4, "mem": 2048, "mdt_disks": 1}
+        cfg["shapes"] = ss.shapes_from_args([], {**cfg, "ost_disks": 2})
+        over = sp.JOB_OVERHEAD_SECONDS
+        jobs = [
+            {
+                "suite": "sanity",
+                "shape": "single",
+                "est": 3600 + over,
+                "weights": {"1": 1800.0, "2": 1800.0},
+            },
+            {
+                "suite": "sanity",
+                "shape": "cluster",
+                "est": 1800 + over,
+                "weights": {"3": 1800.0},
+            },
+        ]
+        rows = [
+            {"decision": sp.KEPT, "cost_gb_h": 1.0},
+            {"decision": sp.LEFT_OUT, "cost_gb_h": 5.0},
+            {"decision": sp.MANDATORY, "cost_gb_h": 1.0},
+        ]
+        req = {"subtests": [{"suite": "sanity", "subtest": "2"}]}
+        c = sq.plan_cost(jobs, cfg, rows, req)
+        # 2 GB for an hour and 8 GB for half an hour, plus 90 s on each.
+        assert c["fixed"] == round(over / 3600 * (2 + 8), 3)
+        assert c["total"] == round(2 + 4 + c["fixed"], 3)
+        assert (c["ranked"], c["mandatory"], c["always"]) == (1.0, 1.0, 4.0)
+        assert c["shapes"]["cluster"]["jobs"] == 1
+        line = sq.cost_lines(c)[0]
+        assert line.startswith("cost by ltvm's estimate: 6.2 GB-hours")
+        assert "1.0 ranked and kept by the dial, 1.0 mandatory" in line
+        assert "0.2 fixed setup (2 jobs x 90 s)" in line
+        bare = sq.plan_cost(jobs, cfg)
+        assert bare["ranked"] is None and bare["always"] == 6.0
+        assert "6.0 subtests" in sq.cost_lines(bare)[0]
+
+    def test_dry_run_prints_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        repo = _lu20869(tmp_path)
+        monkeypatch.setattr(sp, "dial_values", lambda fs: (VALUES, "x"))
+        args = TestCommand()._args(
+            repo, "--dial", "50", "--changed-since", "HEAD~1"
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr().out
+        assert "jobs, " in out and " GB-hours; about " in out
+        assert "cost by ltvm's estimate: " in out
+        assert " mandatory, " in out.splitlines()[-1]
+        args = TestCommand()._args(repo, "--json", "--dial", "50")
+        assert sq.cmd_suite_queue(args) == 0
+        got = json.loads(capsys.readouterr().out)["plan_cost"]
+        assert got["mandatory"] == 0 and got["ranked"] > 0
