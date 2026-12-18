@@ -175,7 +175,7 @@ measurements above used it).  Connections to anything outside the
 snapshot, such as an ssh session from the host, do not survive a
 restore.
 
-### Refused, and not yet verified
+### Refused, and verified
 
 Refused, each naming the node and the feature:
 
@@ -192,11 +192,30 @@ Refused, each naming the node and the feature:
   snapshot, and `vm snapshot --memory` of a cluster node (restored alone
   it would rewind under its peers).
 
-Allowed but not yet run end to end: failover pairs (both QEMUs are
-stopped before their one shared disk is replaced, and both reopen the
-copy; a test cluster for this was refused for host memory and not
-run), SoftRoCE and extra TCP NICs, aarch64 guests, and
-`--disk-prealloc` disks (copied without holes).
+Run end to end on this host (QEMU 9.2.2 for x86, 8.2.2 for aarch64,
+2026-12-18), each with Lustre mounted at the snapshot, a file written
+after it and gone after the restore, the file from before it read back,
+and a new file written and read:
+
+- A failover pair (`--failover`, MDT and OST on the primary): both
+  QEMUs are stopped before their one shared disk is replaced, and both
+  reopen the copy.  After a restore, `cluster failover --how kill`
+  moved both targets to the partner and recovery completed with the
+  client FULL; a restore taken from that failed over state brought the
+  targets back on the primary with the partner holding none.
+- An extra TCP NIC carrying LNet (`--nic tcp:net=tcp0`) and a SoftRoCE
+  NIC carrying o2ib (`--nic softroce:net=o2ib0`): the client's imports
+  were FULL over the data NIC after the restore.
+- `--disk-prealloc` disks, on a single VM and on the failover pair: the
+  restored disks are fully allocated again.
+- An aarch64 guest under TCG (rocky9 aarch64, Lustre formatted and
+  mounted by hand, since its image has no test suite).  Its
+  arch_sys_counter clock continued from the snapshot as kvm-clock does.
+
+A failover pair whose LNet runs on a data NIC does not fail over, with
+or without a snapshot: the test framework formats the targets with the
+partner's NIDs from `hostname -I`, and the client tries the partner's
+eth0 address, which LNet cannot reach.
 
 ### Repeated restores
 
@@ -337,8 +356,14 @@ mean time, and the machines that ran without one.
 **Logs and crashes.**  A job's results, inputs.json, crash dump and
 console tail are collected before anything is restored, and the
 restore starts a new console log, so the tail a later crash collects
-is that job's.  The crash kernel kdump loads at boot is in the saved
-RAM; a crash dump from a restored guest has not been seen yet.
+is that job's.  A restored guest dumps from the host as a booted one
+does: the restore's launch starts a new crash dump watcher on the new
+QEMU's `.watch.qmp` socket, and the vmcoreinfo device's state, with the
+guest's VMCOREINFO address, comes back in the migration stream.  A
+guest panicked after a restore (QEMU 9.2) was dumped by the watcher in
+7 s, `vm crash-collect` collected it, and drgn read the kdump file.  A
+`--kdump` guest's crash kernel is in the saved RAM, but no dump from
+one after a restore has been taken.
 
 **Clocks.**  A restored guest's clock continues from the snapshot, so
 its wall clock lags the host by the snapshot's age (see "Clocks"

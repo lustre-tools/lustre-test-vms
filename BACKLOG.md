@@ -52,18 +52,11 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **shmrdma with per-device adapter limits.**  Let each shmrdma device
   advertise its own queue and work request limits, so o2ib's queue
   sizing and its fallbacks run against more than one adapter shape.
-- **Flake farm follow-ups** (docs/FLAKE_FARM.md).  Spread one farm
-  over two hosts (the suite queue cannot either); stop an iteration
-  cap exactly instead of up to one batch per worker over.
-- **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Run
-  failover pairs, SoftRoCE and extra NICs, aarch64 and preallocated
-  disks, which are allowed but untested; support shmrdma and p2pmem
-  nodes (the daemon's RDMA state would have to be saved too); take the
-  deploy lock in start, stop and set, and write the cluster record
-  before cluster deploy releases its node locks.  For the queue's
-  `--snapshots`: run it on cluster shapes and see a crash dump from a
-  restored guest.  It stays opt-in: it changes how a test's setup
-  happens, and it saves only about 30 s a job beside mount reuse.
+- **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Support
+  shmrdma and p2pmem nodes (the daemon's RDMA state would have to be
+  saved too).  For the queue's `--snapshots`: run it on cluster shapes.
+  It stays opt-in: it changes how a test's setup happens, and it saves
+  only about 30 s a job beside mount reuse.
 
 ## Test time
 

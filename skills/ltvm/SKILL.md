@@ -555,7 +555,8 @@ ltvm vm restore co1-single base --memory
 - Guest wall clocks resume from the snapshot's moment, so they lag the
   host by the snapshot's age.  Do not step them: Lustre would evict.
 - Refused: shmrdma or shmnet devices, `--p2pmem`, passthrough NICs,
-  NVMe disks, macOS.  Failover pairs are allowed but not yet verified.
+  NVMe disks, macOS.  Failover pairs, SoftRoCE and extra TCP NICs,
+  `--disk-prealloc` and aarch64 guests are verified.
 - A failed restore leaves the nodes stopped: restore again.
 - `cluster destroy` and `destroy` delete the snapshots.  Details:
   docs/CLUSTER_SNAPSHOTS.md in the ltvm repo.

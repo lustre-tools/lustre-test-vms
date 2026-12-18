@@ -2026,6 +2026,11 @@ does the rest: `--failnode` (MMP on) and the move on `fail <facet>`.
   nowhere; `_failback_hint` then names the retry (failback again) and
   `cluster llmount`.  An odd number of `fail`s in a suite leaves the
   targets on the partner (fb-46a5ae8c6b1c).
+- With LNet on a data NIC (`--nic tcp:net=...`) a pair does not fail
+  over: the framework's `--failnode` takes the partner's NIDs from
+  `hostname -I`, eth0's first, and the client keeps retrying that
+  address, which LNet cannot reach, so recovery never completes.  Seen
+  2026-12-18; not fixed.
 - `split-brain` must fail to take over.  Its exit status is 0 only
   when MMP refused every mount.
 - `freeze` refuses macOS.  There, SIGSTOP stalls socket_vmnet for every
