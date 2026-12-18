@@ -17,9 +17,24 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **Flake farm.**  Run one subtest many times across many VMs until it
   fails, freeze the failing nodes, capture logs and a live memory dump,
   and report the failure rate.
+- **Virtual clock (single VM first).**  When every vCPU is idle and no
+  I/O is in flight, jump the guest clock to the next timer, so sleeps,
+  recovery windows and timeouts cost no wall time while the guest sees
+  them pass at full length.  Opt-in.  Fable's prototype ran
+  replay-single 3.3 times and recovery-small about 7 times faster
+  (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
+  nothing on the wire between them.
 
 ## Higher priority
 
+- **Slow-world debugging mode.**  Run guest time uniformly faster than
+  real time, so all work (CPU, disk, network) looks k times slower to
+  Lustre and to the tests.  This does not save time; it shakes out
+  code and tests that assume something "always finishes" within a
+  timeout instead of waiting for it.  Later: slow one component at a
+  time (one node's clock, disks only, network only) to change which
+  side of a race usually wins.  Builds on the virtual clock module.
+  Patrick has more thoughts on this one.
 - **Coverage builds.**  Build Lustre with gcov (or kcov) and record
   which code each subtest touches.  Feeds the test-selection work
   directly: which subtests cover a patch's lines, and which subtests
