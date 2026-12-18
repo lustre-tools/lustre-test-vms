@@ -3237,6 +3237,16 @@ releases and pruning live in
 [ltvm_pkg/release_tags.py](ltvm_pkg/release_tags.py), and
 docs/RELEASING.md describes them.
 
+## Landing changes
+
+New features go to master through a pull request on
+`lustre-tools/lustre-test-vms`: a branch, a PR whose description says
+what it adds and how it was tested, and CI passing before it merges.
+A feature is anything that adds a command, option, role or behaviour,
+or changes what an existing one does.  Bug fixes, test fixes and
+documentation corrections may be pushed straight to master.  When in
+doubt, open a PR.
+
 ## Code Review Guidance
 
 Watch for:
