@@ -3849,7 +3849,6 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         except suite_plan.PlanError as e:
             die(str(e))
     cfg = config_from_args(args)
-    dial = dial_from_args(args, cfg)
 
     def place_subtest(
         spec: suite_plan.SuiteSpec, test: str
@@ -3867,6 +3866,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     try:
         specs, selections = selections_from_args(args, cfg)
         fitted = fit_shapes(specs, cfg)
+        dial = dial_from_args(args, cfg)
 
         def cut(chunk: float) -> list[dict[str, Any]]:
             return suite_plan.plan(
