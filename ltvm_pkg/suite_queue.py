@@ -1306,8 +1306,7 @@ class Queue:
             job = next((j for j in order if j.get("fresh")), order[0])
             rec = self.live_record(vm)
             last = rec.get("mounted") if rec else None
-            # Every job a snapshot fits starts from it alike.
-            if last and not self.usable_snapshot(rec, shape):
+            if last:
                 same = [j for j in order if run_key(j) == last]
                 if same and 2 * same[0]["est"] >= job["est"]:
                     job = same[0]
@@ -1742,6 +1741,13 @@ class Queue:
             return None
         fits = bool(snap["key"] == snapshot_key(job))
         if not fits and not dirty:
+            return None
+        if (
+            not dirty
+            and not job.get("fresh")
+            and rec.get("mounted") == run_key(job)
+        ):
+            # A kept mount starts the job sooner than a restore.
             return None
         if fits and rec.get("at_snapshot"):
             att["start"] = {"from": "snapshot", "tag": snap["tag"]}

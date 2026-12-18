@@ -99,9 +99,9 @@ class TestSnapshotStarts:
         self, tmp_path: Path
     ) -> None:
         jobs = [
-            _job("sanity.1of2", ["1"], 600),
-            _job("sanityn.1of1", ["1"], 550),
-            _job("sanity.2of2", ["2"], 500),
+            _job("sanity.1of1", ["1"], 600),
+            _job("sanityn.1of2", ["1"], 550),
+            _job("sanity-dom.1of1", ["2"], 500),
         ]
         ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
         q = _run(tmp_path, jobs, ops)
@@ -109,20 +109,20 @@ class TestSnapshotStarts:
             "create",
             "mount",
             "snapshot",
-            "start sanity.1of2",
+            "start sanity.1of1",
             "restore",
-            "start sanityn.1of1",
+            "start sanityn.1of2",
             "restore",
-            "start sanity.2of2",
+            "start sanity-dom.1of1",
             "destroy",
         ]
         # Every job runs on the mount, another suite's too.
         assert [
             w.split()[1] for w, _ in ops.calls if w.startswith("reuse")
         ] == [
-            "sanity.1of2",
-            "sanityn.1of1",
-            "sanity.2of2",
+            "sanity.1of1",
+            "sanityn.1of2",
+            "sanity-dom.1of1",
         ]
         assert _starts(jobs) == ["snapshot", "restore", "restore"]
         base = q.state["vms"][0]["snapshot"]["base"]
@@ -131,6 +131,28 @@ class TestSnapshotStarts:
         summary = sq.summarize(tmp_path, q.state)
         assert summary["snapshots"]["starts"] == {"restore": 2, "snapshot": 1}
         assert summary["snapshots"]["restores"] == 2
+
+    def test_a_kept_mount_is_used_rather_than_restored(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            _job("sanity.1of2", ["1"], 600),
+            _job("sanityn.1of1", ["1"], 550),
+            _job("sanity.2of2", ["2"], 500),
+        ]
+        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        _run(tmp_path, jobs, ops)
+        assert _steps(ops) == [
+            "create",
+            "mount",
+            "snapshot",
+            "start sanity.1of2",
+            "start sanity.2of2",
+            "restore",
+            "start sanityn.1of1",
+            "destroy",
+        ]
+        assert _starts(jobs) == ["snapshot", "restore", "mounted"]
 
     def test_a_failed_job_is_followed_by_a_restore(
         self, tmp_path: Path
@@ -237,7 +259,7 @@ class TestFallbacks:
         jobs = [
             _job("sanity.1", ["1"], 600),
             _job("sanityn.1", ["1"], 500),
-            _job("sanity.2", ["2"], 400),
+            _job("sanity-dom.1", ["2"], 400),
         ]
         ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
         ops.restore_fails = ["refused"]
