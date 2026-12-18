@@ -6,9 +6,21 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## In progress
 
-- **LNet routers and multi-fabric clusters.**  A router role in
-  `cluster create`, nodes on different LNet networks (tcp, o2ib over
-  shmrdma) with routes between them, and multi-rail nodes.
+- **LNet routers and multi-fabric clusters** (PR #129, on hold).  A
+  router role in `cluster create`, nodes on different LNet networks
+  (tcp, o2ib over shmrdma) with routes between them, and multi-rail
+  nodes.  Needs a rebase onto master before it can land.
+- **NVMe protection information on OSTs** (branch `nvme-pi`, Codex
+  building it as a PR).  A VM and cluster shape whose ldiskfs OSTs sit
+  on QEMU NVMe namespaces with T10 PI, mounted without dm-flakey (which
+  hides the capability), so osd-ldiskfs's integrity path runs.  The
+  queue routes the subtests that need it (sanity 77k to 77n and other
+  T10 tests) to that shape.  Mixed 512 and 4K OSTs expose the sanity
+  77l/77n test bug now in the garage.
+- **Cluster snapshots for `ltvm bisect`** (straight to master).  Set up
+  and mount once per commit, snapshot, and restore for each repeat and
+  each `bisect subtests` case, instead of paying create, deploy and
+  mount every time.
 
 ## Higher priority
 
@@ -30,9 +42,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   days across several models, with Codex review.  The design note is
   the "Clusters" section of that doc.  The single VM version's open
   limits are listed under its "Known limits".
-- **Cluster snapshots for `ltvm bisect`.**  Each bisect run, and each
-  `bisect subtests` case on its fresh VM, pays create, deploy and mount;
-  restoring a mounted snapshot would cut that.
 - **Debug and coverage builds.**  One line of work: kernels and
   Lustre builds that find more bugs and say what ran.
   - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,
@@ -52,25 +61,21 @@ here starts, say so in its entry; when it lands, delete the entry.
   open kdump-format dumps (it does not pass the arch to drgn; ELF works);
   stop an iteration cap exactly instead of up to one batch per worker
   over.
-
 - **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Run
   failover pairs, SoftRoCE and extra NICs, aarch64 and preallocated
   disks, which are allowed but untested; support shmrdma and p2pmem
   nodes (the daemon's RDMA state would have to be saved too); take the
   deploy lock in start, stop and set, and write the cluster record
   before cluster deploy releases its node locks.  For the queue's
-  `--snapshots`: run it on cluster shapes and the full single VM set,
-  see a crash dump from a restored guest, and decide whether it becomes
-  the default.
+  `--snapshots`: run it on cluster shapes and see a crash dump from a
+  restored guest.  It stays opt-in: it changes how a test's setup
+  happens, and it saves only about 30 s a job beside mount reuse.
 
 ## Test time
 
 From `lustre_design_docs/plans/ltvm-test-time/ANGLES.md`, the angles
 not yet done or dropped.
 
-- **Parallel-safe subtests at once on one mounted VM** (A17).  A trial
-  ran 17 at a time, ~3,100 passes, no failures; large for subtests
-  that mostly sleep.
 - **Wait census** (A25): hours of a run spent in sleeps, polls and
   timeouts, by call site and framework helper, then cut the shared
   waits.
@@ -93,8 +98,8 @@ not yet done or dropped.
   goal: it will turn up many test-framework and Lustre order
   dependencies, and fixing those is separate work.  When building it,
   only implementation bugs matter; do not chase or report the
-  failures it finds.  Start after the snapshot, timewarp and
-  bisect PRs land, since they touch the same code.
+  failures it finds.  The snapshot, timewarp and bisect PRs it waited
+  on have landed, so it can start.
 - **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
   ZFS, MDT count, network type, distro, nodemap, ...) are too many to
   test in every combination, but most bugs from mixing settings need
@@ -117,11 +122,6 @@ not yet done or dropped.
   misdirected or dropped writes, and EIO on chosen sectors.  Host side
   because the guest must not be able to tell.  With it, check that
   every write a client saw acknowledged survives recovery.
-- **NVMe protection information on OSTs.**  QEMU NVMe namespaces with
-  T10 PI metadata as ldiskfs OSTs, so osd-ldiskfs passes guard tags to
-  the device; the default disk wrapping (dm-flakey) hides the
-  capability.  Fable and Astra both got it working; mixed OSTs exposed
-  the sanity 77k to 77n test bug now in the garage.
 - **Disk performance profiles.**  Latency and bandwidth models for
   targets (seeking disk, stalling SSD, one slow OST), so NRS,
   readahead, grant and stragglers behave as on real systems.  Needs a
@@ -182,7 +182,8 @@ not yet done or dropped.
   time while a workload runs.  Interop queues cover mixed releases,
   not the move between them.
 - **Clusters spanning more than one host** (issue #32): for example
-  x86_64 servers with aarch64 clients on another machine.
+  x86_64 servers with aarch64 clients on another machine.  PR #122
+  (`--node-host`) is open for this.
 - **Vanilla kernels** (issue #3): build Lustre against an unpatched
   upstream kernel, as Lustre supports for clients and some servers.
 - **Configure probe audit** in `ltvm build check`: find configure
