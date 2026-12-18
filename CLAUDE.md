@@ -889,6 +889,8 @@ ltvm vm nmi co1-single                # inject NMI -> panic + dump
 ltvm vm snapshot co1-single [tag]     # snapshot the overlay disk
 ltvm vm snapshot co1-single --delete tag
 ltvm vm restore co1-single [tag]      # restore (no tag: list them)
+ltvm vm snapshot co1-single t --memory   # RAM + devices + disks
+ltvm cluster snapshot co1 t; ltvm cluster restore co1 t   # whole cluster
 ltvm vm set co1-single --vcpus 2 --mem 4096   # resize a stopped VM
 ltvm create co1-hdd --disk-dir /mnt/hdd --disk-cache none --disk-prealloc
 ltvm vm crash-collect co1-single --mod-dir $CO/1
@@ -911,6 +913,15 @@ The VM commands answer under `vm` too: `ltvm vm create` is `ltvm
 create`, and likewise for `destroy`, `start`, `stop`, `list`,
 `deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
 registered under both groups, so there is nothing to keep in sync.
+
+**Memory snapshots** (`ltvm_pkg/mem_snapshot.py`, QMP half in
+`mem_snapshot_qmp.py`): every node paused, RAM saved by QMP migrate to a
+file, root overlay by an internal qcow2 snapshot (a random suffix keeps
+VM and cluster tags apart), raw data disks copied; restore starts each
+QEMU with `launch_qemu(incoming=True)` (`-S -incoming defer`) and resumes
+all together.  The manifest's `.info` fields must match before anything
+is stopped.  Design, measurements and the refusals:
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md).
 
 **Owner/session metadata:** New VMs persist an advisory opaque `owner_id`.
 Agent controllers should export `LTVM_OWNER_ID=<durable-session-id>` before
@@ -2484,6 +2495,37 @@ whose ltsh `modifies:` lists a setting; `summary.json`'s
 Settings one sample lacks are recorded, not counted as a change, and a
 run without samples (an auster the hook does not match) is reused as
 before.
+
+**`--snapshots` starts every job of a machine from a memory snapshot
+of its first mount** (opt in; docs/CLUSTER_SNAPSHOTS.md, "In the suite
+queue").  On the machine's first job the queue formats and mounts with
+the job's environment through its auster copy, stopped right after
+`setup_if_needed` and the settings sample (`run_script(mount_only=True)`,
+collected to `mounts/<machine>/`), saves snapshot `queue-mounted`, and
+runs the job on that mount.  Before each later job it restores the
+snapshot and runs the job with `reuse`, whichever suite the last job
+ran, unless the last job left a mount kept for this one (a kept mount
+is faster than a restore; not for `fresh` jobs): jobs share the
+snapshot when their `env` matches (`snapshot_key`), and others format.  Restore and snapshot
+happen in `launch` before the attempt is `running`, so the memory
+watcher leaves them alone; the attempt's time includes them.  A
+machine a job crashed, hung or lost is kept and restored rather than
+remade (`keep_for_restore`; not an evicted one), and `fresh` jobs may
+take a restored machine.  Failover shapes, `--no-keep-mounted`, and
+shmrdma, shmnet, passthrough, p2pmem or NVMe create options run as
+without the flag (`snapshot_shape_refusal`; the plan prints
+`snapshots:` lines), as does a machine `mem_snapshot.unsupported`
+refuses.  A failed mount, snapshot, or a restore refused before it
+stopped anything leaves the machine to format; a restore that leaves
+nodes stopped requeues the job uncounted and remakes the machine
+(`RestoreLost`), and two of those turn snapshots off for the shape.
+DiskWatch reserves each machine's snapshot with it (`snapshot_room`:
+RAM plus expected data, in `disk_reserve.Machine.snap_dir`), and a
+hand-run snapshot reserves through `disk_reserve.admit` too.  Each
+attempt's `start` (`snapshot`, `restore`, `mounted`, `format`) is in
+queue.json, the summary and inputs.json.  Measured on single node
+suites, a restore saves about 30 s on each job that would format, a
+few percent of a queue's total (the doc's "Measured").
 
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every

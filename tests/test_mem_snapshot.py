@@ -1,0 +1,798 @@
+"""Memory snapshots: manifest, disks, refusals and the sequence around
+the QMP layer (which tests/test_mem_snapshot_qmp.py covers)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from shutil import copyfile
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import mem_snapshot as ms
+from ltvm_pkg import mem_snapshot_qmp as qmp
+from ltvm_pkg import vm_state
+from ltvm_pkg.nic_spec import NicSpec
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+
+GB = 1024**3
+
+
+@pytest.fixture
+def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    overlays = tmp_path / "overlays"
+    sockets = tmp_path / "sockets"
+    overlays.mkdir()
+    sockets.mkdir()
+    monkeypatch.setattr(vm_state, "OVERLAYS", overlays)
+    monkeypatch.setattr(vm_state, "SOCKETS", sockets)
+    monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(tmp_path / "snaps"))
+    monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
+    monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr("ltvm_pkg.qemu_run._cluster_nodes", lambda: set())
+    monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
+    monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(ms, "run_state", lambda vm: "running")
+    monkeypatch.setattr(ms, "_version_problems", lambda vms: [])
+    monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
+    monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
+    # GNU cp's --reflink and --sparse are not on macOS; one test below
+    # runs the real copy where they are.
+    monkeypatch.setattr(
+        ms, "_copy", lambda src, dst, sparse: copyfile(src, dst)
+    )
+    return tmp_path
+
+
+def _vm(name: str, *, disks: int = 0, **kw: Any) -> VMInfo:
+    vm = VMInfo(name=name, ip="192.168.100.5", mem=256, ost_disks=disks, **kw)
+    vm.save()
+    vm.overlay_path.write_bytes(b"qcow2")
+    for p in vm.disk_paths():
+        p.write_bytes(b"blocks of " + name.encode())
+    return vm
+
+
+class FakeQmp:
+    """Stands in for mem_snapshot_qmp: records the sequence, writes RAM."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        self.fail: dict[str, Exception] = {}
+        for name in (
+            "pause_all",
+            "resume_all",
+            "root_snapshot_create",
+            "root_snapshot_delete",
+            "save_all",
+            "load_all",
+            "mapped_ram_supported",
+        ):
+            monkeypatch.setattr(qmp, name, getattr(self, name))
+
+    def _note(self, what: str, arg: Any) -> None:
+        self.calls.append((what, arg))
+        if what in self.fail:
+            raise self.fail[what]
+
+    def pause_all(self, vms: list[VMInfo]) -> None:
+        self._note("pause", sorted(v.name for v in vms))
+
+    def resume_all(self, vms: list[VMInfo]) -> None:
+        self._note("resume", sorted(v.name for v in vms))
+
+    def root_snapshot_create(self, vm: VMInfo, tag: str) -> None:
+        self._note("root", (vm.name, tag))
+
+    def root_snapshot_delete(self, vm: VMInfo, tag: str) -> None:
+        self._note("root-delete", (vm.name, tag))
+
+    def mapped_ram_supported(self, vm: VMInfo) -> bool:
+        return True
+
+    def save_all(
+        self, vms: list[VMInfo], paths: dict[str, Path], **kw: Any
+    ) -> dict[str, int]:
+        self._note("save", sorted(paths))
+        for p in paths.values():
+            p.write_bytes(b"ram" * 10)
+        return {n: 30 for n in paths}
+
+    def load_all(
+        self, vms: list[VMInfo], paths: dict[str, Path], **kw: Any
+    ) -> None:
+        self._note("load", sorted(paths))
+        assert kw["mapped_ram"] is True
+        for p in paths.values():
+            assert p.read_bytes() == b"ram" * 10
+
+    def order(self) -> list[str]:
+        return [c[0] for c in self.calls]
+
+
+@pytest.fixture
+def fake(vmdir: Path, monkeypatch: pytest.MonkeyPatch) -> FakeQmp:
+    monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
+    return FakeQmp(monkeypatch)
+
+
+def _snap(vms: list[VMInfo], tag: str = "mounted", **kw: Any) -> dict:
+    return ms.create(
+        ms.CLUSTER, "co1", vms, tag, floor=0, log=lambda m: None, **kw
+    )
+
+
+# -- configuration ---------------------------------------------------------
+
+
+class TestConfig:
+    def test_volatile_fields_are_not_compared(self, vmdir: Path) -> None:
+        vm = _vm("co1-a")
+        saved = ms.config_of(vm)
+        vm.pid = 4242
+        vm.last_boot = 99
+        vm.build_path = "/elsewhere"
+        assert ms.config_changes(saved, vm) == []
+        assert "pid" not in saved and "mem" in saved
+
+    def test_a_resized_vm_is_named(self, vmdir: Path) -> None:
+        vm = _vm("co1-a")
+        saved = ms.config_of(vm)
+        vm.mem = 4096
+        assert ms.config_changes(saved, vm) == ["mem: 256 -> 4096"]
+
+    def test_nics_compare_as_specs(self, vmdir: Path) -> None:
+        vm = _vm("co1-a", nics=[NicSpec.parse("tcp")])
+        saved = json.loads(json.dumps(ms.config_of(vm)))
+        assert ms.config_changes(saved, vm) == []
+        vm.nics = [NicSpec.parse("tcp"), NicSpec.parse("tcp")]
+        assert len(ms.config_changes(saved, vm)) == 1
+
+    def test_a_field_newer_than_the_snapshot_passes_at_its_default(
+        self, vmdir: Path
+    ) -> None:
+        vm = _vm("co1-a")
+        saved = ms.config_of(vm)
+        del saved["disk_cache"]
+        assert ms.config_changes(saved, vm) == []
+        vm.disk_cache = "none"
+        assert ms.config_changes(saved, vm) == ["disk_cache: None -> 'none'"]
+
+
+class TestTags:
+    @pytest.mark.parametrize("tag", ["mounted", "a.b-c_1", "9"])
+    def test_good(self, tag: str) -> None:
+        ms.check_tag(tag)
+
+    @pytest.mark.parametrize("tag", ["", "../x", "a/b", ".hidden", "x" * 65])
+    def test_bad(self, tag: str) -> None:
+        with pytest.raises(ms.SnapshotError):
+            ms.check_tag(tag)
+
+
+# -- refusals ----------------------------------------------------------------
+
+
+class TestRefusals:
+    def test_vhost_user_and_shared_memory_devices(self, vmdir: Path) -> None:
+        vm = _vm(
+            "co1-a",
+            shmrdma="auto",
+            p2pmem="64M",
+            nvme_sizes=[GB],
+            nics=[NicSpec.parse("shmnet")],
+        )
+        why = " ".join(ms.unsupported(vm))
+        for word in ("shmrdma", "shmnet", "p2pmem", "NVMe"):
+            assert word in why
+
+    def test_a_plain_vm_has_nothing_against_it(self, vmdir: Path) -> None:
+        assert ms.unsupported(_vm("co1-a", nics=[NicSpec.parse("tcp")])) == []
+
+    def test_stopped_nodes(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: False)
+        assert ms.refusals([_vm("co1-a")], single=False) == [
+            "co1-a: not running"
+        ]
+
+    def test_a_cluster_member_alone(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
+        monkeypatch.setattr(
+            "ltvm_pkg.qemu_run._cluster_nodes", lambda: {"co1-a"}
+        )
+        (why,) = ms.refusals([_vm("co1-a")], single=True)
+        assert "cluster snapshot" in why
+
+    def test_a_partner_outside_the_snapshot(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
+        partner = _vm("co1-b", disks_from="co1-a")
+        assert any("co1-a" in w for w in ms.refusals([partner], single=False))
+        primary = _vm("co1-a", disks=1, share_disks=True)
+        assert ms.refusals([primary, partner], single=False) == []
+
+    def test_macos(self, vmdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
+        monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: True)
+        assert "macOS" in ms.refusals([_vm("co1-a")], single=False)[0]
+
+
+def test_a_shared_disk_is_saved_once_under_its_owner(vmdir: Path) -> None:
+    primary = _vm("co1-a", disks=2, share_disks=True)
+    partner = _vm("co1-b", disks_from="co1-a")
+    other = _vm("co1-c", disks=1)
+    got = ms.data_disks([primary, partner, other])
+    assert [(o, p.name) for o, p in got] == [
+        ("co1-a", "co1-a-disk1.img"),
+        ("co1-a", "co1-a-disk2.img"),
+        ("co1-c", "co1-c-disk1.img"),
+    ]
+
+
+# -- create ------------------------------------------------------------------
+
+
+class TestCreate:
+    def test_pauses_saves_in_order_and_resumes(self, fake: FakeQmp) -> None:
+        vms = [_vm("co1-a", disks=1), _vm("co1-b")]
+        m = _snap(vms)
+        # Root snapshots before the RAM save: a completed migration
+        # inactivates the source's disks.
+        assert fake.order() == ["pause", "root", "root", "save", "resume"]
+        d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        assert (d / "manifest.json").is_file()
+        assert (d / "co1-a-disk1.img").read_bytes() == b"blocks of co1-a"
+        assert not d.with_name("mounted.partial").exists()
+        assert m["root_id"].startswith("mounted.")
+        assert m["root_snapshot"] == "ltvm-mem." + m["root_id"]
+        assert {t for w, t in fake.calls if w == "root"} == {
+            ("co1-a", m["root_id"]),
+            ("co1-b", m["root_id"]),
+        }
+        assert m["nodes"]["co1-a"]["ram_bytes"] == 30
+        assert m["qemu"] == {"x86_64": "QEMU emulator 9.2.2"}
+
+    def test_two_snapshots_never_share_a_root_name(self, fake: FakeQmp) -> None:
+        vms = [_vm("co1-a")]
+        first = _snap(vms, "t")
+        ms.delete(ms.CLUSTER, "co1", "t")
+        assert _snap(vms, "t")["root_id"] != first["root_id"]
+
+    def test_a_failed_save_resumes_and_leaves_nothing(
+        self, fake: FakeQmp
+    ) -> None:
+        vms = [_vm("co1-a", disks=1)]
+        fake.fail["save"] = qmp.SnapshotQmpError({"co1-a": "disk full"})
+        with pytest.raises(ms.SnapshotError, match="disk full"):
+            _snap(vms)
+        assert fake.order() == [
+            "pause",
+            "root",
+            "save",
+            "resume",
+            "root-delete",
+        ]
+        assert not ms.scope_dir(ms.CLUSTER, "co1").joinpath("mounted").exists()
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
+    def test_a_failed_pause_leaves_nothing(self, fake: FakeQmp) -> None:
+        fake.fail["pause"] = qmp.SnapshotQmpError({"co1-a": "no reply"})
+        with pytest.raises(ms.SnapshotError, match="could not pause"):
+            _snap([_vm("co1-a")])
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
+    def test_a_node_that_will_not_resume_keeps_the_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        fake.fail["resume"] = qmp.SnapshotQmpError({"co1-a": "io-error"})
+        with pytest.raises(ms.SnapshotError, match="stay paused"):
+            _snap([_vm("co1-a")])
+        (got,) = ms.list_snapshots(ms.CLUSTER, "co1")
+        assert got["tag"] == "mounted"
+
+    def test_refuses_an_existing_tag(self, fake: FakeQmp) -> None:
+        vms = [_vm("co1-a")]
+        _snap(vms)
+        with pytest.raises(ms.SnapshotError, match="delete it first"):
+            _snap(vms)
+
+    def test_refuses_short_of_space(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            ms.disk_floor, "free_bytes", lambda path, statvfs=None: GB
+        )
+        with pytest.raises(ms.SnapshotError, match="not enough space"):
+            ms.create(
+                ms.CLUSTER, "co1", [_vm("co1-a")], "t", floor=GB, log=print
+            )
+        assert fake.calls == []
+
+    def test_refuses_while_a_deploy_runs(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import vm_claim
+
+        def busy(vm: str) -> Any:
+            raise vm_claim.DeployInProgress("another deploy is running")
+
+        monkeypatch.setattr(vm_claim, "deploy_lock", busy)
+        with pytest.raises(ms.SnapshotError, match="co1-a: another deploy"):
+            _snap([_vm("co1-a")])
+        assert fake.calls == []
+
+
+# -- restore -----------------------------------------------------------------
+
+
+class Host:
+    """kill_qemu, launch_qemu and qemu-img, recorded."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tags: set[str]) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.tags = tags
+        self.killed: set[str] = set()
+        monkeypatch.setattr(
+            "ltvm_pkg.qemu_run.is_running",
+            lambda vm: vm.name not in self.killed,
+        )
+        monkeypatch.setattr("ltvm_pkg.qemu_run.kill_qemu", self.kill)
+        monkeypatch.setattr("ltvm_pkg.qemu_run.launch_qemu", self.launch)
+        monkeypatch.setattr(ms, "overlay_tags", lambda vm: self.tags)
+        monkeypatch.setattr(ms, "_qemu_img", self.qemu_img)
+        self.deployed: dict[str, tuple] = {}
+
+        def deploy(vm: VMInfo, epoch: int, path: str, kver: str) -> None:
+            self.deployed[vm.name] = (epoch, path, kver)
+
+        monkeypatch.setattr(VMInfo, "update_deploy", deploy)
+
+    def kill(self, vm: VMInfo) -> None:
+        self.calls.append(("kill", vm.name))
+        self.killed.add(vm.name)
+
+    def launch(self, vm: VMInfo, *, wait_seconds: int, incoming: bool) -> None:
+        assert incoming
+        self.calls.append(("launch", vm.name))
+        self.killed.discard(vm.name)
+
+    def qemu_img(self, args: list[str]) -> Any:
+        self.calls.append(("qemu-img", " ".join(args[:3])))
+        return type("R", (), {"returncode": 0, "stderr": ""})()
+
+
+class TestRestore:
+    def _setup(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[list[VMInfo], dict, Host]:
+        vms = [_vm("co1-a", disks=1, build_path="/tree"), _vm("co1-b")]
+        m = _snap(vms)
+        fake.calls.clear()
+        return vms, m, Host(monkeypatch, {m["root_snapshot"]})
+
+    def test_puts_everything_back_and_resumes_together(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, m, host = self._setup(fake, monkeypatch)
+        disk = vms[0].disk_path(1)
+        disk.write_bytes(b"written after the snapshot")
+        vms[0].build_path = "/newer"
+        manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+        timings = ms.restore(manifest, vms, log=lambda msg: None)
+        assert disk.read_bytes() == b"blocks of co1-a"
+        assert [c[0] for c in host.calls[:2]] == ["kill", "kill"]
+        assert ("qemu-img", f"snapshot -a {m['root_snapshot']}") in host.calls
+        assert [c for c in host.calls if c[0] == "launch"] == [
+            ("launch", "co1-a"),
+            ("launch", "co1-b"),
+        ]
+        assert fake.order() == ["load", "resume"]
+        assert host.deployed["co1-a"][1] == "/tree"
+        assert "total_s" in timings
+
+    def test_restores_again_from_the_same_snapshot(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, _m, _host = self._setup(fake, monkeypatch)
+        manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+        for n in range(2):
+            vms[0].disk_path(1).write_bytes(f"run {n}".encode())
+            ms.restore(manifest, vms, log=lambda msg: None)
+            assert vms[0].disk_path(1).read_bytes() == b"blocks of co1-a"
+        d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        assert (d / "co1-a.ram").is_file()
+
+    def test_a_changed_node_is_refused_before_anything_stops(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, _m, host = self._setup(fake, monkeypatch)
+        vms[1].vcpus = 8
+        manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+        with pytest.raises(ms.SnapshotError, match="co1-b: vcpus: 2 -> 8"):
+            ms.restore(manifest, vms)
+        assert host.calls == [] and fake.calls == []
+
+    def test_problems_are_all_named(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, m, host = self._setup(fake, monkeypatch)
+        d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        (d / "co1-a.ram").write_bytes(b"short")
+        (d / "co1-b.ram").unlink()
+        (d / "co1-a-disk1.img").unlink()
+        host.tags = set()
+        monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU 10.0")
+        got = "\n".join(ms.restore_problems(m, vms[:1]))
+        for words in (
+            "nodes co1-a, co1-b",
+            "is 5 bytes",
+            "has no snapshot",
+            "disk copy co1-a-disk1.img is missing",
+            "QEMU changed",
+        ):
+            assert words in got
+
+    def test_the_cluster_node_list_must_match(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a")]
+        cluster = ClusterInfo(
+            name="co1", nodes=[{"name": "co1-a", "roles": []}]
+        )
+        m = _snap(vms, cluster=cluster)
+        Host(monkeypatch, {m["root_snapshot"]})
+        assert ms.restore_problems(m, vms, cluster=cluster) == []
+        cluster.nodes.append({"name": "co1-z", "roles": []})
+        assert "node list changed" in " ".join(
+            ms.restore_problems(m, vms, cluster=cluster)
+        )
+
+    def test_a_failed_load_stops_the_nodes_it_started(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, _m, host = self._setup(fake, monkeypatch)
+        fake.fail["load"] = qmp.SnapshotQmpError({"co1-b": "QEMU exited"})
+        manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+        with pytest.raises(ms.SnapshotError, match="nodes are stopped"):
+            ms.restore(manifest, vms)
+        kills = [c for c in host.calls if c[0] == "kill"]
+        assert len(kills) == 4
+        assert "resume" not in fake.order()
+
+
+# -- list and delete ---------------------------------------------------------
+
+
+class TestLifecycle:
+    def test_list_shows_committed_snapshots_only(self, fake: FakeQmp) -> None:
+        vms = [_vm("co1-a")]
+        _snap(vms, "one")
+        ms.scope_dir(ms.CLUSTER, "co1").joinpath(".two.partial").mkdir()
+        (got,) = ms.list_snapshots(ms.CLUSTER, "co1")
+        assert got["tag"] == "one" and got["nodes"] == ["co1-a"]
+        assert "one" in ms.format_list("co1", [got])
+        assert ms.list_snapshots(ms.CLUSTER, "nothing") == []
+
+    def test_delete_removes_the_root_snapshot_too(self, fake: FakeQmp) -> None:
+        vms = [_vm("co1-a")]
+        m = _snap(vms)
+        ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ("root-delete", ("co1-a", m["root_id"])) in fake.calls
+        assert ms.list_snapshots(ms.CLUSTER, "co1") == []
+
+    def test_delete_of_a_stopped_node_uses_qemu_img(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a")]
+        m = _snap(vms)
+        host = Host(monkeypatch, {m["root_snapshot"]})
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: False)
+        ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ("qemu-img", f"snapshot -d {m['root_snapshot']}") in host.calls
+
+    def test_remove_scope(self, fake: FakeQmp) -> None:
+        _snap([_vm("co1-a")])
+        ms.remove_scope(ms.CLUSTER, "co1")
+        assert not ms.scope_dir(ms.CLUSTER, "co1").exists()
+
+
+# -- the disk-only commands keep out of it ---------------------------------
+
+
+def test_disk_restore_refuses_a_memory_snapshots_root_tag() -> None:
+    from ltvm_pkg.vm_commands import _refuse_memory_tag
+
+    _refuse_memory_tag("plain", "restore")
+    with pytest.raises(SystemExit):
+        _refuse_memory_tag("ltvm-mem.mounted.abc123", "restore")
+    # qemu-img reads a number as an ID first, which may be a memory
+    # snapshot's root.
+    with pytest.raises(SystemExit):
+        _refuse_memory_tag("1", "restore")
+
+
+# -- the command line --------------------------------------------------------
+
+
+def _parse(*argv: str) -> Any:
+    from tests.test_parser_coverage import ltvm as ltvm_mod
+
+    return ltvm_mod.build_parser().parse_args(list(argv))
+
+
+class TestCli:
+    def test_cluster_snapshot_and_restore_parse(self) -> None:
+        from ltvm_pkg.cli import cmd_cluster_restore, cmd_cluster_snapshot
+
+        ns = _parse(
+            "cluster", "snapshot", "co1", "mounted", "--disk-floor", "0"
+        )
+        assert ns.func is cmd_cluster_snapshot
+        assert (ns.name, ns.tag, ns.disk_floor) == ("co1", "mounted", "0")
+        ns = _parse("cluster", "snapshot", "co1", "--delete", "mounted")
+        assert ns.delete == "mounted" and ns.tag is None
+        ns = _parse("cluster", "restore", "co1", "mounted", "--wait", "30")
+        assert ns.func is cmd_cluster_restore and ns.wait == 30
+
+    def test_list_as_json(
+        self, fake: FakeQmp, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _snap([_vm("co1-a")])
+        ns = _parse("cluster", "snapshot", "co1", "--list", "--json")
+        assert ns.func(ns) == 0
+        (got,) = json.loads(capsys.readouterr().out)
+        assert got["tag"] == "mounted"
+
+    def test_restore_without_a_tag_lists(
+        self, fake: FakeQmp, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _snap([_vm("co1-a")])
+        ns = _parse("cluster", "restore", "co1")
+        assert ns.func(ns) == 0
+        assert "mounted" in capsys.readouterr().out
+
+    def test_a_refusal_is_an_error_not_a_traceback(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = _vm("co1-a", shmrdma="auto")
+        cluster = ClusterInfo(
+            name="co1", nodes=[{"name": "co1-a", "roles": []}]
+        )
+        monkeypatch.setattr(
+            ClusterInfo, "load", staticmethod(lambda n: cluster)
+        )
+        monkeypatch.setattr(VMInfo, "load", staticmethod(lambda n: vm))
+        ns = _parse("cluster", "snapshot", "co1", "t")
+        assert ns.func(ns) == 1
+        assert "shmrdma" in capsys.readouterr().err
+        assert fake.calls == []
+
+    def test_vm_memory_flags_route_to_memory_snapshots(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import ltvm_pkg.cli.snapshot as cli_snap
+
+        seen = []
+        monkeypatch.setattr(
+            cli_snap, "cmd_vm_snapshot_memory", lambda a: seen.append("s") or 0
+        )
+        monkeypatch.setattr(
+            cli_snap, "cmd_vm_restore_memory", lambda a: seen.append("r") or 0
+        )
+        for argv in (
+            ("vm", "snapshot", "co1-a", "t", "--memory"),
+            ("vm", "snapshot", "co1-a", "--list"),
+            ("vm", "restore", "co1-a", "t", "--memory"),
+        ):
+            ns = _parse(*argv)
+            assert ns.func(ns) == 0
+        assert seen == ["s", "s", "r"]
+
+
+class TestCompletion:
+    def test_cluster_and_vm_memory_tags(self, fake: FakeQmp) -> None:
+        import argparse
+
+        from ltvm_pkg import completion
+
+        _snap([_vm("co1-a")])
+        ns = argparse.Namespace(name="co1")
+        assert completion.complete_mem_snapshot_tags(parsed_args=ns) == [
+            "mounted"
+        ]
+        vm_ns = argparse.Namespace(name="co1", memory=True)
+        assert completion.complete_mem_snapshot_tags(parsed_args=vm_ns) == []
+
+    def test_disk_tags_hide_memory_roots(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import argparse
+        import subprocess
+
+        from ltvm_pkg import completion
+
+        vm = _vm("co1-a")
+        monkeypatch.setattr(VMInfo, "load", staticmethod(lambda n: vm))
+        out = (
+            "ID   TAG                    VM SIZE  DATE\n"
+            "1    clean                  0 B      2026-01-01\n"
+            "2    ltvm-mem.mounted.a1b2  0 B      2026-01-02\n"
+        )
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""),
+        )
+        ns = argparse.Namespace(name="co1-a")
+        assert completion.complete_snapshot_tags(parsed_args=ns) == ["clean"]
+
+
+# -- checks added after review ---------------------------------------------
+
+
+class TestReviewChecks:
+    def test_sudo_and_classic_hosts_are_refused(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ms.os, "geteuid", lambda: 0)
+        assert "sudo" in ms.host_problems()[0]
+        monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
+        monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: False)
+        assert "without sudo" in ms.host_problems()[0]
+
+    def test_a_paused_guest_is_not_taken_or_resumed(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ms, "run_state", lambda vm: "paused")
+        with pytest.raises(ms.SnapshotError, match="reports paused"):
+            _snap([_vm("co1-a")])
+        assert fake.calls == []
+
+    def test_a_tag_ending_in_partial_is_its_own_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        vms = [_vm("co1-a")]
+        _snap(vms, "base.partial")
+        _snap(vms, "base")
+        tags = [s["tag"] for s in ms.list_snapshots(ms.CLUSTER, "co1")]
+        assert tags == ["base", "base.partial"]
+
+    def test_an_interrupted_snapshot_resumes_the_guests(
+        self, fake: FakeQmp
+    ) -> None:
+        fake.fail["save"] = KeyboardInterrupt()  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt):
+            _snap([_vm("co1-a")])
+        assert "resume" in fake.order()
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
+    def test_floor_zero_skips_the_space_check(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            ms.disk_floor, "free_bytes", lambda path, statvfs=None: 0
+        )
+        _snap([_vm("co1-a")])
+
+    def test_a_short_disk_copy_is_refused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a", disks=1)]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        (d / "co1-a-disk1.img").write_bytes(b"")
+        assert "is 0 bytes" in " ".join(ms.restore_problems(m, vms))
+
+    def test_disks_that_moved_are_refused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a", disks=1)]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        m["disks"][0]["path"] = "/old/store/co1-a-disk1.img"
+        assert "data disks are now" in " ".join(ms.restore_problems(m, vms))
+
+    def test_the_host_default_for_page_reporting_counts(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a")]
+        m = _snap(vms)
+        Host(monkeypatch, {m["root_snapshot"]})
+        was = m["nodes"]["co1-a"]["effective"]["page_reporting"]
+        monkeypatch.setattr(
+            "ltvm_pkg.page_reporting.wanted", lambda vm: not was
+        )
+        assert "page_reporting" in " ".join(ms.restore_problems(m, vms))
+
+    def test_a_manifest_in_the_wrong_place_is_refused(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")], "one")
+        src = ms.snapshot_dir(ms.CLUSTER, "co1", "one")
+        dst = ms.snapshot_dir(ms.CLUSTER, "co1", "two")
+        shutil.copytree(src, dst)
+        with pytest.raises(ms.SnapshotError, match="not of this snapshot"):
+            ms.load_manifest(ms.CLUSTER, "co1", "two")
+
+    def test_a_manifest_naming_a_file_elsewhere_is_refused(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")])
+        path = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted") / "manifest.json"
+        m = json.loads(path.read_text())
+        m["nodes"]["co1-a"]["ram"] = "../../elsewhere.ram"
+        path.write_text(json.dumps(m))
+        with pytest.raises(ms.SnapshotError, match="outside its directory"):
+            ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+
+    def test_an_interrupted_restore_stops_every_node(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms = [_vm("co1-a"), _vm("co1-b")]
+        m = _snap(vms)
+        host = Host(monkeypatch, {m["root_snapshot"]})
+        fake.fail["load"] = KeyboardInterrupt()  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt):
+            ms.restore(ms.load_manifest(ms.CLUSTER, "co1", "mounted"), vms)
+        assert host.killed == {"co1-a", "co1-b"}
+
+    def test_a_failed_root_delete_keeps_the_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        _snap([_vm("co1-a")])
+        fake.fail["root-delete"] = RuntimeError("image is locked")
+        with pytest.raises(ms.SnapshotError, match="kept snapshot"):
+            ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ms.snapshot_dir(ms.CLUSTER, "co1", "mounted").is_dir()
+
+    def test_delete_skips_a_node_destroyed_since(self, fake: FakeQmp) -> None:
+        vm = _vm("co1-a")
+        _snap([vm])
+        vm.info_path.unlink()
+        ms.delete(ms.CLUSTER, "co1", "mounted")
+        assert ms.list_snapshots(ms.CLUSTER, "co1") == []
+
+    def test_running_qemu_older_than_installed(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            ms, "qemu_build", lambda arch: "QEMU emulator version 9.2.2"
+        )
+        monkeypatch.setattr(
+            qmp,
+            "default_qmp",
+            lambda vm, cmd, args=None, timeout=5.0: {
+                "qemu": {"major": 9, "minor": 1, "micro": 0}
+            },
+        )
+        vm = VMInfo(name="co1-a", ip="192.168.100.5")
+        (why,) = ms._version_problems([vm])
+        assert "runs QEMU 9.1.0" in why
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="GNU cp options"
+)
+def test_the_real_copy_keeps_holes(tmp_path: Path) -> None:
+    src = tmp_path / "disk.img"
+    with open(src, "wb") as f:
+        f.truncate(64 * 1024 * 1024)
+        f.write(b"superblock")
+    dst = tmp_path / "copy.img"
+    ms._copy(src, dst, sparse=True)
+    assert dst.stat().st_size == src.stat().st_size
+    assert dst.stat().st_blocks * 512 < 1024 * 1024
+    assert dst.read_bytes()[:10] == b"superblock"
