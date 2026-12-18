@@ -264,6 +264,10 @@ from ltvm_pkg import __version__ as LTVM_VERSION  # noqa: E402
 try:
     from ltvm_pkg.cli import (  # noqa: E402
         EXIT_ERROR,
+        cmd_bisect_commits,
+        cmd_bisect_resume,
+        cmd_bisect_status,
+        cmd_bisect_stop,
         cmd_build_all,
         cmd_build_check,
         cmd_build_container,
@@ -4713,6 +4717,306 @@ def build_parser() -> argparse.ArgumentParser:
         return EXIT_ERROR
 
     suite_parser.set_defaults(func=_suite_no_action)
+
+    # -- bisect: N-way bisect of Lustre commits over VMs and hosts --
+    bisect_parser = sub.add_parser(
+        "bisect",
+        parents=[common],
+        help="Find the commit that broke a test, several commits a round "
+        "on VMs here and on other hosts",
+    )
+    bisect_sub = bisect_parser.add_subparsers(
+        dest="bisect_action", metavar="<action>"
+    )
+    bcp = bisect_sub.add_parser(
+        "commits",
+        parents=[common],
+        help="Bisect a range of commits: N a round, each built in its own "
+        "worktree and tested on its own VMs",
+        description=(
+            "Each round picks --ways commits that cut the range into equal "
+            "parts, builds each in a worktree of its own (reused, so later "
+            "builds are incremental) and runs the test on VMs made by one "
+            "`ltvm suite queue` per host.  A run is pass, fail, skip, "
+            "missing (no result for the subtest) or infra (says nothing); "
+            "a commit is bad on a failure and good after enough passes "
+            "(--repeats, or --fail-rate and --confidence).  The first "
+            "round also tests the good and bad commits.  Exit 0 when one "
+            "first bad commit is found, 4 when commits that could not be "
+            "tested leave a range, 3 when the endpoints do not bound a "
+            "regression."
+        ),
+    )
+    bcp.add_argument(
+        "--lustre-tree",
+        dest="lustre_tree",
+        required=True,
+        metavar="DIR",
+        help="Lustre git checkout holding the commits; only worktrees are "
+        "added to it",
+    )
+    bcp.add_argument(
+        "--good",
+        required=True,
+        metavar="REV",
+        help="A commit the test passes on, on the first-parent line of --bad",
+    )
+    bcp.add_argument(
+        "--bad",
+        required=True,
+        metavar="REV",
+        help="A later commit the test fails on",
+    )
+    bcp.add_argument("--suite", default=None, help="Test suite (sanity)")
+    bcp.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="Subtests to run, space-separated (repeatable)",
+    )
+    bcp.add_argument(
+        "--judge",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="Of --only, the subtests whose result decides (default: all); "
+        "the rest only set the stage (--only '64d 64e' --judge 64e)",
+    )
+    bcp.add_argument(
+        "--script",
+        default=None,
+        metavar="FILE",
+        help="Instead of a suite: a bash script run in the guest on the "
+        "mounted Lustre (as test-framework's subtest 1, so $MOUNT and "
+        "friends are set); exit 0 passes, 125 cannot test the commit, "
+        "anything else fails",
+    )
+    bcp.add_argument(
+        "--env",
+        action="append",
+        default=None,
+        metavar="VAR=VAL",
+        help="Environment for auster (repeatable)",
+    )
+    bcp.add_argument(
+        "--iterations",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Repeat the subtests N times within each run (ONLY_REPEAT); "
+        "a run passes only if every iteration does, and still counts as "
+        "one run (its iterations share a boot)",
+    )
+    bcp.add_argument(
+        "--repeats",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Runs per commit (default 1, or what --fail-rate needs); "
+        "they may share a VM unless --fresh-vm",
+    )
+    bcp.add_argument(
+        "--fail-rate",
+        dest="fail_rate",
+        type=float,
+        default=None,
+        metavar="P",
+        help="How often one run fails on a bad commit (0.5 for half the "
+        "runs): a commit is good only after enough passing runs that a "
+        "bad one would have failed with --confidence, and the last good "
+        "commit gets more, so the answer holds at --confidence; each run "
+        "gets a fresh VM",
+    )
+    bcp.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        metavar="C",
+        help="For --fail-rate: the chance the answer is right, given a "
+        "single regression in the range (default 0.95)",
+    )
+    bcp.add_argument(
+        "--infra-retries",
+        dest="infra_retries",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Runs lost to infrastructure a commit may have before it "
+        "counts as could-not-tell (default 1)",
+    )
+    bcp.add_argument(
+        "--setup-fail-is-bad",
+        dest="setup_fail_is_bad",
+        action="store_true",
+        help="Count a run whose auster setup failed (nothing mounted) as a "
+        "failure of the commit rather than infrastructure",
+    )
+    bcp.add_argument(
+        "--ways",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Commits tested per round (default 4)",
+    )
+    bcp.add_argument(
+        "--no-check-ends",
+        dest="no_check_ends",
+        action="store_true",
+        help="Take --good as good and --bad as bad without running them",
+    )
+    _bcp_target = bcp.add_argument(
+        "--target",
+        dest="os_target",
+        default=None,
+        help="OS target to build for and boot (default rocky9)",
+    )
+    _bcp_target.completer = complete_targets  # type: ignore[attr-defined]
+    bcp.add_argument("--kernel", default=None, help="Kernel of the target")
+    bcp.add_argument("--zfs", action="store_true", help="Targets on ZFS")
+    bcp.add_argument(
+        "--configure",
+        default=None,
+        help="Extra configure arguments, for the builds and the deploys",
+    )
+    bcp.add_argument(
+        "--shape",
+        default=None,
+        metavar="SPEC",
+        help="Machine the test runs on, as suite queue's --shape SPEC "
+        "(cluster:servers=combined,clients=1); default a single VM",
+    )
+    bcp.add_argument("--vcpus", type=int, default=None, help="vCPUs a VM")
+    bcp.add_argument("--mem", type=int, default=None, help="MiB a VM")
+    bcp.add_argument("--mdt-disks", dest="mdt_disks", type=int, default=None)
+    bcp.add_argument("--ost-disks", dest="ost_disks", type=int, default=None)
+    bcp.add_argument("--disk-size", dest="disk_size", default=None)
+    bcp.add_argument(
+        "--fresh-vm",
+        dest="fresh_vm",
+        action="store_true",
+        help="Run every run on a VM that has run nothing before",
+    )
+    bcp.add_argument(
+        "--slow",
+        action="store_true",
+        help="Run the slow subtests too (SLOW=yes)",
+    )
+    bcp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="suite queue's --short-timeouts",
+    )
+    bcp.add_argument(
+        "--debug-logs",
+        dest="debug_logs",
+        action="store_true",
+        help="Also collect the Lustre debug logs",
+    )
+    bcp.add_argument(
+        "--job-timeout",
+        dest="job_timeout",
+        type=float,
+        default=None,
+        metavar="MINUTES",
+        help="Limit on one run; a decisive subtest still running then is a "
+        "failure (default 70)",
+    )
+    bcp.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="suite queue's --disk-floor",
+    )
+    bcp.add_argument(
+        "--host",
+        action="append",
+        default=None,
+        metavar="NAME[:KEY=VAL,...]",
+        help="A host to run on (repeatable; default local).  local is "
+        "this one; another needs ssh=USER@HOST, dir=DIR and ltvm=PATH "
+        "(an ltvm with bisect), and takes port=, vms=, clusters=, "
+        "builds= (at once, default 2), prefix=, repo= and seed=URL",
+    )
+    bcp.add_argument(
+        "--max-vms",
+        dest="max_vms",
+        type=int,
+        default=2,
+        metavar="N",
+        help="VMs at once on a host that gives no vms= (default 2)",
+    )
+    bcp.add_argument(
+        "--prefix",
+        default=None,
+        help="VM name prefix on a host that gives no prefix= (ltvmb)",
+    )
+    _bcp_dir = bcp.add_argument(
+        "--dir",
+        default=None,
+        metavar="DIR",
+        help="The bisect's directory (default ./ltvm-suite/bisect-<time>)",
+    )
+    _bcp_dir.completer = complete_directories  # type: ignore[attr-defined]
+    bcp.add_argument(
+        "--worktree-dir",
+        dest="worktree_dir",
+        default=None,
+        metavar="DIR",
+        help="Where this host's worktrees go (default: beside the checkout)",
+    )
+    bcp.add_argument(
+        "--keep-worktrees",
+        dest="keep_worktrees",
+        action="store_true",
+        help="Leave the worktrees when done",
+    )
+    bcp.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Show the range, the policy and the first round, and stop",
+    )
+    bcp.set_defaults(func=cmd_bisect_commits)
+
+    for action, helptext, fn in (
+        ("resume", "Continue a stopped bisect", cmd_bisect_resume),
+        ("status", "Where a bisect stands, and its report", cmd_bisect_status),
+        (
+            "stop",
+            "Stop a bisect's runner (its round's queues go on)",
+            cmd_bisect_stop,
+        ),
+    ):
+        bxp = bisect_sub.add_parser(action, parents=[common], help=helptext)
+        _p_dir = bxp.add_argument(
+            "dir", metavar="DIR", help="The bisect's directory"
+        )
+        _p_dir.completer = complete_directories  # type: ignore[attr-defined]
+        if action == "resume":
+            bxp.add_argument(
+                "--ways",
+                type=int,
+                default=None,
+                metavar="N",
+                help="Commits per round from now on",
+            )
+        if action == "stop":
+            bxp.add_argument(
+                "--queues",
+                action="store_true",
+                help="Stop the round's queues too (their VMs are left for "
+                "resume)",
+            )
+        bxp.set_defaults(func=fn)
+
+    def _bisect_no_action(args: argparse.Namespace) -> int:
+        bisect_parser.print_help()
+        return EXIT_ERROR
+
+    bisect_parser.set_defaults(func=_bisect_no_action)
 
     # -- completion (shell registration) --
     sp = sub.add_parser(

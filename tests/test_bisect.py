@@ -1,0 +1,1347 @@
+"""ltvm bisect: judging runs, the rounds over fake hosts (builds and
+queues simulated), resume, the git transfer and the CLI.  No VM, ssh or
+build is touched."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ltvm_pkg import bisect as bi
+from ltvm_pkg import bisect_hosts as bh
+from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import suite_run
+from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
+from tests.test_suite_plan import results_yml
+
+# -- judging --------------------------------------------------------------
+
+
+def _att(
+    tmp: Path,
+    verdict: str,
+    rows: list[tuple[str, str, int]],
+    unfinished: str | None = None,
+    suite_status: str | None = "PASS",
+    name: str = "a1",
+    **extra: Any,
+) -> dict[str, Any]:
+    dest = tmp / "jobs" / name
+    (dest / "logs").mkdir(parents=True)
+    text = results_yml("sanity", rows, "now")
+    if unfinished:
+        text += (
+            f"        -\n            name: test_{unfinished}\n"
+            "            status: \n"
+        )
+    if suite_status:
+        # The suite's own status, as auster writes it at the end.
+        text = text.replace(
+            "        submission: now\n",
+            f"        submission: now\n        status: {suite_status}\n",
+        )
+    (dest / "logs" / "results.yml").write_text(text)
+    return {"verdict": verdict, "dest": f"jobs/{name}", **extra}
+
+
+class TestJudge:
+    def test_pass_on_the_decisive_subtest(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("64d", "FAIL", 3), ("64e", "PASS", 2)])
+        r = bi.judge_attempt(tmp_path, a, ["64e"])
+        assert r["outcome"] == PASS
+
+    def test_fail(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("64d", "PASS", 3), ("64e", "FAIL", 2)])
+        r = bi.judge_attempt(tmp_path, a, ["64d", "64e"])
+        assert r["outcome"] == FAIL and "64e" in r["why"]
+
+    def test_every_iteration_must_pass(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1)] * 3)
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == PASS
+        b = _att(
+            tmp_path,
+            "done",
+            [("1", "PASS", 1), ("1", "FAIL", 1), ("1", "PASS", 1)],
+            name="a2",
+        )
+        assert bi.judge_attempt(tmp_path, b, ["1"])["outcome"] == FAIL
+        c = _att(
+            tmp_path,
+            "done",
+            [("1", "PASS", 1), ("1", "SKIP", 0)],
+            name="a3",
+        )
+        assert bi.judge_attempt(tmp_path, c, ["1"])["outcome"] == SKIP
+
+    def test_a_crash_during_it_is_a_failure(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "crash", [], unfinished="857", suite_status=None)
+        r = bi.judge_attempt(tmp_path, a, ["857"])
+        assert r["outcome"] == FAIL and r["crash"]
+        h = _att(
+            tmp_path,
+            "timeout",
+            [],
+            unfinished="857",
+            suite_status=None,
+            name="h",
+        )
+        assert "hung" in bi.judge_attempt(tmp_path, h, ["857"])["why"]
+
+    def test_a_crash_before_it_says_nothing(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "crash", [], unfinished="51f", suite_status=None)
+        assert bi.judge_attempt(tmp_path, a, ["857"])["outcome"] == INFRA
+
+    def test_a_dead_run_says_nothing(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "died", [], unfinished="857", suite_status=None)
+        assert bi.judge_attempt(tmp_path, a, ["857"])["outcome"] == INFRA
+        for v in ("lost", "launch-failed", "collection-failed", "vanished"):
+            r = bi.judge_attempt(tmp_path, {"verdict": v, "dest": "x"}, ["1"])
+            assert r["outcome"] == INFRA
+
+    def test_skips(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("24H", "SKIP", 0)])
+        r = bi.judge_attempt(tmp_path, a, ["24H"])
+        assert r["outcome"] == SKIP
+        s = bi.judge_attempt(tmp_path, {"verdict": "skip", "dest": "x"}, ["1"])
+        assert s["outcome"] == SKIP
+
+    def test_one_of_two_skipped_is_not_a_pass(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1), ("2", "SKIP", 0)])
+        assert bi.judge_attempt(tmp_path, a, ["1", "2"])["outcome"] == SKIP
+
+    def test_missing(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1)])
+        r = bi.judge_attempt(tmp_path, a, ["1", "999"])
+        assert r["outcome"] == MISSING and "999" in r["why"]
+
+    def test_nothing_ran_after_a_good_setup_is_missing(
+        self, tmp_path: Path
+    ) -> None:
+        a = _att(tmp_path, "setup-fail", [("setup", "PASS", 9)])
+        assert bi.judge_attempt(tmp_path, a, ["999"])["outcome"] == MISSING
+
+    def test_a_failed_setup(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "setup-fail", [("setup", "FAIL", 9)])
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
+        r = bi.judge_attempt(tmp_path, a, ["1"], setup_fail_is_bad=True)
+        assert r["outcome"] == FAIL
+
+    def test_a_bare_number_needs_every_letter(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("64a", "PASS", 1), ("64b", "SKIP", 0)])
+        assert bi.judge_attempt(tmp_path, a, ["64"])["outcome"] == SKIP
+        b = _att(
+            tmp_path, "done", [("64a", "PASS", 1)], unfinished="64b", name="b"
+        )
+        assert bi.judge_attempt(tmp_path, b, ["64"])["outcome"] == INFRA
+
+    def test_a_status_cut_short_is_not_a_failure(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("setup", "PASS", 1)], unfinished="1")
+        p = tmp_path / "jobs" / "a1" / "logs" / "results.yml"
+        rows = [
+            t
+            for s in suite_run.parse_results(p.read_text())
+            for t in s["subtests"]
+            if t["name"] == "test_1"
+        ]
+        assert rows and rows[0]["status"] == ""
+        r = bi.judge_attempt(tmp_path, a, ["1"])
+        assert r["outcome"] == INFRA and "no status" in r["why"]
+
+    def test_a_written_failure_outlives_a_died_run(
+        self, tmp_path: Path
+    ) -> None:
+        # Test 1 failed, then the run died in test 2: the failure the
+        # test wrote down, copied whole, stands.
+        a = _att(
+            tmp_path,
+            "died",
+            [("1", "FAIL", 1)],
+            unfinished="2",
+            suite_status=None,
+            collected=True,
+        )
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == FAIL
+        b = _att(
+            tmp_path,
+            "died",
+            [("1", "FAIL", 1)],
+            suite_status=None,
+            collected=False,
+            name="b",
+        )
+        assert bi.judge_attempt(tmp_path, b, ["1"])["outcome"] == INFRA
+
+    def test_a_pass_needs_every_iteration(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1)])
+        r = bi.judge_attempt(tmp_path, a, ["1"], iterations=5)
+        assert r["outcome"] == INFRA and "1 of 5" in r["why"]
+        b = _att(tmp_path, "done", [("1", "PASS", 1)] * 5, name="b")
+        assert (
+            bi.judge_attempt(tmp_path, b, ["1"], iterations=5)["outcome"]
+            == PASS
+        )
+
+    def test_a_crash_before_the_row_is_written(self, tmp_path: Path) -> None:
+        # Seen on sanity 857 after 51f: the guest panicked in 857, and
+        # results.yml (copied cut short) has no row for it.
+        a = _att(
+            tmp_path,
+            "crash",
+            [("setup", "PASS", 1), ("51e", "PASS", 3)],
+            suite_status=None,
+            rebooted=["vm1"],
+            collected=True,
+        )
+        dest = tmp_path / "jobs" / "a1"
+        (dest / "crash-dmesg.txt").write_text(
+            "[186.2] Lustre: DEBUG MARKER: == sanity test 52b: immutable "
+            "flag test ==========\n"
+            "[189.3] Lustre: DEBUG MARKER: == sanity test 857: Setting and "
+            "getting MDT failure_domain ====\n"
+            "[189.6] LustreError: ASSERTION( info ) failed:\n"
+        )
+        r = bi.judge_attempt(tmp_path, a, ["857"])
+        assert r["outcome"] == FAIL and r.get("crash")
+        assert "857" in r["why"]
+        # The same crash judged on another subtest says nothing of it.
+        assert bi.judge_attempt(tmp_path, a, ["52b"])["outcome"] == INFRA
+
+    def test_another_suite_is_not_evidence(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "FAIL", 1)])
+        r = bi.judge_attempt(tmp_path, a, ["1"], suite="sanity-compr")
+        assert r["outcome"] != FAIL
+        assert (
+            bi.judge_attempt(tmp_path, a, ["1"], suite="sanity")["outcome"]
+            == FAIL
+        )
+
+    def test_an_old_failure_does_not_judge_a_failed_launch(
+        self, tmp_path: Path
+    ) -> None:
+        # Left in the directory by an earlier attempt; this one never
+        # collected anything.
+        a = _att(tmp_path, "launch-failed", [("1", "FAIL", 1)])
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
+
+    def test_a_suite_failing_with_no_failed_subtest(
+        self, tmp_path: Path
+    ) -> None:
+        # The child exited after 64a: the suite failed, 64b never ran.
+        a = _att(tmp_path, "done", [("64a", "PASS", 1)], suite_status="FAIL")
+        assert bi.judge_attempt(tmp_path, a, ["64"])["outcome"] == INFRA
+
+    def test_a_mount_failure_before_any_setup_row(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "setup-fail", [], suite_status=None)
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
+        r = bi.judge_attempt(tmp_path, a, ["1"], setup_fail_is_bad=True)
+        assert r["outcome"] == FAIL
+
+    def test_a_missing_script_is_infrastructure(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "SKIP", 0)])
+        p = tmp_path / "jobs" / "a1" / "logs" / "results.yml"
+        p.write_text(
+            p.read_text().replace(
+                "status: SKIP\n",
+                f"status: SKIP\n            error: {bi.SCRIPT_MISSING}\n",
+            )
+        )
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
+
+    def test_a_crash_after_the_subtest_ended(self, tmp_path: Path) -> None:
+        # 857 passed; the guest crashed later, in the suite's cleanup.
+        a = _att(
+            tmp_path,
+            "crash",
+            [("51f", "PASS", 1), ("857", "PASS", 1)],
+            unfinished="cleanup",
+            suite_status=None,
+            rebooted=["vm1"],
+            collected=True,
+        )
+        (tmp_path / "jobs" / "a1" / "crash-dmesg.txt").write_text(
+            "Lustre: DEBUG MARKER: == sanity test 857: Setting ==\n"
+            "LustreError: ASSERTION( x ) failed:\n"
+        )
+        r = bi.judge_attempt(tmp_path, a, ["857"], suite="sanity")
+        assert r["outcome"] == INFRA
+
+    def test_a_crash_marker_of_another_suite(self, tmp_path: Path) -> None:
+        a = _att(
+            tmp_path,
+            "crash",
+            [("setup", "PASS", 1)],
+            suite_status=None,
+            rebooted=["vm1"],
+            collected=True,
+        )
+        (tmp_path / "jobs" / "a1" / "crash-dmesg.txt").write_text(
+            "Lustre: DEBUG MARKER: == sanityn test 857: other ==\n"
+        )
+        r = bi.judge_attempt(tmp_path, a, ["857"], suite="sanity")
+        assert r["outcome"] == INFRA
+
+    def test_suite_name_drops_sh(self) -> None:
+        assert bi.suite_name("sanity.sh") == "sanity"
+        assert bi.suite_name("sanity") == "sanity"
+
+    def test_a_pass_needs_the_suite_to_end(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1)], suite_status=None)
+        assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
+
+    def test_setup_fail_is_bad_needs_a_failed_setup(
+        self, tmp_path: Path
+    ) -> None:
+        # Setup passed and test 1 never finished: not the commit's
+        # failure, even with --setup-fail-is-bad.
+        a = _att(
+            tmp_path,
+            "setup-fail",
+            [("setup", "PASS", 1)],
+            unfinished="1",
+            suite_status=None,
+        )
+        r = bi.judge_attempt(tmp_path, a, ["1"], setup_fail_is_bad=True)
+        assert r["outcome"] == INFRA
+
+    def test_an_uncopied_crash_says_nothing(self, tmp_path: Path) -> None:
+        a = _att(
+            tmp_path,
+            "timeout",
+            [],
+            unfinished="857",
+            suite_status=None,
+            collected=False,
+        )
+        assert bi.judge_attempt(tmp_path, a, ["857"])["outcome"] == INFRA
+
+    def test_a_bare_number_takes_its_letters(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("64a", "PASS", 1), ("64b", "FAIL", 1)])
+        assert bi.judge_attempt(tmp_path, a, ["64"])["outcome"] == FAIL
+        assert bi.matches("64b", "64") and not bi.matches("640", "64")
+        assert not bi.matches("64b", "64a")
+
+    def test_judge_queue(self, tmp_path: Path) -> None:
+        a = _att(tmp_path, "done", [("1", "PASS", 1)])
+        state = {
+            "jobs": [
+                {
+                    "id": "j1",
+                    "state": "done",
+                    "attempts": [{"verdict": "evicted", "dest": "x"}, a],
+                    "bisect": {"commit": "c1"},
+                },
+                {
+                    "id": "j2",
+                    "state": "pending",
+                    "attempts": [],
+                    "bisect": {"commit": "c2"},
+                },
+                {"id": "other", "state": "done", "attempts": [a]},
+            ]
+        }
+        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        out = bi.judge_queue(tmp_path, ["1"])
+        assert [(r["commit"], r["outcome"]) for r in out] == [
+            ("c1", PASS),
+            ("c2", INFRA),
+        ]
+
+
+# -- the runner over fake hosts ------------------------------------------
+
+
+def sha(i: int) -> str:
+    return f"{i:040x}"
+
+
+class Fake:
+    """Builds and queues for a bisect: commit index >= first_bad fails;
+    the indices in no_build do not build."""
+
+    def __init__(self, n: int, first_bad: int) -> None:
+        self.commits = [sha(i) for i in range(n)]
+        self.first_bad = first_bad
+        self.no_build: set[int] = set()
+        self.trees: dict[str, str] = {}
+        self.builds: list[tuple[str, str]] = []
+        self.queues: list[str] = []
+        self.removed: list[str] = []
+        self.oracle = self.default_oracle
+
+    def default_oracle(
+        self, i: int, job: dict[str, Any]
+    ) -> list[tuple[str, str, int]]:
+        status = "FAIL" if i >= self.first_bad else "PASS"
+        return [(t, status, 2) for t in job["only"]]
+
+    def install(self, mp: pytest.MonkeyPatch) -> None:
+        mp.setattr(bh.Git, "ensure", lambda g, shas: None)
+        mp.setattr(
+            bh.Git, "worktree", lambda g, p, s: self.trees.__setitem__(p, s)
+        )
+        mp.setattr(
+            bh.Git, "remove_worktree", lambda g, p: self.removed.append(p)
+        )
+        mp.setattr(bh, "build", self.build)
+        mp.setattr(bh, "start_queue", self.start_queue)
+        mp.setattr(
+            bh,
+            "queue_state",
+            lambda h, q: (
+                "done" if (Path(q) / "summary.json").exists() else "dead"
+            ),
+        )
+
+    def build(self, host: bh.Host, tree: str, log: Path, *a: Any, **k: Any):
+        s = self.trees[tree]
+        self.builds.append((host.name, s))
+        if self.commits.index(s) in self.no_build:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("llite/file.c:1:1: error: bad\n")
+            return False, 2.0
+        return True, 2.0
+
+    def start_queue(self, host: bh.Host, qdir: str) -> None:
+        self.queues.append(qdir)
+        q = Path(qdir)
+        state = json.loads((q / sq.STATE).read_text())
+        for job in state["jobs"]:
+            sha_ = job["bisect"]["commit"]
+            tree = state["config"]["shapes"][job["shape"]]["lustre_tree"]
+            assert self.trees[tree] == sha_
+            i = self.commits.index(sha_)
+            dest = q / "jobs" / job["id"] / "logs"
+            dest.mkdir(parents=True)
+            (dest / "results.yml").write_text(
+                results_yml(job["suite"], self.oracle(i, job), "now")
+                + "        status: PASS\n"
+            )
+            job["attempts"] = [{"verdict": "done", "dest": f"jobs/{job['id']}"}]
+            job["state"] = "done"
+        (q / sq.STATE).write_text(json.dumps(state))
+        (q / "summary.json").write_text("{}")
+
+
+def _args(tmp: Path, repo: Path, **kw: Any) -> argparse.Namespace:
+    base = dict(
+        lustre_tree=str(repo),
+        good=None,
+        bad=None,
+        suite="sanity",
+        only=["1"],
+        judge=None,
+        script=None,
+        env=None,
+        iterations=1,
+        repeats=None,
+        fail_rate=None,
+        confidence=0.95,
+        infra_retries=1,
+        setup_fail_is_bad=False,
+        ways=3,
+        no_check_ends=False,
+        os_target="rocky9",
+        kernel=None,
+        zfs=False,
+        configure=None,
+        shape=None,
+        vcpus=None,
+        mem=None,
+        mdt_disks=None,
+        ost_disks=None,
+        disk_size=None,
+        fresh_vm=False,
+        slow=False,
+        short_timeouts=False,
+        debug_logs=False,
+        job_timeout=None,
+        disk_floor=None,
+        host=None,
+        max_vms=2,
+        prefix=None,
+        dir=str(tmp / "bisect"),
+        worktree_dir=str(tmp / "wt"),
+        keep_worktrees=False,
+        dry_run=False,
+        json=True,
+    )
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> tuple[Path, list[str]]:
+    """A git repository with 30 commits."""
+    r = tmp_path / "repo"
+    r.mkdir()
+    env = {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "HOME": str(tmp_path),
+        "PATH": "/usr/bin:/bin",
+    }
+    subprocess.run(["git", "init", "-q", str(r)], check=True, env=env)
+    for i in range(30):
+        (r / "f").write_text(f"{i}\n")
+        subprocess.run(["git", "-C", str(r), "add", "f"], check=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(r), "commit", "-qm", f"c{i}"], check=True, env=env
+        )
+    out = subprocess.run(
+        ["git", "-C", str(r), "rev-list", "--reverse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    return r, out
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch, repo: tuple[Path, list[str]]) -> Fake:
+    f = Fake(30, 17)
+    f.commits = repo[1]
+    f.install(monkeypatch)
+    monkeypatch.setattr(bi.Bisect, "sleep", lambda self, s: None, raising=False)
+    monkeypatch.setattr(bi.time, "sleep", lambda s: None)
+    return f
+
+
+def _report(tmp: Path) -> dict[str, Any]:
+    return json.loads((tmp / "bisect" / bi.REPORT).read_text())
+
+
+class TestRun:
+    def test_finds_the_first_bad_commit(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        capsys: Any,
+    ) -> None:
+        r, shas = repo
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[2], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_OK
+        rep = _report(tmp_path)
+        assert rep["result"]["status"] == "found"
+        assert rep["result"]["first_bad"] == shas[17]
+        assert rep["result"]["last_good"] == shas[16]
+        assert rep["result"]["first_bad_subject"].startswith("c17")
+        assert rep["commits"] == 26
+        # each commit built once
+        built = [s for _, s in fake.builds]
+        assert len(built) == len(set(built))
+        # worktrees beside, removed at the end
+        assert fake.removed and all("wt-bisect-" in p for p in fake.removed)
+        assert (
+            json.loads(capsys.readouterr().out)["result"]["status"] == "found"
+        )
+        lines = bi.report_lines(rep)
+        assert lines[0].startswith(f"First bad commit: {shas[17]}")
+
+    def test_the_queue_it_writes(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        r, shas = repo
+        bi.cmd_bisect_commits(
+            _args(
+                tmp_path,
+                r,
+                good=shas[0],
+                bad=shas[-1],
+                only=["64d 64e"],
+                judge=["64e"],
+                iterations=3,
+                fresh_vm=True,
+                prefix="co110-b",
+                configure="--disable-gss",
+            )
+        )
+        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        cfg = q["config"]
+        assert cfg["lustre_tree"].endswith("each-shape-has-its-own-tree")
+        assert cfg["prefix"] == "co110-b" and cfg["keep_mounted"] is False
+        # The builds took --configure; a deploy given it would build again.
+        assert cfg["deploy_opts"] == []
+        job = q["jobs"][0]
+        assert job["max_attempts"] == 1 and job["fresh"] is True
+        assert job["only"] == ["64d", "64e"]
+        assert "ONLY_REPEAT=3" in job["env"]
+        assert all("lustre_tree" in s for s in cfg["shapes"].values())
+
+    def test_a_build_failure_leaves_a_range(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        r, shas = repo
+        fake.no_build = {16}
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_AMBIGUOUS
+        res = _report(tmp_path)["result"]
+        assert res["candidates"] == shas[16:18]
+        assert res["untestable"] == {shas[16]: "build-failed"}
+
+    def test_good_endpoint_failing_stops(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        r, shas = repo
+        fake.first_bad = 0
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_STOPPED
+        assert (
+            "fails on the good commit" in _report(tmp_path)["result"]["reason"]
+        )
+
+    def test_resume_after_a_stop(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        real = bi.Bisect.judge_round
+        calls = {"n": 0}
+
+        def judge(self: bi.Bisect, rnd: dict, errors: list) -> None:
+            calls["n"] += 1
+            if rnd["n"] == 2 and calls["n"] == 2:
+                raise bi.Stopped()
+            real(self, rnd, errors)
+
+        monkeypatch.setattr(bi.Bisect, "judge_round", judge)
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_ERROR
+        state = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        assert len(state["rounds"]) == 2 and not state["rounds"][1]["judged"]
+        builds, queues = len(fake.builds), len(fake.queues)
+        rc = bi.cmd_bisect_resume(
+            argparse.Namespace(
+                dir=str(tmp_path / "bisect"), ways=None, json=True
+            )
+        )
+        assert rc == bi.EXIT_OK
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+        state = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        # Round 2 was neither rebuilt nor rerun.
+        r2 = set(state["rounds"][1]["runs"])
+        later = [s for _, s in fake.builds[builds:]]
+        assert not r2 & set(later)
+        assert fake.queues[queues - 1] not in fake.queues[queues:]
+        # and no commit ran in two rounds
+        seen: dict[str, int] = {}
+        for rec in state["runs"]:
+            seen.setdefault(rec["commit"], rec["round"])
+            assert seen[rec["commit"]] == rec["round"]
+
+    def test_flaky_with_a_fail_rate(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        r, shas = repo
+        import random
+
+        rng = random.Random(3)
+
+        def oracle(i: int, job: dict) -> list:
+            bad = i >= fake.first_bad and rng.random() < 0.5
+            return [(t, "FAIL" if bad else "PASS", 2) for t in job["only"]]
+
+        fake.oracle = oracle
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1], fail_rate=0.5)
+        )
+        rep = _report(tmp_path)
+        if rc == bi.EXIT_OK:
+            assert rep["result"]["first_bad"] == shas[17]
+            c = rep["result"]["confidence"]
+            assert c["wrong_chance"] <= 0.05
+        else:
+            assert rep["result"]["status"] == "stopped"
+
+    def test_two_hosts(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        remote_root = tmp_path / "remote"
+
+        def run(
+            h: bh.Host,
+            cmd: list,
+            timeout: float = 600,
+            out: Any = None,
+            check: bool = False,
+        ) -> subprocess.CompletedProcess:
+            if cmd[:2] == ["sh", "-c"]:
+                # Tool checks and path tests: everything there, no path.
+                return subprocess.CompletedProcess(cmd, 0, "no\nok\n")
+            assert cmd[:2] == ["mkdir", "-p"]
+            Path(cmd[2]).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 0, "")
+
+        monkeypatch.setattr(bh.Host, "run", run)
+        monkeypatch.setattr(
+            bh.Host, "rsync_to", lambda h, src, dest: shutil.copy(src, dest)
+        )
+        monkeypatch.setattr(
+            bh.Host,
+            "rsync_from",
+            lambda h, src, dest: shutil.copytree(src, dest, dirs_exist_ok=True),
+        )
+        hosts = [
+            "local:vms=1,prefix=co110-b",
+            f"far:ssh=u@far,dir={remote_root},ltvm=/x/ltvm,vms=3,prefix=co111-b",
+        ]
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1], host=hosts, ways=4)
+        )
+        assert rc == bi.EXIT_OK
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+        where = {h for h, _ in fake.builds}
+        assert where == {"local", "far"}
+        far = [q for q in fake.queues if q.startswith(str(remote_root))]
+        assert far and all("/rounds/" in q for q in far)
+        # the far host got three times the local host's runs
+        state = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        rnd = state["rounds"][0]
+        n = {h: sum(rnd["runs"][s] for s in v) for h, v in rnd["hosts"].items()}
+        assert n["far"] >= 2 * n["local"]
+
+    def test_script_mode(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        script = tmp_path / "t.sh"
+        script.write_text("test -e $MOUNT\n")
+        installed: list[str] = []
+        monkeypatch.setattr(
+            bi, "install_script", lambda h, tree, text: installed.append(text)
+        )
+        rc = bi.cmd_bisect_commits(
+            _args(
+                tmp_path,
+                r,
+                good=shas[0],
+                bad=shas[-1],
+                suite=None,
+                only=None,
+                script=str(script),
+            )
+        )
+        assert rc == bi.EXIT_OK
+        assert installed and installed[0] == "test -e $MOUNT\n"
+        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        assert q["jobs"][0]["suite"] == bi.SCRIPT_SUITE
+        assert q["jobs"][0]["only"] == ["1"]
+
+    def test_dry_run(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        capsys: Any,
+    ) -> None:
+        r, shas = repo
+        rc = bi.cmd_bisect_commits(
+            _args(
+                tmp_path,
+                r,
+                good=shas[0],
+                bad=shas[-1],
+                dry_run=True,
+                fail_rate=0.5,
+            )
+        )
+        assert rc == bi.EXIT_OK
+        out = json.loads(capsys.readouterr().out)
+        assert out["commits"] == 28 and len(out["first_round"]) == 3
+        assert not fake.builds and not (tmp_path / "bisect").exists()
+
+    def test_status(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        capsys: Any,
+    ) -> None:
+        r, shas = repo
+        bi.cmd_bisect_commits(_args(tmp_path, r, good=shas[0], bad=shas[-1]))
+        capsys.readouterr()
+        bi.cmd_bisect_status(
+            argparse.Namespace(dir=str(tmp_path / "bisect"), json=True)
+        )
+        st = json.loads(capsys.readouterr().out)
+        assert st["runner"] is False and st["result"]["status"] == "found"
+
+
+class TestArgs:
+    def test_bad_combinations(self, tmp_path: Path, repo: Any) -> None:
+        r, shas = repo
+        for kw in (
+            {"script": "x", "suite": "sanity"},
+            {"suite": None},
+            {"only": ["1"], "judge": ["2"]},
+            {"fail_rate": 2.0},
+            {"ways": 0},
+        ):
+            with pytest.raises(SystemExit):
+                bi.config_from_args(_args(tmp_path, r, **kw))
+
+    def test_range_must_be_a_line(self, repo: Any) -> None:
+        r, shas = repo
+        with pytest.raises(SystemExit):
+            bi.commit_range(r, shas[5], shas[2])
+        assert bi.commit_range(r, shas[2], shas[5]) == shas[2:6]
+
+    def test_hosts(self) -> None:
+        h = bh.parse_host(
+            "sk:ssh=p@s,port=22163,dir=/d,ltvm=/d/ltvm,vms=6", 2, "b"
+        )
+        assert (h.ssh, h.port, h.vms, h.prefix, h.remote) == (
+            "p@s",
+            22163,
+            6,
+            "b",
+            True,
+        )
+        assert h.argv(["ls", "a b"])[-1] == "ls 'a b'"
+        assert "-p" in h.argv(["x"])
+        assert bh.parse_host("local", 2, "b").argv(["x"]) == ["x"]
+        for bad in (
+            "sk",
+            "local:ssh=x",
+            "sk:ssh=x",
+            "x:vms=0",
+            "x:foo=1",
+            "sk:ssh=a,dir=rel,ltvm=l",
+            ":vms=1",
+        ):
+            with pytest.raises(ValueError):
+                bh.parse_host(bad, 2, "b")
+
+
+class TestGit:
+    def test_bundle_holds_only_what_is_missing(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        refs_before = subprocess.run(
+            ["git", "-C", str(r), "for-each-ref"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        g = bh.Git(bh.Host("far", ssh="x", dir="/d", ltvm="l"), r, tmp_path)
+        full = g._bundle([shas[10]], [], [])
+        thin = g._bundle([shas[20]], [], [shas[10]])
+        assert thin.stat().st_size < full.stat().st_size
+        dest = tmp_path / "dest.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(dest)], check=True)
+        for b in (full, thin):
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(dest),
+                    "fetch",
+                    "-q",
+                    str(b),
+                    "+refs/ltvm-bisect/*:refs/ltvm-bisect/*",
+                ],
+                check=True,
+            )
+        assert (
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(dest),
+                    "cat-file",
+                    "-e",
+                    f"{shas[20]}^{{commit}}",
+                ]
+            ).returncode
+            == 0
+        )
+        # the user's repository gained no ref
+        assert (
+            refs_before
+            == subprocess.run(
+                ["git", "-C", str(r), "for-each-ref"],
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+
+    def test_local_worktree(self, tmp_path: Path, repo: Any) -> None:
+        r, shas = repo
+        g = bh.Git(bh.Host("local"), r, tmp_path)
+        wt = str(tmp_path / "wt-1")
+        g.worktree(wt, shas[3])
+        assert (Path(wt) / "f").read_text() == "3\n"
+        g.worktree(wt, shas[7])
+        assert (Path(wt) / "f").read_text() == "7\n"
+        assert (r / "f").read_text() == "29\n"
+        g.remove_worktree(wt)
+        assert not Path(wt).exists()
+
+    def test_nearest_worktree_is_reused(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        state = {
+            "id": "b1",
+            "repo": str(r),
+            "config": {"worktree_dir": str(tmp_path)},
+            "hosts": [bh.Host("local").to_dict()],
+            "commits": shas,
+            "worktrees": {"local": {"/w1": shas[3], "/w2": shas[20]}},
+        }
+        b = bi.Bisect(tmp_path, state, True)
+        taken: set[str] = set()
+        assert b.worktree_for(b.hosts[0], shas[18], taken) == "/w2"
+        assert b.worktree_for(b.hosts[0], shas[19], taken) == "/w1"
+        new = b.worktree_for(b.hosts[0], shas[5], taken)
+        assert new.endswith("wt-bisect-b1-3")
+        # A worktree still holding the commit is the one it gets.
+        b.state["worktrees"]["local"]["/w1"] = shas[3]
+        assert b.worktree_for(b.hosts[0], shas[3], set()) == "/w1"
+
+    def test_a_path_that_is_not_ours_is_refused(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        g = bh.Git(bh.Host("local"), r, tmp_path)
+        other = tmp_path / "someone"
+        other.mkdir()
+        (other / "keep").write_text("x")
+        with pytest.raises(bh.HostError):
+            g.worktree(str(other), shas[3])
+        with pytest.raises(bh.HostError):
+            g.remove_worktree(str(other))
+        assert (other / "keep").exists()
+
+    def test_a_side_branch_good_commit_is_refused(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        env = {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "HOME": str(tmp_path),
+            "PATH": "/usr/bin:/bin",
+        }
+
+        def g(*a: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(r), *a],
+                check=True,
+                env=env,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        g("checkout", "-q", "-b", "side", shas[10])
+        (r / "s").write_text("s\n")
+        g("add", "s")
+        g("commit", "-qm", "side")
+        side = g("rev-parse", "HEAD")
+        g("checkout", "-q", "-")
+        g("merge", "-q", "--no-ff", "-m", "merge", "side")
+        merge = g("rev-parse", "HEAD")
+        with pytest.raises(SystemExit):
+            bi.commit_range(r, side, merge)
+        assert bi.commit_range(r, shas[28], merge)[0] == shas[28]
+
+
+class TestBuildFailures:
+    @pytest.mark.parametrize(
+        "text,kind",
+        [
+            ("configure: error: no kernel\n", bh.CODE),
+            ("llite/file.c:12:3: error: unknown type\n", bh.CODE),
+            ("make[2]: *** [Makefile:9: all] Error 2\n", bh.HOST),
+            ('modpost: "ldiskfs_x" [osd_ldiskfs.ko] undefined!\n', bh.CODE),
+            ("error: Kernel build-tree not found: /x\n", bh.HOST),
+            ("Error: short-name resolution enforced\n", bh.HOST),
+            ("", bh.HOST),
+        ],
+    )
+    def test_kind(self, text: str, kind: str) -> None:
+        assert bh.build_failure(text) == kind
+
+    def test_a_host_failure_is_retried_not_skipped(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        failed: set[str] = set()
+
+        def build(host: bh.Host, tree: str, log: Path, *a: Any, **k: Any):
+            s = fake.trees[tree]
+            fake.builds.append((host.name, s))
+            if s == shas[16] and s not in failed:
+                failed.add(s)
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_text("error: Kernel build-tree not found\n")
+                return False, 1.0
+            return True, 2.0
+
+        monkeypatch.setattr(bh, "build", build)
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_OK
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+        assert [s for _, s in fake.builds].count(shas[16]) == 2
+
+    def test_host_failures_on_an_endpoint_stop_it(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def build(host: bh.Host, tree: str, log: Path, *a: Any, **k: Any):
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("error: Kernel build-tree not found\n")
+            return False, 1.0
+
+        monkeypatch.setattr(bh, "build", build)
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        )
+        assert rc == bi.EXIT_STOPPED
+        assert "(unclear)" in _report(tmp_path)["result"]["reason"]
+
+
+class TestReview:
+    """Cases from the review of the first version."""
+
+    def test_judging_a_round_twice_counts_its_runs_once(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        real = bi.Bisect.judge_round
+        calls = {"n": 0}
+
+        def judge(self: bi.Bisect, rnd: dict, errors: list) -> None:
+            calls["n"] += 1
+            real(self, rnd, errors)
+            if calls["n"] == 1:
+                # Stopped after the runs were saved, before the next
+                # round: as if the round were never marked judged.
+                rnd["judged"] = False
+                self.save()
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(bi.Bisect, "judge_round", judge)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        assert bi.cmd_bisect_commits(a) == bi.EXIT_ERROR
+        before = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        n1 = len(before["runs"])
+        assert (
+            bi.cmd_bisect_resume(
+                argparse.Namespace(
+                    dir=str(tmp_path / "bisect"), ways=None, json=True
+                )
+            )
+            == bi.EXIT_OK
+        )
+        after = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        r1 = [x for x in after["runs"] if x["round"] == 1]
+        assert len(r1) == n1
+        assert len({x["job"] for x in r1}) == len(r1)
+
+    def test_a_lost_queue_leaves_the_round_for_resume(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def state(h: bh.Host, q: str) -> str:
+            raise bh.HostError("ssh: no route to host")
+
+        monkeypatch.setattr(bh, "queue_state", state)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        assert bi.cmd_bisect_commits(a) == bi.EXIT_ERROR
+        st = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        assert st["runs"] == [] and not st["rounds"][0]["judged"]
+        monkeypatch.setattr(
+            bh,
+            "queue_state",
+            lambda h, q: (
+                "done" if (Path(q) / "summary.json").exists() else "dead"
+            ),
+        )
+        n = len(fake.queues)
+        assert (
+            bi.cmd_bisect_resume(
+                argparse.Namespace(
+                    dir=str(tmp_path / "bisect"), ways=None, json=True
+                )
+            )
+            == bi.EXIT_OK
+        )
+        # Round 1's queue was followed, not planned and started again.
+        assert not any("/rounds/1/" in q for q in fake.queues[n:])
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+
+    def test_a_host_failing_before_its_queue_is_charged(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def ensure(g: bh.Git, s: list) -> None:
+            raise bh.HostError("cannot reach the repository")
+
+        monkeypatch.setattr(bh.Git, "ensure", ensure)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1], infra_retries=1)
+        assert bi.cmd_bisect_commits(a) == bi.EXIT_STOPPED
+        rep = _report(tmp_path)
+        assert "could not be tested (unclear)" in rep["result"]["reason"]
+        assert len(rep["rounds"]) == 2
+
+    def test_a_worker_error_is_charged_with_its_cause(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def worktree_for(self: bi.Bisect, h: bh.Host, sha: str, t: set) -> str:
+            raise bh.HostError("git worktree: index.lock exists")
+
+        monkeypatch.setattr(bi.Bisect, "worktree_for", worktree_for)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1], infra_retries=0)
+        bi.cmd_bisect_commits(a)
+        st = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        assert st["runs"]
+        assert all("index.lock" in x["why"] for x in st["runs"])
+
+    def test_a_launch_that_fails_is_left_to_the_polls(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        real = bh.start_queue
+        calls = {"n": 0}
+
+        def start(h: bh.Host, q: str) -> None:
+            calls["n"] += 1
+            real(h, q)
+            if calls["n"] == 1:
+                raise bh.HostError("ssh: reply lost")
+
+        monkeypatch.setattr(bh, "start_queue", start)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        assert bi.cmd_bisect_commits(a) == bi.EXIT_OK
+        st = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        assert not any(x["outcome"] == INFRA for x in st["runs"])
+
+    def test_disk_floor_as_the_parser_gives_it(self, tmp_path: Path) -> None:
+        for v in ("0", "15", "15G", "500M"):
+            ns = _args(tmp_path, Path("."), good="a", bad="b")
+            ns.disk_floor = v
+            assert bi.config_from_args(ns)["disk_floor"] == v
+
+    def test_an_older_state_is_not_resumed(self, tmp_path: Path) -> None:
+        d = tmp_path / "b"
+        d.mkdir()
+        (d / bi.STATE).write_text(json.dumps({"version": 1}))
+        with pytest.raises(SystemExit):
+            bi.load_state(d)
+
+    def test_the_controller_needs_rsync_for_a_remote_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            bh.shutil, "which", lambda t: None if t == "rsync" else "/x"
+        )
+        bh.check_controller([bh.parse_host("local", 1, "p")])
+        with pytest.raises(bh.HostError, match="rsync"):
+            bh.check_controller(
+                [bh.parse_host("far:ssh=me@far,dir=/d,ltvm=l", 1, "p")]
+            )
+
+    def test_queue_state_tells_a_missing_flock_from_a_live_runner(
+        self, tmp_path: Path
+    ) -> None:
+        q = tmp_path / "q"
+        q.mkdir()
+        (q / ".runner.lock").write_text("")
+        h = bh.Host("local")
+        assert bh.queue_state(h, str(q)) == "dead"
+        orig = bh.Host.sh
+
+        def sh(self: bh.Host, script: str, **k: Any) -> str:
+            return orig(
+                self, script.replace("flock -n", "no-such-flock -n"), **k
+            )
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(bh.Host, "sh", sh)
+            with pytest.raises(bh.HostError):
+                bh.queue_state(h, str(q))
+
+    @pytest.mark.parametrize(
+        "text,kind",
+        [
+            (
+                "foo.c:3:1: fatal error: No space left on device\n"
+                "make[2]: *** [Makefile:123: foo.o] Error 1\n",
+                bh.HOST,
+            ),
+            ("cc1: out of memory allocating 65536 bytes\n", bh.HOST),
+            ("make[2]: *** [Makefile:1: a.o] Error 1\n", bh.HOST),
+        ],
+    )
+    def test_the_host_s_trouble_wins(self, text: str, kind: str) -> None:
+        assert bh.build_failure(text) == kind
+
+    def test_only_this_build_s_log_is_read(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        # An old line in the log from an earlier build must not make a
+        # host failure look like the code's.
+        logs = tmp_path / "bisect" / "builds"
+        logs.mkdir(parents=True)
+        for s in shas:
+            (logs / f"{s[:12]}.local.log").write_text("x.c:1:1: error: old\n")
+        tries: dict[str, int] = {}
+
+        def build(host: bh.Host, tree: str, log: Path, *a: Any, **k: Any):
+            s = fake.trees[tree]
+            tries[s] = tries.get(s, 0) + 1
+            if tries[s] == 1:
+                with open(log, "a") as f:
+                    f.write("error: Kernel build-tree not found\n")
+                return False, 1.0
+            return True, 1.0
+
+        monkeypatch.setattr(bh, "build", build)
+        a = _args(tmp_path, r, good=shas[0], bad=shas[-1], infra_retries=2)
+        assert bi.cmd_bisect_commits(a) == bi.EXIT_OK
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"only": ["  "]},
+            {"shape": "single:target=rocky8"},
+            {"arch": "aarch64"},
+        ],
+    )
+    def test_bad_arguments(self, tmp_path: Path, repo: Any, kw: dict) -> None:
+        with pytest.raises(SystemExit):
+            bi.config_from_args(_args(tmp_path, repo[0], **kw))
+
+    def test_no_vms(self, tmp_path: Path, repo: Any) -> None:
+        with pytest.raises(SystemExit):
+            bi.hosts_from_args(_args(tmp_path, repo[0], max_vms=0))
+
+    def test_resume_wants_ways(
+        self, tmp_path: Path, repo: Any, fake: Fake
+    ) -> None:
+        r, shas = repo
+        bi.cmd_bisect_commits(_args(tmp_path, r, good=shas[0], bad=shas[-1]))
+        with pytest.raises(SystemExit):
+            bi.cmd_bisect_resume(
+                argparse.Namespace(
+                    dir=str(tmp_path / "bisect"), ways=0, json=True
+                )
+            )
+
+    def test_two_bisects_with_one_name_share_no_path(
+        self, tmp_path: Path
+    ) -> None:
+        a = bi.bisect_id(tmp_path / "x" / "run")
+        b = bi.bisect_id(tmp_path / "y" / "run")
+        assert a != b and a.startswith("run-")
+
+    def test_the_bundle_carries_the_version_tags(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        env = {
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "HOME": str(tmp_path),
+            "PATH": "/usr/bin:/bin",
+        }
+        subprocess.run(
+            ["git", "-C", str(r), "tag", "-a", "-m", "v", "2.17.50", shas[5]],
+            check=True,
+            env=env,
+        )
+        g = bh.Git(bh.Host("far", ssh="x", dir="/d", ltvm="l"), r, tmp_path)
+        assert g._version_tags([shas[10], shas[12]]) == ["2.17.50"]
+        b = g._bundle([shas[10]], ["2.17.50"], [])
+        dest = tmp_path / "dest.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(dest)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(dest),
+                "fetch",
+                "-q",
+                str(b),
+                "+refs/ltvm-bisect/*:refs/ltvm-bisect/*",
+                "+refs/tags/*:refs/tags/*",
+            ],
+            check=True,
+        )
+        out = subprocess.run(
+            ["git", "-C", str(dest), "describe", "--match", "[0-9]*", shas[10]],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert out.startswith("2.17.50-5-g")
