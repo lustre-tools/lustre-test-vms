@@ -6,11 +6,6 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## In progress
 
-- **Cluster-wide memory snapshots.**  Save every node of a mounted
-  cluster (RAM, device state, disks) together and restore it in
-  seconds, many times from one snapshot.  Removes the ~150 s cleanup
-  and setup a test run pays, and makes reproduction retries and bisect
-  steps cheap.  (Test-time angle A18.)
 - **LNet routers and multi-fabric clusters.**  A router role in
   `cluster create`, nodes on different LNet networks (tcp, o2ib over
   shmrdma) with routes between them, and multi-rail nodes.
@@ -29,6 +24,13 @@ here starts, say so in its entry; when it lands, delete the entry.
   spread over this host and Sookie.  An 8 way split finds the culprit
   in 3,000 commits in about 4 rounds instead of 12.  Cluster snapshots
   make each step cheaper.
+
+- **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Run
+  failover pairs, SoftRoCE and extra NICs, aarch64 and preallocated
+  disks, which are allowed but untested; support shmrdma and p2pmem
+  nodes (the daemon's RDMA state would have to be saved too); take the
+  deploy lock in start, stop and set, and write the cluster record
+  before cluster deploy releases its node locks.
 
 ## Test time
 
