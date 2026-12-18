@@ -176,7 +176,7 @@ def unsupported(vm: VMInfo) -> list[str]:
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
     if passthrough:
         why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
-    if vm.nvme_sizes:
+    if vm.nvme_sizes or vm.ost_pi:
         why.append("local NVMe disks (QEMU's NVMe device cannot migrate)")
     return why
 

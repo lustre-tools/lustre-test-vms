@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from . import staging_sources, vm_claim
+from . import nvme_pi, staging_sources, vm_claim
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -464,6 +464,12 @@ def deploy_to_vm(
 
     Raises RuntimeError on failure.
     """
+    if vm.ost_pi and (
+        fstype == "zfs" or ram_osts or ost_count not in (None, 0)
+    ):
+        raise RuntimeError(
+            "--ost-pi requires ldiskfs and the VM's configured OSTs"
+        )
     if not userspace_only:
         _check_btf_base(vm, staging)
     try:
@@ -599,6 +605,7 @@ def _deploy_to_vm(
             vm.ost_disks,
             vm.disk_size,
             os_family=os_family,
+            pi_vm=vm if vm.ost_pi else None,
         )
 
     if ost_count is not None:
@@ -989,6 +996,7 @@ def configure_test_disks(
     os_family: str = "rhel",
     *,
     before: str = "",
+    pi_vm: VMInfo | None = None,
 ) -> None:
     """Write OSTCOUNT/OSTDEV*/MDSCOUNT/MDSDEV*/OSTSIZE into cfg/local.sh.
 
@@ -996,7 +1004,11 @@ def configure_test_disks(
     starting at /dev/vdb (vda = rootfs).
     """
     testdir = f"{lustre_libdir(os_family)}/tests"
-    script = test_disks_script(mdt_disks, ost_disks, disk_size_bytes, os_family)
+    if pi_vm is not None:
+        nvme_pi.require_devices(ip, pi_vm.name, ost_disks)
+    script = test_disks_script(
+        mdt_disks, ost_disks, disk_size_bytes, os_family, pi_vm=pi_vm
+    )
     try:
         r = run_ssh(ip, before + script, timeout=step_timeout())
     except SshTimeout as e:
@@ -1010,7 +1022,12 @@ def configure_test_disks(
 
 
 def test_disks_script(
-    mdt_disks: int, ost_disks: int, disk_size_bytes: int, os_family: str
+    mdt_disks: int,
+    ost_disks: int,
+    disk_size_bytes: int,
+    os_family: str,
+    *,
+    pi_vm: VMInfo | None = None,
 ) -> str:
     """Shell for configure_test_disks, also run under the guest clock lock."""
     testdir = f"{lustre_libdir(os_family)}/tests"
@@ -1033,8 +1050,16 @@ def test_disks_script(
     if ost_disks:
         lines.append(env_count("OSTCOUNT", ost_disks))
         for n in range(1, ost_disks + 1):
-            letter = chr(ord("a") + mdt_disks + n)
-            lines.append(f"OSTDEV{n}=/dev/vd{letter}")
+            if pi_vm is not None:
+                lines.extend(
+                    nvme_pi.config_lines(pi_vm.name, n, pi_vm.ost_pi, n)
+                )
+            else:
+                letter = chr(ord("a") + mdt_disks + n)
+                lines.append(f"OSTDEV{n}=/dev/vd{letter}")
+    if pi_vm is not None:
+        lines[0:0] = ["LTVM_PI_INTERVAL=()"]
+        lines.extend(nvme_pi.FLAKEY_CONFIG)
 
     # The framework sets these in init_clients_lists(), but init_gss()
     # (SHARED_KEY setup) runs first and uses both: an empty CLIENTS sends
@@ -1641,6 +1666,8 @@ def lustre_mount_vm(
             timeout=timeout,
             stream=out,
         )
+        if r.returncode == 0 and vm.ost_pi:
+            print(nvme_pi.verify_mount(vm.ip, libdir), file=out)
         return r.returncode
     except subprocess.TimeoutExpired as e:
         print(

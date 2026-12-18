@@ -411,6 +411,7 @@ def generate_local_sh(
     ost_count: int = 0,
     ost_files: OstFilePlan | None = None,
     shared_nfs: bool = False,
+    ost_pi: dict[str, str] | None = None,
 ) -> str:
     """Generate the cluster block for cfg/local.sh.
 
@@ -438,7 +439,8 @@ def generate_local_sh(
 
     ``shared_nfs`` means every client has mounted the cluster share.
     """
-    from ltvm_pkg.deploy import env_count, fstype_line, ost_file_path
+    from . import nvme_pi
+    from .deploy import env_count, fstype_line, ost_file_path
 
     if fstype not in ("ldiskfs", "zfs"):
         raise ValueError(f"unsupported fstype: {fstype!r}")
@@ -515,6 +517,8 @@ def generate_local_sh(
         if ost_kb:
             lines.append(f"OSTSIZE={ost_kb}")
 
+        if ost_pi:
+            lines.extend(("LTVM_PI_INTERVAL=()", *nvme_pi.FLAKEY_CONFIG))
         ost_idx = 1
         for oss_node in oss_list:
             disk_offset = 1
@@ -529,8 +533,16 @@ def generate_local_sh(
                 disk_offset = 1 + oss_node.mdt_disks
 
             for d in range(oss_node.ost_disks):
-                letter = chr(ord("a") + disk_offset + d)
-                lines.append(f"OSTDEV{ost_idx}=/dev/vd{letter}")
+                mode = (ost_pi or {}).get(oss_node.name)
+                if mode:
+                    lines.extend(
+                        nvme_pi.config_lines(
+                            oss_node.name, d + 1, mode, ost_idx
+                        )
+                    )
+                else:
+                    letter = chr(ord("a") + disk_offset + d)
+                    lines.append(f"OSTDEV{ost_idx}=/dev/vd{letter}")
                 lines.append(f"ost{ost_idx}_HOST={oss_node.name}")
                 if oss_node.name in partner_of:
                     lines.append(
@@ -647,6 +659,7 @@ def _create_one_node(
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
+    ost_pi: str = "",
     pin: bool | None = None,
     page_reporting: bool | None = None,
     guest_reclaim: bool | None = None,
@@ -709,6 +722,8 @@ def _create_one_node(
     cmd += ["--ost-disks", str(node.ost_disks)]
     for nic in nics or []:
         cmd += ["--nic", nic]
+    if ost_pi and node.ost_disks:
+        cmd += ["--ost-pi", ost_pi]
     if nvme_sizes:
         from .vm_commands import _size_label
 
@@ -983,6 +998,7 @@ def _print_cluster_plan(
     node_kernels: dict[str, str | None],
     node_nvme: dict[str, list[int]],
     node_variants: dict[str, str | None] | None = None,
+    ost_pi: str = "",
     arch: str | None,
     kernel: str | None,
     variant: str,
@@ -1024,6 +1040,7 @@ def _print_cluster_plan(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
             f"disks={', '.join(disks) or 'none'}"
             + (f"  nvme={nvme}" if nvme else "")
+            + (f"  OST PI={ost_pi}" if ost_pi and node.ost_disks else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
             + (f"  variant={own_variant}" if own_variant else "")
@@ -1315,6 +1332,19 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if not any(n.is_mds for n in node_specs):
         die("cluster needs at least one node with mds role")
 
+    ost_pi = getattr(args, "ost_pi", None) or ""
+    if ost_pi:
+        from . import nvme_pi
+
+        if partners:
+            die("--ost-pi cannot be used with --failover")
+        oss_nodes = [n for n in node_specs if n.is_oss]
+        if not oss_nodes:
+            die("--ost-pi requires an OSS")
+        for node in oss_nodes:
+            if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
+                die(f"{node.name}: {problem}")
+
     node_nvme = _node_nvme_sizes(
         node_specs,
         getattr(args, "client_nvme", None) or [],
@@ -1440,6 +1470,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             node_kernels=node_kernels,
             node_nvme=node_nvme,
             node_variants=node_variants,
+            ost_pi=ost_pi,
             arch=arch,
             kernel=kernel,
             variant=variant,
@@ -1533,6 +1564,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
+                    ost_pi=ost_pi,
                     pin=getattr(args, "pin", None),
                     page_reporting=getattr(args, "page_reporting", None),
                     guest_reclaim=getattr(args, "guest_reclaim", None),
@@ -2549,6 +2581,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         fstype == "zfs" and not userspace_only and not client_only
     )
     ost_count_arg = getattr(args, "ost_count", None)
+    if (fstype == "zfs" or ost_count_arg) and any(
+        VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()
+    ):
+        die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
@@ -2798,12 +2834,24 @@ def _configure_cluster(
     the Lustre directory links and every node's cluster block, then the
     record and, with ``mount``, the mount."""
     # After each node's own disk block, so the cluster topology wins.
+    from . import nvme_pi
+
     disk_sizes = {}
+    ost_pi = {}
     for node in nodes:
         try:
-            disk_sizes[node.name] = VMInfo.load(node.name).disk_size
+            vm = VMInfo.load(node.name)
         except VMNotFound:
-            pass
+            continue
+        disk_sizes[node.name] = vm.disk_size
+        if node.is_oss and vm.ost_pi:
+            ost_pi[node.name] = vm.ost_pi
+            try:
+                nvme_pi.require_devices(vm.ip, node.name, vm.ost_disks)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                die(str(e))
+    if ost_pi and (fstype != "ldiskfs" or ost_count):
+        die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     ssh_opts = SSH_OPTS
     try:
         node_ips = {node.name: VMInfo.load(node.name).ip for node in nodes}
@@ -2859,6 +2907,7 @@ def _configure_cluster(
         ost_count=ost_count,
         ost_files=ost_files,
         shared_nfs=_setup_shared_nfs(cluster, node_ips),
+        **({"ost_pi": ost_pi} if ost_pi else {}),
     )
     print("\n--- Distributing cluster config (local.sh)...")
     print(local_sh)
@@ -3114,6 +3163,17 @@ def _run_llmount(
             server_only=server_only,
             ost_count=cluster.ost_count if ost_count is None else ost_count,
         )
+        if any(VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()):
+            from . import nvme_pi
+
+            try:
+                print(
+                    nvme_pi.verify_mount(
+                        node_vm.ip, lustre_dir, server_only=server_only
+                    )
+                )
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                die(str(e))
 
 
 def cmd_cluster_llmount(args: argparse.Namespace) -> None:

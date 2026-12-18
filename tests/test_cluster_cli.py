@@ -1337,7 +1337,7 @@ class TestCmdClusterLlmountBehavior:
                 vm_cluster.VMInfo,
                 "load",
                 side_effect=lambda n: MagicMock(
-                    ip=self._IPS[n], os_id="rocky9"
+                    ip=self._IPS[n], os_id="rocky9", ost_pi=""
                 ),
             ),
             patch.object(vm_cluster, "run") as run,
@@ -1635,6 +1635,7 @@ class TestCmdClusterDeployMountLimit:
             ],
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -1706,6 +1707,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             name="co3", nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}]
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="mofed",
@@ -1762,6 +1764,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             ],
         )
         srv = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="aarch64",
             variant="base",
@@ -1769,6 +1772,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             ip="10.0.0.5",
         )
         cli = MagicMock(
+            ost_pi="",
             os_id="rocky10-16k",
             arch="aarch64",
             variant="base",
@@ -1831,6 +1835,7 @@ class TestCmdClusterDeployIpFamily:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -1901,6 +1906,7 @@ class TestCmdClusterDeployOstCount:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2011,6 +2017,7 @@ class TestCmdClusterDeployMdtPlacement:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2117,6 +2124,7 @@ class TestCmdClusterDeployFstype:
             str(tree), "rocky9", arch="x86_64", kernel="k", variant="base"
         ).mkdir(parents=True, exist_ok=True)
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2244,6 +2252,7 @@ class TestCmdClusterDeployUserspaceOnly:
             ],
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -3018,6 +3027,7 @@ class TestCmdClusterDeployServersOrClients:
         def vm(name: str) -> MagicMock:
             client = name.endswith("c1")
             return MagicMock(
+                ost_pi="",
                 os_id="rocky9" if client else "rocky8",
                 arch="x86_64",
                 variant="base",

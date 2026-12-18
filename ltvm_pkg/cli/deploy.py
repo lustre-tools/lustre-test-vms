@@ -531,6 +531,14 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         )
 
     ost_count = getattr(args, "ost_count", None)
+    if vm.ost_pi and (
+        fstype == "zfs"
+        or getattr(args, "ram_osts", 0)
+        or ost_count not in (None, 0)
+    ):
+        return _error(
+            "--ost-pi requires ldiskfs and the VM's configured OSTs", use_json
+        )
     if ost_count is not None:
         if ost_count < 0:
             return _error("--ost-count must be 0 or more", use_json)

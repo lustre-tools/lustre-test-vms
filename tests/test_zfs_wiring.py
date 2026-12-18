@@ -247,7 +247,7 @@ class TestBuildLustreGuards:
 
 
 def _vm() -> MagicMock:
-    vm = MagicMock()
+    vm = MagicMock(ost_pi="")
     vm.ip = "192.168.100.99"
     vm.name = "co7-zfs"
     vm.mdt_disks = 0

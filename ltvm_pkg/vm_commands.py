@@ -843,6 +843,7 @@ _RESOURCE_FLAGS = {
     "ost_disks": "--ost-disks",
     "disk_size": "--disk-size",
     "nvme_sizes": "--nvme",
+    "ost_pi": "--ost-pi",
     "root_size": "--root-size",
     "kernel_args": "--kernel-args",
     "disable_nesting": "--disable-nesting",
@@ -978,6 +979,8 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     if not info_path.exists():
         return False
     vm = VMInfo.load(name)
+    if getattr(args, "ost_pi", None) and args.ost_pi != vm.ost_pi:
+        die(f"{name} already exists with a different OST PI layout")
     _warn_ignored_resource_flags(vm, args)
     if is_running(vm):
         wait_for_ssh(vm.ip, SSH_TIMEOUT)
@@ -1143,6 +1146,7 @@ def _allocate_and_persist_vm(
             disk_cache=getattr(args, "disk_cache", "") or "",
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
+            ost_pi=getattr(args, "ost_pi", None) or "",
             eth0_speed=getattr(args, "eth0_speed", None),
         )
         problem = numa_problem(
@@ -1186,6 +1190,7 @@ def _print_create_report(vm: VMInfo, args: argparse.Namespace) -> None:
                 + _disk_option_desc(vm.disk_dir, vm.disk_prealloc)
             )
             + f"\n  cache: {_cache_desc(vm)}"
+            + (f"\n  OST PI: {vm.ost_pi}" if vm.ost_pi else "")
             + (
                 f"\n  nvme:  {nvme_summary(vm.nvme_sizes)}"
                 if vm.nvme_sizes
@@ -1266,6 +1271,7 @@ def _print_create_plan(
         "disk_cache": getattr(args, "disk_cache", "") or "",
         "disk_prealloc": getattr(args, "disk_prealloc", "") or "",
         "nvme_sizes": getattr(args, "nvme_sizes", []),
+        "ost_pi": getattr(args, "ost_pi", None) or "",
         "eth0_speed": getattr(args, "eth0_speed", None),
         "owner_id": getattr(args, "owner_id", None),
     }
@@ -1322,6 +1328,8 @@ def _print_create_plan(
         disk_cache=plan["disk_cache"],
     )
     print(f"  cache:   {_cache_desc(planned)}")
+    if plan["ost_pi"]:
+        print(f"  OST PI:  {plan['ost_pi']}")
     if plan["nvme_sizes"]:
         print(f"  nvme:    {nvme_summary(plan['nvme_sizes'])}")
     print(f"  root:    {_size_label(root_size)}")
@@ -2024,6 +2032,17 @@ def cmd_create(args: argparse.Namespace) -> None:
     args.nvme_sizes = [
         parse_nvme_size(size) for size in getattr(args, "nvme", None) or []
     ]
+    if mode := getattr(args, "ost_pi", None):
+        from . import nvme_pi
+
+        if problem := nvme_pi.layout_problem(mode, args.ost_disks):
+            die(problem)
+        if getattr(args, "share_disks", False) or getattr(
+            args, "disks_from", None
+        ):
+            die("--ost-pi cannot be used with shared failover disks")
+        if getattr(args, "timewarp", False):
+            die("--ost-pi cannot be used with --timewarp")
     if getattr(args, "no_ksm", False) and is_macos():
         print(_NO_KSM_MACOS, file=sys.stderr)
     if (getattr(args, "numa_nodes", 0) or 0) < 0:
@@ -2587,6 +2606,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
                 vm.ost_disks,
                 disk_size_bytes=vm.disk_size,
                 os_family=os_family,
+                pi_vm=vm if vm.ost_pi else None,
             )
             if uses_own_lnet(vm):
                 configure_single_lnet(vm.ip, os_family=os_family)
@@ -2605,6 +2625,13 @@ def cmd_llmount(args: argparse.Namespace) -> None:
     except subprocess.TimeoutExpired:
         print(f"error: timeout after {timeout}s", file=sys.stderr)
         sys.exit(EXIT_TIMEOUT)
+    if not cleanup and r.returncode == 0 and vm.ost_pi:
+        from . import nvme_pi
+
+        try:
+            print(nvme_pi.verify_mount(vm.ip, libdir))
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            die(str(e))
     sys.exit(r.returncode)
 
 
@@ -2766,6 +2793,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
                 "nvme_sizes": vm.nvme_sizes,
+                "ost_pi": vm.ost_pi,
                 # QEMU cache mode of the root overlay and NVMe disks,
                 # and of the data disks (none when shared)
                 "disk_cache": {
@@ -2843,6 +2871,8 @@ def cmd_list(args: argparse.Namespace) -> None:
                 disks = f"mdt={e['mdt_disks']} ost={e['ost_disks']}"
             if e["nvme_sizes"]:
                 disks = f"{disks} nvme={nvme_summary(e['nvme_sizes'])}".lstrip()
+            if e["ost_pi"]:
+                disks = f"{disks} OST PI={e['ost_pi']}"
             deploy = _ago(e["last_deploy"]) if e["last_deploy"] else "-"
             boot = _ago(e["last_boot"]) if e["last_boot"] else "-"
             os_id = e.get("os_id") or "-"

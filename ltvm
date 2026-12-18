@@ -1942,6 +1942,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Repeat for more drives.",
     )
     _vm_create_args.add_argument(
+        "--ost-pi",
+        choices=("512", "4096", "mixed"),
+        help="Put ldiskfs OST disks on NVMe with T10 PI at this interval in "
+        "bytes. Mixed alternates 4096 and 512, starting at 4096.",
+    )
+    _vm_create_args.add_argument(
         "--share-disks",
         dest="share_disks",
         action="store_true",
@@ -3246,6 +3252,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="disk_size",
         default=None,
         help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
+    )
+    ccp.add_argument(
+        "--ost-pi",
+        choices=("512", "4096", "mixed"),
+        help="Put every OSS's ldiskfs OST disks on NVMe with T10 PI. "
+        "Same intervals as create --ost-pi.",
     )
     ccp.add_argument(
         "--client-nvme",

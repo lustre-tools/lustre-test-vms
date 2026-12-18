@@ -1676,7 +1676,7 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
-    vm = SimpleNamespace(mdt_disks=1, ost_disks=2, disk_size=1024)
+    vm = SimpleNamespace(mdt_disks=1, ost_disks=2, disk_size=1024, ost_pi="")
     monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
     monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
