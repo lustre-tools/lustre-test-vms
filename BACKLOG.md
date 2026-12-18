@@ -80,9 +80,6 @@ not yet done or dropped.
   when nothing is mounted; fewer, longer chunks.
 - **Ready images for every VM after the first** of a shape, not only
   some (suite queue follow-up).
-- **Density mode** (A26): pack VMs by measured host memory (KSM, free
-  page reporting) instead of reserved size, opt-in on dedicated test
-  hosts only.
 - **Skipped and unexercised test audit.**  Which subtests skip in
   ltvm runs and in autotest, and why, and which run but never reach
   the code they are named for (sanity 77n passes with T10 checksums on
