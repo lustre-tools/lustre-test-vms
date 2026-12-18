@@ -1,0 +1,1 @@
+obj-m := remote.o handoff.o self_ipi.o serviced_ipi.o
