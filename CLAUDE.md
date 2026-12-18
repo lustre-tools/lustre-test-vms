@@ -3233,8 +3233,11 @@ New features go to master through a pull request on
 what it adds and how it was tested, and CI passing before it merges.
 A feature is anything that adds a command, option, role or behaviour,
 or changes what an existing one does.  Bug fixes, test fixes and
-documentation corrections may be pushed straight to master.  When in
-doubt, open a PR.
+documentation corrections may be pushed straight to master.  A change
+that makes an existing command give the result it claims (a run that
+reports success for tests that never ran, a plan that drops the tests
+it was asked for, admission that overcommits the disk) is a bug fix,
+even when the fix needs a new option.  When in doubt, open a PR.
 
 ## Code Review Guidance
 
