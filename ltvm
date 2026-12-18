@@ -4382,7 +4382,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help="Stop after N reproductions over all workers (default 1); "
-        "until then the others run on.  0: no failure limit",
+        "until then the others run on, and a new machine takes the place "
+        "of each one frozen.  0: no failure limit",
     )
     sfp.add_argument(
         "--iterations",
@@ -4413,6 +4414,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="M",
         help="Bound a batch to M minutes per subtest (ONLY_MINUTES, "
         "default 10)",
+    )
+    sfp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=float,
+        default=30,
+        metavar="M",
+        help="A batch in which no iteration ends for M minutes is a hang: "
+        "a reproduction, frozen like a failure (default 30; 0: off)",
     )
     sfp.add_argument(
         "--dump",

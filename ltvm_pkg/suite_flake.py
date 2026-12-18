@@ -37,12 +37,14 @@ lctl-dk.log, dmesg.txt, crash/ and vmcore) and summary.json.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -66,6 +68,7 @@ STATE = "farm.json"
 LOG = "farm.log"
 SUMMARY = "summary.json"
 CONTROL = "control.json"
+LOCK = ".runner.lock"
 DEFAULT_PREFIX = "ltvmf"
 DEFAULT_WORKERS = 2
 # ONLY_REPEAT per batch: a batch is one auster run, and the farm counts
@@ -83,6 +86,10 @@ LOST_SECONDS = 600
 RETRY_PAUSE = 10
 # auster's exit status when a --stop-on-error subtest failed.
 STOP_NOW_RC = 111
+# A copy of a run back from the guest (rsync) may take this long.
+COLLECT_TIMEOUT = 1800
+# No iteration ended for this long: the subtest hangs.
+DEFAULT_HANG_MINUTES = 30
 
 # Worker states.
 MAKING = "making"
@@ -129,9 +136,35 @@ def _duration(row: dict[str, Any]) -> float | None:
         return None
 
 
+def selected(name: str, subtests: list[str]) -> bool:
+    """Whether result *name* is one of the farm's subtests: itself, or a
+    lettered member of a bare number (ONLY=56 runs 56a, 56b...)."""
+    for s in subtests:
+        if name == s:
+            return True
+        if s.isdigit() and re.fullmatch(rf"{s}[a-z]+", name):
+            return True
+    return False
+
+
+def stop_list(subtests: list[str]) -> str:
+    """auster's --stop-on-error list.  test-framework looks up
+    STOP_ON_ERROR_<the subtest that ran>, so a bare number stands for
+    every lettered subtest it selects."""
+    out: list[str] = []
+    letters = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+    for s in subtests:
+        out.append(s)
+        if s.isdigit():
+            out += [s + a for a in letters]
+            out += [s + a + b for a in letters for b in letters]
+    return ",".join(out)
+
+
 def judge(
     rows: list[dict[str, Any]],
     status: suite_run.RunStatus | None,
+    subtests: list[str] | None = None,
 ) -> dict[str, Any]:
     """What one batch was: its iterations, and whether it reproduced,
     hit infrastructure trouble, only skipped, or passed.
@@ -145,7 +178,11 @@ def judge(
     its = [
         r
         for r in rows
-        if r.get("status") and r["name"] not in suite_queue.FRAMEWORK_STEPS
+        if r.get("status")
+        and r["name"] not in suite_queue.FRAMEWORK_STEPS
+        # A subtest that runs another suite (sanity-compr's sanity)
+        # logs that suite's subtests too: they are not iterations.
+        and (subtests is None or selected(r["name"], subtests))
     ]
     framework = [
         r
@@ -218,15 +255,29 @@ def progress_command(run_id: str) -> str:
 
 
 def kill_command(run_id: str) -> str:
-    """Shell that stops a batch's run.sh and everything in its session."""
+    """Shell that stops a batch's run.sh and everything in its session,
+    and leaves a done file.  It signals only a live run.sh of this run,
+    and nothing once the run wrote its own done."""
     d = suite_run.run_dir(run_id)
+    me = shlex.quote(f"/{run_id}/run.sh")
     return (
-        f"pid=$(cat {d}/pid 2>/dev/null); "
-        'sid=$([[ -n $pid ]] && ps -o sid= -p "$pid" | tr -d " "); '
+        f"[[ -s {d}/done ]] && exit 0; "
+        f"pid=$(cat {d}/pid 2>/dev/null); sid=; "
+        f'[[ -n $pid ]] && grep -aqF {me} "/proc/$pid/cmdline" 2>/dev/null && '
+        'sid=$(ps -o sid= -p "$pid" | tr -d " "); '
         'if [[ -n $sid ]]; then pkill -TERM -s "$sid"; sleep 3; '
         'pkill -KILL -s "$sid"; fi; '
         f"[[ -s {d}/done ]] || echo rc=stopped > {d}/done; exit 0"
     )
+
+
+_CURRENT = re.compile(r"^== \S+ test (\S+?):")
+
+
+def current_subtest(status: suite_run.RunStatus | None) -> str | None:
+    """The subtest a run was in, from its last `== suite test N:` line."""
+    m = _CURRENT.match(status.current) if status else None
+    return m.group(1) if m else None
 
 
 # -- the farm ---------------------------------------------------------------
@@ -246,6 +297,10 @@ class Farm:
         self.kill_runs = False
         self.threads: list[threading.Thread] = []
         self.cluster_lock = threading.Lock()
+        # One memory dump at a time: each checks the free space for
+        # itself alone.
+        self.dump_lock = threading.Lock()
+        self.token = farm_token(fdir)
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -268,9 +323,7 @@ class Farm:
 
     def save(self) -> None:
         with self.lock:
-            tmp = self.fdir / f".{STATE}.tmp"
-            tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True))
-            tmp.replace(self.fdir / STATE)
+            _write(self.fdir, self.state)
 
     def worker_rec(self, name: str) -> dict[str, Any]:
         out: dict[str, Any] = self.state["workers"][name]
@@ -309,14 +362,25 @@ class Farm:
         owned = self.ops.owned(name, shape)
         if owned is False:
             return f"{name} exists and is not this farm's"
-        if owned:
-            self.ops.destroy(name, shape)
+        if owned and not self.ops.destroy(name, shape):
+            return f"could not destroy the old {name}"
         if self.is_cluster():
             with self.cluster_lock:
-                if not self.ops.create(name, shape):
-                    return f"create failed (see vms/{name}.log)"
-        elif not self.ops.create(name, shape):
+                if self.stopping:
+                    return None
+                ok = self.ops.create(name, shape)
+        else:
+            ok = self.ops.create(name, shape)
+        # create on a name that exists converges on that machine, so a
+        # machine another farm made at the same moment is not ours.
+        if self.ops.owned(name, shape) is not True:
+            with self.lock:
+                self.worker_rec(name)["not_ours"] = True
+            return f"{name} is not this farm's after create"
+        if not ok:
             return f"create failed (see vms/{name}.log)"
+        if self.stopping:
+            return None
         if not self.ops.deploy(name, shape):
             return f"deploy failed (see vms/{name}.log)"
         return None
@@ -337,12 +401,23 @@ class Farm:
                 )
         return None
 
-    def destroy(self, name: str) -> None:
+    def destroy(self, name: str) -> bool:
+        """Destroy the farm's own machine *name*; True when it is gone
+        (or was never the farm's to destroy)."""
         rec = self.worker_rec(name)
-        if rec.get("adopted"):
-            return
-        if self.ops.owned(name, self.shape()):
-            self.ops.destroy(name, self.shape())
+        if rec.get("adopted") or rec.get("not_ours") or rec.get("keep"):
+            return True
+        owned = self.ops.owned(name, self.shape())
+        if owned is None:
+            return True
+        if owned is False:
+            return True
+        ok = bool(self.ops.destroy(name, self.shape()))
+        if not ok:
+            self.log(f"{name}: destroy failed (see vms/{name}.log)")
+            with self.lock:
+                rec["destroy_failed"] = True
+        return ok
 
     def nodes_down(self, name: str) -> list[str]:
         """Nodes whose QEMU is gone."""
@@ -365,14 +440,15 @@ class Farm:
         rec = self.worker_rec(name)
         cfg = self.cfg
         n = int(rec.get("batches", 0)) + 1
-        run_id = f"flake-{n:04d}-{time.strftime('%H%M%S')}"
+        run_id = f"flake-{self.token}-{n:04d}-{time.strftime('%H%M%S')}"
         with self.lock:
             rec.update(batches=n, run_id=run_id, live=[0, 0])
         self.save()
         t = self.target(name)
         subtests = list(cfg["subtests"])
+        spec = self.ops.spec(self.shape())
         env = [
-            *suite_shape.env(self.ops.spec(self.shape())),
+            *suite_shape.env(spec),
             *cfg.get("env", []),
             f"ONLY_REPEAT={repeat}",
             f"ONLY_MINUTES={cfg['batch_minutes']}",
@@ -383,9 +459,9 @@ class Farm:
                 run_id,
                 cfg["suite"],
                 only=" ".join(subtests),
-                stop_on_error=",".join(subtests),
+                stop_on_error=stop_list(subtests),
                 env=env,
-                slow=bool(cfg.get("slow")),
+                slow=bool(cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(cfg.get("short_timeouts")),
                 keep_mounted=True,
                 reuse=reuse,
@@ -397,69 +473,131 @@ class Farm:
                 "reason": f"could not start: {e}",
                 "iterations": [],
             }
-        status, killed = self.follow(name, t, run_id)
+        status, stop_sent, hung = self.follow(name, t, run_id)
+        # A stop the farm sent counts only when the run ended by it,
+        # not when auster had already ended on its own (rc 111 at a
+        # failure, or 0).
+        killed = stop_sent and (
+            status is None
+            or status.state == "died"
+            or (status.state == "done" and status.rc is None)
+        )
+        down = self.nodes_down(name)
         dest = self.fdir / "workers" / name / run_id
-        if status is not None:
-            self.ops.collect(name, run_id, dest)
+        copied = False
+        if t.exec_node not in down and (status is not None or down):
+            copied = bool(self.ops.collect(name, run_id, dest, COLLECT_TIMEOUT))
         rows = batch_rows(dest)
         if killed and rows and rows[-1].get("status") != "PASS":
             # The subtest the farm interrupted: not an iteration.
             rows = rows[:-1]
-        out = judge(rows, status)
-        out["run_id"] = run_id
-        out["dest"] = str(dest)
-        if killed and out["kind"] not in ("failure", "crash"):
-            out.update(kind="stopped", reason=f"stopped ({self.stopping})")
-        if status is None:
-            down = self.nodes_down(name)
-            out["reason"] = (
-                f"QEMU gone on {', '.join(down)}" if down else "ssh lost"
+        out = judge(rows, status, subtests)
+        out.update(run_id=run_id, dest=str(dest), copied=copied)
+        if down:
+            # A node's QEMU died: what failed after that is its doing.
+            out.update(
+                kind="infra",
+                reason=f"QEMU gone on {', '.join(down)}",
+                iterations=[
+                    r for r in out["iterations"] if r["status"] == "PASS"
+                ],
+                failed=[],
             )
+        elif status is None:
+            out.update(kind="infra", reason="ssh lost", failed=[])
+        elif hung:
+            out.pop("reason", None)
+            out.update(
+                kind="hang",
+                subtest=current_subtest(status),
+                failed=[
+                    {
+                        "subtest": current_subtest(status) or "?",
+                        "status": "HANG",
+                        "error": f"no iteration ended in {hung:.0f}s",
+                    }
+                ],
+            )
+        elif killed and out["kind"] not in ("failure", "crash"):
+            out.update(kind="stopped", reason=f"stopped ({self.stopping})")
+        elif status.rc == STOP_NOW_RC and out["kind"] not in (
+            "failure",
+            "crash",
+        ):
+            # auster stopped on a failure, but its record of it did not
+            # come back: still a reproduction.
+            out.pop("reason", None)
+            out["iterations"] = out["iterations"] + [
+                {
+                    "name": current_subtest(status) or "?",
+                    "status": "FAIL",
+                    "duration": None,
+                }
+            ]
+            out.update(
+                kind="failure",
+                failed=[
+                    {
+                        "subtest": current_subtest(status) or "?",
+                        "status": "FAIL",
+                        "error": "auster stopped on an error (rc 111); "
+                        "its results were not copied",
+                    }
+                ],
+            )
+        if out["kind"] == "crash":
+            out["subtest"] = current_subtest(status)
         return out
 
     def follow(
         self, name: str, t: SuiteTarget, run_id: str
-    ) -> tuple[suite_run.RunStatus | None, bool]:
-        """Wait for the batch to end: its status, or None when the
-        machine is lost (QEMU gone, or no answer for LOST_SECONDS), and
-        whether the farm stopped the run."""
+    ) -> tuple[suite_run.RunStatus | None, bool, float]:
+        """Wait for the batch to end.  Returns its status (None when the
+        machine is lost: QEMU gone, or no answer for LOST_SECONDS),
+        whether the farm sent it a stop, and the seconds without a
+        finished iteration when the farm took it as hung (else 0)."""
         rec = self.worker_rec(name)
+        cfg = self.cfg
+        hang_after = float(cfg.get("hang_minutes") or 0) * 60
         silent_since: float | None = None
-        killed = False
+        stop_sent = False
+        last_its, last_change = -1, now()
+        status: suite_run.RunStatus | None = None
         while True:
-            if self.stopping and self.kill_runs and not killed:
+            if self.stopping and self.kill_runs and not stop_sent:
                 self.log(f"{name}: stopping {run_id} ({self.stopping})")
                 try:
-                    suite_run._ssh(
+                    r = suite_run._ssh(
                         t.exec_node, kill_command(run_id), timeout=60
                     )
+                    # Sent again at the next look if this one failed.
+                    stop_sent = r.returncode == 0
                 except Unreachable:
                     pass
-                killed = True
             try:
                 suite_run.wait_for(t, run_id, WAIT_WINDOW)
                 st = suite_run.query(t, run_id, report_done=True)
             except Unreachable:
                 if self.nodes_down(name):
-                    return None, killed
+                    return None, stop_sent, 0
                 silent_since = silent_since or now()
                 if now() - silent_since > LOST_SECONDS:
-                    return None, killed
+                    return None, stop_sent, 0
                 time.sleep(5)
                 continue
             status = st[0] if st else None
             if status is None:
-                return None, killed
+                return None, stop_sent, 0
             if status.state != "running" or status.rebooted:
-                return status, killed
+                return status, stop_sent, 0
             # The run goes on on its node while another node of a
             # cluster is gone or silent (a server whose QEMU died).
             if status.unreachable:
                 if self.nodes_down(name):
-                    return None, killed
+                    return status, stop_sent, 0
                 silent_since = silent_since or now()
                 if now() - silent_since > LOST_SECONDS:
-                    return None, killed
+                    return None, stop_sent, 0
             else:
                 silent_since = None
             try:
@@ -469,65 +607,96 @@ class Farm:
                 its, bad = (int(x) for x in r.stdout.split()[:2])
                 with self.lock:
                     rec["live"] = [its, bad]
+                if its != last_its:
+                    last_its, last_change = its, now()
             except (Unreachable, ValueError):
                 pass
+            idle = now() - last_change
+            if hang_after and idle > hang_after and not stop_sent:
+                return status, stop_sent, idle
 
     # -- a reproduction --
 
     def freeze(self, name: str, batch: dict[str, Any]) -> None:
+        """Keep the machine and its evidence.  The machine is marked kept
+        before anything that can fail, so no error here lets the farm
+        destroy it."""
         cfg = self.cfg
         rec = self.worker_rec(name)
-        with self.lock:
-            rec["state"] = CAPTURING
-        self.save()
         out = self.fdir / "frozen" / name
-        out.mkdir(parents=True, exist_ok=True)
-        t = self.target(name)
         info: dict[str, Any] = {
             "kind": batch["kind"],
             "run_id": batch.get("run_id"),
             "failed": batch.get("failed", []),
-            "nodes": list(t.nodes),
+            "nodes": [],
+            "exec_node": name,
             "dir": str(out),
             "at": now(),
+            "errors": {},
         }
-        if batch.get("run_id"):
-            try:
-                suite_run.collect(t, batch["run_id"], out / "auster", True)
-            except (
-                SystemExit,
-                OSError,
-                Unreachable,
-                subprocess.SubprocessError,
-            ):
-                info["auster_error"] = "could not copy the run"
+        with self.lock:
+            rec.update(state=CAPTURING, keep=True, frozen=info)
+        self.save()
+        try:
+            t = self.target(name)
+            info.update(nodes=list(t.nodes), exec_node=t.exec_node)
+            info["qemu"] = qemu_pids(t.nodes)
+            out.mkdir(parents=True, exist_ok=True)
+        except Exception as e:  # noqa: BLE001
+            info["errors"]["target"] = repr(e)
+            self._frozen(name, rec, info, batch)
+            return
         captures = {}
         for node in t.nodes:
-            captures[node] = flake_capture.capture_node(node, out / node)
+            try:
+                captures[node] = flake_capture.capture_node(node, out / node)
+            except Exception as e:  # noqa: BLE001
+                info["errors"][f"capture {node}"] = repr(e)
         info["captures"] = captures
+        if batch.get("run_id"):
+            try:
+                suite_run.collect(
+                    t,
+                    batch["run_id"],
+                    out / "auster",
+                    True,
+                    timeout=COLLECT_TIMEOUT,
+                )
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                info["errors"]["auster"] = f"could not copy the run: {e!r}"
         if cfg.get("pause", True):
-            info["paused"] = flake_capture.freeze(t.nodes)
-        dumps = {}
+            try:
+                info["paused"] = flake_capture.freeze(t.nodes)
+            except Exception as e:  # noqa: BLE001
+                info["errors"]["pause"] = repr(e)
         if cfg.get("dump"):
-            for node in t.nodes:
-                try:
-                    dumps[node] = flake_capture.dump_memory(
-                        node, out / node / "vmcore", cfg["dump"]
-                    )
-                except (ValueError, OSError, RuntimeError) as e:
-                    dumps[node] = {"errors": {"dump": str(e)}}
+            dumps = {}
+            with self.dump_lock:
+                for node in t.nodes:
+                    try:
+                        dumps[node] = flake_capture.dump_memory(
+                            node, out / node / "vmcore", cfg["dump"]
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        dumps[node] = {"errors": {"dump": repr(e)}}
             info["dumps"] = dumps
+        self._frozen(name, rec, info, batch)
+
+    def _frozen(
+        self,
+        name: str,
+        rec: dict[str, Any],
+        info: dict[str, Any],
+        batch: dict[str, Any],
+    ) -> None:
         with self.lock:
             rec.update(state=FROZEN, frozen=info, run_id=None, live=None)
         self.save()
+        failed = ", ".join(f["subtest"] for f in batch.get("failed") or [])
         self.log(
             f"{name}: FROZEN after a {batch['kind']}"
-            + (
-                f" ({', '.join(f['subtest'] for f in batch['failed'])})"
-                if batch.get("failed")
-                else ""
-            )
-            + f"; evidence in {out}"
+            + (f" ({failed})" if failed else "")
+            + f"; evidence in {info['dir']}"
         )
 
     # -- a worker --
@@ -538,7 +707,10 @@ class Farm:
         except Exception as e:  # noqa: BLE001
             self.log(f"{name}: worker failed: {e!r}")
             with self.lock:
-                self.worker_rec(name).update(state=LOST, error=repr(e))
+                rec = self.worker_rec(name)
+                rec.update(
+                    state=FROZEN if rec.get("keep") else LOST, error=repr(e)
+                )
             self.save()
 
     def _worker(self, name: str) -> None:
@@ -552,11 +724,14 @@ class Farm:
                 self.save()
                 self.log(f"{name}: making ({self.shape()})")
                 err = self.make(name)
-                if err is None:
+                if err is None and not self.stopped():
                     err = self.prep(name)
+                if self.stopped():
+                    break
                 if err is not None:
                     self.infra(name, "setup", err)
-                    self.destroy(name)
+                    if rec.get("not_ours") or not self.destroy(name):
+                        break
                     remakes += 1
                     if remakes > cfg["max_remakes"]:
                         break
@@ -566,12 +741,14 @@ class Farm:
                 if err is not None:
                     self.infra(name, "setup", err)
                     break
-            lost = self.loop(name)
-            if not lost:
+            outcome = self.loop(name)
+            if outcome == "frozen":
+                self.replace(name)
                 return
-            if rec.get("adopted"):
+            if outcome != "lost":
+                return
+            if rec.get("adopted") or not self.destroy(name):
                 break
-            self.destroy(name)
             remakes += 1
             if remakes > cfg["max_remakes"]:
                 break
@@ -582,6 +759,32 @@ class Farm:
         if rec["state"] == LOST:
             self.log(f"{name}: gave up after {remakes} remake(s)")
 
+    def replace(self, frozen: str) -> None:
+        """A new machine in the place of one that froze, while the stop
+        rule wants more reproductions: the frozen one is kept."""
+        if self.stopping or self.worker_rec(frozen).get("adopted"):
+            return
+        # The runner's check() may not have seen this freeze yet.
+        if flake_stats.stop_reason(
+            self.rule, self.total(), now() - self.state["started"]
+        ):
+            return
+        with self.lock:
+            names = list(self.state["workers"])
+            name = machine_names(self.cfg, self.is_cluster(), len(names) + 1)[
+                -1
+            ]
+            while name in self.state["workers"]:
+                name += "x"
+            self.state["workers"][name] = new_worker(adopted=False)
+            th = threading.Thread(
+                target=self.worker, args=(name,), name=name, daemon=True
+            )
+            self.threads.append(th)
+        self.save()
+        self.log(f"{name}: takes the place of {frozen}")
+        th.start()
+
     def infra(self, name: str, where: str, reason: str) -> None:
         rec = self.worker_rec(name)
         with self.lock:
@@ -591,11 +794,12 @@ class Farm:
         self.event(name, "infra", where=where, reason=reason)
         self.log(f"{name}: infrastructure trouble ({where}): {reason}")
 
-    def loop(self, name: str) -> bool:
-        """Run batches until the farm stops or this worker reproduces;
-        True when the machine was lost and should be remade."""
+    def loop(self, name: str) -> str:
+        """Run batches until the farm stops or this worker reproduces:
+        "frozen", "lost" (the machine should be remade) or "done"."""
         rec = self.worker_rec(name)
         cfg = self.cfg
+        per_batch = max(1, len(cfg["subtests"]))
         reuse = False
         strikes = 0
         with self.lock:
@@ -608,24 +812,32 @@ class Farm:
                     for w in self.state["workers"].values()
                     if w["state"] in (RUNNING, MAKING)
                 )
+                # Each subtest of the list runs `repeat` times.
                 repeat = flake_stats.batch_repeat(
-                    self.rule, self.total(), max(1, running), cfg["batch"]
+                    self.rule,
+                    self.total(),
+                    max(1, running) * per_batch,
+                    cfg["batch"],
                 )
             if repeat <= 0:
                 break
             began = now()
             b = self.run_batch(name, repeat, reuse)
+            kind = b["kind"]
             with self.lock:
                 rec["busy"] = rec.get("busy", 0.0) + now() - began
                 t = Tally.from_dict(rec["tally"])
                 for r in b["iterations"]:
+                    if kind == "crash" and r["status"] != "PASS":
+                        continue
                     t.add_iteration(r["name"], r["status"], _duration(r))
-                if b["kind"] == "crash":
-                    t.add_crash()
+                if kind == "crash":
+                    t.add_crash(b.get("subtest"))
+                elif kind == "hang":
+                    t.add_iteration(b.get("subtest") or "?", "HANG", None)
                 rec["tally"] = t.to_dict()
                 rec["live"] = None
             self.save()
-            kind = b["kind"]
             its = len(b["iterations"])
             self.log(
                 f"{name}: {b['run_id']} {kind}, {its} iteration(s)"
@@ -633,7 +845,7 @@ class Farm:
             )
             if kind == "stopped":
                 break
-            if kind in ("failure", "crash"):
+            if kind in ("failure", "crash", "hang"):
                 self.event(
                     name,
                     kind,
@@ -642,25 +854,22 @@ class Farm:
                     nodes=b.get("nodes", []),
                 )
                 self.freeze(name, b)
-                return False
+                return "frozen"
             if kind == "skipped":
                 self.event(name, "skipped", run_id=b["run_id"])
                 self.request_stop("skipped", kill=True)
                 break
             if kind == "infra":
                 self.infra(name, b["run_id"], b.get("reason", "?"))
-                if self.nodes_down(name) or b.get("reason") in (
-                    "ssh lost",
-                    "lost",
-                ):
-                    return True
+                if self.nodes_down(name) or b.get("reason") == "ssh lost":
+                    return "lost"
                 # A run that failed without the machine going: start
                 # the next batch from a fresh mount, and remake the
                 # machine when that keeps failing.
                 reuse = False
                 strikes += 1
                 if strikes > cfg["max_remakes"]:
-                    return True
+                    return "lost"
                 time.sleep(RETRY_PAUSE)
                 continue
             reuse = True
@@ -669,7 +878,7 @@ class Farm:
             rec["state"] = DONE
             rec["run_id"] = None
         self.save()
-        return False
+        return "done"
 
     # -- the main loop --
 
@@ -702,6 +911,20 @@ class Farm:
             ctl.unlink(missing_ok=True)
             if want.get("stop"):
                 self.request_stop("stopped by --stop", kill=True)
+            if want.get("thaw"):
+                with self.lock:
+                    result = thaw_frozen(self.state)
+                self.save()
+                self.log(f"farm: thawed on request: {result}")
+
+    def stopped(self) -> bool:
+        """Whether the farm is stopping (another thread may set it at
+        any moment)."""
+        return self.stopping is not None
+
+    def alive(self) -> bool:
+        with self.lock:
+            return any(th.is_alive() for th in self.threads)
 
     def run(self) -> int:
         self.state["runner"] = {"pid": os.getpid(), "host": os.uname()[1]}
@@ -711,14 +934,15 @@ class Farm:
             f" on {len(self.state['workers'])} {self.shape()} machine(s),"
             f" {self.rule.describe()}; state in {self.fdir}"
         )
-        for name in self.state["workers"]:
+        for name in list(self.state["workers"]):
             th = threading.Thread(
                 target=self.worker, args=(name,), name=name, daemon=True
             )
+            with self.lock:
+                self.threads.append(th)
             th.start()
-            self.threads.append(th)
         interrupted = 0
-        while any(th.is_alive() for th in self.threads):
+        while self.alive():
             try:
                 self.check()
                 time.sleep(1)
@@ -732,12 +956,12 @@ class Farm:
         self.check()
         if not self.stopping:
             self.request_stop("every worker ended", kill=False)
-        for name, w in self.state["workers"].items():
-            if w["state"] not in (FROZEN,):
-                self.destroy(name)
-                if not w.get("adopted"):
-                    with self.lock:
-                        w["destroyed"] = True
+        for name, w in list(self.state["workers"].items()):
+            if w["state"] == FROZEN or w.get("keep"):
+                continue
+            if self.destroy(name) and not w.get("adopted"):
+                with self.lock:
+                    w["destroyed"] = True
         self.state["ended"] = now()
         self.save()
         summary = summarize(self.fdir, self.state)
@@ -771,6 +995,8 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             "infra": t.infra,
             "live": w.get("live"),
             "busy_seconds": w.get("busy", 0.0),
+            "destroy_failed": bool(w.get("destroy_failed"))
+            and not w.get("destroyed"),
         }
         workers.append(row)
         if w["state"] == FROZEN and w.get("frozen"):
@@ -781,6 +1007,8 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                     "kind": f.get("kind"),
                     "failed": f.get("failed", []),
                     "nodes": f.get("nodes", []),
+                    "exec_node": f.get("exec_node")
+                    or (f.get("nodes") or [name])[0],
                     "dir": f.get("dir"),
                     "paused": any(
                         v == "paused" for v in (f.get("paused") or {}).values()
@@ -788,14 +1016,16 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                     "dumps": {
                         n: d.get("path")
                         for n, d in (f.get("dumps") or {}).items()
-                        if d.get("path") and not d.get("errors")
+                        if d.get("path") and d.get("bytes")
                     },
                 }
             )
     end = state.get("ended") or now()
     events = state.get("events", [])
     tp = throughput(total.iterations, workers, end - state["started"])
-    stats = flake_stats.rate(total, conf)
+    stats = flake_stats.rate(
+        total, conf, stopped_on_failure=state.get("stop_reason") == "failures"
+    )
     # results.yml durations are whole seconds and leave out auster's own
     # time, so a worker's real pace comes from its batch time.
     per = tp["batch_seconds_per_iteration"]
@@ -868,6 +1098,10 @@ def print_summary(s: dict[str, Any]) -> None:
         for e in s["infra_events"][-5:]:
             print(f"    {e['machine']}: {e.get('reason', '')}")
     for w in s["workers"]:
+        if w.get("destroy_failed"):
+            print(
+                f"  {w['machine']}: could not be destroyed; it is still there"
+            )
         live = w.get("live")
         now_ = f", batch at {live[0]}" if live else ""
         print(
@@ -884,10 +1118,10 @@ def print_summary(s: dict[str, Any]) -> None:
         if f["paused"]:
             print(
                 f"    paused; to log in: ltvm suite flake --thaw {s['dir']},"
-                f" then ssh {f['nodes'][0]}"
+                f" then ssh {f['exec_node']}"
             )
         else:
-            print(f"    running; ssh {f['nodes'][0]}  (nodes: {nodes})")
+            print(f"    running; ssh {f['exec_node']}  (nodes: {nodes})")
         for node, path in f["dumps"].items():
             print(f"    vmcore of {node}: {path}")
     if s["frozen"]:
@@ -907,7 +1141,54 @@ def _fdir(where: str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(where)))
 
 
-def runner_alive(state: dict[str, Any]) -> bool:
+def farm_token(fdir: Path) -> str:
+    """A short id of the farm, in its run ids: two farms on one guest
+    never share a run directory."""
+    return hashlib.sha1(str(fdir).encode()).hexdigest()[:6]
+
+
+def new_worker(adopted: bool) -> dict[str, Any]:
+    return {
+        "state": "pending",
+        "adopted": adopted,
+        "tally": Tally().to_dict(),
+        "batches": 0,
+    }
+
+
+def qemu_pids(nodes: list[str]) -> dict[str, int]:
+    """Each node's QEMU pid, so a later thaw can tell the frozen guest
+    from a VM made since under its name."""
+    out = {}
+    for n in nodes:
+        try:
+            out[n] = int(VMInfo.load(n).pid)
+        except (VMNotFound, ValueError, TypeError):
+            continue
+    return out
+
+
+def _lock(fdir: Path) -> Any:
+    """The runner's lock on the farm directory, or None when another
+    runner holds it."""
+    f = open(fdir / LOCK, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
+def runner_alive(state: dict[str, Any], fdir: Path | None = None) -> bool:
+    """Whether a runner holds the farm: its lock is held, else its
+    recorded pid is alive on this host."""
+    if fdir is not None and (fdir / LOCK).exists():
+        held = _lock(fdir)
+        if held is None:
+            return True
+        held.close()
+        return False
     r = state.get("runner") or {}
     if r.get("host") != os.uname()[1] or not r.get("pid"):
         return False
@@ -924,7 +1205,7 @@ def cmd_status(where: str, use_json: bool) -> int:
     fdir = _fdir(where)
     state = load(fdir)
     s = summarize(fdir, state)
-    s["runner_alive"] = runner_alive(state)
+    s["runner_alive"] = runner_alive(state, fdir)
     if not s["runner_alive"] and s["state"] == "running":
         s["state"] = "runner gone"
     if use_json:
@@ -935,11 +1216,15 @@ def cmd_status(where: str, use_json: bool) -> int:
 
 
 def cmd_collect(where: str, use_json: bool) -> int:
-    """Write summary.json again from the state and the batches, and
-    print it: for a farm whose runner died before it wrote one."""
+    """Write summary.json again from the saved state, and print it: for
+    a farm whose runner died before it wrote one.  A batch copied back
+    after the last save of the state is not in it."""
     fdir = _fdir(where)
     state = load(fdir)
     s = summarize(fdir, state)
+    s["runner_alive"] = runner_alive(state, fdir)
+    if not s["runner_alive"] and s["state"] == "running":
+        s["state"] = "runner gone"
     (fdir / SUMMARY).write_text(json.dumps(s, indent=1))
     if use_json:
         print(json.dumps(s, indent=2))
@@ -952,28 +1237,63 @@ def cmd_collect(where: str, use_json: bool) -> int:
 def cmd_stop(where: str) -> int:
     fdir = _fdir(where)
     state = load(fdir)
-    if not runner_alive(state):
+    if not runner_alive(state, fdir):
         die(f"{fdir}: no runner is going on this host")
     (fdir / CONTROL).write_text(json.dumps({"stop": True}))
     print(f"asked the farm in {fdir} to stop")
     return EXIT_OK
 
 
-def _frozen_nodes(state: dict[str, Any]) -> list[tuple[str, list[str]]]:
-    return [
-        (name, list(w["frozen"]["nodes"]))
-        for name, w in state["workers"].items()
-        if w["state"] == FROZEN and w.get("frozen")
-    ]
+def _same_guest(node: str, pid: int | None) -> bool:
+    """Whether *node* is still the QEMU the farm froze."""
+    if pid is None:
+        return True
+    try:
+        return int(VMInfo.load(node).pid) == pid
+    except (VMNotFound, ValueError, TypeError):
+        return False
+
+
+def thaw_frozen(state: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """QMP cont to every frozen node that is still the guest the farm
+    froze; the paused record keeps the nodes that did not resume."""
+    out: dict[str, dict[str, str]] = {}
+    for name, w in state["workers"].items():
+        f = w.get("frozen")
+        if w["state"] != FROZEN or not f:
+            continue
+        pids = f.get("qemu") or {}
+        paused = dict(f.get("paused") or {})
+        res: dict[str, str] = {}
+        same = [n for n in f.get("nodes", []) if _same_guest(n, pids.get(n))]
+        for n in f.get("nodes", []):
+            if n not in same:
+                res[n] = "error: not the VM the farm froze, left alone"
+        if same:
+            res.update(flake_capture.thaw(same))
+        for n, st in res.items():
+            if st == "running":
+                paused.pop(n, None)
+        f["paused"] = paused
+        out[name] = res
+    return out
+
+
+def _failed(result: dict[str, dict[str, str]]) -> bool:
+    return any(
+        str(v).startswith("error") for r in result.values() for v in r.values()
+    )
 
 
 def cmd_thaw(where: str, use_json: bool) -> int:
     fdir = _fdir(where)
     state = load(fdir)
-    out = {}
-    for name, nodes in _frozen_nodes(state):
-        out[name] = flake_capture.thaw(nodes)
-        state["workers"][name]["frozen"]["paused"] = {}
+    if runner_alive(state, fdir):
+        # The runner owns the state while it runs: it thaws them.
+        (fdir / CONTROL).write_text(json.dumps({"thaw": True}))
+        print(f"asked the farm in {fdir} to thaw its frozen machines")
+        return EXIT_OK
+    out = thaw_frozen(state)
     _write(fdir, state)
     if use_json:
         print(json.dumps(out, indent=2))
@@ -982,7 +1302,7 @@ def cmd_thaw(where: str, use_json: bool) -> int:
             print(
                 f"{name}: " + ", ".join(f"{n} {s}" for n, s in states.items())
             )
-    return EXIT_OK
+    return EXIT_ERROR if _failed(out) else EXIT_OK
 
 
 def cmd_release(where: str, use_json: bool) -> int:
@@ -990,19 +1310,24 @@ def cmd_release(where: str, use_json: bool) -> int:
     thawed and left), and any other machine of the farm still there."""
     fdir = _fdir(where)
     state = load(fdir)
-    if runner_alive(state):
+    if runner_alive(state, fdir):
         die(f"{fdir}: the farm is still running; --stop it first")
     ops = suite_queue.Ops(state["config"], fdir)
     shape = state["config"]["shape"]
     kind = suite_shape.CLUSTER if ops.is_cluster(shape) else suite_shape.SINGLE
     out: dict[str, str] = {}
+    failed = False
     for name, w in state["workers"].items():
         if w["state"] == RELEASED:
             continue
         ops.kinds[name] = kind
-        if w.get("adopted"):
+        if w.get("adopted") or w.get("not_ours"):
             if w["state"] == FROZEN:
-                flake_capture.thaw(w["frozen"]["nodes"])
+                res = thaw_frozen({"workers": {name: w}}).get(name, {})
+                if _failed({name: res}):
+                    out[name] = f"thaw failed: {res}"
+                    failed = True
+                    continue
                 out[name] = "thawed (not this farm's to destroy)"
             w["state"] = RELEASED
             continue
@@ -1016,6 +1341,7 @@ def cmd_release(where: str, use_json: bool) -> int:
             out[name] = "destroyed"
         else:
             out[name] = "destroy failed"
+            failed = True
             continue
         w["state"] = RELEASED
     _write(fdir, state)
@@ -1024,11 +1350,11 @@ def cmd_release(where: str, use_json: bool) -> int:
     else:
         for name, what in out.items():
             print(f"{name}: {what}")
-    return EXIT_OK
+    return EXIT_ERROR if failed else EXIT_OK
 
 
 def _write(fdir: Path, state: dict[str, Any]) -> None:
-    tmp = fdir / f".{STATE}.tmp"
+    tmp = fdir / f".{STATE}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
     tmp.replace(fdir / STATE)
 
@@ -1119,6 +1445,14 @@ def config_from_args(args: argparse.Namespace, fdir: Path) -> dict[str, Any]:
         die(f"stop rule: {e}")
     if args.batch < 1:
         die("--batch must be at least 1")
+    try:
+        flake_stats.z_for(args.confidence)
+    except ValueError:
+        die("--confidence must be between 0 and 1, such as 0.95")
+    if args.time is not None and not math.isfinite(args.time):
+        die("--time must be a number of minutes")
+    if args.hang_minutes < 0:
+        die("--hang-minutes must be 0 (off) or more")
     cfg = suite_queue.config_from_args(_queue_args(args))
     cfg["shape"] = cfg.pop("default_shape")
     prep = None
@@ -1148,6 +1482,7 @@ def config_from_args(args: argparse.Namespace, fdir: Path) -> dict[str, Any]:
         prep=prep,
         prep_file=args.prep,
         confidence=args.confidence,
+        hang_minutes=args.hang_minutes,
         json=bool(args.json),
         owner=f"suite-flake:{fdir}",
     )
@@ -1165,17 +1500,27 @@ def machine_names(cfg: dict[str, Any], cluster: bool, n: int) -> list[str]:
     return [f"{p}-cl{i}" if cluster else f"{p}{i}" for i in range(1, n + 1)]
 
 
-def _check_on(names: list[str]) -> None:
+def _check_on(names: list[str]) -> dict[str, str]:
+    """Each --on name's kind; dies on a name that is neither a VM nor a
+    cluster, and on two that share a node."""
+    kinds: dict[str, str] = {}
+    seen: dict[str, str] = {}
     for name in names:
         try:
-            ClusterInfo.load(name)
-            continue
+            nodes = [n.name for n in ClusterInfo.load(name).get_nodes()]
+            kinds[name] = suite_shape.CLUSTER
         except ClusterNotFound:
-            pass
-        try:
-            VMInfo.load(name)
-        except VMNotFound:
-            die(f"--on {name}: no such VM or cluster")
+            try:
+                VMInfo.load(name)
+            except VMNotFound:
+                die(f"--on {name}: no such VM or cluster")
+            nodes = [name]
+            kinds[name] = suite_shape.SINGLE
+        for n in nodes:
+            if n in seen:
+                die(f"--on {name} and --on {seen[n]} share the VM {n}")
+            seen[n] = name
+    return kinds
 
 
 def cmd_suite_flake(args: argparse.Namespace) -> int:
@@ -1192,44 +1537,34 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
     if not args.suite:
         die("name a suite and subtests: ltvm suite flake sanity 56x")
     fdir = _fdir(args.dir) if args.dir else default_fdir(args.suite)
+    fdir.mkdir(parents=True, exist_ok=True)
+    held = _lock(fdir)
+    if held is None:
+        die(f"{fdir}: another runner holds this farm")
     if (fdir / STATE).exists():
         die(f"{fdir} already holds a farm; give another --dir")
-    fdir.mkdir(parents=True, exist_ok=True)
     cfg = config_from_args(args, fdir)
     ops = suite_queue.Ops(cfg, fdir)
     if args.on:
         names = list(dict.fromkeys(args.on))
-        _check_on(names)
+        ops.kinds.update(_check_on(names))
     else:
         if args.workers < 1:
             die("--workers must be at least 1")
         names = machine_names(cfg, ops.is_cluster(cfg["shape"]), args.workers)
-    workers = {
-        n: {
-            "state": "pending",
-            "adopted": bool(args.on),
-            "tally": Tally().to_dict(),
-            "batches": 0,
-        }
-        for n in names
-    }
-    if args.on:
-        for n in names:
-            try:
-                ClusterInfo.load(n)
-                ops.kinds[n] = suite_shape.CLUSTER
-            except ClusterNotFound:
-                ops.kinds[n] = suite_shape.SINGLE
     state = {
         "version": 1,
         "config": cfg,
         "started": now(),
-        "workers": workers,
+        "workers": {n: new_worker(bool(args.on)) for n in names},
         "events": [],
     }
     farm = Farm(fdir, state, ops)
     signal.signal(signal.SIGTERM, _on_sigterm)
-    return farm.run()
+    try:
+        return farm.run()
+    finally:
+        held.close()
 
 
 def _on_sigterm(signum: int, frame: Any) -> None:

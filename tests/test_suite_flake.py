@@ -180,6 +180,47 @@ class TestJudge:
         assert len(out["iterations"]) == 1
 
 
+class TestSelection:
+    def test_stop_list(self) -> None:
+        assert sf.stop_list(["56x"]) == "56x"
+        assert sf.stop_list(["56x", "60a"]) == "56x,60a"
+        got = sf.stop_list(["56"]).split(",")
+        assert got[:3] == ["56", "56a", "56b"]
+        assert "56z" in got and "56aa" in got and "56zz" in got
+        assert len(got) == 1 + 26 + 26 * 26
+        assert all(x.startswith("56") for x in got)
+
+    @pytest.mark.parametrize(
+        ("name", "subtests", "want"),
+        [
+            ("56x", ["56x"], True),
+            ("56", ["56"], True),
+            ("56b", ["56"], True),
+            ("56ab", ["56"], True),
+            ("560", ["56"], False),
+            ("57", ["56"], False),
+            ("56xa", ["56x"], False),
+            ("56b", ["56a", "56b"], True),
+        ],
+    )
+    def test_selected(self, name: str, subtests: list[str], want: bool) -> None:
+        assert sf.selected(name, subtests) is want
+
+    def test_judge_ignores_rows_not_selected(self) -> None:
+        # sanity-compr's test_sanity logs the inner suite's subtests.
+        rows = [_row("1", "FAIL"), _row("2", "PASS"), _row("sanity", "PASS")]
+        out = sf.judge(rows, _done(0), ["sanity"])
+        assert out["kind"] == "pass"
+        assert [r["name"] for r in out["iterations"]] == ["sanity"]
+        assert sf.judge(rows, _done(0))["kind"] == "failure"
+
+    def test_current_subtest(self) -> None:
+        st = RunStatus(RID, "running", current="== sanity test 56x: two ==")
+        assert sf.current_subtest(st) == "56x"
+        assert sf.current_subtest(RunStatus(RID, "running")) is None
+        assert sf.current_subtest(None) is None
+
+
 # -- batch_rows ----------------------------------------------------------------
 
 
@@ -458,10 +499,58 @@ class TestConfig:
                 _args("sanity", "--lustre-tree", str(tmp_path)), tmp_path
             )
 
+    @pytest.mark.parametrize("bad", ["0", "1", "1.5", "-0.2"])
+    def test_a_bad_confidence_dies(self, tmp_path: Path, bad: str) -> None:
+        with pytest.raises(SystemExit):
+            _cfg(tmp_path, "--confidence", bad)
+
+    def test_hang_minutes(self, tmp_path: Path) -> None:
+        assert _cfg(tmp_path)["hang_minutes"] == sf.DEFAULT_HANG_MINUTES
+        assert _cfg(tmp_path, "--hang-minutes", "0")["hang_minutes"] == 0
+        with pytest.raises(SystemExit):
+            _cfg(tmp_path, "--hang-minutes", "-1")
+
     def test_machine_names(self, tmp_path: Path) -> None:
         cfg = _cfg(tmp_path)
         assert sf.machine_names(cfg, False, 2) == ["ltvmf1", "ltvmf2"]
         assert sf.machine_names(cfg, True, 1) == ["ltvmf-cl1"]
+
+
+class TestCheckOn:
+    @pytest.fixture
+    def machines(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clusters = {"cl1": ["cl1-mds1", "cl1-c1"], "cl2": ["cl2-mds1"]}
+        vms = {"vm1", "cl1-c1", "cl1-mds1", "cl2-mds1"}
+
+        def cl_load(name: str) -> Any:
+            if name not in clusters:
+                raise sf.ClusterNotFound(name)
+            nodes = [SimpleNamespace(name=n) for n in clusters[name]]
+            return SimpleNamespace(get_nodes=lambda: nodes)
+
+        def vm_load(name: str) -> Any:
+            if name not in vms:
+                raise sf.VMNotFound(name)
+            return SimpleNamespace(name=name)
+
+        monkeypatch.setattr(sf, "ClusterInfo", SimpleNamespace(load=cl_load))
+        monkeypatch.setattr(sf, "VMInfo", SimpleNamespace(load=vm_load))
+
+    def test_kinds(self, machines: None) -> None:
+        assert sf._check_on(["cl1", "vm1", "cl2"]) == {
+            "cl1": "cluster",
+            "vm1": "single",
+            "cl2": "cluster",
+        }
+
+    @pytest.mark.parametrize(
+        "names", [["cl1", "cl1-c1"], ["cl1-mds1", "cl1"], ["nope"]]
+    )
+    def test_overlap_or_unknown_dies(
+        self, machines: None, names: list[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            sf._check_on(names)
 
 
 # -- the farm, with a scripted guest ------------------------------------------
@@ -482,6 +571,9 @@ class Guest:
     - silent: ssh stops answering at start, QEMU still up
     - start_error: start raises
     - after: a machine whose first start this one waits for
+    - ends_on_kill: runs until the farm sends a stop, then ends on its
+      own with its rows and rc (it had stopped at a failure meanwhile)
+    - current: the run's last `== suite test` line
     """
 
     def __init__(self, nodes_per: int = 1) -> None:
@@ -502,6 +594,12 @@ class Guest:
         self.thawed: list[list[str]] = []
         self.dumps: list[tuple[str, Path, str]] = []
         self.freeze_result = "paused"
+        self.pids: dict[str, int] = {}
+        self.kill_fail = 0
+        self.ended: set[tuple[str, str]] = set()
+        self.capture_error: Exception | None = None
+        self.collect_error: Exception | None = None
+        self.farm: sf.Farm | None = None
 
     def nodes(self, m: str) -> list[str]:
         if self.nodes_per == 1:
@@ -578,20 +676,23 @@ class Guest:
         with self.lock:
             r = self.runs[(t.name, run_id)]
             killed = (t.name, run_id) in self.killed
+            ended = (t.name, run_id) in self.ended
+        cur = r.get("current", "")
         if killed:
             # kill_command's rc=stopped, which _int reads as None.
-            return [RunStatus(run_id, "done", rc=None)]
+            return [RunStatus(run_id, "done", rc=None, current=cur)]
         if r.get("server_lost"):
             with self.lock:
                 gone = [n for n in t.nodes if n in self.down]
-            return [RunStatus(run_id, "running", unreachable=gone)]
-        if r.get("hang"):
-            return [RunStatus(run_id, "running")]
+            return [RunStatus(run_id, "running", current=cur, unreachable=gone)]
+        if r.get("hang") or (r.get("ends_on_kill") and not ended):
+            return [RunStatus(run_id, "running", current=cur)]
         return [
             RunStatus(
                 run_id,
                 "done",
                 rc=r.get("rc", 0),
+                current=cur,
                 rebooted=list(r.get("rebooted", [])),
             )
         ]
@@ -603,9 +704,15 @@ class Guest:
             self.ssh.append((node, command))
             m = self.node_machine[node]
             if "pkill" in command:
+                if self.kill_fail > 0:
+                    self.kill_fail -= 1
+                    return subprocess.CompletedProcess(["ssh"], 255, "", "")
                 for mm, rid in self.runs:
                     if mm == m and rid in command:
-                        self.killed.add((mm, rid))
+                        if self.runs[(mm, rid)].get("ends_on_kill"):
+                            self.ended.add((mm, rid))
+                        else:
+                            self.killed.add((mm, rid))
         return subprocess.CompletedProcess(["ssh"], 0, "2 0\n", "")
 
     def rows(self, m: str, run_id: str) -> list[tuple[str, str, int]]:
@@ -620,11 +727,21 @@ class Guest:
         return []
 
     def collect(
-        self, t: SuiteTarget, run_id: str, dest: Path, debug: bool = False
+        self,
+        t: SuiteTarget,
+        run_id: str,
+        dest: Path,
+        debug: bool = False,
+        timeout: float | None = None,
     ) -> None:
         with self.lock:
             self.collected.append((t.name, run_id, dest, debug))
+        if self.collect_error is not None:
+            raise self.collect_error
         dest.mkdir(parents=True, exist_ok=True)
+
+    def vm(self, node: str) -> SimpleNamespace:
+        return SimpleNamespace(name=node, pid=self.pids.get(node, 1000))
 
     # flake_capture
     def capture_node(
@@ -632,7 +749,23 @@ class Guest:
     ) -> dict[str, Any]:
         with self.lock:
             self.captures.append((node, dest))
+        self._let_the_farm_see_the_stop()
+        if self.capture_error is not None:
+            raise self.capture_error
         return {"node": node, "dest": str(dest), "files": {}, "errors": {}}
+
+    def _let_the_farm_see_the_stop(self) -> None:
+        """A real capture takes seconds, so the runner's check() sees the
+        stop rule met before the worker asks for a replacement: wait for
+        that here, as the instant fake would otherwise race it."""
+        farm = self.farm
+        if farm is None:
+            return
+        for _ in range(400):
+            want = sf.flake_stats.stop_reason(farm.rule, farm.total(), 0)
+            if farm.stopping or want is None:
+                return
+            time.sleep(0.005)
 
     def freeze(self, nodes: list[str]) -> dict[str, str]:
         with self.lock:
@@ -649,7 +782,13 @@ class Guest:
     ) -> dict[str, Any]:
         with self.lock:
             self.dumps.append((node, path, fmt))
-        return {"node": node, "path": str(path), "format": fmt, "errors": {}}
+        return {
+            "node": node,
+            "path": str(path),
+            "format": fmt,
+            "bytes": 4096,
+            "errors": {},
+        }
 
 
 class FakeOps(sq.Ops):
@@ -663,6 +802,9 @@ class FakeOps(sq.Ops):
         self.calls: list[tuple[str, str]] = []
         self.vms: set[str] = set()
         self.foreign: set[str] = set()
+        self.fail_destroy: set[str] = set()
+        # create converges on a machine another owner made meanwhile.
+        self.taken: set[str] = set()
 
     def _call(self, what: str, name: str) -> None:
         with self.lock:
@@ -670,6 +812,9 @@ class FakeOps(sq.Ops):
 
     def create(self, name: str, shape: str = "single") -> bool:
         self._call("create", name)
+        if name in self.taken:
+            self.foreign.add(name)
+            return True
         self.vms.add(name)
         with self.guest.lock:
             self.guest.down -= set(self.guest.nodes(name))
@@ -682,6 +827,8 @@ class FakeOps(sq.Ops):
 
     def destroy(self, name: str, shape: str = "single") -> bool:
         self._call("destroy", name)
+        if name in self.fail_destroy:
+            return False
         self.vms.discard(name)
         return True
 
@@ -693,7 +840,9 @@ class FakeOps(sq.Ops):
     def _t(self, name: str) -> SuiteTarget:
         return self.guest.target(name)
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self, vm: str, run_id: str, dest: Path, timeout: float | None = None
+    ) -> bool:
         self._call("collect", vm)
         rows = self.guest.rows(vm, run_id)
         dest.mkdir(parents=True, exist_ok=True)
@@ -719,8 +868,8 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
     monkeypatch.setattr(sf.flake_capture, "thaw", g.thaw)
     monkeypatch.setattr(sf.flake_capture, "dump_memory", g.dump_memory)
     # nodes_down: a node is down when the guest says its QEMU is gone.
-    monkeypatch.setattr(sf, "VMInfo", SimpleNamespace(load=lambda n: n))
-    monkeypatch.setattr(sf, "is_running", lambda n: n not in g.down)
+    monkeypatch.setattr(sf, "VMInfo", SimpleNamespace(load=g.vm))
+    monkeypatch.setattr(sf, "is_running", lambda vm: vm.name not in g.down)
     monkeypatch.setattr(
         sf,
         "time",
@@ -762,7 +911,9 @@ def _farm(
         "events": [],
     }
     ops = FakeOps(cfg, fdir, guest)
-    return sf.Farm(fdir, state, ops), ops
+    farm = sf.Farm(fdir, state, ops)
+    guest.farm = farm
+    return farm, ops
 
 
 def _run(farm: sf.Farm) -> int:
@@ -869,7 +1020,7 @@ class TestFarm:
         out = capsys.readouterr().out
         assert "FROZEN ltvmf1 (" in out and "56x FAIL" in out
         assert f"evidence in {frozen}" in out
-        assert f"ltvm suite flake --thaw {fdir}, then ssh ltvmf1-n1" in out
+        assert f"ltvm suite flake --thaw {fdir}, then ssh ltvmf1-n2" in out
         assert f"vmcore of ltvmf1-n2: {frozen / 'ltvmf1-n2' / 'vmcore'}" in out
         assert f"release: ltvm suite flake --release {fdir}" in out
         assert "infrastructure trouble" not in out
@@ -1082,6 +1233,220 @@ class TestFarm:
         s = sf.summarize(farm.fdir, farm.state)
         assert s["frozen"][0]["paused"] is False
 
+    def test_a_stop_sent_after_the_run_failed_keeps_its_fail(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        # ltvmf2's auster stopped at a failure of its own (rc 111) just
+        # as the farm sent its stop: a reproduction, not a stopped run.
+        guest.scripts = {
+            "ltvmf1": [{**FAIL_BATCH, "after": "ltvmf2"}],
+            "ltvmf2": [{**FAIL_BATCH, "ends_on_kill": True}],
+        }
+        farm, ops = _farm(tmp_path, guest)
+        _run(farm)
+        _no_worker_error(farm)
+        w2 = farm.state["workers"]["ltvmf2"]
+        assert w2["state"] == sf.FROZEN
+        assert w2["frozen"]["kind"] == "failure"
+        t2 = Tally.from_dict(w2["tally"])
+        assert (t2.iterations, t2.failures) == (2, 1)
+        assert ops.did("destroy", "ltvmf2") == 0
+        assert [n for n, c in guest.ssh if "pkill" in c] == ["ltvmf2"]
+
+    def test_a_failed_stop_is_sent_again(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.kill_fail = 1
+        guest.scripts = {
+            "ltvmf1": [{**FAIL_BATCH, "after": "ltvmf2"}],
+            "ltvmf2": [{"hang": True}],
+        }
+        farm, ops = _farm(tmp_path, guest)
+        _run(farm)
+        _no_worker_error(farm)
+        kills = [n for n, c in guest.ssh if "pkill" in c]
+        assert kills == ["ltvmf2", "ltvmf2"]
+        w2 = farm.state["workers"]["ltvmf2"]
+        assert w2["state"] == sf.DONE
+        assert w2["destroyed"] is True
+
+    NO_ROWS_111 = {
+        "rows": [],
+        "rc": sf.STOP_NOW_RC,
+        "current": "== sanity test 56x: a racy one ==",
+    }
+
+    def test_rc_111_with_no_rows_is_a_failure(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        # The copy of the run came back empty; auster's rc says a
+        # subtest failed.  The cap ends the farm whatever is counted.
+        guest.scripts = {
+            "ltvmf1": [self.NO_ROWS_111],
+            "ltvmf2": [{"pass": True}],
+        }
+        argv = ["--workers", "1", "--batch", "1", "--iterations", "1"]
+        farm, ops = _farm(tmp_path, guest, *argv)
+        _run(farm)
+        _no_worker_error(farm)
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        [f] = w["frozen"]["failed"]
+        assert (f["subtest"], f["status"]) == ("56x", "FAIL")
+        assert "rc 111" in f["error"]
+        assert [e["kind"] for e in farm.state["events"]] == ["failure"]
+
+    def test_rc_111_with_no_rows_counts_as_a_reproduction(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.scripts = {
+            "ltvmf1": [self.NO_ROWS_111],
+            "ltvmf2": [{"pass": True}],
+        }
+        argv = ["--workers", "1", "--batch", "1", "--iterations", "1"]
+        farm, ops = _farm(tmp_path, guest, *argv)
+        _run(farm)
+        t = Tally.from_dict(farm.state["workers"]["ltvmf1"]["tally"])
+        assert (t.iterations, t.failures) == (1, 1)
+        assert farm.state["stop_reason"] == "failures"
+
+    def test_a_hang_is_frozen_as_one_iteration(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.scripts = {
+            "ltvmf1": [{"hang": True, "current": "== sanity test 56x: slow =="}]
+        }
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        farm.cfg["hang_minutes"] = 0.1 / 60
+        _run(farm)
+        _no_worker_error(farm)
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        assert w["frozen"]["kind"] == "hang"
+        assert w["frozen"]["failed"][0]["status"] == "HANG"
+        assert w["frozen"]["failed"][0]["subtest"] == "56x"
+        t = Tally.from_dict(w["tally"])
+        assert (t.iterations, t.failures) == (1, 1)
+        assert t.by_subtest == {"56x": {"iterations": 1, "failures": 1}}
+        assert farm.state["stop_reason"] == "failures"
+        # The hung run is left as it is, for the evidence.
+        assert not any("pkill" in c for _, c in guest.ssh)
+
+    def test_hang_minutes_0_is_off(self, tmp_path: Path, guest: Guest) -> None:
+        guest.scripts = {"ltvmf1": [{"hang": True}]}
+        farm, ops = _farm(
+            tmp_path, guest, "--workers", "1", "--hang-minutes", "0"
+        )
+        th = threading.Thread(target=farm.worker, args=("ltvmf1",))
+        th.daemon = True
+        th.start()
+        time.sleep(0.3)
+        assert th.is_alive()
+        assert farm.worker_rec("ltvmf1")["state"] == sf.RUNNING
+        farm.request_stop("test over", kill=True)
+        th.join(5)
+        assert farm.worker_rec("ltvmf1")["state"] == sf.DONE
+
+    def test_a_server_gone_keeps_the_passes(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.nodes_per = 2
+        rows = [("56x", "PASS", 3), ("56x", "PASS", 3), ("56x", "FAIL", 3)]
+        guest.scripts = {
+            "ltvmf1": [{"server_lost": True, "rows": rows}, {"pass": True}]
+        }
+        argv = ["--workers", "1", "--batch", "2", "--iterations", "3"]
+        farm, ops = _farm(tmp_path, guest, *argv)
+        _run(farm)
+        _no_worker_error(farm)
+        t = Tally.from_dict(farm.state["workers"]["ltvmf1"]["tally"])
+        assert (t.failures, t.infra) == (0, 1)
+        # The two passes before the server went, then the new machine's.
+        assert t.iterations == 3
+        assert ops.did("collect", "ltvmf1") == 2
+
+    def test_a_freeze_brings_in_a_new_machine(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.scripts = {"ltvmf1": [FAIL_BATCH], "ltvmf2": [FAIL_BATCH]}
+        argv = ["--workers", "1", "--failures", "2"]
+        farm, ops = _farm(tmp_path, guest, *argv)
+        assert _run(farm) == sf.EXIT_OK
+        _no_worker_error(farm)
+        ws = farm.state["workers"]
+        assert sorted(ws) == ["ltvmf1", "ltvmf2"]
+        assert ws["ltvmf1"]["state"] == ws["ltvmf2"]["state"] == sf.FROZEN
+        assert ops.did("create", "ltvmf2") == 1
+        assert ops.did("destroy", "ltvmf1") == 0
+        assert ops.did("destroy", "ltvmf2") == 0
+        assert farm.total().failures == 2
+        assert farm.state["stop_reason"] == "failures"
+
+    def test_no_new_machine_once_the_rule_is_met(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        guest.farm = None
+        th = threading.Thread(target=farm.worker, args=("ltvmf1",))
+        th.daemon = True
+        th.start()
+        th.join(5)
+        new = sorted(farm.state["workers"])
+        farm.request_stop("test over", kill=True)
+        for t in list(farm.threads):
+            t.join(5)
+        assert new == ["ltvmf1"]
+
+    def test_a_machine_not_ours_after_create_is_left(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        ops.taken = {"ltvmf1"}
+        assert _run(farm) == sf.EXIT_ERROR
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["not_ours"] is True
+        assert w["state"] == sf.LOST
+        assert ops.did("create", "ltvmf1") == 1
+        assert ops.did("destroy", "ltvmf1") == 0
+        assert ops.did("deploy", "ltvmf1") == 0
+        [ev] = farm.state["events"]
+        assert "not this farm's" in ev["reason"]
+
+    def test_a_capture_error_keeps_the_machine(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.capture_error = RuntimeError("ssh died")
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        _run(farm)
+        _no_worker_error(farm)
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN and w["keep"] is True
+        assert "capture ltvmf1" in w["frozen"]["errors"]
+        assert guest.frozen == [["ltvmf1"]]
+        assert ops.did("destroy", "ltvmf1") == 0
+
+    def test_an_escaping_error_still_keeps_the_machine(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.collect_error = ValueError("bad rsync output")
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        _run(farm)
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        assert ops.did("destroy", "ltvmf1") == 0
+
+    def test_a_copy_error_does_not_skip_the_pause(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        guest.collect_error = ValueError("bad rsync output")
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        _run(farm)
+        assert guest.frozen == [["ltvmf1"]]
+
 
 # -- summaries -------------------------------------------------------------------
 
@@ -1119,7 +1484,7 @@ def _frozen(nodes: list[str], paused: bool = True) -> dict[str, Any]:
         "dir": "/farm/frozen/x",
         "paused": {n: "paused" for n in nodes} if paused else {},
         "dumps": {
-            nodes[0]: {"path": "/v0", "errors": {}},
+            nodes[0]: {"path": "/v0", "bytes": 4096, "errors": {}},
             nodes[-1]: {"path": "/v1", "errors": {"dump": "no room"}},
         },
     }
@@ -1203,6 +1568,40 @@ class TestSummary:
         s = json.loads(capsys.readouterr().out)
         assert s["runner_alive"] is False
         assert s["state"] == "runner gone"
+
+    def test_a_held_lock_is_a_live_runner(self, tmp_path: Path) -> None:
+        st = _state(tmp_path, {"own1": {"state": sf.DONE}})
+        assert sf.runner_alive(st, tmp_path) is False
+        held = sf._lock(tmp_path)
+        assert held is not None
+        try:
+            assert sf._lock(tmp_path) is None
+            assert sf.runner_alive(st, tmp_path) is True
+        finally:
+            held.close()
+        assert sf.runner_alive(st, tmp_path) is False
+
+    def test_destroy_failed_and_the_stop_note(self, tmp_path: Path) -> None:
+        t = Tally()
+        t.add_iteration("56x", "FAIL", 1.0)
+        st = _state(
+            tmp_path,
+            {
+                "own1": {"state": sf.DONE, "destroy_failed": True},
+                "own2": {
+                    "state": sf.DONE,
+                    "destroy_failed": True,
+                    "destroyed": True,
+                },
+                "own3": {"state": sf.DONE, "tally": t.to_dict()},
+            },
+        )
+        s = sf.summarize(tmp_path, st)
+        rows = {w["machine"]: w["destroy_failed"] for w in s["workers"]}
+        assert rows == {"own1": True, "own2": False, "own3": False}
+        assert "stopped at a failure" in s["total"]["note"]
+        st["stop_reason"] = "iterations"
+        assert "note" not in sf.summarize(tmp_path, st)["total"]
 
 
 # -- release and thaw ------------------------------------------------------------
@@ -1292,3 +1691,65 @@ class TestReleaseAndThaw:
         assert after["own1"]["state"] == sf.FROZEN
         s = sf.summarize(fdir, json.loads((fdir / sf.STATE).read_text()))
         assert all(not f["paused"] for f in s["frozen"])
+
+    def test_release_reports_a_failed_destroy(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fdir, st = self._write(tmp_path)
+        ops = FakeOps(st["config"], fdir, guest)
+        ops.vms = {"own1"}
+        ops.fail_destroy = {"own1"}
+        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        assert sf.cmd_release(str(fdir), False) == sf.EXIT_ERROR
+        assert "own1: destroy failed" in capsys.readouterr().out
+        after = json.loads((fdir / sf.STATE).read_text())["workers"]
+        assert after["own1"]["state"] == sf.FROZEN
+
+    def test_thaw_leaves_a_vm_that_is_not_the_frozen_one(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fdir, st = self._write(tmp_path)
+        st["workers"]["own1"]["frozen"]["qemu"] = {"own1": 100}
+        st["workers"]["on1"]["frozen"]["qemu"] = {"on1-a": 7, "on1-b": 8}
+        guest.pids = {"own1": 200, "on1-a": 7, "on1-b": 8}
+        (fdir / sf.STATE).write_text(json.dumps(st))
+        assert sf.cmd_thaw(str(fdir), True) == sf.EXIT_ERROR
+        out = json.loads(capsys.readouterr().out)
+        assert out["own1"]["own1"].startswith("error: not the VM")
+        assert guest.thawed == [["on1-a", "on1-b"]]
+        after = json.loads((fdir / sf.STATE).read_text())["workers"]
+        assert after["own1"]["frozen"]["paused"] == {"own1": "paused"}
+        assert after["on1"]["frozen"]["paused"] == {}
+
+    def test_thaw_asks_a_live_runner(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        fdir, _ = self._write(tmp_path)
+        held = sf._lock(fdir)
+        try:
+            assert sf.cmd_thaw(str(fdir), False) == sf.EXIT_OK
+        finally:
+            held.close()
+        assert json.loads((fdir / sf.CONTROL).read_text()) == {"thaw": True}
+        assert guest.thawed == []
+
+    def test_the_runner_thaws_on_request(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        farm.state["workers"]["ltvmf1"].update(
+            state=sf.FROZEN, frozen=_frozen(["ltvmf1"])
+        )
+        (farm.fdir / sf.CONTROL).write_text(json.dumps({"thaw": True}))
+        farm.check()
+        assert guest.thawed == [["ltvmf1"]]
+        assert not (farm.fdir / sf.CONTROL).exists()
+        assert farm.state["workers"]["ltvmf1"]["frozen"]["paused"] == {}
+        assert farm.stopping is None

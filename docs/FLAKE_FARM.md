@@ -61,7 +61,9 @@ batch that passed leaves Lustre mounted and the next one reuses it, as
 `suite queue` does (`keep_mounted`, `REUSE_CHECK`).  Setup is paid once
 per machine, and each iteration costs the subtest plus about half a
 second; the batch's own start costs a few seconds.  A list of subtests
-runs each `--batch` times in turn, in the order given.
+runs each `--batch` times in turn, in the suite's order (auster's
+`--only` selects, it does not order).  A bare number (`56`) selects
+its lettered subtests, and the farm stops on any of them.
 
 **On a failure** the worker stops at once and, while the guest still
 runs, copies the batch with its debug logs to `frozen/<machine>/auster/`
@@ -90,7 +92,12 @@ empty in its header; `crash` opens both.  This needs QEMU's
 that change must be restarted before its dump is readable.
 
 **A crash** (a node rebooted during the batch: its boot_id changed) is
-a reproduction too, counted apart from failures.  The node is back up
+a reproduction too, counted apart from failures and as one iteration
+(the one that crashed).  **A hang** is a batch in which no iteration
+ended for `--hang-minutes` (default 30; 0 turns it off): test-framework
+checks `ONLY_MINUTES` only between iterations, so a hung subtest would
+never end its batch.  It is frozen like a failure, with the run still
+going in the guest.  The node is back up
 after kdump; the farm saves `/var/crash` and freezes it like a failure.
 
 **Infrastructure trouble is not a reproduction.**  A machine whose QEMU
@@ -104,8 +111,9 @@ remade, and its worker ends.
 **The stop rule** is checked over all workers once a second:
 `--failures N` reproductions (default 1; 0 turns it off),
 `--iterations N` in total, or `--time MIN`.  Until it is met, the other
-workers run on after one freezes, so `--failures 3` freezes three
-machines.  When it is met, the running batches are stopped (an
+workers run on after one freezes, and a new machine takes the frozen
+one's place (`--on` machines are not replaced), so `--failures 3`
+freezes three machines whatever `--workers` is.  When it is met, the running batches are stopped (an
 iteration cap instead lets them end: each batch asked for no more than
 its share of what was left) and the farm destroys every machine it made
 that is not frozen.  A subtest that only skips on the shape stops the
@@ -116,6 +124,11 @@ Wilson score interval (`--confidence`, default 0.95).  With no failure
 the summary gives the interval's upper bound ("rate below 0.7% at
 95%").  `runs_for_95` in the JSON is how many iterations it takes to
 see a failure with 95% probability at the measured rate.  The summary
+The interval assumes a number of iterations fixed in advance.  A farm
+that stopped at a failure did not do that: the point rate is biased
+high and the interval is approximate, which the summary notes.  For a
+rate to quote, run with `--failures 0 --iterations N`.  Iterations on
+one mount are not fully independent either.  The summary
 also gives the mean subtest duration from results.yml, and the farm's
 iterations per hour of wall time with the batch time per iteration,
 which is what an iteration costs once auster's start and the farm's
@@ -133,6 +146,11 @@ destroys only its own.  `--prep SCRIPT` runs a bash script as root on
 every node before the first batch, for installing a test or setting a
 fail_loc hook.
 
+One runner holds a farm directory at a time (a lock file); `--thaw`
+while it runs asks the runner to do it, and `--release` waits for it
+to end.  `--thaw` resumes only nodes still running the QEMU the farm
+froze, not a VM made since under the same name.
+
 **Another host.**  The farm runs where its VMs run.  To use a second
 host (Sookie, say), run a second farm there with the same subtest and
 read both with `--status`; the two do not share a stop rule.
@@ -148,7 +166,9 @@ The farm directory holds:
 - `workers/<machine>/<run-id>/`: each batch, as `ltvm suite collect`
   leaves it;
 - `frozen/<machine>/`: the evidence (above);
-- `summary.json`: what `--status --json` prints, written at the end.
+- `summary.json`: what `--status --json` prints, written at the end;
+  `--collect` rewrites it from the saved state (a batch the runner
+  copied but had not yet counted when it died is not in it).
 
 ## Trying it
 

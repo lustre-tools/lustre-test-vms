@@ -2716,7 +2716,16 @@ whose QEMU is gone, or that is silent for `LOST_SECONDS`, as a lost
 machine.  That includes a cluster server dying under a run that goes
 on waiting on its client.  A failure or crash goes to `Farm.freeze`:
 collect with debug logs, `capture_node` per node, QMP stop, and with
-`--dump` `dump_memory` per node.  The stop rule is checked by the main
+`--dump` `dump_memory` per node (one at a time, `dump_lock`).  The
+machine is marked `keep` before any of that can fail, and nothing
+destroys a kept machine.  A frozen worker is replaced by a new machine
+(`Farm.replace`) while the rule wants more reproductions.  A batch in
+which no iteration ends for `--hang-minutes` is a hang, frozen too.  A
+stop the farm sent counts only when the run did not end on its own
+first (rc 111 or 0), so a failure that raced the stop is kept.  One
+runner per directory (`flock` on `.runner.lock`); `--thaw` during a run
+goes through `control.json`, and thaw checks each node's QEMU pid
+against the one recorded at the freeze.  The stop rule is checked by the main
 thread each second over the summed tallies (`flake_stats.stop_reason`);
 `batch_repeat` sizes each batch to its share of an iteration cap.  The
 QEMU command line carries `-device vmcoreinfo` for these dumps: without
