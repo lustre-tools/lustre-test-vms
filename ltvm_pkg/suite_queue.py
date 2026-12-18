@@ -3018,8 +3018,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     }
     if state.get("dial"):
         out["dial"] = state["dial"]
-    if state.get("required"):
-        out["required"] = state["required"]
+    must_run = must_run_record(state)
+    if must_run:
+        out["must_run"] = must_run
     cfg = state.get("config") or {}
     if cfg.get("interop"):
         out["interop"] = {
@@ -3733,18 +3734,24 @@ def unclassified(
     return out
 
 
-def required_from_args(
+def must_run_record(state: dict[str, Any]) -> dict[str, Any] | None:
+    """The queue's mandatory subtests; queues written before --must-run
+    was named keep them as `required`."""
+    return state.get("must_run") or state.get("required")
+
+
+def must_run_from_args(
     args: argparse.Namespace, cfg: dict[str, Any]
-) -> suite_plan.Required | None:
+) -> suite_plan.MustRun | None:
     """The subtests that run whatever --dial does: what the tree changed
     since --changed-since REV, with its commits' Test-Parameters ONLY
-    words (suite_changes), and the --require lists."""
+    words (suite_changes), and the --must-run lists."""
     rev = getattr(args, "changed_since", None)
-    asked = getattr(args, "require", None) or []
+    asked = getattr(args, "must_run", None) or []
     if not rev and not asked:
         return None
     wants: dict[str, dict[str, list[str]]] = {}
-    req = suite_plan.Required(wants)
+    req = suite_plan.MustRun(wants)
     if rev:
         try:
             ch = suite_changes.since(Path(cfg["lustre_tree"]), rev)
@@ -3754,7 +3761,9 @@ def required_from_args(
         req.helpers, req.notes = ch.helpers, ch.notes
         req.since = {"rev": rev, "base": ch.base, "head": ch.head}
     try:
-        for suite, words in suite_plan.parse_limits(asked, "--require").items():
+        for suite, words in suite_plan.parse_limits(
+            asked, "--must-run"
+        ).items():
             for w in words:
                 got = wants.setdefault(suite, {}).setdefault(
                     suite_plan.subtest_name(w), []
@@ -3766,12 +3775,12 @@ def required_from_args(
     return req
 
 
-# Required subtests the plan lists one by one before "...".
-REQUIRED_SHOWN = 40
+# Mandatory subtests the plan lists one by one before "...".
+MUST_RUN_SHOWN = 40
 
 
-def required_lines(rec: dict[str, Any]) -> list[str]:
-    """The required subtests and why, what of them is not in the plan,
+def must_run_lines(rec: dict[str, Any]) -> list[str]:
+    """The mandatory subtests and why, what of them is not in the plan,
     and the changed helpers whose callers were not made mandatory."""
     out: list[str] = []
     since = rec.get("since") or {}
@@ -3780,10 +3789,10 @@ def required_lines(rec: dict[str, Any]) -> list[str]:
     if since:
         head += f" (changes since {since['rev']}, {since['base'][:10]})"
     out.append(head)
-    for f in found[:REQUIRED_SHOWN]:
+    for f in found[:MUST_RUN_SHOWN]:
         out.append(f"  {f['suite']} {f['subtest']}: {'; '.join(f['reasons'])}")
-    if len(found) > REQUIRED_SHOWN:
-        out.append(f"  ... {len(found) - REQUIRED_SHOWN} more")
+    if len(found) > MUST_RUN_SHOWN:
+        out.append(f"  ... {len(found) - MUST_RUN_SHOWN} more")
     for m in rec.get("not_planned") or []:
         out.append(
             f"  not in this plan, {m['why']}: {m['suite']} {m['name']} "
@@ -4001,7 +4010,7 @@ def plan_cost(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
     dial_rows: list[dict[str, Any]] | None = None,
-    required: dict[str, Any] | None = None,
+    must_run: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The plan's estimated cost in GB-hours of guest RAM (each job's
     estimate times its shape's memory over all nodes), split into the
@@ -4011,7 +4020,7 @@ def plan_cost(
     and per shape."""
     shapes = cfg.get("shapes") or {}
     need = {
-        (x["suite"], x["subtest"]) for x in (required or {}).get("subtests", [])
+        (x["suite"], x["subtest"]) for x in (must_run or {}).get("subtests", [])
     }
     over = suite_plan.JOB_OVERHEAD_SECONDS
     per: dict[str, dict[str, Any]] = {}
@@ -4086,7 +4095,7 @@ def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
     dial: dict[str, Any] | None = None,
-    required: dict[str, Any] | None = None,
+    must_run: dict[str, Any] | None = None,
     cost: dict[str, Any] | None = None,
 ) -> None:
     for j in suite_plan.deal_order(jobs):
@@ -4123,7 +4132,7 @@ def print_plan(
         )
     for line in interop_lines(cfg):
         print(line)
-    for line in required_lines(required) if required else []:
+    for line in must_run_lines(must_run) if must_run else []:
         print(line)
     for line in dial_lines(dial) if dial else []:
         print(line)
@@ -4173,11 +4182,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if getattr(args, "dial", None) is not None:
             die("--resume keeps the queue's own dial; give no --dial with it")
         if getattr(args, "changed_since", None) or getattr(
-            args, "require", None
+            args, "must_run", None
         ):
             die(
                 "--resume keeps the queue's own plan; give no "
-                "--changed-since or --require with it"
+                "--changed-since or --must-run with it"
             )
         qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
         try:
@@ -4232,7 +4241,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         specs, selections = selections_from_args(args, cfg)
         fitted = fit_shapes(specs, cfg)
         dial = dial_from_args(args, cfg)
-        required = required_from_args(args, cfg)
+        must_run = must_run_from_args(args, cfg)
 
         def cut(chunk: float) -> list[dict[str, Any]]:
             return suite_plan.plan(
@@ -4247,7 +4256,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 },
                 dial=dial,
                 subtest_shape=place_subtest,
-                required=required,
+                must_run=must_run,
             )
 
         jobs = cut(cfg["chunk_minutes"] * 60)
@@ -4291,11 +4300,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             f"{args.subtests_file}, run on the cluster: {' '.join(left)}",
             file=sys.stderr,
         )
-    needed = required.record if required else None
+    needed = must_run.record if must_run else None
     for m in (needed or {}).get("not_planned", []):
         if suite_plan.ASKED in m["reasons"]:
             die(
-                f"--require {m['suite']}={m['name']}: {m['why']}; queue the "
+                f"--must-run {m['suite']}={m['name']}: {m['why']}; queue the "
                 "suite, or widen its selection"
             )
     record = dial.record if dial else None
@@ -4312,7 +4321,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             }
             out["plan_cost"] = cost
             if needed:
-                out["required"] = needed
+                out["must_run"] = needed
             if dial:
                 out["dial"] = dial.record
                 out["dial_table"] = dial.rows
@@ -4346,7 +4355,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if record:
         state["dial"] = record
     if needed:
-        state["required"] = needed
+        state["must_run"] = needed
     ops = Ops(cfg, qdir)
     q = Queue(qdir, state, ops, use_json)
     used = {job_shape(j) for j in jobs}

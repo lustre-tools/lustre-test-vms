@@ -851,7 +851,7 @@ dial` explains how it works and where the numbers come from.
 `--changed-since REV` (for a patch, `HEAD~1` or `origin/master`) makes
 the subtests the tree changed since REV mandatory: a changed `.ltsh`
 file, a changed `test_X` function or `run_test X` line, and the ONLY
-subtests of the commits' Test-Parameters.  `--require SUITE=LIST` names
+subtests of the commits' Test-Parameters.  `--must-run SUITE=LIST` names
 more.  Mandatory subtests run whatever `--dial` does, and the dial
 ranks only the rest; the plan lists each with its reason, and changed
 helpers with their callers (not made mandatory).

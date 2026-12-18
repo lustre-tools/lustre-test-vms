@@ -1,4 +1,4 @@
-"""Required subtests: what a change touches (suite_changes) and what the
+"""Mandatory subtests: what a change touches (suite_changes) and what the
 user asks for run whatever --dial does, and the dial ranks only the
 rest.  Changes are read from throwaway git repos; the LU-20869 case
 (5d9b09774d, sanity 123ac and 123ad) is fixture data taken from it."""
@@ -266,7 +266,7 @@ VALUES = {"sanity": {"123aa": 9.0, "123ab": 8.0, "123ac": 0.1, "123ad": 0.1}}
 
 
 def _plan(
-    repo: Path, dial: sp.Dial, req: sp.Required | None
+    repo: Path, dial: sp.Dial, req: sp.MustRun | None
 ) -> list[dict[str, Any]]:
     store = sp.TimingStore(repo.parent / "t.json")
     return sp.plan(
@@ -276,7 +276,7 @@ def _plan(
         store=store,
         ci=lambda s: {t: 60.0 for t in LU20869},
         dial=dial,
-        required=req,
+        must_run=req,
     )
 
 
@@ -289,7 +289,7 @@ class TestPlan:
         assert jobs[0]["only"] == ["123aa", "123ab"]
 
         ch = sc.between(repo, "HEAD~1", "HEAD")
-        req = sp.Required(ch.wants, ch.helpers, ch.notes)
+        req = sp.MustRun(ch.wants, ch.helpers, ch.notes)
         after = sp.Dial(50, VALUES, {"single": 2.0})
         jobs = _plan(repo, after, req)
         assert jobs[0]["only"] == ["123aa", "123ac", "123ad"]
@@ -319,7 +319,7 @@ class TestPlan:
                 "sanity-pfl.sh": 'run_test 1 "x"\n',
             },
         )
-        req = sp.Required(
+        req = sp.MustRun(
             {
                 "sanity": {"2": ["r"], "9": ["r"]},
                 "sanity-pfl": {"1": ["r"]},
@@ -331,7 +331,7 @@ class TestPlan:
             repo,
             3600,
             ci=None,
-            required=req,
+            must_run=req,
         )
         assert [
             (m["suite"], m["name"], m["why"]) for m in req.record["not_planned"]
@@ -374,13 +374,13 @@ class TestCommand:
             "50",
             "--changed-since",
             "HEAD~1",
-            "--require",
+            "--must-run",
             "sanity=123aa",
         )
         assert sq.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert "mandatory: 3 subtests run whatever --dial does" in out
-        assert "  sanity 123aa: --require" in out
+        assert "  sanity 123aa: --must-run" in out
         assert (
             "  sanity 123ac: test_123ac changed in sanity.sh; "
             "Test-Parameters ONLY of" in out
@@ -395,8 +395,8 @@ class TestCommand:
         args = self._args(repo, "--json", "--changed-since", "HEAD~1")
         assert sq.cmd_suite_queue(args) == 0
         got = json.loads(capsys.readouterr().out)
-        assert got["required"]["since"]["rev"] == "HEAD~1"
-        assert {s["subtest"] for s in got["required"]["subtests"]} == {
+        assert got["must_run"]["since"]["rev"] == "HEAD~1"
+        assert {s["subtest"] for s in got["must_run"]["subtests"]} == {
             "123ac",
             "123ad",
         }
@@ -404,8 +404,8 @@ class TestCommand:
     @pytest.mark.parametrize(
         "extra, msg",
         [
-            (["--require", "sanity=999"], "no such subtest"),
-            (["--require", "sanity-pfl=1"], "no such suite"),
+            (["--must-run", "sanity=999"], "no such subtest"),
+            (["--must-run", "sanity-pfl=1"], "no such suite"),
             (["--changed-since", "nosuch"], "no merge base"),
         ],
     )
@@ -432,7 +432,7 @@ class TestCommand:
                 "queue",
                 "--resume",
                 str(tmp_path),
-                "--require",
+                "--must-run",
                 "sanity=1",
             ]
         )
@@ -503,3 +503,11 @@ class TestPlanCost:
         assert sq.cmd_suite_queue(args) == 0
         got = json.loads(capsys.readouterr().out)["plan_cost"]
         assert got["mandatory"] == 0 and got["ranked"] > 0
+
+
+class TestMustRunRecord:
+    def test_reads_old_and_new_queues(self) -> None:
+        rec = {"subtests": [{"suite": "sanity", "subtest": "1"}]}
+        assert sq.must_run_record({"must_run": rec}) == rec
+        assert sq.must_run_record({"required": rec}) == rec
+        assert sq.must_run_record({}) is None

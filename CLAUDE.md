@@ -2584,7 +2584,7 @@ which is rewritten on every change; a dry run writes them with
 (`dial_explanation`) explains all of this in plain words, with the
 values file's window, alpha and date.
 
-**Mandatory subtests** (`--changed-since REV`, `--require SUITE=LIST`).
+**Mandatory subtests** (`--changed-since REV`, `--must-run SUITE=LIST`).
 `suite_changes.since` diffs the tree's working tree against its merge
 base with REV: a changed `<suite>.d/*.ltsh` makes every subtest it
 defines mandatory; in `<suite>.sh` functions are compared by body (so a
@@ -2594,14 +2594,15 @@ functions, lines outside functions, test-framework.sh functions) are
 only listed, with the script's subtests that call them.  The commits'
 Test-Parameters are parsed as data (shlex, never run): ONLY words with
 a testlist are mandatory in each listed suite; a bare testlist and
-every other directive are reported as not used.  `suite_plan.Required`
-carries these; `mark_required` (in `plan`, before `apply_dial`) marks
+every other directive are reported as not used.  `suite_plan.MustRun`
+carries these; `mark_must_run` (in `plan`, before `apply_dial`) marks
 them in each spec, and `apply_dial` sets them aside as `mandatory` rows
 (with a `why` column) outside the ranking and budget, so PCT% is of
 the rest; `dial.record["mandatory"]` has their count and GB-hours.  The
 record (`subtests` with reasons and specs, `not_planned` with why,
 `helpers`, `notes`) is printed with the plan, goes into the `--json`
-dry run and queue.json as `required`; a `--require` name not in the
+dry run and queue.json as `must_run` (older queues wrote `required`,
+which `must_run_record` still reads); a `--must-run` name not in the
 plan is refused.  Neither option goes with `--resume`.
 
 **The plan's cost** (`plan_cost`, `cost_lines`).  The plan prints, and

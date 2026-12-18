@@ -4194,7 +4194,8 @@ def build_parser() -> argparse.ArgumentParser:
         "changed helpers without making their callers mandatory",
     )
     sqp.add_argument(
-        "--require",
+        "--must-run",
+        dest="must_run",
         action="append",
         default=[],
         metavar="SUITE=LIST",

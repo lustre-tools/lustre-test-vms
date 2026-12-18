@@ -20,7 +20,7 @@ CI's time, 0.2x to 0.9x per job); then a flat default.
 
 `--dial` leaves out the subtests with the fewest estimated catches per
 GB-hour, by suite-data/dial-values.json, another bundled snapshot.
-Subtests a change touches or the user asks for (Required) are set
+Subtests a change touches or the user asks for (MustRun) are set
 aside first and always run; the dial ranks only the rest.
 """
 
@@ -714,7 +714,7 @@ class _Resolved:
     secs: dict[str, float]
     src: dict[str, str]
     isolated: dict[str, tuple[str, str]] = field(default_factory=dict)
-    required: dict[str, list[str]] = field(default_factory=dict)
+    must_run: dict[str, list[str]] = field(default_factory=dict)
 
     def shape_of(self, test: str | None) -> str:
         placed = self.isolated.get(test or "")
@@ -734,7 +734,7 @@ def plan(
     dial: Dial | None = None,
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
-    required: Required | None = None,
+    must_run: MustRun | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -765,8 +765,8 @@ def plan(
     as ONLY and EXCEPT words in the job's env, which the runner turns
     into auster's options.
 
-    *required* marks the subtests that run whatever the dial does (see
-    mark_required; its record is left in required.record).  *dial* then
+    *must_run* marks the subtests that run whatever the dial does (see
+    mark_must_run; its record is left in must_run.record).  *dial* then
     leaves out others across all the specs at once (see apply_dial), and
     its record is left in dial.record."""
     resolved = _resolve_specs(
@@ -786,8 +786,8 @@ def plan(
                 for t in r.tests or []
                 if (shape := subtest_shape(r.spec, t)) is not None
             }
-    if required is not None:
-        required.record = mark_required(resolved, required, tree)
+    if must_run is not None:
+        must_run.record = mark_must_run(resolved, must_run, tree)
     if dial is not None:
         dial.record = apply_dial(resolved, dial)
     jobs: list[dict[str, Any]] = []
@@ -951,22 +951,22 @@ def _resolve_specs(
     return out
 
 
-# -- required subtests --------------------------------------------------
+# -- mandatory subtests -------------------------------------------------
 
 
-# The reason a subtest named by --require carries.
-ASKED = "--require"
+# The reason a subtest named by --must-run carries.
+ASKED = "--must-run"
 
 
 @dataclass
-class Required:
+class MustRun:
     """Subtests that run whatever the dial does: those a change touches
-    and those asked for by name (suite_changes, --require).
+    and those asked for by name (suite_changes, --must-run).
 
     *wants* is {suite: {name: [reasons]}}, a name being a subtest or a
     group number (56 for 56a, 56b...) as ONLY reads it.  *helpers* and
     *notes* are what the change touched that names no subtest, carried
-    into the record for the plan to show.  mark_required leaves in
+    into the record for the plan to show.  mark_must_run leaves in
     *record* what it found in which spec, and what it could not place."""
 
     wants: Mapping[str, Mapping[str, list[str]]]
@@ -976,10 +976,10 @@ class Required:
     record: dict[str, Any] = field(default_factory=dict)
 
 
-def mark_required(
-    resolved: list[_Resolved], req: Required, tree: Path
+def mark_must_run(
+    resolved: list[_Resolved], req: MustRun, tree: Path
 ) -> dict[str, Any]:
-    """Mark each resolved spec's required subtests, and return the record:
+    """Mark each resolved spec's mandatory subtests, and return the record:
     `subtests` (suite, subtest, the specs that run it, reasons) and
     `not_planned` (suite, name, reasons, why: the suite is not queued,
     the selection leaves it out, or the suite has no such subtest)."""
@@ -1011,7 +1011,7 @@ def mark_required(
                         tags.append(r.spec.tag)
                     elif t in r.tests:
                         tags.append(r.spec.tag)
-                        got = r.required.setdefault(t, [])
+                        got = r.must_run.setdefault(t, [])
                         got += [x for x in reasons if x not in got]
                 if tags:
                     prev = next(
@@ -1197,7 +1197,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     A subtest with a value costs its estimated seconds times its shape's
     GB.  These are taken by value over cost, best first (ties in plan
     order), each while it still fits the budget; one that does not is
-    left out and the next tried.  Required subtests are set aside
+    left out and the next tried.  Mandatory subtests are set aside
     before the ranking, outside the budget, and the budget is PCT% of
     the rest.  Subtests the values do not cover (new ones, a suite they
     lack) and suites run whole always run.  The record's curve is what
@@ -1234,7 +1234,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
             continue
         vals = dial.values.get(r.spec.suite)
         for t in r.tests:
-            if t in r.required:
+            if t in r.must_run:
                 v = vals.get(t) if vals else None
                 mandatory.append(
                     row(
@@ -1245,7 +1245,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
                         value_per_10k_runs=(
                             round(v * 1e4, 6) if v is not None else None
                         ),
-                        why="; ".join(r.required[t]),
+                        why="; ".join(r.must_run[t]),
                     )
                 )
             elif vals is None:
