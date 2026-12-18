@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import run_record, vm_claim
+from . import mount_state, run_record, vm_claim
 from .qemu_run import die, is_running
 from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
@@ -324,12 +324,21 @@ def run_script(
     else:
         lines.append(cleanup)
     if keep_mounted:
-        # auster without its last cleanupall; an auster that does not
-        # end that way cleans up as before.
-        lines.append(
-            "sed -E 's/^([[:space:]]*)cleanup_if_needed[[:space:]]*$/\\1:/'"
-            f" auster > {d}/auster"
-        )
+        # auster without its last cleanupall, sampling the settings
+        # mount_state compares after its setup and when the suite
+        # passes; an auster that does not end that way cleans up as
+        # before.
+        start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
+        lines += [
+            f"cat > {d}/state.sh <<'LTVM_STATE'",
+            mount_state.SAMPLE.rstrip("\n"),
+            "LTVM_STATE",
+            "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
+            f". {d}/state.sh {start}|'"
+            " -e 's|^([[:space:]]*)cleanup_if_needed[[:space:]]*$|"
+            f"\\1. {d}/state.sh {end}|'"
+            f" auster > {d}/auster",
+        ]
     run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
     lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"

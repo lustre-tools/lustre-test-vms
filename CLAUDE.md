@@ -2379,6 +2379,24 @@ per possible CPU (`DEBUG_SIZE_EXPORT`), which test-framework applies
 to every node as it loads the modules or finds Lustre mounted; a
 `DEBUG_SIZE` in the suite's environment wins.
 
+A passing job is not taken as leaving the mount clean
+([ltvm_pkg/mount_state.py](ltvm_pkg/mount_state.py)).  The queue's
+auster copy samples a list of settings (`mount_state.PARAMS`: debug
+mask, buffer and fail_loc, timeouts, jobid, client RPC, checksum,
+grant and readahead settings, a few server ones) on every node with
+one `lctl get_param` each, after its setup (`state.start`) and when the
+suite passes (`state.end`).  On a single VM a sample reads 118 values
+and took 10 to 40 ms on a busy host.  A job whose end sample differs
+from the one taken after the mount was made (its own, or the one the
+queue carries from the job that mounted it) does not hand the mount
+on: the next job cleans up and formats.  The
+attempt's `mount_state` records each change, its job, and the subtests
+whose ltsh `modifies:` lists a setting; `summary.json`'s
+`mount_state_changes` lists them all.  Nothing is written back.
+Settings one sample lacks are recorded, not counted as a change, and a
+run without samples (an auster the hook does not match) is reused as
+before.
+
 **Shapes** ([ltvm_pkg/suite_shape.py](ltvm_pkg/suite_shape.py)).  Each
 job carries a `shape`, a name the queue's config resolves to every
 setting (`config.shapes`, kept in queue.json so `--resume` makes the

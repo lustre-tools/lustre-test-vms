@@ -60,6 +60,7 @@ from . import (
     mem_packing,
     mem_pool,
     mem_watch,
+    mount_state,
     queue_share,
     run_record,
     suite_changes,
@@ -1395,6 +1396,8 @@ class Queue:
                 rec["ran"] = True
             if reuse:
                 att["reuse"] = True
+                if rec and rec.get("state_base"):
+                    att["state_base"] = rec["state_base"]
             self.save()
         est = _fmt(job["est"])
         again = ", on the mounted Lustre" if reuse else ""
@@ -1492,6 +1495,31 @@ class Queue:
                 verdict = "evicted"
             att["ending"] = True
         return self.finish_attempt(vm, job, verdict, status, current)
+
+    def mount_state_check(
+        self, job: dict[str, Any], att: dict[str, Any], dest: Path
+    ) -> dict[str, Any]:
+        """Compare the settings a passed job left with those sampled
+        after the mount was made (mount_state): its own start sample,
+        or the one carried from the job that mounted it."""
+        try:
+            reused = (dest / "reused").read_text().strip() == "yes"
+        except OSError:
+            reused = False
+        if reused and att.get("state_base"):
+            base = str(att["state_base"])
+        else:
+            base = str((dest / mount_state.START).relative_to(self.qdir))
+        out = mount_state.check(self.qdir / base, dest)
+        out["base"] = base
+        if out.get("changed"):
+            out["left_by"] = job["id"]
+            out["suspects"] = mount_state.suspects(
+                self.cfg.get("lustre_tree"),
+                job["suite"],
+                att.get("only") or job.get("tests"),
+            )
+        return out
 
     def paused(self, vm: str) -> bool:
         """The watcher paused the machine, or QEMU did on a disk write
@@ -1592,19 +1620,38 @@ class Queue:
             return Outcome("skip", rebuild=False)
         if verdict == "done":
             fails = len(summary["failures"]) + len(summary["unfinished"])
+            kept = (
+                not crashed
+                and not fails
+                and att["rc"] == 0
+                and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
+            )
+            state = self.mount_state_check(job, att, dest) if kept else None
             with self.lock:
                 job["state"] = "done"
                 job["vm"] = None
                 rec = self.live_record(vm)
+                if state is not None:
+                    att["mount_state"] = state
                 if (
                     rec is not None
-                    and not crashed
-                    and not fails
-                    and att["rc"] == 0
-                    and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
+                    and kept
+                    and not (state or {}).get("changed")
                 ):
                     rec["mounted"] = run_key(job)
+                    rec["state_base"] = (state or {}).get("base")
                 self.save()
+            if state and state.get("changed"):
+                self.log(
+                    f"{vm}: {job['id']} left {mount_state.describe(state)}; "
+                    "the next job formats"
+                    + (
+                        f" (ltsh says {', '.join(state['suspects'])} change"
+                        " settings)"
+                        if state.get("suspects")
+                        else ""
+                    )
+                )
             self.log(
                 f"{vm}: {job['id']} done in {took}: "
                 f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
@@ -2924,6 +2971,11 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             if a.get("verdict") == "evicted"
                             else {}
                         ),
+                        **(
+                            {"mount_state": a["mount_state"]}
+                            if a.get("mount_state")
+                            else {}
+                        ),
                     }
                     for a in job["attempts"]
                 ],
@@ -2951,6 +3003,17 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             for f in failures
         ],
         "placed_skips": placed_skips,
+        "mount_state_changes": [
+            {
+                "job": j["id"],
+                "vm": a["vm"],
+                "changed": a["mount_state"]["changed"],
+                "suspects": a["mount_state"].get("suspects") or [],
+            }
+            for j in state["jobs"]
+            for a in j["attempts"]
+            if (a.get("mount_state") or {}).get("changed")
+        ],
         "cost": cost,
     }
     if state.get("dial"):
@@ -3144,6 +3207,12 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  SKIP@{f['shape']} {f['suite']} {f['name']} ({f['job']}): "
             f"{f['error']}"
         )
+    for m in summary.get("mount_state_changes") or []:
+        left = "; ".join(
+            f"{c['name']} {c['was']} to {c['now']}" for c in m["changed"]
+        )
+        hint = f" (ltsh: {', '.join(m['suspects'])})" if m["suspects"] else ""
+        print(f"  {m['job']} passed but left {left}{hint}; mount not reused")
     c = summary["cost"]
     shapes = c.get("shapes") or {}
     if len(shapes) > 1:
