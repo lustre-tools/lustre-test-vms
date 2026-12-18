@@ -81,6 +81,14 @@ not yet done or dropped.
   the code they are named for (sanity 77n passes with T10 checksums on
   the client while osd-ldiskfs's integrity path never runs, because no
   test disk carries protection information).
+- **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
+  ZFS, MDT count, network type, distro, nodemap, ...) are too many to
+  test in every combination, but most bugs from mixing settings need
+  only two of them to interact.  Pick a small set of cluster plans in
+  which every pair of values appears at least once (the brainstorm
+  found nine plans covered every pair).  Good idea, needs more
+  reflection first: which settings, which values, and what a run of
+  the set should check.
 - **Distro coverage** (A24): Autotest runs its groups across many
   client and server distro pairings; an ltvm run uses one target.
 
