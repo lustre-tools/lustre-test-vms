@@ -152,8 +152,14 @@ second route through another of them is a duplicate.  Only shortest
 paths get routes, so a longer path through a router that is up is not
 used when the shorter one's router is down.
 
-`cluster create` refuses a cluster in which a node cannot reach the
-MGS's first net (MGSNID names it) or some net of every other server.
+`cluster create` refuses a cluster in which a node other than a router
+cannot reach the MGS's first net (MGSNID names it) or some net of every
+other server.  `cluster deploy` refuses a node whose VM no longer has
+the NICs its cluster record names.
+
+The net names in the YAML are as Lustre prints them, so net number 0
+is `tcp` and `o2ib`, not `tcp0` and `o2ib0`; the helper compares each
+route's net, gateway and hop with `lnetctl route show -v`.
 
 ## What the test framework sees
 
@@ -173,10 +179,12 @@ work as on a flat cluster.  These do not:
   then `lctl network up`) gets its NIs back from the module options
   but loses the routes until LNet is next loaded.
   `/usr/sbin/ltvm-lnet-up` puts them back by hand.
-- lnet-selftest finds each node's NID with `host_nids_address` and
-  the single NETTYPE, which matches no NID when the nodes are on tcp1
-  and tcp2, so its groups come out empty.  It is not supported on a
-  cluster with nodes on different nets.
+- lnet-selftest finds each node's NID with `host_nids_address`, which
+  keeps only NIDs whose net is exactly NETTYPE.  NETTYPE is the MGS's
+  LND (`tcp`), which matches no `@tcp1` NID, so on any cluster with
+  network lists other than `tcp0`/`o2ib0` its groups come out empty
+  (seen on the tcp1/tcp2 test cluster: `lst add_group c` with no
+  NIDs, every subtest failing).
 - NETTYPE picks the LND the framework loads first; LNet loads the LND
   of each configured net itself, so every node needs the modules of
   its own nets (rocky9 images ship both).
@@ -197,5 +205,10 @@ A router's `lnetctl stats show` counts forwarded messages
 - One cluster's routers are its own; a route to another cluster's net
   is not computed.
 - Routed IPv6 is refused (see Addresses).
+- `cluster llmount`, `llumount` and `suite run` need every node up,
+  routers included, even when an equal-cost router would carry the
+  traffic.
+- A deploy that fails after unloading a router leaves it down; the
+  next `cluster llmount` or `suite run` starts it again.
 - Multi-hop routes (a net two routers away) and equal-cost routers are
   computed and unit-tested; the end-to-end tests used one router.

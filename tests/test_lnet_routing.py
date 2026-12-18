@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -237,14 +238,14 @@ class TestNodeConfig:
         script = lr.config_script(
             [lr.Route("tcp1", "1.2.3.4@tcp2", 1)], False, False
         )
-        assert f"cat > {lr.LNET_MODPROBE}.new" in script
+        assert f"cat > {lr.LNET_MODPROBE}.ltvm.$$" in script
         assert "install lnet /sbin/modprobe --ignore-install lnet" in script
-        assert f"cat > {lr.LNET_UNIT_PATH}.new" not in script
+        assert f"cat > {lr.LNET_UNIT_PATH}.ltvm.$$" not in script
         assert 'LNET_CONFIGURE_OPTS="--all"' in script
 
     def test_a_router_gets_the_unit_enabled(self) -> None:
         script = lr.config_script([], True, False)
-        assert f"cat > {lr.LNET_UNIT_PATH}.new" in script
+        assert f"cat > {lr.LNET_UNIT_PATH}.ltvm.$$" in script
         assert f"systemctl enable {lr.LNET_UNIT}" in script
 
     def test_ipv6_configures_large_nids(self) -> None:
@@ -266,27 +267,30 @@ class TestNodeConfig:
             )
             assert r.returncode == 0, r.stderr
 
-    def test_the_up_script_checks_each_route(self, tmp_path: Path) -> None:
-        """ltvm-lnet-up fails when a route in the YAML is missing."""
+    # What `lnetctl route show -v` prints, as on a rocky9 VM.
+    SHOW = (
+        "route:\n"
+        "-     net: tcp2\n"
+        "      gateway: 10.210.1.5@tcp1\n"
+        "      hop: 1\n"
+        "      priority: 0\n"
+        "      state: up\n"
+        "-     net: tcp\n"
+        "      gateway: 10.210.1.7@tcp1\n"
+        "      hop: 2\n"
+        "      priority: 0\n"
+        "      state: up\n"
+    )
+
+    def _run_up(self, tmp_path: Path, routes: list[lr.Route]) -> Any:
+        """Run ltvm-lnet-up against a fake lnetctl that prints SHOW."""
         yaml_file = tmp_path / "lnet.yaml"
-        yaml_file.write_text(
-            lr.node_yaml(
-                [
-                    lr.Route("tcp2", "10.210.1.5@tcp1", 1),
-                    lr.Route("tcp3", "10.210.1.6@tcp1", 1),
-                ],
-                False,
-            )
-        )
-        bindir = tmp_path / "bin"
-        bindir.mkdir()
-        show = (
-            "route:\n    - net: tcp2\n      gateway: 10.210.1.5@tcp1\n"
-            "      hop: 1\n"
-        )
-        lnetctl = bindir / "lnetctl"
+        yaml_file.write_text(lr.node_yaml(routes, False))
+        show = tmp_path / "show"
+        show.write_text(self.SHOW)
+        lnetctl = tmp_path / "lnetctl"
         lnetctl.write_text(
-            f"#!/bin/bash\n[[ $1 == route ]] && printf '%s' '{show}'\nexit 0\n"
+            f"#!/bin/bash\n[[ $1 == route ]] && cat {show}\nexit 0\n"
         )
         lnetctl.chmod(0o755)
         script = (
@@ -295,12 +299,52 @@ class TestNodeConfig:
             .replace(lr.LNET_UP_CONF, str(tmp_path / "none"))
             .replace("lsmod | grep -q '^lnet '", "true")
         )
-        r = subprocess.run(
+        return subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True
         )
+
+    def test_the_up_script_accepts_routes_lnet_shows(
+        self, tmp_path: Path
+    ) -> None:
+        """tcp0 is printed as tcp, and the YAML spells it that way."""
+        r = self._run_up(
+            tmp_path,
+            [
+                lr.Route("tcp2", "10.210.1.5@tcp1", 1),
+                lr.Route(lr.printed_net("tcp0"), "10.210.1.7@tcp1", 2),
+            ],
+        )
+        assert r.returncode == 0, r.stderr
+
+    def test_the_up_script_fails_on_a_missing_route(
+        self, tmp_path: Path
+    ) -> None:
+        r = self._run_up(
+            tmp_path,
+            [
+                lr.Route("tcp2", "10.210.1.5@tcp1", 1),
+                lr.Route("tcp3", "10.210.1.6@tcp1", 1),
+            ],
+        )
         assert r.returncode == 1
-        assert "no route to tcp3 via 10.210.1.6@tcp1" in r.stderr
-        assert "tcp2" not in r.stderr
+        assert "tcp3 10.210.1.6@tcp1 1" in r.stderr
+        assert "tcp2 " not in r.stderr
+
+    def test_the_up_script_fails_on_a_stale_hop(self, tmp_path: Path) -> None:
+        """An import that met an existing route left its old hop."""
+        r = self._run_up(tmp_path, [lr.Route("tcp2", "10.210.1.5@tcp1", 2)])
+        assert r.returncode == 1
+        assert "tcp2 10.210.1.5@tcp1 2" in r.stderr
+
+    def test_net_zero_is_written_as_lustre_prints_it(self) -> None:
+        srv = _node("srv", "tcp0")
+        rtr = _node("rtr", "tcp0", "tcp1", router=True)
+        plans = lr.plan_routes([srv, rtr, _node("cli", "tcp1")])
+        assert rtr.nid("tcp0").endswith("@tcp")
+        text = lr.node_yaml(plans["cli"], False)
+        assert "- net: tcp\n" in text
+        assert lr.printed_net("o2ib0") == "o2ib"
+        assert lr.printed_net("tcp10") == "tcp10"
 
 
 # ── cluster create ───────────────────────────────────────
@@ -391,9 +435,38 @@ class TestClusterCreateNets:
             )
         assert rc == EXIT_OK
         assert not one.called
-        out = capsys.readouterr().out
-        assert "roles=router" in out
-        assert "nics=tcp:net=tcp1,subnet=10.210.1.0/24 " in out
+        lines = {
+            line.split()[0]: line
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("  co43-")
+        }
+        tcp1 = "tcp:net=tcp1,subnet=10.210.1.0/24"
+        tcp2 = "tcp:net=tcp2,subnet=10.210.2.0/24"
+        assert lines["co43-srv"].endswith(f"nics={tcp1}")
+        assert "roles=router" in lines["co43-r"]
+        assert lines["co43-r"].endswith(f"nics={tcp1} {tcp2}")
+        assert lines["co43-c"].endswith(f"nics={tcp2}")
+
+    def test_a_node_override_names_a_node_with_nets(
+        self,
+        tmp_sockets: Path,  # noqa: F811
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with patch.object(vm_cluster, "_create_one_node"):
+            rc = cmd_cluster(
+                _ns(
+                    "create",
+                    "co43",
+                    "mgs+mds+oss:co43-srv:1@tcp1",
+                    "router:co43-r@tcp1,tcp2",
+                    "client:co43-c@tcp2",
+                    "--node-target",
+                    "co43-r=rocky10",
+                    "--dry-run",
+                )
+            )
+        assert rc == EXIT_OK
+        assert "target=rocky10" in capsys.readouterr().out
 
     def test_dry_run_refuses_an_unrouted_cluster(
         self,
@@ -430,3 +503,34 @@ class TestClusterCreateNets:
         assert node.is_router
         assert node.nics == ["tcp:net=tcp1", "tcp:net=tcp2"]
         assert ClusterInfo.load("co43").router_nodes() == [node]
+
+
+class TestDeployChecksTheVMs:
+    def test_a_router_remade_without_its_nics_is_refused(
+        self,
+        tmp_sockets: Path,  # noqa: F811
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg.vm_state import VMInfo
+
+        tcp1 = "tcp:net=tcp1,subnet=10.210.1.0/24"
+        cluster = ClusterInfo(
+            name="co43",
+            nodes=[
+                {
+                    "name": "co43-r",
+                    "roles": ["router"],
+                    "mdt_disks": 0,
+                    "ost_disks": 0,
+                    "ip": "",
+                    "nics": [tcp1, "tcp:net=tcp2,subnet=10.210.2.0/24"],
+                }
+            ],
+        )
+        bare = VMInfo(name="co43-r", ip="192.168.100.5")
+        with (
+            patch.object(vm_cluster.VMInfo, "load", return_value=bare),
+            pytest.raises(SystemExit),
+        ):
+            vm_cluster.lnet_graph(cluster)
+        assert "has NICs none" in capsys.readouterr().err

@@ -38,6 +38,12 @@ def net_lnd(net: str) -> str:
     return net.rstrip("0123456789")
 
 
+def printed_net(net: str) -> str:
+    """*net* as Lustre prints it: net number 0 has none (tcp0 is tcp)."""
+    lnd = net_lnd(net)
+    return lnd if net[len(lnd) :] == "0" else net
+
+
 def net_subnet(net: str) -> str:
     """The IPv4 /24 every NIC on *net* is addressed from."""
     m = _NET_RE.fullmatch(net)
@@ -98,7 +104,7 @@ class NodeNets:
         """The node's first NID on *net*."""
         for n, ip4, ip6 in self.nids:
             if n == net:
-                return f"{ip6 if ipv6 else ip4}@{net}"
+                return f"{ip6 if ipv6 else ip4}@{printed_net(net)}"
         raise KeyError(f"{self.name} has no NIC on {net}")
 
 
@@ -213,7 +219,7 @@ def node_yaml(routes: list[Route], router: bool) -> str:
         lines.append("route:")
         for r in routes:
             lines += [
-                f"    - net: {r.net}",
+                f"    - net: {printed_net(r.net)}",
                 f"      gateway: {r.gateway}",
                 f"      hop: {r.hops}",
             ]
@@ -286,19 +292,21 @@ lsmod | grep -q '^lnet ' || /sbin/modprobe --ignore-install lnet ||
 	fail "$mode" "lnetctl lnet configure $LNET_CONFIGURE_OPTS failed"
 [[ -s {LNET_YAML} ]] || exit 0
 out=$(/usr/sbin/lnetctl import < {LNET_YAML} 2>&1)
-show=$(/usr/sbin/lnetctl route show 2>/dev/null)
+# One "net gateway hop" line per route, from the YAML and from LNet,
+# which print the fields in the same order.
+routes() {{
+	awk '$1 == "-" {{ $1 = ""; $0 = $0 }}
+		$1 == "net:" {{ n = $2 }}
+		$1 == "gateway:" {{ g = $2 }}
+		$1 == "hop:" {{ print n, g, $2 }}'
+}}
+have=$(/usr/sbin/lnetctl route show -v 2>/dev/null | routes)
 missing=()
-while read -r key value; do
-	case $key in
-	net:) net=$value ;;
-	gateway:)
-		grep -A1 -- "net: $net\\$" <<<"$show" |
-			grep -q "gateway: $value\\$" ||
-			missing+=("$net via $value") ;;
-	esac
-done < <(sed -n 's/^ *- *net:/net:/p; s/^ *gateway:/gateway:/p' {LNET_YAML})
+while read -r route; do
+	grep -qFx -- "$route" <<<"$have" || missing+=("$route")
+done < <(routes < {LNET_YAML})
 (( ${{#missing[@]}} == 0 )) ||
-	fail "$mode" "no route to ${{missing[*]}}; import said: $out"
+	fail "$mode" "missing route (net gateway hop): ${{missing[*]}}; import said: $out"
 # 1 is forwarding, 3 the delay before it (LNET_ROUTING_STARTING).
 if grep -q '^routing:' {LNET_YAML}; then
 	/usr/sbin/lnetctl routing show 2>/dev/null | grep -Eq 'enable: [13]$' ||
@@ -309,13 +317,18 @@ exit 0
 
 
 def _write(path: str, body: str, mode: str = "644") -> str:
-    """Shell that writes *body* to *path*; the marker never appears in it."""
+    """Shell that writes *body* to *path*; the marker never appears in it.
+
+    Each command on its own line, so ``set -e`` stops at any failure
+    before a later file names this one.
+    """
     marker = "LTVM_LNET_EOF"
     if marker in body:
         raise ValueError(f"{path}: body holds the heredoc marker")
+    tmp = f"{path}.ltvm.$$"
     return (
-        f"cat > {path}.new <<'{marker}'\n{body}{marker}\n"
-        f"chmod {mode} {path}.new && mv {path}.new {path}\n"
+        f"cat > {tmp} <<'{marker}'\n{body}{marker}\n"
+        f"chmod {mode} {tmp}\nmv -f {tmp} {path}\n"
     )
 
 
@@ -384,9 +397,9 @@ ROUTER_RESTART = (
     "lsmod | grep -q '^lnet ' && /usr/sbin/lustre_rmmod; "
     f"systemctl start {LNET_UNIT} || {_UNIT_FAILED}; " + _WAIT_FORWARDING
 )
-# Start it only when LNet is down, as before a mount: the unit stays
-# active after anything but itself unloads the modules.
+# Start it only when it is not forwarding, as before a mount: the unit
+# stays active after anything but itself unloads the modules.
 ROUTER_START = (
-    '[ -n "$(lctl list_nids 2>/dev/null)" ] || '
+    "lnetctl routing show 2>/dev/null | grep -Eq 'enable: [13]$' || "
     f"systemctl restart {LNET_UNIT} || {_UNIT_FAILED}; " + _WAIT_FORWARDING
 )
