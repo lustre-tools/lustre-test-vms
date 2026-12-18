@@ -391,7 +391,7 @@ Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
 `cluster` sub-actions (each takes `--help`):
 
 ```
-ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ... (needs root)
+ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]][@nets]> ... (needs root)
 ltvm cluster destroy <name>...  Destroy clusters and every node (root)
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node
@@ -438,6 +438,18 @@ Use `--client-nvme 8G` to add a drive to every node with the client
 role. Use `--node-nvme co2-c=2G` to add a drive to one named node.
 Repeat either option for more drives. Client drives come first on a
 node that gets both.
+
+A node spec can end in `@NET,...`, one LNet NIC per item (`tcp1`,
+`o2ib2`, `tcp3/shmnet`), so a cluster's nodes can sit on different LNet
+networks with a `router` node between them, and a net named twice is
+multi-rail. `cluster deploy` writes each node's routes and the router's
+forwarding as YAML that `lnetctl import` loads whenever LNet loads. See
+[docs/LNET_ROUTING.md](docs/LNET_ROUTING.md):
+
+```bash
+ltvm cluster create co4 mgs+mds+oss:co4-srv:1:2@tcp1 \
+    router:co4-rtr@tcp1,tcp2 client:co4-c1@tcp2,tcp2
+```
 
 `cluster create --failover PARTNER=PRIMARY` adds a failover partner for
 a server node. The partner opens the primary's MDT and OST disks in
