@@ -268,6 +268,21 @@ class TestCreate:
         assert not ms.scope_dir(ms.CLUSTER, "co1").joinpath("mounted").exists()
         assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
 
+    def test_a_failed_pause_leaves_nothing(self, fake: FakeQmp) -> None:
+        fake.fail["pause"] = qmp.SnapshotQmpError({"co1-a": "no reply"})
+        with pytest.raises(ms.SnapshotError, match="could not pause"):
+            _snap([_vm("co1-a")])
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
+    def test_a_node_that_will_not_resume_keeps_the_snapshot(
+        self, fake: FakeQmp
+    ) -> None:
+        fake.fail["resume"] = qmp.SnapshotQmpError({"co1-a": "io-error"})
+        with pytest.raises(ms.SnapshotError, match="stay paused"):
+            _snap([_vm("co1-a")])
+        (got,) = ms.list_snapshots(ms.CLUSTER, "co1")
+        assert got["tag"] == "mounted"
+
     def test_refuses_an_existing_tag(self, fake: FakeQmp) -> None:
         vms = [_vm("co1-a")]
         _snap(vms)
