@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -2334,6 +2335,17 @@ def image_lustre_versions(
     return {name: msg for name, _, msg in results}
 
 
+@contextlib.contextmanager
+def _nodes_in_hand(names: list[str]) -> Iterator[None]:
+    """Hold the deploy lock of every node in *names*; die naming a busy
+    one."""
+    try:
+        with vm_claim.deploy_locks(names):
+            yield
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+
+
 def _deploy_image_lustre(args: argparse.Namespace) -> None:
     """`cluster deploy --image-lustre`: configure the cluster to run the
     Lustre its images were built with, building and installing nothing."""
@@ -2397,21 +2409,22 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         cluster.mdt_placement = (
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
-    _configure_cluster(
-        cluster,
-        nodes,
-        node_families,
-        os_family,
-        fstype="ldiskfs",
-        lnet=lnet,
-        ip_family=ip_family,
-        ost_count=ost_count,
-        ost_count_arg=ost_count_arg,
-        recorded_placement=recorded_placement,
-        prune=True,
-        mount=args.mount,
-        mount_timeout=getattr(args, "mount_timeout", None),
-    )
+    with _nodes_in_hand(names):
+        _configure_cluster(
+            cluster,
+            nodes,
+            node_families,
+            os_family,
+            fstype="ldiskfs",
+            lnet=lnet,
+            ip_family=ip_family,
+            ost_count=ost_count,
+            ost_count_arg=ost_count_arg,
+            recorded_placement=recorded_placement,
+            prune=True,
+            mount=args.mount,
+            mount_timeout=getattr(args, "mount_timeout", None),
+        )
     print(
         f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
         f"({', '.join(sorted(set(versions.values())))}) ==="
@@ -2655,101 +2668,110 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             if rb.returncode != 0:
                 die(f"Lustre build failed (rc={rb.returncode})")
 
-    # Shared from here to the end of the streams: they may run beside
-    # another deploy's, but no other build or refresh may rewrite these
-    # stagings under them.  No kernel means that group's nodes fail anyway.
-    zfs_by_node: dict[str, Path | None] = {}
-    with contextlib.ExitStack() as stream_locks:
-        for (target, kernel_name, arch, variant), members in groups.items():
-            if kernel_name:
-                stream_locks.enter_context(
-                    staging_lock(
-                        _staging_path(
-                            build,
-                            target,
-                            arch=arch,
-                            kernel=kernel_name,
-                            variant=variant,
-                        ),
-                        exclusive=False,
+    # The deployed nodes stay locked until their cluster block and the
+    # cluster record are written: a snapshot between the two would save
+    # the new Lustre under the old record.
+    with _nodes_in_hand(sorted(deploying)):
+        # Shared from here to the end of the streams: they may run beside
+        # another deploy's, but no other build or refresh may rewrite these
+        # stagings under them.  No kernel means that group's nodes fail anyway.
+        zfs_by_node: dict[str, Path | None] = {}
+        with contextlib.ExitStack() as stream_locks:
+            for (target, kernel_name, arch, variant), members in groups.items():
+                if kernel_name:
+                    stream_locks.enter_context(
+                        staging_lock(
+                            _staging_path(
+                                build,
+                                target,
+                                arch=arch,
+                                kernel=kernel_name,
+                                variant=variant,
+                            ),
+                            exclusive=False,
+                        )
                     )
-                )
-            # Which ZFS to ship is the staged build's decision (osd_zfs.ko
-            # is linked against one specific build), so resolve it once
-            # per build rather than per node.
-            zfs_staging: Path | None = None
-            if want_zfs:
-                zfs_staging = _staged_zfs(
-                    build, target, kernel_name, arch, variant, zfs_version_arg
-                )
-            for m in members:
-                zfs_by_node[m] = zfs_staging
+                # Which ZFS to ship is the staged build's decision (osd_zfs.ko
+                # is linked against one specific build), so resolve it once
+                # per build rather than per node.
+                zfs_staging: Path | None = None
+                if want_zfs:
+                    zfs_staging = _staged_zfs(
+                        build,
+                        target,
+                        kernel_name,
+                        arch,
+                        variant,
+                        zfs_version_arg,
+                    )
+                for m in members:
+                    zfs_by_node[m] = zfs_staging
 
-        print(f"    Deploying to {len(deploy_nodes)} nodes in parallel...")
+            print(f"    Deploying to {len(deploy_nodes)} nodes in parallel...")
 
-        # Deploy to the nodes in parallel -- same as single-node deploy,
-        # just run concurrently.
-        failed = _parallel_cluster_op(
-            deploy_nodes,
-            lambda node: _deploy_one_node(
-                node.name,
-                build,
-                node_families[node.name],
-                zfs_by_node.get(node.name),
-                userspace_only=userspace_only,
-                need_zfs=(
-                    userspace_only and fstype == "zfs" and node.is_server
+            # Deploy to the nodes in parallel -- same as single-node deploy,
+            # just run concurrently.
+            failed = _parallel_cluster_op(
+                deploy_nodes,
+                lambda node: _deploy_one_node(
+                    node.name,
+                    build,
+                    node_families[node.name],
+                    zfs_by_node.get(node.name),
+                    userspace_only=userspace_only,
+                    need_zfs=(
+                        userspace_only and fstype == "zfs" and node.is_server
+                    ),
                 ),
-            ),
-            success_verb="deployed",
-            failure_verb="FAILED",
+                success_verb="deployed",
+                failure_verb="FAILED",
+            )
+
+        if failed:
+            die(f"deploy failed for: {', '.join(failed)}")
+
+        # Record successful deploys on each VMInfo so `ltvm list` shows
+        # last_deploy/build_path/kver -- single-node cmd_deploy does this
+        # at the end of its flow; cluster deploy was missing it.
+        import time as _time
+
+        _now = int(_time.time())
+        unrecorded: list[str] = []
+        for node in deploy_nodes:
+            try:
+                vm = VMInfo.load(node.name)
+                vm.update_deploy(_now, build, vm.kver)
+            except VMNotFound:
+                pass
+            except PermissionError:
+                # Same as single-node deploy: cluster deploy is unprivileged
+                # and update_deploy never prompts, so a root-owned sockets/
+                # without cached sudo costs only the bookkeeping.
+                unrecorded.append(node.name)
+        if unrecorded:
+            print(
+                f"  Warning: deploy metadata not recorded for "
+                f"{', '.join(unrecorded)} (sockets dir is root-owned and "
+                f"sudo needs a password); the deploy itself succeeded.",
+                file=sys.stderr,
+            )
+
+        _configure_cluster(
+            cluster,
+            nodes,
+            node_families,
+            os_family,
+            fstype=fstype,
+            lnet=lnet,
+            ip_family=ip_family,
+            ost_count=ost_count,
+            ost_count_arg=ost_count_arg,
+            recorded_placement=recorded_placement,
+            prune=not userspace_only,
+            server_only=server_only,
+            mount=args.mount,
+            mount_timeout=getattr(args, "mount_timeout", None),
         )
-
-    if failed:
-        die(f"deploy failed for: {', '.join(failed)}")
-
-    # Record successful deploys on each VMInfo so `ltvm list` shows
-    # last_deploy/build_path/kver -- single-node cmd_deploy does this
-    # at the end of its flow; cluster deploy was missing it.
-    import time as _time
-
-    _now = int(_time.time())
-    unrecorded: list[str] = []
-    for node in deploy_nodes:
-        try:
-            vm = VMInfo.load(node.name)
-            vm.update_deploy(_now, build, vm.kver)
-        except VMNotFound:
-            pass
-        except PermissionError:
-            # Same as single-node deploy: cluster deploy is unprivileged
-            # and update_deploy never prompts, so a root-owned sockets/
-            # without cached sudo costs only the bookkeeping.
-            unrecorded.append(node.name)
-    if unrecorded:
-        print(
-            f"  Warning: deploy metadata not recorded for "
-            f"{', '.join(unrecorded)} (sockets dir is root-owned and "
-            f"sudo needs a password); the deploy itself succeeded.",
-            file=sys.stderr,
-        )
-
-    _configure_cluster(
-        cluster,
-        nodes,
-        node_families,
-        os_family,
-        fstype=fstype,
-        lnet=lnet,
-        ip_family=ip_family,
-        ost_count=ost_count,
-        ost_count_arg=ost_count_arg,
-        recorded_placement=recorded_placement,
-        prune=not userspace_only,
-        server_only=server_only,
-        mount=args.mount,
-        mount_timeout=getattr(args, "mount_timeout", None),
-    )
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
 

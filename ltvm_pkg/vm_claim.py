@@ -31,6 +31,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
@@ -343,24 +344,48 @@ class DeployInProgress(ClaimError):
     """Another deploy into the VM is running."""
 
 
-def _deploy_busy(vm: str, holder: str) -> DeployInProgress:
-    who = f" (pid {holder})" if holder.isdigit() else ""
+def _deploy_busy(
+    vm: str, holder: tuple[str, str], doing: str = "deploy"
+) -> DeployInProgress:
+    pid, theirs = holder
+    who = f" (pid {pid})" if pid.isdigit() else ""
+    if theirs == "deploy" and doing == "deploy":
+        return DeployInProgress(
+            f"another deploy to {vm} is running{who}; let it finish (or "
+            f"stop it), then deploy again"
+        )
     return DeployInProgress(
-        f"another deploy to {vm} is running{who}; let it finish (or "
-        f"stop it), then deploy again"
+        f"{vm} is busy: a {theirs} of it is running{who}; let it finish "
+        f"(or stop it), then {doing} it again"
     )
 
 
-def _holder(fd: int) -> str:
+def _holder(fd: int) -> tuple[str, str]:
+    """The holder's pid and what it is doing (a deploy unless it says)."""
     os.lseek(fd, 0, os.SEEK_SET)
-    # The first line only: a holder that wrote its pid without
-    # truncating leaves the tail of a longer pid after it.
-    lines = os.read(fd, 32).decode(errors="replace").strip().splitlines()
-    return lines[0].strip() if lines else ""
+    # A holder that wrote without truncating leaves the tail of a longer
+    # record after its own; the doing word is checked against the known
+    # ones for that reason.
+    lines = os.read(fd, 64).decode(errors="replace").strip().splitlines()
+    pid = lines[0].strip() if lines else ""
+    doing = lines[1].strip() if len(lines) > 1 else ""
+    return pid, doing if doing in _DOINGS else "deploy"
+
+
+# What may hold a VM's deploy lock, as the refusal names it.
+_DOINGS = ("deploy", "snapshot", "restore", "start", "stop", "set")
+
+# VMs whose deploy lock this process holds through deploy_locks(): a
+# deploy_lock() inside that hold (a cluster deploy's per-node deploys,
+# on its threads) goes ahead without taking it a second time.
+_held: dict[str, int] = {}
+_held_mutex = threading.Lock()
 
 
 @contextlib.contextmanager
-def deploy_lock(vm: str, *, required: bool = False) -> Iterator[None]:
+def deploy_lock(
+    vm: str, *, required: bool = False, doing: str = "deploy"
+) -> Iterator[None]:
     """Hold *vm*'s deploy lock, or refuse while another deploy has it.
 
     Claims keep other sessions off a VM, but two deploys from one
@@ -373,7 +398,17 @@ def deploy_lock(vm: str, *, required: bool = False) -> Iterator[None]:
     with DeployInProgress instead.  The holder writes its pid into the
     file, so the refusal can name it.  Without a usable claims directory
     the deploy goes ahead unlocked, as before.
+
+    Snapshot, restore, start, stop and set take it too (*doing* names
+    which in the refusal), so none of them runs on a VM another has in
+    hand.  Inside this process's deploy_locks() for *vm* it is already
+    held and is not taken again.
     """
+    with _held_mutex:
+        inside = vm in _held
+    if inside:
+        yield
+        return
     try:
         fd = _open(deploy_lock_path(vm), True)
     except (OSError, ClaimError) as e:
@@ -395,16 +430,39 @@ def deploy_lock(vm: str, *, required: bool = False) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise _deploy_busy(vm, _holder(fd)) from None
+            raise _deploy_busy(vm, _holder(fd), doing) from None
         with contextlib.suppress(OSError):
             os.ftruncate(fd, 0)
-            os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
+            os.pwrite(fd, f"{os.getpid()}\n{doing}\n".encode(), 0)
         try:
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def deploy_locks(vms: list[str], *, doing: str = "deploy") -> Iterator[None]:
+    """Hold every one of *vms*' deploy locks, or refuse with the first
+    busy one and hold none.  Never waits, so no order of these can
+    deadlock; a deploy_lock() of one of them in this process (another
+    thread included) goes ahead inside it."""
+    names = sorted(set(vms))
+    with contextlib.ExitStack() as stack:
+        for vm in names:
+            stack.enter_context(deploy_lock(vm, doing=doing))
+        with _held_mutex:
+            for vm in names:
+                _held[vm] = _held.get(vm, 0) + 1
+        try:
+            yield
+        finally:
+            with _held_mutex:
+                for vm in names:
+                    _held[vm] -= 1
+                    if not _held[vm]:
+                        del _held[vm]
 
 
 def require_no_deploy(vms: list[str]) -> None:

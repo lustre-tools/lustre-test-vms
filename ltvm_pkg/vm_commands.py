@@ -2280,11 +2280,34 @@ def _require_signalable(vm: VMInfo, verb: str) -> None:
         )
 
 
+@contextmanager
+def _in_hand(names: list[str], doing: str) -> Iterator[None]:
+    """Hold *names*' deploy locks, so no snapshot, restore or deploy
+    has the VMs in hand while *doing* runs; die naming a busy one."""
+    try:
+        with vm_claim.deploy_locks(names, doing=doing):
+            yield
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+
+
 def cmd_start(args: argparse.Namespace) -> None:
+    vms = []
     for name in args.names:
         _validate_vm_name_for_lookup(name)
         vm = VMInfo.load(name)
         _require_manageable(vm, "start")
+        vms.append(vm)
+    # One already running is left to run whatever holds it: a start
+    # finds nothing to do there.
+    down = [vm.name for vm in vms if not is_running(vm)]
+    with _in_hand(down, "start"):
+        _start_vms(vms, getattr(args, "wait", 0))
+
+
+def _start_vms(vms: list[VMInfo], wait: int) -> None:
+    for vm in vms:
+        name = vm.name
         # Short-circuit when already running: launch_qemu also detects
         # this and prints "already running" to stderr, but the
         # subsequent provision/seed/"started" calls here would still
@@ -2293,7 +2316,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         if is_running(vm):
             print(f"{name}: already running")
             continue
-        launch_qemu(vm, wait_seconds=getattr(args, "wait", 0))
+        launch_qemu(vm, wait_seconds=wait)
         # register_before_wait: populate /etc/hosts BEFORE waiting for
         # SSH so a wait_for_ssh timeout doesn't leave a zombie VM
         # running with no DNS entry. deploy_ssh_key is idempotent and
@@ -2365,11 +2388,12 @@ def cmd_stop(args: argparse.Namespace) -> None:
         _require_manageable(vm, "stop")
         _require_signalable(vm, "stop")
         vms.append(vm)
-    if not getattr(args, "force", False):
-        _sync_guests(vms)
-    for vm in vms:
-        kill_qemu(vm)
-        print(f"stopped {vm.name}")
+    with _in_hand([vm.name for vm in vms], "stop"):
+        if not getattr(args, "force", False):
+            _sync_guests(vms)
+        for vm in vms:
+            kill_qemu(vm)
+            print(f"stopped {vm.name}")
 
 
 def _destroy_vm_artifacts(name: str) -> None:
@@ -4017,137 +4041,142 @@ def cmd_set(args: argparse.Namespace) -> None:
         die(f"--mem must be > 0 (got {args.mem})")
 
     vm_claim.require(args.name, "change")
-    vm = VMInfo.load(args.name)
-    if is_running(vm):
-        die(f"{vm.name} is running; stop it first (`ltvm stop {vm.name}`)")
+    with _in_hand([args.name], "set"):
+        vm = VMInfo.load(args.name)
+        if is_running(vm):
+            die(f"{vm.name} is running; stop it first (`ltvm stop {vm.name}`)")
 
-    changes = []
-    if args.vcpus is not None and args.vcpus != vm.vcpus:
-        changes.append(f"vcpus {vm.vcpus} -> {args.vcpus}")
-        vm.vcpus = args.vcpus
-    if args.mem is not None and args.mem != vm.mem:
-        changes.append(f"mem {vm.mem}M -> {args.mem}M")
-        vm.mem = args.mem
-    if numa is not None and numa != vm.numa_nodes:
-        changes.append(f"numa nodes {vm.numa_nodes} -> {numa}")
-        vm.numa_nodes = numa
-    if shm is not None and shm != vm.shmrdma:
-        if shm:
-            _check_shmrdma_image(vm, shm)
-        changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
-        vm.shmrdma = shm
-    if host_node is not None and host_node != vm.host_node:
-        changes.append(f"host node {vm.host_node} -> {host_node}")
-        vm.host_node = host_node
-    if p2p is not None:
-        p2p = "" if p2p == "none" else p2p
-        if p2p:
-            why = p2pmem.problem(p2p, vm.shmrdma, vm.nics)
+        changes = []
+        if args.vcpus is not None and args.vcpus != vm.vcpus:
+            changes.append(f"vcpus {vm.vcpus} -> {args.vcpus}")
+            vm.vcpus = args.vcpus
+        if args.mem is not None and args.mem != vm.mem:
+            changes.append(f"mem {vm.mem}M -> {args.mem}M")
+            vm.mem = args.mem
+        if numa is not None and numa != vm.numa_nodes:
+            changes.append(f"numa nodes {vm.numa_nodes} -> {numa}")
+            vm.numa_nodes = numa
+        if shm is not None and shm != vm.shmrdma:
+            if shm:
+                _check_shmrdma_image(vm, shm)
+            changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
+            vm.shmrdma = shm
+        if host_node is not None and host_node != vm.host_node:
+            changes.append(f"host node {vm.host_node} -> {host_node}")
+            vm.host_node = host_node
+        if p2p is not None:
+            p2p = "" if p2p == "none" else p2p
+            if p2p:
+                why = p2pmem.problem(p2p, vm.shmrdma, vm.nics)
+                if why:
+                    die(why)
+                if shmrdma.image_has_p2pmem(vm.image) is False:
+                    die(_P2PMEM_NO_KMOD.format(image=vm.image))
+                p2p = str(p2pmem.parse(p2p))
+            if p2p != vm.p2pmem:
+                changes.append(
+                    f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}"
+                )
+                vm.p2pmem = p2p
+        if pin is not None:
+            want = {"on": True, "off": False, "default": None}[pin]
+            if want != vm.pin:
+                changes.append(
+                    f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}"
+                )
+                vm.pin = want
+        if reporting is not None:
+            want = {"on": True, "off": False, "default": None}[reporting]
+            if want != vm.page_reporting:
+                changes.append(
+                    f"page reporting {page_reporting.label(vm.page_reporting)}"
+                    f" -> {page_reporting.label(want)}"
+                )
+                vm.page_reporting = want
+        if reclaim is not None:
+            want = {"on": True, "off": False, "default": None}[reclaim]
+            if want != vm.guest_reclaim:
+                changes.append(
+                    f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
+                    f" -> {guest_reclaim.label(want)}"
+                )
+                vm.guest_reclaim = want
+        if kdump is not None:
+            want = {"on": True, "off": False, "default": None}[kdump]
+            if want != vm.kdump:
+                changes.append(
+                    f"kdump {host_dump.label(vm.kdump)} -> {host_dump.label(want)}"
+                )
+                vm.kdump = want
+        if ksm is not None and (ksm == "off") != vm.no_ksm:
+            changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
+            vm.no_ksm = ksm == "off"
+            if vm.no_ksm and is_macos():
+                print(_NO_KSM_MACOS, file=sys.stderr)
+        if dist_inline == "default":
+            dist = ""
+        else:
+            try:
+                dist = numa_dist.resolve(dist_inline, dist_file, vm.numa_nodes)
+            except numa_dist.NumaDistError as e:
+                die(str(e))
+        if (dist_inline is not None or dist_file is not None) and (
+            dist != vm.numa_dist
+        ):
+            changes.append(
+                f"numa dist {vm.numa_dist or 'default'} -> {dist or 'default'}"
+            )
+            vm.numa_dist = dist
+        elif vm.numa_dist:
+            # A new node count must still fit the stored table.
+            why = numa_dist.problem(
+                numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
+            )
             if why:
-                die(why)
-            if shmrdma.image_has_p2pmem(vm.image) is False:
-                die(_P2PMEM_NO_KMOD.format(image=vm.image))
-            p2p = str(p2pmem.parse(p2p))
-        if p2p != vm.p2pmem:
-            changes.append(f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}")
-            vm.p2pmem = p2p
-    if pin is not None:
-        want = {"on": True, "off": False, "default": None}[pin]
-        if want != vm.pin:
-            changes.append(f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}")
-            vm.pin = want
-    if reporting is not None:
-        want = {"on": True, "off": False, "default": None}[reporting]
-        if want != vm.page_reporting:
+                die(
+                    f"{why}; {vm.name} keeps its --numa-dist table: give a new "
+                    f"one, or --numa-dist default"
+                )
+        if cache is not None and cache != vm.disk_cache:
+            if cache not in ("", "none") and (vm.share_disks or vm.disks_from):
+                die(
+                    f"--disk-cache {cache}: {vm.name}'s disks are shared, and "
+                    f"shared disks are always cache=none"
+                )
             changes.append(
-                f"page reporting {page_reporting.label(vm.page_reporting)}"
-                f" -> {page_reporting.label(want)}"
+                f"disk cache {vm.disk_cache or 'default'} -> "
+                f"{cache or 'default (' + default_disk_cache() + ')'}"
             )
-            vm.page_reporting = want
-    if reclaim is not None:
-        want = {"on": True, "off": False, "default": None}[reclaim]
-        if want != vm.guest_reclaim:
+            vm.disk_cache = cache
+        if speed_arg is not None and speed != vm.eth0_speed:
             changes.append(
-                f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
-                f" -> {guest_reclaim.label(want)}"
+                f"eth0 speed {_speed_label(vm.eth0_speed)} -> {_speed_label(speed)}"
             )
-            vm.guest_reclaim = want
-    if kdump is not None:
-        want = {"on": True, "off": False, "default": None}[kdump]
-        if want != vm.kdump:
-            changes.append(
-                f"kdump {host_dump.label(vm.kdump)} -> {host_dump.label(want)}"
-            )
-            vm.kdump = want
-    if ksm is not None and (ksm == "off") != vm.no_ksm:
-        changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
-        vm.no_ksm = ksm == "off"
-        if vm.no_ksm and is_macos():
-            print(_NO_KSM_MACOS, file=sys.stderr)
-    if dist_inline == "default":
-        dist = ""
-    else:
-        try:
-            dist = numa_dist.resolve(dist_inline, dist_file, vm.numa_nodes)
-        except numa_dist.NumaDistError as e:
-            die(str(e))
-    if (dist_inline is not None or dist_file is not None) and (
-        dist != vm.numa_dist
-    ):
-        changes.append(
-            f"numa dist {vm.numa_dist or 'default'} -> {dist or 'default'}"
-        )
-        vm.numa_dist = dist
-    elif vm.numa_dist:
-        # A new node count must still fit the stored table.
-        why = numa_dist.problem(
-            numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
-        )
-        if why:
-            die(
-                f"{why}; {vm.name} keeps its --numa-dist table: give a new "
-                f"one, or --numa-dist default"
-            )
-    if cache is not None and cache != vm.disk_cache:
-        if cache not in ("", "none") and (vm.share_disks or vm.disks_from):
-            die(
-                f"--disk-cache {cache}: {vm.name}'s disks are shared, and "
-                f"shared disks are always cache=none"
-            )
-        changes.append(
-            f"disk cache {vm.disk_cache or 'default'} -> "
-            f"{cache or 'default (' + default_disk_cache() + ')'}"
-        )
-        vm.disk_cache = cache
-    if speed_arg is not None and speed != vm.eth0_speed:
-        changes.append(
-            f"eth0 speed {_speed_label(vm.eth0_speed)} -> {_speed_label(speed)}"
-        )
-        vm.eth0_speed = speed
-    if set_kernel:
-        if not vm.kernel:
-            die(f"{vm.name} records no kernel; recreate it")
-        cur = kernel_store.current_kernel(Path(vm.kernel).parent)
-        if cur is None:
-            die(f"no kernel in {Path(vm.kernel).parent}")
-        ident = _image_id(str(cur))
-        if str(cur) != vm.kernel or ident != vm.kernel_id:
-            # The guest's modules are still the old kernel's: the user
-            # copies the new ones in after the next start.
-            changes.append(f"kernel {vm.kernel} -> {cur}")
-            vm.kernel = str(cur)
-            vm.kernel_id = ident
-    problem = numa_problem(
-        vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
-    ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
-    if problem:
-        die(problem)
-    if not changes:
-        print(f"{vm.name}: no change")
-        return
+            vm.eth0_speed = speed
+        if set_kernel:
+            if not vm.kernel:
+                die(f"{vm.name} records no kernel; recreate it")
+            cur = kernel_store.current_kernel(Path(vm.kernel).parent)
+            if cur is None:
+                die(f"no kernel in {Path(vm.kernel).parent}")
+            ident = _image_id(str(cur))
+            if str(cur) != vm.kernel or ident != vm.kernel_id:
+                # The guest's modules are still the old kernel's: the user
+                # copies the new ones in after the next start.
+                changes.append(f"kernel {vm.kernel} -> {cur}")
+                vm.kernel = str(cur)
+                vm.kernel_id = ident
+        problem = numa_problem(
+            vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
+        ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
+        if problem:
+            die(problem)
+        if not changes:
+            print(f"{vm.name}: no change")
+            return
 
-    vm.save()
-    print(f"{vm.name}: {', '.join(changes)} (takes effect at next start)")
+        vm.save()
+        print(f"{vm.name}: {', '.join(changes)} (takes effect at next start)")
 
 
 def _speed_label(speed: int | None) -> str:

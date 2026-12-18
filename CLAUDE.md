@@ -950,7 +950,14 @@ deploy-lustre and for a cluster deploy's own nodes (so `--server-only`
 and `--client-only` still run side by side).  Two at once had two tars
 writing the same files ("Cannot open: File exists") and two ldconfigs
 racing on `/etc/ld.so.cache~`, each run failing on the nodes the other
-finished first.  Tests: `tests/conftest.py` points `CLAIMS_DIR`
+finished first.  Memory snapshot and restore, `start`, `stop` and
+`set` take the same lock (`doing=` names which, written after the pid,
+for the refusal), so none runs on a VM another has in hand.  A cluster
+deploy holds its nodes' locks with `deploy_locks()` from their deploys
+until the cluster record is written; a `deploy_lock()` of one of those
+nodes inside it, from any thread of the process, passes.  Nothing waits
+on this lock, so no lock order can deadlock on it.  Tests:
+`tests/test_snapshot_locks.py`.  `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 

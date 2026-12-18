@@ -437,7 +437,7 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
 
 
 @contextlib.contextmanager
-def _locked(vms: list[VMInfo]) -> Any:
+def _locked(vms: list[VMInfo], doing: str = "snapshot") -> Any:
     """Hold every node's deploy lock, so no deploy writes into a node
     while it is saved or put back."""
     from .vm_claim import DeployInProgress, deploy_lock
@@ -445,7 +445,7 @@ def _locked(vms: list[VMInfo]) -> Any:
     with contextlib.ExitStack() as stack:
         for vm in sorted(vms, key=lambda v: v.name):
             try:
-                stack.enter_context(deploy_lock(vm.name))
+                stack.enter_context(deploy_lock(vm.name, doing=doing))
             except DeployInProgress as e:
                 raise SnapshotError(f"{vm.name}: {e}") from e
         yield
@@ -792,7 +792,7 @@ def restore(
 ) -> dict[str, float]:
     """Bring *vms* back to *manifest*'s state and resume them; return
     the timings."""
-    with _locked(vms):
+    with _locked(vms, "restore"):
         problems = restore_problems(manifest, vms, cluster=cluster)
         if problems:
             raise SnapshotError(

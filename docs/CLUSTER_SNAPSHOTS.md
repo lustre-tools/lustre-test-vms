@@ -120,12 +120,14 @@ Restore:
 
 Each node's deploy lock is held throughout, and the restored deploy
 records are written before it is released, so a deploy cannot write
-into a node while it is saved or put back.  Two gaps remain.  `ltvm
-start`, `stop` and `set` do not take that lock, so one run by hand on a
-node while it is being restored races the restore.  And `cluster
-deploy` writes its cluster record after the per-node locks are
-released, so a snapshot taken in that moment can record the previous
-deploy's cluster fields.
+into a node while it is saved or put back.  `ltvm start`, `stop` and
+`set` (and `cluster start` and `stop`, which run them) take the same
+lock, so one run by hand on a node while it is saved or restored is
+refused, naming what holds it, rather than racing it.  `cluster deploy`
+holds its nodes' locks from their deploys until the cluster record is
+written, so a snapshot never saves the new Lustre under the previous
+deploy's cluster fields.  None of these waits for the lock, so no order
+of them can deadlock.
 
 A snapshot needs every node `running`: one paused (by the suite queue,
 or by hand) is refused rather than resumed.  A failed or interrupted

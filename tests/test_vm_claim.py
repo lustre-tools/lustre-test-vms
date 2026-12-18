@@ -376,7 +376,7 @@ class TestDeployLock:
         path = vm_claim.deploy_lock_path("co9-mds")
         with vm_claim.deploy_lock("co9-mds"):
             assert not _lock_is_free(path)
-            assert path.read_text().strip() == str(os.getpid())
+            assert path.read_text().split() == [str(os.getpid()), "deploy"]
         assert _lock_is_free(path)
 
     def _other_deploy(self, path: Path) -> subprocess.Popen[str]:

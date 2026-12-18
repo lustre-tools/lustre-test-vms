@@ -321,7 +321,7 @@ class TestCreate:
     ) -> None:
         from ltvm_pkg import vm_claim
 
-        def busy(vm: str) -> Any:
+        def busy(vm: str, **kw: Any) -> Any:
             raise vm_claim.DeployInProgress("another deploy is running")
 
         monkeypatch.setattr(vm_claim, "deploy_lock", busy)
