@@ -167,7 +167,7 @@ class TestRun:
         self, tmp_path: Path, lrepo: tuple[Path, str], dfake: DepFake
     ) -> None:
         r, _ = lrepo
-        bi.cmd_bisect_subtests(_sargs(tmp_path, r))
+        bi.cmd_bisect_subtests(_sargs(tmp_path, r, fail_rate=0.9))
         cfg = json.loads(Path(dfake.queues[0], "queue.json").read_text())[
             "config"
         ]

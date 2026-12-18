@@ -931,6 +931,9 @@ class Bisect:
                 )
         cluster = shape0["kind"] == suite_shape.CLUSTER
         no_snap = self.snapshot_refusal(h)
+        # A run that gets a machine of its own gains nothing from a
+        # snapshot, which costs its first job about 20 s.
+        snap = no_snap is None and len(jobs) > h.vms
         if no_snap is None:
             self.note_once(
                 f"{h.name}: each machine is saved after its first mount, "
@@ -968,8 +971,8 @@ class Bisect:
             # With snapshots every run starts from a restore: its jobs
             # are fresh, and a fresh job never takes a kept mount.
             # Without, each run formats.
-            "keep_mounted": no_snap is None,
-            "snapshots": no_snap is None,
+            "keep_mounted": snap,
+            "snapshots": snap,
             "debug_logs": bool(c.get("debug_logs")),
             "short_timeouts": bool(c.get("short_timeouts")),
             "job_timeout": c.get("job_timeout"),

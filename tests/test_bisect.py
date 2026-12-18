@@ -608,6 +608,15 @@ class TestRun:
         assert cfg["snapshots"] is True and cfg["keep_mounted"] is True
         assert "saved after its first mount" in self._log(tmp_path)
 
+    def test_no_snapshots_when_each_run_has_a_vm(
+        self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
+    ) -> None:
+        # Three commits a round, one run each, on up to three VMs.
+        cfg = self._queue_cfg(
+            tmp_path, repo, fake, fresh_vm=True, host=["local:vms=3"]
+        )
+        assert cfg["snapshots"] is False and cfg["keep_mounted"] is False
+
     def test_no_snapshots(
         self, tmp_path: Path, repo: tuple[Path, list[str]], fake: Fake
     ) -> None:

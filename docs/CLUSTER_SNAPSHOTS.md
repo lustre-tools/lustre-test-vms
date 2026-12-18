@@ -413,6 +413,51 @@ skips replies to other requests; the later Sookie pair ran with that
 change, and its 23 restores all succeeded.  The cause is inferred from
 the message, not reproduced.
 
+## In ltvm bisect
+
+`ltvm bisect` gives each fresh run (`--fresh-vm`, `--fail-rate`, and
+every `bisect subtests` case) a clean start, which used to mean a new
+VM: create, deploy, format and mount for a test that may take seconds.
+Its queues now ask for `--snapshots`, so each commit's machine mounts
+once, is saved, and is restored before each later run of that commit.
+A fresh job never takes a kept mount, so every run after the first
+starts from the same saved state.  It is the default; `--no-snapshots`
+turns it off, and runs that may share a VM, a shape or host the queue
+cannot snapshot, and a round with no more runs than the host's VMs
+(each run has a machine of its own, and the snapshot would only cost
+its first job) run as before.  CLAUDE.md has the details.
+
+Restores of one snapshot do not hand the guest the same random
+numbers: 16 bytes read from /dev/urandom after each of two restores of
+one snapshot differed, on rocky9 (5.14) and rocky8 (4.18) guests.
+
+### Measured
+
+A synthetic `bisect subtests` search on this host: sanity 1 made to
+fail when 0c had run before it, candidates 0a to 0e, `--fail-rate 0.9`
+(2 runs a case), 2 VMs of 2 GB, rocky9.  Both found 0c in 4 rounds.
+The queue's time in each round, from its first create to its last
+destroy:
+
+| Round | Runs | Without | With |
+|---|---|---|---|
+| 1, check | 4 | 1m54s | 1m48s |
+| 2, reduce | 4 | 2m11s | 1m10s |
+| 3, reduce | 4 | 1m40s | 1m10s |
+| 4, confirm | 2 | 55s | 1m14s |
+
+A restore took 3 s to 4 s, where a new VM took 12 s to 26 s to
+create and deploy and its job about 20 s more to format and mount (the
+mount runs before the snapshots took 19 s to 36 s).  Round 4 ran one job per
+machine, so the snapshot only added the mount run and the save; such
+rounds now run without snapshots.  The bisect's own round times, which
+poll its queue every 30 s, were 8m12s in all without and 6m51s with.
+
+A first try with snapshots ran while the host's disk was nearly full:
+the second machine's admission, which reserves room for its snapshot,
+waited 3 to 4 minutes for disk space, so one machine ran every job and
+rounds took 5 minutes.
+
 ## Code
 
 `ltvm_pkg/mem_snapshot.py` (manifest, refusals, disks, the sequence),

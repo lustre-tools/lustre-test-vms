@@ -2894,7 +2894,7 @@ commit.  Jobs carry `max_attempts: 1` (`finish_attempt` honours it: no
 retry after a crash, a hang or a dead run, which would mix a second run
 into the first's outcome; `prepare_resume` keeps such a job's attempt
 once it has a verdict, rather than run it again), `keep_mounted` is off
-(each run formats), and `--fresh-vm`, or `--fail-rate`, marks them
+(each run formats) unless snapshots are on (below), and `--fresh-vm`, or `--fail-rate`, marks them
 `fresh`: runs that share a boot are not the independent trials the
 confidence assumes.  **Fresh runs start from a memory snapshot** by
 default (`Bisect.snapshot_refusal`, `--no-snapshots` turns it off): the
@@ -2904,8 +2904,11 @@ restores before every later job of that commit, as `--snapshots` does
 for any queue.  A fresh job never takes a kept mount, so every run
 after the first starts from a restore.  Restores of one snapshot do
 not repeat the guest's random numbers: /dev/urandom read after each of
-two restores differed on rocky8 and rocky9 guests.  Runs that may share a VM (no `--fresh-vm` or `--fail-rate`,
-`subtests --reuse-vm`) take no snapshot.  A shape `snapshot_shape_refusal`
+two restores differed on rocky8 and rocky9 guests.  A queue with no
+more runs than the host's VMs takes none, since each run then has a
+machine of its own and a snapshot only costs its first job about 20 s.
+Runs that may share a VM (no `--fresh-vm` or `--fail-rate`, `subtests
+--reuse-vm`) take no snapshot.  A shape `snapshot_shape_refusal`
 refuses (failover, NVMe, shmrdma and the rest) or a local host
 `mem_snapshot.host_problems` refuses runs as before, with one note in
 bisect.log; a remote host that cannot take snapshots turns them off in
