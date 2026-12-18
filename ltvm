@@ -2146,6 +2146,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--virtual-clock",
+        action="store_true",
+        help="Boot with tickless idle and kernel IBT disabled. "
+        "Only suite run --virtual-clock enables jumps.",
+    )
+    _vm_create_args.add_argument(
         "--kernel-args",
         dest="kernel_args",
         default=None,
@@ -3889,6 +3895,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
     srp.add_argument(
+        "--virtual-clock",
+        action="store_true",
+        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
+        "VMs only, requires the kernel build tree and build container)",
+    )
+    srp.add_argument(
+        "--v",
+        dest="verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    srp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",
@@ -3977,6 +3996,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also copy the Lustre debug logs (*.debug_log.*), which "
         "are left behind by default",
+    )
+    scp.add_argument(
+        "--virtual-clock",
+        action="store_true",
+        help="Collect a virtual clock run with terminal verification",
+    )
+    scp.add_argument(
+        "--v",
+        dest="verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     scp.set_defaults(func=cmd_suite_collect)
 
@@ -4267,6 +4298,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sqp.add_argument(
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
+    )
+    sqp.add_argument(
+        "--virtual-clock",
+        action="store_true",
+        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
+        "VMs only, requires the kernel build tree and build container)",
     )
     sqp.add_argument(
         "--short-timeouts",
@@ -5171,6 +5208,11 @@ def _reconcile_target_args(args: argparse.Namespace) -> int | None:
 # `--configure --with-o2ib=no` an error.
 _DASH_VALUED_OPTIONS = frozenset({"--configure"})
 
+# Hidden aliases that keep an old abbreviation (`--v` for --verbose)
+# unambiguous after --virtual-clock; they are not options of their own
+# for the check below.
+_ABBREVIATION_ALIASES = frozenset({"--v"})
+
 
 def _known_option_strings(parser: argparse.ArgumentParser) -> set[str]:
     """Every option string this parser and its subparsers accept.
@@ -5236,7 +5278,9 @@ def parse_cli(
     rather than with parse_intermixed_args, which refuses subparsers.
     """
     args, extras = parser.parse_known_args(
-        _join_dash_valued_options(argv, _known_option_strings(parser))
+        _join_dash_valued_options(
+            argv, _known_option_strings(parser) - _ABBREVIATION_ALIASES
+        )
     )
     dest = getattr(args, _EXTRA_POSITIONALS_DEST, None)
     if dest is not None:

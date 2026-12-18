@@ -53,6 +53,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -74,6 +75,7 @@ from . import (
     suite_require,
     suite_run,
     suite_shape,
+    vm_claim,
 )
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
@@ -104,6 +106,7 @@ WAIT_WINDOW = 120
 # dumped and rebooted, is back well inside it.
 LOST_SECONDS = 600
 RETRY_PAUSE = 10
+TERMINAL_RECOVERY_SECONDS = 60
 MAX_ATTEMPTS = 2
 # A worker whose VM cannot be made this many times in a row stops.
 MAX_SETUP_FAILURES = 2
@@ -345,6 +348,8 @@ class Ops:
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
+        if c.get("virtual_clock"):
+            argv.append("--virtual-clock")
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
@@ -812,6 +817,7 @@ class Ops:
                 env=env,
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
+                virtual_clock=bool(self.cfg.get("virtual_clock")),
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
             )
@@ -819,23 +825,52 @@ class Ops:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
 
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
+        if self.cfg.get("virtual_clock"):
+            time.sleep(min(seconds, 10))
+            return None
         return suite_run.wait_for(self._t(vm), run_id, seconds, progress=True)
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
-        found = suite_run.query(self._t(vm), run_id, report_done=True)
+        if self.cfg.get("virtual_clock"):
+            found = suite_run.query(
+                self._t(vm),
+                run_id,
+                report_done=True,
+                virtual_clock=True,
+            )
+        else:
+            found = suite_run.query(self._t(vm), run_id, report_done=True)
         return found[0] if found else None
 
     def collect(
-        self, vm: str, run_id: str, dest: Path, timeout: float | None = None
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        timeout: float | None = None,
+        terminal: RunStatus | None = None,
     ) -> bool:
         try:
-            suite_run.collect(
-                self._t(vm),
-                run_id,
-                dest,
-                bool(self.cfg.get("debug_logs")),
-                timeout=timeout,
-            )
+            if self.cfg.get("virtual_clock"):
+                suite_run.collect(
+                    self._t(vm),
+                    run_id,
+                    dest,
+                    bool(self.cfg.get("debug_logs")),
+                    timeout=timeout,
+                    terminal=terminal,
+                    virtual_clock=True,
+                )
+            else:
+                suite_run.collect(
+                    self._t(vm),
+                    run_id,
+                    dest,
+                    bool(self.cfg.get("debug_logs")),
+                    timeout=timeout,
+                )
+        except suite_run.CollectionRejected:
+            raise
         except (SystemExit, OSError, Unreachable, subprocess.SubprocessError):
             return False
         return True
@@ -1186,12 +1221,12 @@ class Queue:
                         flush=True,
                     )
 
-    def save(self, force: bool = False) -> None:
+    def save(self, force: bool = False) -> bool:
         """Write the state.  Every change to it is made under self.lock,
         which this holds while it serializes."""
         with self.lock:
             if self.stopping and not force:
-                return
+                return False
             text = json.dumps(self.state, indent=1)
             tmp = self.qdir / f".{STATE}.tmp"
             try:
@@ -1210,15 +1245,40 @@ class Queue:
                 if not self.unsaved:
                     self.unsaved = True
                     self.log(f"cannot write {self.qdir / STATE}: {e.strerror}")
-                return
+                return False
             if self.unsaved:
                 self.unsaved = False
                 self.log(f"{STATE} written again")
+            return True
 
     def stop(self) -> None:
         with self.lock:
-            self.save(force=True)
+            running = []
+            if self.cfg.get("virtual_clock"):
+                for job in self.jobs():
+                    if job.get("vm") and job["state"] == "running":
+                        att = job["attempts"][-1]
+                        att["clock_stop_requested"] = True
+                        running.append((job["vm"], att["run_id"]))
+            if not self.save(force=True) and running:
+                print(
+                    "warning: virtual clock stop intent was not saved; "
+                    "a resumed queue will stop adopted runs",
+                    file=sys.stderr,
+                    flush=True,
+                )
             self.stopping = True
+        # One unreachable guest must not delay the stop on every other VM.
+        if running:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor() as pool:
+                stops = [
+                    pool.submit(suite_run.stop_clock, vm, run_id)
+                    for vm, run_id in running
+                ]
+                for task in stops:
+                    task.result()
 
     def vm_name(self, idx: int) -> str:
         p = self.cfg["prefix"]
@@ -1654,6 +1714,12 @@ class Queue:
             return self.qdir / "jobs" / name
         return self.qdir / "jobs" / ".attempts" / str(job["id"]) / str(attempt)
 
+    def collection_dest(self, job: dict[str, Any], att: dict[str, Any]) -> Path:
+        base = self.dest(job, att["n"])
+        if not base.exists():
+            return base
+        return base.with_name(f"{base.name}.collection-{uuid.uuid4().hex}")
+
     def launch(self, vm: str, job: dict[str, Any]) -> Outcome | None:
         """Start the job's next attempt on *vm*; an Outcome when it could
         not start."""
@@ -1662,16 +1728,27 @@ class Queue:
         # An attempt a dead runner or failed worker dropped may have
         # left results here.
         shutil.rmtree(self.dest(job, n), ignore_errors=True)
+        if self.cfg.get("virtual_clock"):
+            run_id += suite_run.VIRTUAL_RUN_SUFFIX
         att: dict[str, Any] = {
             "n": n,
             "vm": vm,
             "shape": job_shape(job),
+            **(
+                {"virtual_clock_requested": True}
+                if self.cfg.get("virtual_clock")
+                else {}
+            ),
             "run_id": run_id,
             "only": job.get("only"),
             "started": now(),
             "ended": None,
             "verdict": None,
-            "dest": str(self.dest(job, n).relative_to(self.qdir)),
+            **(
+                {}
+                if self.cfg.get("virtual_clock")
+                else {"dest": str(self.dest(job, n).relative_to(self.qdir))}
+            ),
         }
         # Before the attempt counts as running, so the memory watcher
         # leaves a restore or a snapshot alone.
@@ -1680,6 +1757,8 @@ class Queue:
         except RestoreLost as e:
             return self.restore_lost(vm, job, str(e))
         with self.lock:
+            if self.stopping and self.cfg.get("virtual_clock"):
+                return Outcome("stopped", rebuild=False)
             job["attempts"].append(att)
             job["state"] = "running"
             job["vm"] = vm
@@ -1975,6 +2054,9 @@ class Queue:
         the job's limit nor the wait for a node that does not answer."""
         att = job["attempts"][-1]
         rid = att["run_id"]
+        # A memory restore can undo even an acknowledged stop.
+        needs_stop = att.get("clock_stop_requested", False)
+        stop_attempted = False
         limit = self.job_timeout(job)
         order = {
             t: i
@@ -1996,7 +2078,50 @@ class Queue:
 
         status: RunStatus | None = None
         verdict = ""
-        if (seen := att.get("seen_done")) is not None:
+        terminal_deadline: float | None = None
+
+        def remember_reboot(found: RunStatus | None) -> None:
+            if found is not None and found.rebooted:
+                with self.lock:
+                    att["rebooted"] = list(found.rebooted)
+
+        def remember_ack(found: RunStatus | None) -> None:
+            if found is not None and found.clock_stopped:
+                with self.lock:
+                    if att.pop("cleanup_unconfirmed", None):
+                        self.save()
+
+        def new_timeline(found: RunStatus | None) -> None:
+            nonlocal status, current, furthest, needs_stop
+            status = found
+            current = None
+            furthest = -1
+            if found is not None:
+                remember_progress(found.current)
+                remember_reboot(found)
+                remember_ack(found)
+            needs_stop = True
+            with self.lock:
+                att["clock_stop_requested"] = True
+                self.save()
+
+        def verification_expired() -> bool:
+            deadline = (
+                terminal_deadline
+                if terminal_deadline is not None
+                else att["started"] + limit + paused_seconds(att, now())
+            )
+            if now() <= deadline:
+                return False
+            with self.lock:
+                att["clock_stop_requested"] = True
+                att["cleanup_unconfirmed"] = True
+                self.save()
+            return True
+
+        if (seen := att.get("seen_done")) is not None and not att.get(
+            "virtual_clock_requested"
+        ):
             # prepare_resume saw the run end; contact may be gone now.
             status = RunStatus(rid, "done", rc=seen.get("rc"))
             verdict = "done"
@@ -2008,6 +2133,55 @@ class Queue:
                 lost_since = None
                 self.sleep(1)
                 continue
+            if needs_stop:
+                if (
+                    att.get("virtual_clock_requested")
+                    and stop_attempted
+                    and verification_expired()
+                ):
+                    verdict = "verification-failed"
+                    break
+                stop_attempted = True
+                if not suite_run.stop_clock(vm, rid):
+                    try:
+                        status = self.ops.status(vm, rid)
+                    except Unreachable:
+                        status = None
+                    remember_reboot(status)
+                    remember_ack(status)
+                    if status is not None and status.clock_stopped:
+                        needs_stop = False
+                        lost_since = None
+                        continue
+                    if status is not None and status.state != "running":
+                        with self.lock:
+                            att["cleanup_unconfirmed"] = True
+                        verdict = (
+                            "crash" if att.get("rebooted") else "cleanup-failed"
+                        )
+                        break
+                    if status is not None:
+                        lost_since = None
+                        if now() > att["started"] + limit + paused_seconds(
+                            att, now()
+                        ):
+                            verdict = "timeout"
+                            break
+                        self.sleep(RETRY_PAUSE)
+                        continue
+                    lost_since = lost_since or now()
+                    if verification_expired():
+                        verdict = "verification-failed"
+                        break
+                    if now() - lost_since > self.lost_seconds:
+                        self.log(
+                            f"{vm}: no clock stop acknowledgement for {rid}"
+                        )
+                        verdict = "lost"
+                        break
+                    self.sleep(RETRY_PAUSE)
+                    continue
+                needs_stop = False
             deadline = att["started"] + limit + paused_seconds(att, now())
             left = max(1, int(deadline - now()))
             try:
@@ -2020,6 +2194,7 @@ class Queue:
             try:
                 status = self.ops.status(vm, rid)
             except Unreachable as e:
+                needs_stop = att.get("clock_stop_requested", False)
                 if self.evicted(vm) or self.paused(vm):
                     continue
                 lost_since = lost_since or now()
@@ -2030,9 +2205,24 @@ class Queue:
                 self.sleep(RETRY_PAUSE)
                 continue
             lost_since = None
+            remember_reboot(status)
+            remember_ack(status)
             if status is None:
+                if att.get("clock_stop_requested"):
+                    self.drop_attempt(job)
+                    return Outcome("unstarted", rebuild=True)
                 verdict = "vanished"
                 break
+            if att.get("clock_stop_requested") and not status.clock_stopped:
+                if status.state != "running":
+                    with self.lock:
+                        att["cleanup_unconfirmed"] = True
+                    verdict = (
+                        "crash" if att.get("rebooted") else "cleanup-failed"
+                    )
+                    break
+                needs_stop = True
+                continue
             remember_progress(status.current)
             if status.rebooted:
                 # On a cluster the run lives on a client: a server that
@@ -2044,6 +2234,85 @@ class Queue:
                     f"{job['id']}"
                 )
             if status.state == "done":
+                if att.get("virtual_clock_requested"):
+                    if terminal_deadline is None:
+                        terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
+                    try:
+                        with vm_claim.deploy_lock(
+                            self.ops._t(vm).exec_node, required=True
+                        ):
+                            fresh = self.ops.status(vm, rid)
+                            if fresh is None or fresh.state != "done":
+                                new_timeline(fresh)
+                                if fresh is not None and fresh.state == "died":
+                                    if not fresh.clock_stopped:
+                                        with self.lock:
+                                            att["cleanup_unconfirmed"] = True
+                                    verdict = (
+                                        "crash"
+                                        if att.get("rebooted")
+                                        else "died"
+                                    )
+                                    break
+                                if verification_expired():
+                                    verdict = "verification-failed"
+                                    break
+                                continue
+                            if not fresh.clock_stopped:
+                                new_timeline(fresh)
+                                if verification_expired():
+                                    verdict = "verification-failed"
+                                    break
+                                continue
+                            status = fresh
+                            current = None
+                            furthest = -1
+                            remember_progress(fresh.current)
+                            remember_reboot(fresh)
+                            remember_ack(fresh)
+                            with self.lock:
+                                att["ending"] = True
+                            try:
+                                return self.finish_attempt(
+                                    vm,
+                                    job,
+                                    "done",
+                                    fresh,
+                                    current,
+                                    terminal=fresh,
+                                )
+                            except suite_run.TerminalChanged:
+                                with self.lock:
+                                    att.pop("ending", None)
+                                try:
+                                    fresh = self.ops.status(vm, rid)
+                                except Unreachable:
+                                    fresh = None
+                                new_timeline(fresh)
+                                if fresh is not None and fresh.state == "died":
+                                    if not fresh.clock_stopped:
+                                        with self.lock:
+                                            att["cleanup_unconfirmed"] = True
+                                    verdict = (
+                                        "crash"
+                                        if att.get("rebooted")
+                                        else "died"
+                                    )
+                                    break
+                                if verification_expired():
+                                    verdict = "verification-failed"
+                                    break
+                                continue
+                    except (
+                        vm_claim.DeployInProgress,
+                        vm_claim.ClaimError,
+                        Unreachable,
+                    ):
+                        if verification_expired():
+                            verdict = "verification-failed"
+                            break
+                        self.sleep(RETRY_PAUSE)
+                        continue
                 verdict = "done"
                 break
             if status.state == "died" or status.rebooted:
@@ -2103,19 +2372,69 @@ class Queue:
         verdict: str,
         status: RunStatus | None,
         current: str | None,
+        terminal: RunStatus | None = None,
     ) -> Outcome:
         att = job["attempts"][-1]
-        dest = self.qdir / att["dest"]
         if self.evicted(vm):
             verdict = "evicted"
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
-        if verdict not in ("lost", "launch-failed"):
-            got = self.ops.collect(vm, att["run_id"], dest)
-            # Whether the copy completed: what a failed one left behind
-            # (kept for a crash's sake) may be cut short.
-            att["collected"] = bool(got)
-            if got:
+        requested = att.get(
+            "virtual_clock_requested", self.cfg.get("virtual_clock")
+        )
+        if requested and verdict == "timeout":
+            with self.lock:
+                att["clock_stop_requested"] = True
+                if not self.save():
+                    self.log(
+                        f"{vm}: clock stop intent for {att['run_id']} was not saved"
+                    )
+            if not suite_run.stop_clock(vm, att["run_id"]):
+                with self.lock:
+                    att["cleanup_unconfirmed"] = True
+                    self.save()
+                try:
+                    fresh = self.ops.status(vm, att["run_id"])
+                except Unreachable:
+                    fresh = None
+                if fresh is not None and fresh.rebooted:
+                    with self.lock:
+                        att["rebooted"] = list(fresh.rebooted)
+                        self.save()
+                if fresh is not None and fresh.clock_stopped:
+                    with self.lock:
+                        att.pop("cleanup_unconfirmed", None)
+                        self.save()
+        collected = False
+        dest: Path | None = None
+        if requested:
+            if verdict not in ("lost", "launch-failed", "verification-failed"):
+                for attempt in range(3):
+                    candidate = self.collection_dest(job, att)
+                    if terminal is None:
+                        collected = self.ops.collect(
+                            vm, att["run_id"], candidate
+                        )
+                    else:
+                        collected = self.ops.collect(
+                            vm, att["run_id"], candidate, terminal=terminal
+                        )
+                    if collected:
+                        dest = candidate
+                        break
+                    self.log(
+                        f"{vm}: could not collect {att['run_id']} (try {attempt + 1})"
+                    )
+                    if attempt < 2 and self.ops.exists(vm, job_shape(job)):
+                        self.sleep(RETRY_PAUSE)
+                    else:
+                        break
+                # Whether the copy completed: what a failed one left
+                # behind (kept for a crash's sake) may be cut short.
+                att["collected"] = bool(collected)
+            if collected and dest is not None:
+                att["dest"] = str(dest.relative_to(self.qdir))
+                att.pop("collection_error", None)
                 rec = self.ops.record(
                     vm, att["run_id"], dest, probe=verdict != "vanished"
                 )
@@ -2131,19 +2450,66 @@ class Queue:
                     )
                     verdict = "done"
                     status = RunStatus(att["run_id"], "done", rc=rc)
-            else:
-                self.log(f"{vm}: could not collect {att['run_id']}")
-                if verdict == "done":
-                    # What a failed copy left is not the run's result.
-                    shutil.rmtree(dest, ignore_errors=True)
-                    verdict = "collection-failed"
+            elif verdict != "launch-failed":
+                att["collection_error"] = (
+                    "guest unavailable"
+                    if verdict == "lost"
+                    else "terminal verification failed"
+                    if verdict == "verification-failed"
+                    else "collection failed or was rejected"
+                )
+        else:
+            dest = self.qdir / att["dest"]
+            if verdict not in ("lost", "launch-failed"):
+                try:
+                    collected = self.ops.collect(vm, att["run_id"], dest)
+                except suite_run.CollectionRejected:
+                    self.log(
+                        f"{vm}: rejected {att['run_id']} results destination"
+                    )
+                    att.pop("dest", None)
+                    att["collection_error"] = (
+                        "destination contains virtual clock results"
+                    )
+                    dest = None
+                    verdict = "collection-rejected"
+                else:
+                    att["collected"] = bool(collected)
+                    if collected:
+                        rec = self.ops.record(
+                            vm, att["run_id"], dest, probe=verdict != "vanished"
+                        )
+                        if rec is not None and att.get("start"):
+                            rec["start"] = att["start"]
+                            run_record.note(dest, "start", att["start"])
+                        self.compare_inputs(vm, job, att, rec)
+                        ended, rc = collected_done(dest)
+                        if verdict == "timeout" and ended:
+                            self.log(
+                                f"{vm}: {att['run_id']} ended rc={rc} before "
+                                "its results were copied"
+                            )
+                            verdict = "done"
+                            status = RunStatus(att["run_id"], "done", rc=rc)
+                    else:
+                        self.log(f"{vm}: could not collect {att['run_id']}")
+                        if verdict == "done":
+                            # What a failed copy left is not the run's result.
+                            shutil.rmtree(dest, ignore_errors=True)
+                            verdict = "collection-failed"
         summary = (
-            suite_run.summarize(dest)
-            if dest.is_dir()
+            suite_run.summarize(dest, virtual_clock=bool(requested))
+            if dest is not None
+            and dest.is_dir()
+            and (collected or not requested)
             else {"counts": {}, "failures": [], "unfinished": []}
         )
         crashed = bool(att.get("rebooted"))
-        rows = result_rows(dest)
+        rows = (
+            result_rows(dest, virtual_clock=bool(requested))
+            if dest is not None and (collected or not requested)
+            else []
+        )
         recorded = dict(rows)
         tests = att.get("only") or job.get("tests")
         if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
@@ -2159,18 +2525,35 @@ class Queue:
         omitted = set(job.get("except") or []) | set(
             retry_exclusions(job, att.get("only"))
         )
-        if verdict == "done" and not crashed:
+        if verdict == "done" and not crashed and not requested and dest:
             suite_run.learn(
                 dest,
                 "zfs" if self.cfg.get("zfs") else None,
                 suite_shape.tag(self.ops.spec(job_shape(job)), self.cfg),
                 skip=omitted,
+                virtual_clock=False,
             )
         ran = sum(
             1
             for name, st in rows
             if st and name not in FRAMEWORK_STEPS and name not in omitted
         )
+        if requested and verdict == "done" and status and status.rc == 125:
+            verdict = "cleanup-failed" if ran else "setup-fail"
+        if requested and not collected and verdict == "done":
+            verdict = "collection-failed"
+        if (
+            verdict == "collection-rejected"
+            or requested
+            and not collected
+            and (
+                status is not None
+                and status.state == "done"
+                and status.rc not in (None, 0)
+                or (att.get("seen_done") or {}).get("rc") not in (None, 0)
+            )
+        ):
+            att["uncollected_failure"] = True
         if verdict == "done" and ran == 0:
             # A suite that skips itself (lnet-selftest without lst)
             # records only its own SKIP; anything else ran nothing.
@@ -2184,18 +2567,44 @@ class Queue:
             "died",
             "timeout",
             "vanished",
+            "cleanup-failed",
+            "verification-failed",
             "collection-failed",
         ):
+            diagnostic_dest = (
+                dest
+                if dest is not None and (collected or not requested)
+                else self.collection_dest(job, att)
+            )
             if crashed or verdict in ("crash", "timeout"):
-                self.ops.save_crash(vm, dest)
-            self.ops.save_console(vm, dest)
+                self.ops.save_crash(vm, diagnostic_dest)
+            self.ops.save_console(vm, diagnostic_dest)
+            if dest is None or (requested and not collected):
+                att["diagnostics"] = str(diagnostic_dest.relative_to(self.qdir))
         with self.lock:
             att["ended"] = now()
             att["verdict"] = verdict
             att["rc"] = status.rc if status else None
             att["counts"] = summary["counts"]
+            if requested:
+                stats = summary.get("virtual_clock", {})
+                att["virtual_clock"] = (
+                    stats
+                    if collected and stats.get("run_id") == att["run_id"]
+                    else {"incomplete": True}
+                )
             self.save()
         took = _fmt(att["ended"] - att["started"])
+        if att.get("uncollected_failure"):
+            with self.lock:
+                job["state"] = "failed"
+                job["vm"] = None
+                self.save()
+            self.log(
+                f"{vm}: {job['id']} {verdict}; run {att['run_id']} "
+                f"completed with rc={att['rc']} and no accepted results"
+            )
+            return Outcome(verdict, rebuild=True)
         if verdict == "skip":
             with self.lock:
                 job["state"] = "done"
@@ -2212,7 +2621,11 @@ class Queue:
                 and att["rc"] == 0
                 and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
             )
-            state = self.mount_state_check(job, att, dest) if kept else None
+            state = (
+                self.mount_state_check(job, att, dest)
+                if kept and dest is not None
+                else None
+            )
             with self.lock:
                 job["state"] = "done"
                 job["vm"] = None
@@ -2257,7 +2670,17 @@ class Queue:
             # Every subtest has its result; a machine a node crashed in
             # is not reused.
             return Outcome("done", rebuild=crashed)
-        rest, interrupted = self.remainder(job, att, rows, current, verdict)
+        rest, interrupted = self.remainder(
+            job,
+            att,
+            rows,
+            current
+            if not requested
+            or collected
+            or verdict in ("lost", "died", "crash", "timeout")
+            else None,
+            verdict,
+        )
         dead = verdict in ("lost", "died")
         advanced = (
             dead
@@ -2341,6 +2764,8 @@ class Queue:
         if rec is None or att["n"] < 2:
             return
         for first in job["attempts"][:-1]:
+            if not first.get("dest"):
+                continue
             old = run_record.load(self.qdir / first["dest"])
             if old is None:
                 continue
@@ -2369,6 +2794,8 @@ class Queue:
             att["paused_s"] = round(paused, 1)
             att["ended"] = t
             att["verdict"] = "evicted"
+            if att.get("virtual_clock_requested"):
+                att["virtual_clock"] = {"incomplete": True}
             att["lost_s"] = round(max(0.0, killed - att["started"] - paused), 1)
             att["counts"] = {}
             job["evictions"] = int(job.get("evictions") or 0) + 1
@@ -2405,6 +2832,8 @@ class Queue:
         ):
             return only, None
         recorded = dict(rows)
+        if verdict == "cleanup-failed" and att.get("virtual_clock_requested"):
+            return [t for t in tests if not recorded.get(t)], None
         stopped = next(
             (
                 n
@@ -3359,13 +3788,19 @@ def subname(name: str) -> str:
     return suite_plan.subtest_name(name)
 
 
-def result_rows(dest: Path) -> list[tuple[str, str | None]]:
+def result_rows(
+    dest: Path, *, virtual_clock: bool = False
+) -> list[tuple[str, str | None]]:
     """(subtest, status) for every row of the results under *dest*."""
     if not dest.is_dir():
         return []
     return [
         (subname(t["name"]), t.get("status"))
-        for p in suite_run._results_files(dest)
+        for p in (
+            suite_run._discover_results(dest)[0]
+            if virtual_clock
+            else suite_run._results_files(dest)
+        )
         for s in suite_run.parse_results(p.read_text(errors="replace"))
         for t in s["subtests"]
     ]
@@ -3413,6 +3848,7 @@ def prepare_resume(q: Queue) -> None:
                 f"(process group {child['pid']})"
             )
     keep: set[str] = set()
+    adopted_clock = False
     for job in q.jobs():
         if job["state"] == "assigned":
             job["state"], job["vm"] = "pending", None
@@ -3444,13 +3880,25 @@ def prepare_resume(q: Queue) -> None:
                         if st.rebooted:
                             att["rebooted"] = list(st.rebooted)
             if alive and vm:
+                if q.cfg.get("virtual_clock") and att is not None:
+                    att["clock_stop_requested"] = True
+                    adopted_clock = True
+                    q.log(
+                        f"{vm}: stopping adopted virtual clock run {att['run_id']}"
+                    )
                 keep.add(vm)
                 continue
             if att:
                 job["attempts"].pop()
             job["state"], job["vm"] = "pending", None
             q.log(f"{job['id']}: its VM or run is gone; pending again")
-    q.save()
+    if not q.save() and adopted_clock:
+        print(
+            "warning: adopted virtual clock stop intent was not saved; "
+            "the resumed queue will stop the run",
+            file=sys.stderr,
+            flush=True,
+        )
     for rec in list(q.state["vms"]):
         if rec["destroyed"] is None and rec["name"] not in keep:
             shape = str(rec.get("shape") or "single")
@@ -3475,17 +3923,42 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     # Siblings a job excluded (--only 75 --except 75a) are recorded as
     # skipped; they are another job's.
     others = set(job.get("except") or []) - set(job.get("tests") or [])
+    protected: set[str] = set()
     for att in job["attempts"]:
-        dest = qdir / att["dest"]
         excluded = others | set(retry_exclusions(job, att.get("only")))
-        for p in suite_run._results_files(dest):
-            for s in suite_run.parse_results(p.read_text(errors="replace")):
-                for t in s["subtests"]:
-                    name = subname(t["name"])
-                    if name in excluded:
-                        continue
-                    if t.get("status") or name not in out:
-                        out[name] = {"suite": s["name"], **t, "job": job["id"]}
+        if att.get("dest") and (
+            not att.get("virtual_clock_requested")
+            or not att.get("collection_error")
+        ):
+            dest = qdir / att["dest"]
+            files = (
+                suite_run._discover_results(dest)[0]
+                if att.get("virtual_clock_requested")
+                else suite_run._results_files(dest)
+            )
+            for p in files:
+                for s in suite_run.parse_results(p.read_text(errors="replace")):
+                    for t in s["subtests"]:
+                        name = subname(t["name"])
+                        if name in excluded:
+                            continue
+                        if name in protected and t.get("status") in (
+                            "PASS",
+                            "SKIP",
+                        ):
+                            continue
+                        if t.get("status") or name not in out:
+                            out[name] = {
+                                "suite": s["name"],
+                                **t,
+                                "job": job["id"],
+                            }
+                        if (
+                            att.get("virtual_clock_requested")
+                            and att.get("verdict") == "cleanup-failed"
+                            and t.get("status") not in (None, "PASS", "SKIP")
+                        ):
+                            protected.add(name)
         if (stopped := att.get("interrupted")) and out.get(stopped, {}).get(
             "status", True
         ):
@@ -3523,6 +3996,8 @@ def job_label(
     last = job["attempts"][-1]["verdict"]
     if job["state"] == "running":
         return "running"
+    if any(a.get("uncollected_failure") for a in job["attempts"]):
+        return "fail"
     if last in ("done", "skip"):
         bad = missing or any(
             not r.get("status") or r["status"] not in ("PASS", "SKIP")
@@ -3685,6 +4160,18 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             else:
                 s["fail"] += 1
                 failures.append(r)
+        for att in job["attempts"]:
+            if att.get("uncollected_failure"):
+                s["fail"] += 1
+                failures.append(
+                    {
+                        "suite": job["suite"],
+                        "name": f"run {att['run_id']}",
+                        "status": "results unavailable",
+                        "error": f"completed with rc={att.get('rc')}",
+                        "job": job["id"],
+                    }
+                )
         if check_placed and job.get("placed") and label == "skip":
             # The suite skipped itself before any subtest (too few
             # clients for it, say): every placed subtest went unrun.
@@ -3734,7 +4221,35 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             else None
                         ),
                         "paused_s": a.get("paused_s") or 0,
-                        "dir": a["dest"],
+                        "dir": a.get("dest") or a.get("diagnostics"),
+                        **(
+                            {"run_id": a["run_id"], "rc": a.get("rc")}
+                            if a.get("uncollected_failure")
+                            else {}
+                        ),
+                        **(
+                            {"collection_error": a["collection_error"]}
+                            if a.get("collection_error")
+                            else {}
+                        ),
+                        **(
+                            {"cleanup_unconfirmed": True}
+                            if a.get("cleanup_unconfirmed")
+                            else {}
+                        ),
+                        **(
+                            {"virtual_clock_requested": True}
+                            if a.get(
+                                "virtual_clock_requested",
+                                state["config"].get("virtual_clock"),
+                            )
+                            else {}
+                        ),
+                        **(
+                            {"virtual_clock": a["virtual_clock"]}
+                            if "virtual_clock" in a
+                            else {}
+                        ),
                         **(
                             {"lost_s": a["lost_s"]}
                             if a.get("verdict") == "evicted"
@@ -4354,6 +4869,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
+        **(
+            {"virtual_clock": True}
+            if getattr(args, "virtual_clock", False)
+            else {}
+        ),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
@@ -5229,6 +5749,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "snapshots"
         ):
             die("--resume keeps the queue's own --snapshots setting")
+        if getattr(args, "virtual_clock", False) and not saved["config"].get(
+            "virtual_clock"
+        ):
+            die("--resume keeps the queue's clock setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
@@ -5321,6 +5845,22 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die(str(e))
     if not jobs:
         die("the selections leave no subtest to run")
+    if cfg.get("virtual_clock"):
+        from .cli.util import arch_for
+        from .virtual_clock import check_platform
+        from .vm_state import DEFAULT_TARGET
+
+        if any(j["kind"] != suite_shape.SINGLE for j in jobs):
+            die(
+                "--virtual-clock requires single VM jobs, but the queue includes a cluster"
+            )
+        ops = Ops(cfg, Path("."))
+        for name in {job_shape(j) for j in jobs}:
+            target = ops.target_of(ops.spec(name)) or DEFAULT_TARGET
+            try:
+                check_platform(target, arch_for(target, None))
+            except (RuntimeError, ValueError) as e:
+                die(f"shape {name}: {e}")
     if cfg.get("interop"):
         lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
         if lone:
@@ -5985,16 +6525,35 @@ def cmd_queue_stop(where: str, wait: float = 60) -> int:
 # -- ltvm suite timings ----------------------------------------------------
 
 
+def _import_results(root: Path) -> tuple[list[Path], int]:
+    if suite_run.inside_stage(root):
+        return [], 0
+    files: list[Path] = []
+    skipped = 0
+    for directory, dirs, names in os.walk(root):
+        suite_run.prune_stages(directory, dirs)
+        dirs.sort()
+        if "results.yml" in names:
+            if suite_run.RESULT_CLOCK_MARKER in names:
+                skipped += 1
+            else:
+                files.append(Path(directory) / "results.yml")
+    return sorted(files), skipped
+
+
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     store = suite_plan.TimingStore()
     shape = getattr(args, "shape", None) or ""
     fstype = suite_shape.store_key(args.fs, "" if shape == "single" else shape)
     added = 0
+    skipped_virtual = 0
     for d in args.import_dirs or []:
         root = Path(os.path.expanduser(d))
         if not root.is_dir():
             die(f"{root} is not a directory")
-        for p in suite_run._results_files(root):
+        paths, skipped = _import_results(root)
+        skipped_virtual += skipped
+        for p in paths:
             suites = suite_run.parse_results(p.read_text(errors="replace"))
             added += store.record(fstype, suites)
     data = store.load()["fstypes"].get(fstype, {})
@@ -6020,6 +6579,11 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
                     "store": str(store.path),
                     "fstype": fstype,
                     "added": added,
+                    **(
+                        {"skipped_virtual": skipped_virtual}
+                        if skipped_virtual
+                        else {}
+                    ),
                     "suites": out,
                 },
                 indent=2,
@@ -6028,6 +6592,8 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
         return EXIT_OK
     if args.import_dirs:
         print(f"added {added} durations to {store.path}")
+        if skipped_virtual:
+            print(f"skipped {skipped_virtual} virtual clock results files")
     if not out:
         print(f"no {fstype} timings in {store.path}")
     for s in out:

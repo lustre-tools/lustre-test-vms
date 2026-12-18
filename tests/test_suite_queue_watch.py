@@ -62,10 +62,16 @@ class WatchOps(FakeOps):
             return RunStatus(run_id, "running", current="")
         return super().status(vm, run_id)
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: RunStatus | None = None,
+    ) -> bool:
         _, s = self.runs[run_id]
         assert not s.get("evict"), "collect from an evicted guest"
-        return super().collect(vm, run_id, dest)
+        return super().collect(vm, run_id, dest, terminal=terminal)
 
 
 def _watched(
@@ -112,7 +118,7 @@ class TestEviction:
         # from the one it stopped in, and it still had its retry.
         assert job["attempts"][1]["only"] == ["1", "2", "3"]
         assert job["attempts"][2]["only"] == ["2", "3"]
-        assert [a["dest"] for a in job["attempts"]] == [
+        assert [a.get("dest") for a in job["attempts"]] == [
             "jobs/sanity",
             "jobs/sanity.retry",
             "jobs/.attempts/sanity/3",

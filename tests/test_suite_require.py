@@ -296,7 +296,7 @@ def _wait_run(
         _place(dest, results)
 
     monkeypatch.setattr(suite_run, "collect", fake_collect)
-    monkeypatch.setattr(suite_run, "learn", lambda dest: 0)
+    monkeypatch.setattr(suite_run, "learn", lambda dest, **_: 0)
     return guest
 
 
@@ -501,7 +501,7 @@ class TestCmdRun:
             suite_require.save(dest, _req("24H 100"))
 
         monkeypatch.setattr(suite_run, "collect", fake_collect)
-        monkeypatch.setattr(suite_run, "learn", lambda dest: 0)
+        monkeypatch.setattr(suite_run, "learn", lambda dest, **_: 0)
         args = argparse.Namespace(
             target="co1-single",
             run_id=RID,

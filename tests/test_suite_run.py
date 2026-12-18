@@ -669,6 +669,7 @@ class TestClassify:
             "started": 1000,
             "current": "== sanity test 42a: x ===",
             "boots": {},
+            "clock_stopped": False,
             "powered": set(),
         }
         assert runs[1]["rc"] == "0" and not runs[1]["alive"]
@@ -857,8 +858,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel": disks.append(
-            (ip, mdt, ost, disk_size_bytes, os_family)
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="": (
+            disks.append((ip, mdt, ost, disk_size_bytes, os_family))
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -1043,7 +1044,11 @@ class TestCmdRun:
         dests: list[Path] = []
 
         def fake_collect(
-            t: Any, run_id: str, dest: Path, debug_logs: bool = False
+            t: Any,
+            run_id: str,
+            dest: Path,
+            debug_logs: bool = False,
+            dest_checked: bool = False,
         ) -> None:
             dests.append(dest)
             logs = dest / "logs" / "x"
@@ -1085,7 +1090,9 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False: dests.append(dest),
+            lambda t, rid, dest, debug_logs=False, dest_checked=False: (
+                dests.append(dest)
+            ),
         )
         mine = tmp_path / "mine"
         rc = suite_run.cmd_suite_run(
@@ -1339,7 +1346,9 @@ class TestCmdCollect:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False: dests.append(dest),
+            lambda t, rid, dest, debug_logs=False, dest_checked=False: (
+                dests.append(dest)
+            ),
         )
         cwd = tmp_path / "work"
         cwd.mkdir()
