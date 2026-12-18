@@ -341,9 +341,10 @@ RAM; a crash dump from a restored guest has not been seen yet.
 **Clocks.**  A restored guest's clock continues from the snapshot, so
 its wall clock lags the host by the snapshot's age (see "Clocks"
 above), growing through the queue.  The queue never compares guest
-and host time.  The mount run runs without the virtual clock module
-(branch `virtual-clock`), so the snapshot holds none of its state; a
-job that loads it does so after the restore, as on a fresh mount.
+and host time.  With `--timewarp` the mount run is still an ordinary
+run without the timewarp module (docs/TIMEWARP.md), so the snapshot
+holds none of its state; a job that loads it does so after the
+restore, as on a fresh mount.
 
 ### Measured
 

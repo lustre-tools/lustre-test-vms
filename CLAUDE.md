@@ -2169,6 +2169,21 @@ recovery-small 10a to 22 took 679 s against 1,047 s, replay-vbr 1a to
 the same passes.  Its runs stay out of the timing store (run.sh carries
 `# ltvm short timeouts`), which keeps the default profile's durations.
 
+**Timewarp: `--timewarp`** on `create`, `suite run` and `suite
+queue` (single x86_64 Rocky 9 or 10 VMs only, off by default) skips
+guest time while every vCPU is idle and nothing is in flight, so sleeps
+and recovery windows cost little wall time while the guest sees them
+pass in full.  The guest module is `timewarp/ltvm_timewarp.c`, built
+on first use against the kernel artifact's build tree and cached per
+user; `timewarp/guest.py` runs the suite under it and undoes every
+guest change afterwards.  Without the option the ordinary paths are as
+before, apart from two file tests in `/run` before a launch and one
+refusing an ordinary collection into a directory of timewarp
+results.  Recovery-small ran about 5 times faster and replay-single
+and sanityn about 3.5 times, with the same results.  Design, the
+meaning of idle, blind spots and limits:
+[docs/TIMEWARP.md](docs/TIMEWARP.md).
+
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
 [ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than

@@ -1992,7 +1992,19 @@ def cmd_create(args: argparse.Namespace) -> None:
         args.owner_id = resolve_owner_id(getattr(args, "owner_id", None))
     except ValueError as e:
         die(str(e))
-    args.kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
+    kernel_args = getattr(args, "kernel_args", None)
+    if getattr(args, "timewarp", False):
+        from .timewarp import tickless_args
+
+        if getattr(args, "share_disks", False) or getattr(
+            args, "disks_from", ""
+        ):
+            die("--timewarp cannot run with shared data disks")
+        try:
+            kernel_args = tickless_args(kernel_args or "")
+        except ValueError as e:
+            die(str(e))
+    args.kernel_args = _validate_kernel_args(kernel_args)
     args.nvme_sizes = [
         parse_nvme_size(size) for size in getattr(args, "nvme", None) or []
     ]
@@ -2049,6 +2061,13 @@ def cmd_create(args: argparse.Namespace) -> None:
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
+    if getattr(args, "timewarp", False):
+        from .timewarp import check_platform
+
+        try:
+            check_platform(os_target, os_arts.arch)
+        except RuntimeError as e:
+            die(str(e))
     base_name = Path(image).name
     os_id = os_target
 

@@ -263,6 +263,7 @@ def read_command(run_sh: str) -> dict[str, Any]:
         (x for x in run_sh.splitlines() if re.search(r"auster -k\b", x)),
         "",
     )
+    line = re.sub(r"^exec python3 \S+/guest\.py \S+/run\.sh env ", "", line)
     env: dict[str, str] = {}
     try:
         words = shlex.split(line)

@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import run_record as rr
+from ltvm_pkg import suite_run
 
 FIX = Path(__file__).parent / "fixtures" / "run_record"
 LIBDIR = "/usr/lib64/lustre"
@@ -108,6 +109,24 @@ class TestReadCommand:
         got = rr.read_command(script)
         assert got["env"] == {"X": "1"}
         assert got["suite"] == "sanity"
+
+    def test_timewarp_supervisor_preserves_auster_record(self) -> None:
+        args = dict(
+            run_id="run",
+            libdir=LIBDIR,
+            suite="conf-sanity",
+            only="32a",
+            env=["SHARED_KEY=same", "T32IMAGE=/tmp/image"],
+        )
+        ordinary = rr.read_command(suite_run.run_script(**args))
+        virtual = rr.read_command(suite_run.run_script(**args, timewarp=True))
+        assert ordinary == virtual
+        assert ordinary["env"]["SHARED_KEY"] == "same"
+        for record in (ordinary, virtual):
+            random = rr.random_inputs(
+                [["conf-sanity", "32a"]], {}, record["env"], {}
+            )
+            assert random["T32IMAGE"]["state"] == "pinned"
 
 
 class TestRandomInputs:

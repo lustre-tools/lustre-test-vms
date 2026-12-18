@@ -360,7 +360,7 @@ def _holder(fd: int) -> str:
 
 
 @contextlib.contextmanager
-def deploy_lock(vm: str) -> Iterator[None]:
+def deploy_lock(vm: str, *, required: bool = False) -> Iterator[None]:
     """Hold *vm*'s deploy lock, or refuse while another deploy has it.
 
     Claims keep other sessions off a VM, but two deploys from one
@@ -376,11 +376,17 @@ def deploy_lock(vm: str) -> Iterator[None]:
     """
     try:
         fd = _open(deploy_lock_path(vm), True)
-    except (OSError, ClaimError):
+    except (OSError, ClaimError) as e:
+        if required:
+            raise ClaimError(f"cannot reserve {vm}: {e}") from e
         yield
         return
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if required:
+                raise ClaimError(
+                    f"cannot reserve {vm}: deploy lock is not a file"
+                )
             yield
             return
         with contextlib.suppress(OSError):

@@ -9,16 +9,27 @@ here starts, say so in its entry; when it lands, delete the entry.
 - **LNet routers and multi-fabric clusters.**  A router role in
   `cluster create`, nodes on different LNet networks (tcp, o2ib over
   shmrdma) with routes between them, and multi-rail nodes.
-- **Virtual clock (single VM first).**  When every vCPU is idle and no
-  I/O is in flight, jump the guest clock to the next timer, so sleeps,
-  recovery windows and timeouts cost no wall time while the guest sees
-  them pass at full length.  Opt-in.  Fable's prototype ran
-  replay-single 3.3 times and recovery-small about 7 times faster
-  (`~/brainstorm/fable/notes/`).  Clusters need every node idle and
-  nothing on the wire between them.
 
 ## Higher priority
 
+- **Timewarp for clusters.**  Start once the single VM version
+  is solid in real use.  The single VM timewarp
+  (`docs/TIMEWARP.md`) skips guest time when every vCPU is idle.
+  A cluster needs the offset, each node's idle state and next deadline
+  in a page shared by all nodes (QEMU's ivshmem), one coordinator
+  (probably the host) deciding each jump, and a doorbell to wake the
+  other nodes after it.  Every node moves together, since Lustre
+  compares times across nodes for leases and recovery.  A jump needs
+  every node idle and nothing on the wire: each node counts packets
+  sent and received on the cluster network, and the totals must match
+  (shmnet makes this easier, since ltvm owns that transport).  Outside
+  work must be visible: move ltvm's control traffic off the cluster
+  network (vsock or virtio-serial) and have the host hold jumps in the
+  shared page while it has a command in flight, so that only
+  unexpected traffic blocks jumps.  Expect shmrdma-sized effort: a few
+  days across several models, with Codex review.  The design note is
+  the "Clusters" section of that doc.  The single VM version's open
+  limits are listed under its "Known limits".
 - **Cluster snapshots for `ltvm bisect`.**  Each bisect run, and each
   `bisect subtests` case on its fresh VM, pays create, deploy and mount;
   restoring a mounted snapshot would cut that.
@@ -85,7 +96,7 @@ not yet done or dropped.
   goal: it will turn up many test-framework and Lustre order
   dependencies, and fixing those is separate work.  When building it,
   only implementation bugs matter; do not chase or report the
-  failures it finds.  Start after the snapshot, virtual clock and
+  failures it finds.  Start after the snapshot, timewarp and
   bisect PRs land, since they touch the same code.
 - **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
   ZFS, MDT count, network type, distro, nodemap, ...) are too many to
@@ -142,7 +153,7 @@ not yet done or dropped.
   of the system run, to change which side of a race usually wins:
   everything uniformly slow (guest time faster than real time), one
   node's clock skewed, jumped or fast, disks only, network only.
-  Builds on the virtual clock module.  Look for prior art first.
+  Builds on the timewarp module.  Look for prior art first.
   Lower priority for now; Patrick has more thoughts on it.
 
 ## Debugging and observability

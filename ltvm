@@ -2146,6 +2146,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Boot with tickless idle and kernel IBT disabled. "
+        "Only suite run --timewarp enables jumps.",
+    )
+    _vm_create_args.add_argument(
         "--kernel-args",
         dest="kernel_args",
         default=None,
@@ -3889,6 +3895,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
     srp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
+        "VMs only, requires the kernel build tree and build container)",
+    )
+    srp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",
@@ -3977,6 +3989,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also copy the Lustre debug logs (*.debug_log.*), which "
         "are left behind by default",
+    )
+    scp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Collect a timewarp run with terminal verification",
     )
     scp.set_defaults(func=cmd_suite_collect)
 
@@ -4267,6 +4284,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sqp.add_argument(
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
+    )
+    sqp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
+        "VMs only, requires the kernel build tree and build container)",
     )
     sqp.add_argument(
         "--short-timeouts",

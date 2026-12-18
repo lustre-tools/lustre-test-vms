@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Idle time skipping for a single x86 KVM test guest. */
+#include <linux/blk-mq.h>
+#include <linux/clocksource.h>
+#include <linux/context_tracking_state.h>
+#include <linux/hashtable.h>
+#include <linux/hrtimer.h>
+#include <linux/interrupt.h>
+#include <linux/kprobes.h>
+#include <linux/llist.h>
+#include <linux/module.h>
+#include <linux/netdevice.h>
+#include <linux/tracepoint.h>
+#include <net/ipv6.h>
+#include <net/sock.h>
+#include <asm/apic.h>
+#include <asm/cpufeature.h>
+#include <asm/irq_vectors.h>
+
+static struct clocksource *base;
+static ktime_t (*next_event)(void);
+static unsigned int (*iowait)(void);
+static unsigned int (*running)(void);
+
+static DEFINE_RAW_SPINLOCK(idle_lock);
+static struct llist_head __percpu *call_queue;
+static struct llist_head __percpu *irq_work_queue;
+static cpumask_t halted, pending_work;
+static DEFINE_PER_CPU(ktime_t, deadline);
+static DEFINE_PER_CPU(cpumask_t, stale_cpus);
+static unsigned long vetoes, nudges;
+static unsigned long jumps, skipped_ns, longest_ns, packets;
+static unsigned long allowed, lease_end;
+static unsigned int external_connects;
+static bool selected;
+
+module_param(jumps, ulong, 0444);
+module_param(skipped_ns, ulong, 0444);
+module_param(longest_ns, ulong, 0444);
+module_param(packets, ulong, 0444);
+module_param(vetoes, ulong, 0444);
+module_param(nudges, ulong, 0444);
+
+static u64 real_ns(void)
+{
+	return base->read(base);
+}
+
+static u64 clock_read(struct clocksource *cs)
+{
+	unsigned long before;
+	u64 now;
+
+	/* Also safe from NMI readers interrupting the offset writer. */
+	do {
+		before = smp_load_acquire(&skipped_ns);
+		now = real_ns();
+		smp_rmb();
+	} while (before != READ_ONCE(skipped_ns));
+	return now + before;
+}
+
+static int clock_enable(struct clocksource *cs)
+{
+	WRITE_ONCE(selected, true);
+	return 0;
+}
+
+static void clock_disable(struct clocksource *cs)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	selected = false;
+	lease_end = 0;
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+}
+
+static struct clocksource source = {
+	.name = "ltvm",
+	.owner = THIS_MODULE,
+	.read = clock_read,
+	.enable = clock_enable,
+	.disable = clock_disable,
+	.rating = 1,
+	.mask = CLOCKSOURCE_MASK(64),
+	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
+};
+
+/* Only a fresh scan of the guest's sockets can release a network hold. */
+static int grant(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags, seq;
+	int rc = kstrtoul(val, 10, &seq);
+
+	if (rc)
+		return rc;
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	allowed = seq;
+	lease_end = seq && selected ? real_ns() + 3 * NSEC_PER_SEC : 0;
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops grant_ops = { .set = grant };
+module_param_cb(grant, &grant_ops, NULL, 0200);
+
+static bool overflow;
+module_param(overflow, bool, 0444);
+
+static void network_activity(void)
+{
+	unsigned long flags;
+
+	if (unlikely(in_nmi())) {
+		WRITE_ONCE(overflow, true);
+		return;
+	}
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	packets++;
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+}
+
+static void packet(void *data, struct sk_buff *skb)
+{
+	if (skb->dev && !(skb->dev->flags & IFF_LOOPBACK))
+		network_activity();
+}
+
+struct connecting {
+	struct hlist_node link;
+	const struct sock *sk;
+};
+
+static DEFINE_HASHTABLE(connecting, 8);
+
+static void tcp_state(void *data, const struct sock *sk, int old, int new)
+{
+	struct connecting *p;
+	unsigned long flags;
+	bool external = false, tracked = false;
+	bool was_connecting = old == TCP_SYN_SENT || old == TCP_SYN_RECV;
+	bool is_connecting = new == TCP_SYN_SENT || new == TCP_SYN_RECV;
+
+	if (sk->sk_protocol != IPPROTO_TCP)
+		return;
+	if (sk->sk_dport && sk->sk_family == AF_INET &&
+	    sk->sk_rcv_saddr != sk->sk_daddr)
+		external = true;
+#if IS_ENABLED(CONFIG_IPV6)
+	if (sk->sk_dport && sk->sk_family == AF_INET6 &&
+	    !ipv6_addr_equal(&sk->sk_v6_rcv_saddr, &sk->sk_v6_daddr))
+		external = true;
+#endif
+	if (unlikely(in_nmi())) {
+		WRITE_ONCE(overflow, true);
+		return;
+	}
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	hash_for_each_possible(connecting, p, link, (unsigned long)sk) {
+		if (p->sk == sk) {
+			tracked = true;
+			break;
+		}
+	}
+	if (external || tracked)
+		packets++;
+	if (is_connecting && external && !tracked) {
+		p = kmalloc(sizeof(*p), GFP_ATOMIC | __GFP_NOWARN);
+		if (p) {
+			p->sk = sk;
+			hash_add(connecting, &p->link, (unsigned long)sk);
+			external_connects++;
+		} else {
+			WRITE_ONCE(overflow, true);
+		}
+	} else if (was_connecting && !is_connecting && tracked) {
+		hash_del(&p->link);
+		kfree(p);
+		external_connects--;
+	}
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+}
+
+/* Reissue of a requeued request must not take another reference. */
+struct pending {
+	struct hlist_node link;
+	struct request *rq;
+};
+
+static DEFINE_HASHTABLE(requests, 10);
+static DEFINE_SPINLOCK(rq_lock);
+static atomic_t inflight;
+
+static void submit(void *data, struct request *rq)
+{
+	struct pending *p;
+	unsigned long flags;
+
+	if (unlikely(in_nmi())) {
+		WRITE_ONCE(overflow, true);
+		return;
+	}
+	spin_lock_irqsave(&rq_lock, flags);
+	hash_for_each_possible(requests, p, link, (unsigned long)rq)
+		if (p->rq == rq)
+			goto out;
+	atomic_inc(&inflight);
+	p = kmalloc(sizeof(*p), GFP_ATOMIC | __GFP_NOWARN);
+	if (!p) {
+		/* Leave the count elevated for the rest of this run. */
+		WRITE_ONCE(overflow, true);
+		goto out;
+	}
+	p->rq = rq;
+	hash_add(requests, &p->link, (unsigned long)rq);
+out:
+	spin_unlock_irqrestore(&rq_lock, flags);
+}
+
+static void retire(void *data, struct request *rq)
+{
+	struct pending *p;
+	unsigned long flags;
+
+	if (unlikely(in_nmi())) {
+		WRITE_ONCE(overflow, true);
+		return;
+	}
+	spin_lock_irqsave(&rq_lock, flags);
+	hash_for_each_possible(requests, p, link, (unsigned long)rq) {
+		if (p->rq == rq) {
+			hash_del(&p->link);
+			kfree(p);
+			atomic_dec(&inflight);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rq_lock, flags);
+}
+
+static void finish(void *data, struct request *rq, blk_status_t error,
+		   unsigned int bytes)
+{
+	if (bytes >= blk_rq_bytes(rq))
+		retire(data, rq);
+}
+
+/* IRQ work can trace an IPI from an NMI, even inside advance(). */
+static void activity(unsigned int cpu)
+{
+	if (cpu != raw_smp_processor_id() || cpumask_test_cpu(cpu, &halted))
+		cpumask_set_cpu(cpu, &pending_work);
+}
+
+static void timer_armed(void *data, struct timer_list *timer, unsigned long expiry)
+{
+	activity(timer->flags & TIMER_CPUMASK);
+}
+
+static void hrtimer_armed(void *data, struct hrtimer *timer, enum hrtimer_mode mode)
+{
+	activity(timer->base->cpu_base->cpu);
+}
+
+static void ipi_cpu(void *data, unsigned int cpu, unsigned long site, void *fn)
+{
+	cpumask_set_cpu(cpu, &pending_work);
+}
+
+static void ipi_mask(void *data, const struct cpumask *mask, unsigned long site,
+		     void *fn)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, mask)
+		cpumask_set_cpu(cpu, &pending_work);
+}
+
+static void vector_entry(void *data, int vector)
+{
+	cpumask_set_cpu(raw_smp_processor_id(), &pending_work);
+}
+
+static void irq_entry(void *data, int irq, struct irqaction *action)
+{
+	activity(raw_smp_processor_id());
+}
+
+static void softirq_entry(void *data, unsigned int vec)
+{
+	activity(raw_smp_processor_id());
+}
+
+static bool advance(unsigned int cpu, struct cpumask *stale)
+{
+	ktime_t first = KTIME_MAX;
+	s64 delta;
+	int c;
+
+	if (!lease_end || allowed != packets || real_ns() >= lease_end ||
+	    READ_ONCE(overflow) || external_connects ||
+	    !cpumask_equal(&halted, cpu_online_mask) ||
+	    need_resched() || running() || iowait() || atomic_read(&inflight))
+		return false;
+
+	for_each_online_cpu(c) {
+		/* An interrupt can run before the idle exit tracepoint. */
+		if (c != cpu && (ct_rcu_watching_cpu_acquire(c) & CT_RCU_WATCHING))
+			return false;
+	}
+	for_each_online_cpu(c) {
+		/* Another interrupt can end idle before the wake IPI arrives. */
+		if (cpumask_test_cpu(c, &pending_work) ||
+		    !llist_empty(per_cpu_ptr(call_queue, c)) ||
+		    !llist_empty(per_cpu_ptr(irq_work_queue, c)))
+			cpumask_set_cpu(c, stale);
+		first = min(first, per_cpu(deadline, c));
+	}
+	if (!cpumask_empty(stale)) {
+		cpumask_andnot(&halted, &halted, stale);
+		vetoes++;
+		nudges += cpumask_weight(stale);
+		return false;
+	}
+	if (running() || need_resched())
+		return false;
+	if (first == KTIME_MAX)
+		return false;
+
+	delta = first - ktime_get();
+	if (delta < 100 * NSEC_PER_USEC)
+		return false;
+	delta = min_t(s64, delta, NSEC_PER_SEC);
+	smp_store_release(&skipped_ns, skipped_ns + delta);
+	longest_ns = max_t(unsigned long, longest_ns, delta);
+	jumps++;
+	cpumask_clear(&halted);
+	return true;
+}
+
+static void idle(void *data, unsigned int state, unsigned int cpu)
+{
+	struct cpumask *stale = per_cpu_ptr(&stale_cpus, cpu);
+	unsigned long flags;
+	bool kick = false;
+
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	if (state == (unsigned int)-1)
+		cpumask_clear_cpu(cpu, &pending_work);
+	if (state == (unsigned int)-1 || !state || need_resched() ||
+	    !llist_empty(per_cpu_ptr(call_queue, cpu)) ||
+	    !llist_empty(per_cpu_ptr(irq_work_queue, cpu))) {
+		cpumask_clear_cpu(cpu, &halted);
+		raw_spin_unlock_irqrestore(&idle_lock, flags);
+		return;
+	}
+	per_cpu(deadline, cpu) = next_event();
+	cpumask_set_cpu(cpu, &halted);
+	cpumask_clear(stale);
+	kick = advance(cpu, stale);
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+
+	/* The timer vector stays pending through the local STI and HLT. */
+	if (kick)
+		apic->send_IPI_all(LOCAL_TIMER_VECTOR);
+	else if (!cpumask_empty(stale))
+		apic->send_IPI_mask(stale, RESCHEDULE_VECTOR);
+}
+
+static struct hook {
+	const char *name;
+	void *probe;
+	struct tracepoint *tp;
+	bool optional;
+} hooks[] = {
+	{ "block_rq_complete", finish },
+	{ "block_rq_merge", retire },
+	{ "block_rq_insert", submit },
+	{ "block_rq_issue", submit },
+	{ "net_dev_queue", packet },
+	{ "netif_receive_skb", packet },
+	{ "timer_start", timer_armed },
+	{ "hrtimer_start", hrtimer_armed },
+	{ "inet_sock_set_state", tcp_state },
+	{ "irq_handler_entry", irq_entry },
+	{ "softirq_entry", softirq_entry },
+	{ "call_function_entry", vector_entry, NULL, true },
+	{ "call_function_single_entry", vector_entry, NULL, true },
+	{ "reschedule_entry", vector_entry, NULL, true },
+	{ "irq_work_entry", vector_entry, NULL, true },
+	{ "ipi_send_cpu", ipi_cpu },
+	{ "ipi_send_cpumask", ipi_mask },
+	{ "cpu_idle", idle },
+};
+
+static void find_hook(struct tracepoint *tp, void *unused)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(hooks); i++)
+		if (!strcmp(hooks[i].name, tp->name))
+			hooks[i].tp = tp;
+}
+
+static void unhook(int count)
+{
+	struct pending *p;
+	struct hlist_node *tmp;
+	int bkt;
+
+	while (count--) {
+		struct hook *h = &hooks[count];
+
+		if (h->tp)
+			tracepoint_probe_unregister(h->tp, h->probe, NULL);
+	}
+	tracepoint_synchronize_unregister();
+	hash_for_each_safe(requests, bkt, tmp, p, link) {
+		hash_del(&p->link);
+		kfree(p);
+	}
+	{
+		struct connecting *conn;
+
+		hash_for_each_safe(connecting, bkt, tmp, conn, link) {
+			hash_del(&conn->link);
+			kfree(conn);
+		}
+	}
+}
+
+static int __init clock_init(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+	unsigned long (*lookup)(const char *);
+	int i, rc;
+
+	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
+		pr_err("ltvm_timewarp: kernel IBT is enabled, boot with ibt=off\n");
+		return -EOPNOTSUPP;
+	}
+	rc = register_kprobe(&kp);
+	if (rc)
+		return rc;
+	lookup = (void *)kp.addr;
+	unregister_kprobe(&kp);
+	base = (void *)lookup("kvm_clock");
+	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
+	iowait = (void *)lookup("nr_iowait");
+	running = (void *)lookup("nr_running");
+	call_queue = (void *)lookup("call_single_queue");
+	irq_work_queue = (void *)lookup("raised_list");
+	if (!base || strcmp(base->name, "kvm-clock") || !next_event ||
+	    !iowait || !running || !call_queue || !irq_work_queue)
+		return -ENODEV;
+
+	packets = 1;
+	for_each_kernel_tracepoint(find_hook, NULL);
+	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
+		struct hook *h = &hooks[i];
+
+		if (!h->tp && h->optional)
+			continue;
+		rc = h->tp ? tracepoint_probe_register(h->tp, h->probe, NULL) :
+			     -ENOENT;
+		if (rc)
+			goto fail;
+	}
+	rc = clocksource_register_hz(&source, NSEC_PER_SEC);
+	if (!rc)
+		return 0;
+fail:
+	unhook(i);
+	return rc;
+}
+
+static void __exit clock_exit(void)
+{
+	unhook(ARRAY_SIZE(hooks));
+	clocksource_unregister(&source);
+}
+
+module_init(clock_init);
+module_exit(clock_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("ltvm single guest timewarp");

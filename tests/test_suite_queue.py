@@ -163,7 +163,14 @@ class FakeOps(sq.Ops):
         if v == "lost":
             raise Unreachable(f"{vm}: no answer")
         if v == "done":
-            return RunStatus(run_id, "done", rc=s.get("rc", 0))
+            return RunStatus(
+                run_id,
+                "done",
+                rc=s.get("rc", 0),
+                clock_stopped=bool(
+                    self.cfg.get("timewarp") and s.get("clock_stopped", True)
+                ),
+            )
         if v == "crash":
             return RunStatus(run_id, "died", rebooted=[vm])
         if v == "server-crash":
@@ -175,7 +182,13 @@ class FakeOps(sq.Ops):
             return RunStatus(run_id, "died")
         return RunStatus(run_id, "running", current=s.get("current", ""))
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: RunStatus | None = None,
+    ) -> bool:
         """A script's collect_fails fails the copy, after a partial one
         if it also has partial; done_rc is the done file the copy
         brings back (the run ended between the last poll and it)."""

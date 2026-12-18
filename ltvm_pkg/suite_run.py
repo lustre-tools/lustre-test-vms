@@ -31,16 +31,21 @@ what it ran and with which build, scripts and inputs.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec
 
 from . import mount_state, run_record, suite_require, vm_claim
 from .qemu_run import die, is_running
@@ -275,6 +280,8 @@ def run_script(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    timewarp: bool = False,
+    layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
@@ -314,6 +321,24 @@ def run_script(
         "#!/bin/bash",
         *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
         f"echo $$ > {d}/pid",
+    ]
+    if timewarp:
+        # A snapshot may include a supervisor and its still running suite.
+        lines += [
+            "exec 9>/run/ltvm-timewarp.lock",
+            "flock -n 9 || { echo 'another timewarp run is active' >&2; "
+            f"echo rc=125 > {d}/done; exit 125; }}",
+            "touch /run/ltvm-timewarp.active",
+            "(",
+            "set -e",
+            f"python3 {d}/guest.py --reset --keep-active",
+            layout,
+            timeouts_command(short_timeouts),
+            ")",
+            f"(( $? == 0 )) || {{ python3 {d}/guest.py --reset; "
+            f"echo rc=125 > {d}/done; exit 125; }}",
+        ]
+    lines += [
         f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
         f"export LUSTRE={libdir}",
         "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
@@ -351,11 +376,21 @@ def run_script(
             f" auster > {d}/auster",
         ]
     run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
+    if timewarp:
+        lines.append(
+            f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
+        )
+        return "\n".join(lines) + "\n"
     lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
-def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
+def launch_command(
+    run_id: str,
+    boots: dict[str, str] | None = None,
+    *,
+    timewarp: bool = False,
+) -> str:
     """Install run.sh from stdin and start it detached.
 
     ``boots`` is each node's boot_id as the run starts, kept in the run
@@ -377,8 +412,11 @@ def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
         [
             "set -e",
             f"mkdir -p {SUITE_ROOT}",
+            *(active_run_check().splitlines() if timewarp else []),
             f"mkdir {d}",
-            f"cat > {d}/run.sh",
+            f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/timewarp-requested"
+            if timewarp
+            else f"cat > {d}/run.sh",
             f"date +%s > {d}/started",
             *keep,
             f"setsid nohup keyctl session - bash {d}/run.sh"
@@ -393,19 +431,35 @@ def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
     )
 
 
-def probe_script(run_id: str | None) -> str:
+def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
     """Shell that reports the node's clock, uptime and boot_id, then one
     tab-separated line per run: id, rc (empty until done), whether
     run.sh is alive, start time, the last `== test` line, and the
     nodes' boot_ids at the run's start."""
     ids = run_id if run_id else "*"
+    exists = (
+        "[[ -e $id/started || -e $id/run.sh || -e $id/pid || -e $id/done ]]"
+        if timewarp
+        else "[[ -d $id ]]"
+    )
+    stopped = (
+        "stopped=0\n\t[[ -e $id/clock-stopped ]] && stopped=1\n\t"
+        if timewarp
+        else ""
+    )
+    fmt = (
+        "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
+        if timewarp
+        else "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
+    )
+    ack = ' "$stopped"' if timewarp else ""
     return f"""\
 printf 'node\\t%s\\t%s\\t%s\\n' "$(date +%s)" "$(cut -d. -f1 /proc/uptime)" \\
 	"$(cat {BOOT_ID} 2>/dev/null)"
 cd {SUITE_ROOT} 2>/dev/null || exit 0
 [[ -f power ]] && awk '{{print "power\t" $1 "\t" $2}}' power
 for id in {ids}; do
-	[[ -d $id ]] || continue
+	{exists} || continue
 	rc=$(cat "$id/done" 2>/dev/null)
 	pid=$(cat "$id/pid" 2>/dev/null)
 	alive=0
@@ -415,14 +469,19 @@ for id in {ids}; do
 	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
 	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
 		cut -c1-100)
-	printf 'run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{rc#rc=}}" \\
+	{stopped}printf '{fmt}' "$id" "${{rc#rc=}}" \\
 		"$alive" "$(cat "$id/started" 2>/dev/null)" "$cur" \\
-		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"
+		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"{ack}
 done
 """
 
 
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
+TIMEWARP_RUN_SUFFIX = "-timewarp"
+
+
+def is_timewarp_run_id(run_id: str) -> bool:
+    return run_id.endswith(TIMEWARP_RUN_SUFFIX)
 
 
 def _int(text: str) -> int | None:
@@ -457,6 +516,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
                         for w in (f[6] if len(f) > 6 else "").split()
                         if "=" in w
                     ),
+                    "clock_stopped": len(f) > 7 and f[7].strip() == "1",
                 }
             )
     for run in runs:
@@ -485,6 +545,7 @@ class RunStatus:
     current: str = ""
     rebooted: list[str] = field(default_factory=list)
     unreachable: list[str] = field(default_factory=list)
+    clock_stopped: bool = False
 
     def label(self) -> str:
         if self.state == "done":
@@ -552,6 +613,7 @@ def classify(
         current=run.get("current", ""),
         rebooted=rebooted,
         unreachable=[n for n, u in uptimes.items() if u is None],
+        clock_stopped=run.get("clock_stopped", False),
     )
 
 
@@ -587,6 +649,8 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
                 f"{n}: cannot write {SHORT_TIMEOUTS_CONF}: "
                 f"{(r.stderr or '').strip()}"
             )
+        if r.returncode == 125 and before:
+            raise RuntimeError(f"{n}: {(r.stderr or '').strip()}")
         b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
@@ -594,11 +658,18 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
 
 
 def query(
-    t: SuiteTarget, run_id: str | None = None, report_done: bool = False
+    t: SuiteTarget,
+    run_id: str | None = None,
+    report_done: bool = False,
+    timewarp: bool = False,
 ) -> list[RunStatus]:
     """The state of one run, or of every run, on the target.
     *report_done* checks a finished run's nodes for a reboot too."""
-    r = _ssh(t.exec_node, probe_script(run_id), timeout=60)
+    r = _ssh(
+        t.exec_node,
+        probe_script(run_id, timewarp=timewarp),
+        timeout=60,
+    )
     if r.returncode != 0:
         raise Unreachable(
             f"{t.exec_node}: probe failed (rc={r.returncode}): "
@@ -671,7 +742,74 @@ def _results_files(root: Path) -> list[Path]:
     return sorted(root.rglob("results.yml"))
 
 
-def summarize(root: Path) -> dict[str, Any]:
+_STAGE_PREFIX = ".ltvm-collect-"
+_STAGE_MARKER = ".ltvm-stage"
+RESULT_CLOCK_MARKER = ".ltvm-timewarp"
+
+
+def is_stage(path: Path) -> bool:
+    """A collection stage that an interrupted transfer left behind."""
+    return (
+        path.name.startswith(_STAGE_PREFIX) and (path / _STAGE_MARKER).is_file()
+    )
+
+
+def inside_stage(root: Path) -> bool:
+    path = Path(os.path.abspath(root))
+    return any(is_stage(p) for p in (path, *path.parents))
+
+
+def prune_stages(directory: str, dirs: list[str]) -> None:
+    dirs[:] = [d for d in dirs if not is_stage(Path(directory) / d)]
+
+
+def _discover_results(root: Path) -> tuple[list[Path], bool]:
+    files: list[Path] = []
+    warped = False
+    for directory, dirs, names in os.walk(root):
+        prune_stages(directory, dirs)
+        if "results.yml" in names:
+            files.append(Path(directory) / "results.yml")
+        warped |= "timewarp-requested" in names or "timewarp.json" in names
+    return sorted(files), warped
+
+
+def _clock_present(root: Path) -> bool:
+    return (root / "timewarp-requested").exists() or (
+        root / "timewarp.json"
+    ).exists()
+
+
+def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
+    counters = (
+        "jumps",
+        "skipped_ns",
+        "longest_ns",
+        "vetoes",
+        "nudges",
+        "wall_ahead_ns",
+    )
+    try:
+        marker = (root / "timewarp-requested").read_text().strip()
+        stats = json.loads((root / "timewarp.json").read_text())
+        if (
+            marker
+            and (run_id is None or marker == run_id)
+            and isinstance(stats, dict)
+            and stats.get("run_id") == marker
+            and stats.get("enabled") is True
+            and type(stats.get("overflow")) is bool
+            and all(
+                type(stats.get(k)) is int and stats[k] >= 0 for k in counters
+            )
+        ):
+            return stats
+    except (OSError, ValueError):
+        pass
+    return {"incomplete": True}
+
+
+def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
     """Counts by status, the failures, and the subtests that never got
     a status (the suite stopped during them), from every results.yml
     under *root*.
@@ -687,7 +825,12 @@ def summarize(root: Path) -> dict[str, Any]:
     unfinished: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []
     parsed: list[dict[str, Any]] = []
-    files = _results_files(root)
+    if timewarp is None:
+        timewarp = _clock_present(root)
+    if timewarp:
+        files = [] if inside_stage(root) else _discover_results(root)[0]
+    else:
+        files = _results_files(root)
     for path in files:
         for s in parse_results(path.read_text(errors="replace")):
             parsed.append(s)
@@ -713,7 +856,7 @@ def summarize(root: Path) -> dict[str, Any]:
                 if st not in ("PASS", "SKIP"):
                     failures.append(row)
     requested = suite_require.load(root)
-    return {
+    summary: dict[str, Any] = {
         "counts": counts,
         "framework": framework,
         "suites": suites,
@@ -724,6 +867,9 @@ def summarize(root: Path) -> dict[str, Any]:
         ),
         "results_files": [str(p) for p in files],
     }
+    if timewarp:
+        summary["timewarp"] = clock_stats(root)
+    return summary
 
 
 # -- collect ------------------------------------------------------------
@@ -765,18 +911,93 @@ def count_debug_logs(t: SuiteTarget, run_id: str) -> tuple[int, int] | None:
     return len(sizes), sum(sizes)
 
 
-def collect(
+def _publish_results(src: Path, dest: Path) -> None:
+    for path in src.iterdir():
+        if path.name == _STAGE_MARKER:
+            continue
+        target = dest / path.name
+        if (
+            path.is_dir()
+            and not path.is_symlink()
+            and target.is_dir()
+            and not target.is_symlink()
+        ):
+            _publish_results(path, target)
+        else:
+            path.replace(target)
+
+
+def _check_collection(src: Path, dest: Path, run_id: str) -> None:
+    incoming = _clock_present(src)
+    existing = [p for p in dest.iterdir() if p != src]
+    incoming_marker = src / "timewarp-requested"
+    if (
+        not incoming_marker.is_file()
+        or incoming_marker.read_text().strip() != run_id
+    ):
+        die(f"Collected timewarp results belong to another run, not {run_id}.")
+    owner = dest / "ltvm-run-id"
+    if owner.is_file():
+        if owner.read_text().strip() != run_id:
+            die(
+                f"{dest} contains results from another run. Use a fresh results directory."
+            )
+    elif (
+        _discover_results(dest)[0]
+        and not (dest / "timewarp-requested").is_file()
+    ):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if _clock_present(dest):
+        marker = dest / "timewarp-requested"
+        if (
+            not incoming
+            or not marker.is_file()
+            or marker.read_text().strip() != run_id
+        ):
+            die(
+                f"{dest} contains timewarp results. Use a fresh results directory."
+            )
+        if any(
+            not (src / p.relative_to(dest)).is_file()
+            for p in _discover_results(dest)[0]
+        ):
+            die(
+                f"{dest} contains results missing from this run. Use a fresh results directory."
+            )
+        if clock_stats(src, run_id).get("incomplete") and not clock_stats(
+            dest, run_id
+        ).get("incomplete"):
+            die(
+                f"Incomplete timewarp results for {run_id}. Use a fresh results directory."
+            )
+    elif incoming and owner.is_file() and any(p != owner for p in existing):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if owner.is_file() and any(
+        not (src / p.relative_to(dest)).is_file()
+        for p in _discover_results(dest)[0]
+    ):
+        die(
+            f"{dest} contains results missing from this run. Use a fresh results directory."
+        )
+    if incoming and clock_stats(src, run_id).get("incomplete"):
+        (src / "timewarp.json").write_text('{"incomplete": true}\n')
+
+
+class TerminalChanged(Exception):
+    """The run changed between its terminal probe and collection."""
+
+
+class CollectionRejected(SystemExit):
+    """An ordinary collection found timewarp results at its destination."""
+
+
+def _rsync(
     t: SuiteTarget,
     run_id: str,
     dest: Path,
-    debug_logs: bool = False,
-    timeout: float | None = None,
-) -> tuple[int, int] | None:
-    """Copy the run back; returns the debug logs left behind, if any
-    were and they could be counted.  With *timeout*, rsync gives up
-    after that long, or after 5 minutes without I/O
-    (subprocess.TimeoutExpired)."""
-    dest.mkdir(parents=True, exist_ok=True)
+    debug_logs: bool,
+    timeout: float | None,
+) -> None:
     argv = rsync_argv(t, run_id, dest, debug_logs)
     if timeout is not None:
         argv.insert(1, "--timeout=300")
@@ -796,6 +1017,55 @@ def collect(
             f"rsync from {t.exec_node} failed (rc={r.returncode}): "
             f"{r.stderr.strip()}"
         )
+
+
+def collect(
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    debug_logs: bool = False,
+    timeout: float | None = None,
+    terminal: RunStatus | None = None,
+    timewarp: bool = False,
+) -> tuple[int, int] | None:
+    """Copy the run back; returns the debug logs left behind, if any
+    were and they could be counted.  With *timeout*, rsync gives up
+    after that long, or after 5 minutes without I/O
+    (subprocess.TimeoutExpired)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if not timewarp:
+        if (dest / "timewarp-requested").is_file():
+            print(
+                f"error: {dest} contains timewarp results. "
+                "Use a fresh results directory.",
+                file=sys.stderr,
+            )
+            raise CollectionRejected(EXIT_ERROR)
+        _rsync(t, run_id, dest, debug_logs, timeout)
+        if debug_logs:
+            return None
+        skipped = count_debug_logs(t, run_id)
+        return skipped if skipped and skipped[0] else None
+    with tempfile.TemporaryDirectory(prefix=_STAGE_PREFIX, dir=dest) as tmp:
+        src = Path(tmp)
+        (src / _STAGE_MARKER).touch()
+        _rsync(t, run_id, src, debug_logs, timeout)
+        if terminal is not None:
+            done = src / "done"
+            if (
+                not done.is_file()
+                or done.read_text().strip() != f"rc={terminal.rc}"
+                or (
+                    terminal.clock_stopped
+                    and not (src / "clock-stopped").is_file()
+                )
+            ):
+                raise TerminalChanged(run_id)
+        for path in _discover_results(src)[0]:
+            (path.parent / RESULT_CLOCK_MARKER).write_text(run_id + "\n")
+        _check_collection(src, dest, run_id)
+        _publish_results(src, dest)
+        (dest / "ltvm-run-id").write_text(run_id + "\n")
     if debug_logs:
         return None
     skipped = count_debug_logs(t, run_id)
@@ -846,7 +1116,13 @@ def collected_dir(target: str, run_id: str) -> Path | None:
     return None
 
 
-def check_dest(dest: Path) -> None:
+def check_dest(
+    dest: Path,
+    run_id: str | None = None,
+    timewarp: bool = False,
+    *,
+    check_marker: bool = True,
+) -> None:
     """Fail now, not after the suite, when *dest* cannot be written."""
     d = dest
     while not d.exists():
@@ -855,6 +1131,29 @@ def check_dest(dest: Path) -> None:
         die(f"results dir {dest}: {d} is not a directory")
     if not os.access(d, os.W_OK | os.X_OK):
         die(f"results dir {dest}: {d} is not writable")
+    if d != dest:
+        return
+    if not timewarp:
+        if check_marker and (dest / "timewarp-requested").is_file():
+            die(
+                f"{dest} contains timewarp results. Use a fresh results directory."
+            )
+        return
+    if run_id is None:
+        return
+    owner = dest / "ltvm-run-id"
+    if owner.is_file() and owner.read_text().strip() != run_id:
+        die(
+            f"{dest} contains results from another run. Use a fresh results directory."
+        )
+    if _discover_results(dest)[0] and not _clock_present(dest):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if _clock_present(dest):
+        marker = dest / "timewarp-requested"
+        if not marker.is_file() or marker.read_text().strip() != run_id:
+            die(
+                f"{dest} contains results from another run. Use a fresh results directory."
+            )
 
 
 def _note(msg: str, use_json: bool) -> None:
@@ -871,6 +1170,19 @@ def print_summary(
     print(f"{status.run_id}: {status.label()}, results in {dest}")
     for w in status.warnings():
         print(f"  warning: {w}")
+    clock = summary.get("timewarp")
+    if clock is not None:
+        if "skipped_ns" in clock:
+            print(
+                f"  timewarp skipped {clock['skipped_ns'] / 1e9:.3f}s "
+                f"in {clock['jumps']} jumps"
+            )
+            if clock.get("overflow"):
+                print(
+                    "  warning: clock stopped skipping after an I/O tracking allocation failed"
+                )
+        else:
+            print("  timewarp statistics incomplete")
     c = summary["counts"]
     other = sum(n for s, n in c.items() if s not in ("PASS", "SKIP"))
     print(f"  {c.get('PASS', 0)} pass, {other} fail, {c.get('SKIP', 0)} skip")
@@ -940,6 +1252,29 @@ def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
 
+_CHECK_CLOCK = """\
+if [[ -e /run/ltvm-timewarp.json || -e /run/ltvm-timewarp.active ]]; then
+    echo 'Timewarp active or unrecovered.' >&2
+    echo 'Wait for the suite to exit, then use --timewarp to recover or recreate the VM.' >&2
+    exit 125
+fi
+"""
+
+
+def active_run_check() -> str:
+    return f"""\
+for other in {SUITE_ROOT}/*/pid; do
+    [[ -f $other ]] || continue
+    read -r other_pid < "$other" || continue
+    [[ $other_pid =~ ^[0-9]+$ ]] || continue
+    if grep -aqF "${{other%/pid}}/run.sh" "/proc/$other_pid/cmdline" 2>/dev/null; then
+        echo 'another suite is running on this VM' >&2
+        exit 125
+    fi
+done
+"""
+
+
 def _ensure_layout(
     t: SuiteTarget, exec_vm: VMInfo, os_family: str, libdir: str
 ) -> None:
@@ -960,6 +1295,7 @@ def _ensure_layout(
                 exec_vm.mdt_disks,
                 exec_vm.ost_disks,
                 disk_size_bytes=exec_vm.disk_size,
+                before=_CHECK_CLOCK,
                 os_family=os_family,
             )
         except RuntimeError as e:
@@ -982,6 +1318,28 @@ def _ensure_layout(
         )
 
 
+P = ParamSpec("P")
+
+
+def _timewarp_locked(
+    fn: Callable[Concatenate[SuiteTarget, P], None],
+) -> Callable[Concatenate[SuiteTarget, P], None]:
+    """*fn* under the VM's deploy lock when it starts a timewarp run."""
+
+    @functools.wraps(fn)
+    def locked(t: SuiteTarget, /, *args: P.args, **kwargs: P.kwargs) -> None:
+        lock = (
+            vm_claim.deploy_lock(t.exec_node, required=True)
+            if kwargs.get("timewarp")
+            else contextlib.nullcontext()
+        )
+        with lock:
+            fn(t, *args, **kwargs)
+
+    return locked
+
+
+@_timewarp_locked
 def start(
     t: SuiteTarget,
     run_id: str,
@@ -995,6 +1353,7 @@ def start(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    timewarp: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
@@ -1007,10 +1366,27 @@ def start(
     """
     from .vm_commands import _os_family_for_vm
 
+    if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
+        raise RuntimeError("--timewarp requires a single VM, not a cluster")
     exec_vm = VMInfo.load(t.exec_node)
+    if timewarp:
+        from .timewarp import check_guest, payload
+
+        check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
-    _ensure_layout(t, exec_vm, os_family, libdir)
+    boots = {}
+    if timewarp:
+        boots = boot_ids(t.nodes, before=active_run_check())
+    layout = ""
+    if timewarp:
+        from .deploy import test_disks_script
+
+        layout = test_disks_script(
+            exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
+        )
+    else:
+        _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
 
@@ -1027,15 +1403,24 @@ def start(
         reformat=reformat,
         slow=slow,
         short_timeouts=short_timeouts,
+        timewarp=timewarp,
+        layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
         stop_on_error=stop_on_error,
         mount_only=mount_only,
     )
-    boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
+    if timewarp:
+        script = payload(exec_vm, script)
+    else:
+        boots = boot_ids(
+            t.nodes,
+            before=(_CHECK_CLOCK if t.kind == "cluster" else "")
+            + timeouts_command(short_timeouts),
+        )
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boots),
+        launch_command(run_id, boots, timewarp=timewarp),
         stdin=script,
         timeout=60,
     )
@@ -1177,6 +1562,7 @@ def learn(
     fstype: str | None = None,
     shape_tag: str = "",
     skip: set[str] | None = None,
+    timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
@@ -1191,9 +1577,13 @@ def learn(
     from .suite_plan import TimingStore
 
     if short_timeouts_run(dest):
-        # Short timeouts shorten the recovery suites; the store keeps
-        # the durations of the default profile.
         return 0
+    if timewarp is None:
+        timewarp = (dest / "timewarp-requested").is_file()
+    if timewarp:
+        # Keep the timing store on the default profile.
+        return 0
+    files = _results_files(dest)
     if fstype is None:
         try:
             fstype = (dest / "fstype").read_text().strip() or None
@@ -1201,7 +1591,7 @@ def learn(
             fstype = None
     suites = [
         s
-        for path in _results_files(dest)
+        for path in files
         for s in parse_results(path.read_text(errors="replace"))
     ]
     if skip:
@@ -1229,6 +1619,17 @@ def learn(
 
 
 def cmd_suite_run(args: argparse.Namespace) -> int:
+    if not getattr(args, "timewarp", False):
+        return _run_suite(args)
+    # An external timeout sends TERM. Stop the clock as on Ctrl-C.
+    old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return _run_suite(args)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+
+
+def _run_suite(args: argparse.Namespace) -> int:
     check_name("suite", args.suite)
     if args.timeout is not None and not args.wait:
         die("--timeout only applies with --wait")
@@ -1283,23 +1684,32 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
     require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
+    timewarp = getattr(args, "timewarp", False)
+    if timewarp and t.kind != "vm":
+        die("--timewarp requires a single VM, not a cluster")
     vm_claim.require_all(t.nodes, "run a suite on")
     _require_up(t, t.nodes)
-    try:
-        busy = [s for s in query(t) if s.state == "running"]
-    except Unreachable as e:
-        die(str(e), EXIT_UNREACHABLE)
-    if busy:
-        die(
-            f"{busy[0].run_id} is still running on {t.exec_node}; two "
-            "suites on one filesystem break each other\n"
-            f"  ltvm suite status {t.name} {busy[0].run_id}"
-        )
+    if not timewarp:
+        try:
+            busy = [s for s in query(t) if s.state == "running"]
+        except Unreachable as e:
+            die(str(e), EXIT_UNREACHABLE)
+        if busy:
+            die(
+                f"{busy[0].run_id} is still running on {t.exec_node}; two "
+                "suites on one filesystem break each other\n"
+                f"  ltvm suite status {t.name} {busy[0].run_id}"
+            )
 
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
+    if timewarp:
+        run_id += TIMEWARP_RUN_SUFFIX
     dest = results_dest(results_dir, t.name, run_id)
     if args.wait:
-        check_dest(dest)
+        if timewarp:
+            check_dest(dest, run_id, timewarp)
+        else:
+            check_dest(dest, run_id, check_marker=False)
     requested = requested_subtests(t, args.suite, sel) if sel else None
     try:
         start(
@@ -1314,11 +1724,16 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             reformat=not args.no_reformat,
             slow=args.slow,
             short_timeouts=getattr(args, "short_timeouts", False),
+            timewarp=timewarp,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     except RuntimeError as e:
         die(str(e))
+    except KeyboardInterrupt:
+        if timewarp:
+            stop_clock(t.exec_node, run_id)
+        raise
     if requested:
         save_requested(t, run_id, requested)
 
@@ -1338,7 +1753,8 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             print(
                 f"started on {t.exec_node}:{run_dir(run_id)}; "
                 f"`ltvm suite status {t.name} {run_id}`, then "
-                f"`ltvm suite collect {t.name} {run_id}`, which puts "
+                f"`ltvm suite collect {t.name} {run_id}"
+                f"{' --timewarp' if timewarp else ''}`, which puts "
                 f"the results in {dest}",
                 file=sys.stderr,
             )
@@ -1346,16 +1762,49 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
     if not args.json:
         print(f"{run_id} started on {t.exec_node}", flush=True)
     _note(f"results will be collected to {dest}", args.json)
-    return _wait_and_collect(
-        t,
-        run_id,
-        args.timeout,
-        args.json,
-        dest,
-        getattr(args, "debug_logs", False),
-        requested=requested,
-        require=require,
-    )
+    try:
+        return _wait_and_collect(
+            t,
+            run_id,
+            args.timeout,
+            args.json,
+            dest,
+            getattr(args, "debug_logs", False),
+            requested=requested,
+            require=require,
+            timewarp=timewarp,
+        )
+    except KeyboardInterrupt:
+        if timewarp:
+            stop_clock(t.exec_node, run_id)
+        raise
+
+
+def stop_clock(node: str, run_id: str) -> bool:
+    """Wait for final counters without cancelling the detached suite."""
+    try:
+        path = shlex.quote(run_dir(run_id))
+        # If cancellation beat launch, mkdir in launch_command must fail.
+        result = _ssh(
+            node,
+            f"mkdir -p {path} && cd {path} && touch clock-stop || exit 1\n"
+            "[[ -e started || -e run.sh ]] || exit 0\n"
+            "for ((i=0; i<100; i++)); do\n"
+            "    [[ -e clock-stopped ]] && exit 0\n"
+            "    sleep 0.1\n"
+            "done\n"
+            "echo 'no clock stop acknowledgement' >&2; exit 1",
+            timeout=15,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        return True
+    except (OSError, RuntimeError, VMNotFound) as e:
+        print(
+            f"warning: could not stop timewarp on {node}: {e}",
+            file=sys.stderr,
+        )
+        return False
 
 
 def _warn(msg: str) -> None:
@@ -1414,6 +1863,7 @@ def _wait_and_collect(
     *,
     requested: dict[str, Any] | None = None,
     require: str | None = None,
+    timewarp: bool = False,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -1422,7 +1872,11 @@ def _wait_and_collect(
     while True:
         now = time.monotonic()
         try:
-            found = query(t, run_id)
+            found = (
+                query(t, run_id, timewarp=True)
+                if timewarp
+                else query(t, run_id)
+            )
         except Unreachable as e:
             lost_since = lost_since or now
             if now - lost_since > LOST_SECONDS:
@@ -1454,19 +1908,27 @@ def _wait_and_collect(
                 file=sys.stderr,
             )
             return EXIT_TIMEOUT
-        _pause(t, run_id, POLL_SECONDS)
+        if timewarp:
+            # An open SSH connection holds the guest clock.
+            time.sleep(10)
+        else:
+            _pause(t, run_id, POLL_SECONDS)
 
-    skipped = collect(t, run_id, dest, debug_logs)
+    if timewarp:
+        skipped = collect(t, run_id, dest, debug_logs, timewarp=True)
+    else:
+        skipped = collect(t, run_id, dest, debug_logs)
     run_record.write(t, run_id, dest)
     if requested:
         suite_require.save(dest, requested)
-    learn(dest)
-    summary = summarize(dest)
+    if not timewarp:
+        learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
     )
     if use_json:
-        data = _collect_json(t, status, summary, dest, skipped)
+        data = _collect_json(t, status, summary, dest, skipped, timewarp)
         if require and summary["requested"]:
             data["require"] = require
             data["unmet"] = unmet
@@ -1489,17 +1951,25 @@ def _collect_json(
     summary: dict[str, Any],
     dest: Path,
     skipped: tuple[int, int] | None = None,
+    timewarp: bool = False,
 ) -> dict[str, Any]:
     rec = run_record.load(dest) or {}
     return {
         "target": t.name,
         "node": t.exec_node,
         "dest": str(dest),
-        "status": asdict(status),
+        "status": status_json(status, timewarp),
         "debug_logs_skipped": skipped[0] if skipped else 0,
         "lustre_from": rec.get("lustre_from"),
         **summary,
     }
+
+
+def status_json(status: RunStatus, timewarp: bool = False) -> dict[str, Any]:
+    data = asdict(status)
+    if not timewarp:
+        data.pop("clock_stopped")
+    return data
 
 
 def cmd_suite_status(args: argparse.Namespace) -> int:
@@ -1508,7 +1978,11 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
     t = resolve_target(args.target)
     _require_up(t, [t.exec_node])
     try:
-        found = query(t, args.run_id)
+        found = (
+            query(t, args.run_id, timewarp=True)
+            if args.run_id and is_timewarp_run_id(args.run_id)
+            else query(t, args.run_id)
+        )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     if args.run_id and not found:
@@ -1523,7 +1997,12 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
                 "results_root": str(root / t.name) if root else None,
                 "runs": [
                     {
-                        **asdict(s),
+                        **status_json(
+                            s,
+                            is_timewarp_run_id(s.run_id)
+                            if args.run_id
+                            else False,
+                        ),
                         "results_dir": (
                             str(collected[s.run_id])
                             if collected[s.run_id]
@@ -1554,23 +2033,48 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     check_name("run id", args.run_id)
     t = resolve_target(args.target)
     _require_up(t, [t.exec_node])
+    timewarp = getattr(args, "timewarp", False) or is_timewarp_run_id(
+        args.run_id
+    )
     try:
-        found = query(t, args.run_id)
+        found = (
+            query(t, args.run_id, timewarp=True)
+            if timewarp
+            else query(t, args.run_id)
+        )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     if not found:
         die(f"no run {args.run_id} on {t.exec_node}", EXIT_NOT_FOUND)
     status = found[0]
     dest = results_dest(args.results_dir, t.name, args.run_id)
-    check_dest(dest)
+    if timewarp:
+        check_dest(dest, args.run_id, timewarp)
+    else:
+        check_dest(dest, args.run_id, check_marker=False)
     _note(f"collecting {args.run_id} to {dest}", args.json)
-    skipped = collect(t, args.run_id, dest, getattr(args, "debug_logs", False))
+    if timewarp:
+        skipped = collect(
+            t,
+            args.run_id,
+            dest,
+            getattr(args, "debug_logs", False),
+            timewarp=True,
+        )
+    else:
+        skipped = collect(
+            t,
+            args.run_id,
+            dest,
+            getattr(args, "debug_logs", False),
+        )
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
-        learn(dest)
-    summary = summarize(dest)
+        if not timewarp:
+            learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
     if args.json:
-        _emit(_collect_json(t, status, summary, dest, skipped))
+        _emit(_collect_json(t, status, summary, dest, skipped, timewarp))
     else:
         print_summary(status, summary, dest, skipped)
         if status.state == "running":
