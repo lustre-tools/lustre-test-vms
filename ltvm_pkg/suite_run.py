@@ -920,8 +920,7 @@ def _ensure_layout(
         die(
             f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
             "would format one node's defaults\n"
-            f"  ltvm cluster deploy {t.name}   (with --build <tree>, or "
-            "without to use the image's Lustre)"
+            f"  ltvm cluster deploy {t.name} --build <tree>"
         )
 
 
