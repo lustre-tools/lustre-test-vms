@@ -308,6 +308,7 @@ class TestGuestProbe:
             "1",
             " ".join(rr.ENV_ALLOWLIST),
             rr.DEVICE_VARS,
+            str(tmp_path / "deployed-files"),
         ]
         r = subprocess.run(
             [sys.executable, "-", *argv],
@@ -332,6 +333,17 @@ class TestGuestProbe:
         }
         assert "kernel" in out
         assert isinstance(out.get("modules"), dict)
+        assert out["deployed"] is False
+        (tmp_path / "deployed-files").write_text("/usr/sbin/lctl\n")
+        r = subprocess.run(
+            [sys.executable, "-", *argv],
+            input=rr.GUEST_PROBE,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        assert json.loads(r.stdout)["deployed"] is True
 
 
 def test_commit_from_the_build_tree_when_the_version_has_none(

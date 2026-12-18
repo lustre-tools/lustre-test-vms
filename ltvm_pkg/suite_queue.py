@@ -37,8 +37,10 @@ differ from the first attempt's) and summary.json.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -330,6 +332,16 @@ class Ops:
         from --lustre-tree, whose test scripts run the suite."""
         c = self.cfg
         io = c.get("interop")
+        if c.get("image_lustre"):
+            # The image's Lustre: a VM needs nothing, a cluster only
+            # its configuration.
+            if not self.is_cluster(shape):
+                return []
+            return [
+                ["cluster", "deploy", name, "--image-lustre"]
+                + suite_shape.deploy_args(self.spec(shape))
+                + list(c.get("cluster_deploy_opts") or [])
+            ]
         if self.is_cluster(shape):
             layout = suite_shape.deploy_args(self.spec(shape))
             opts = list(c.get("cluster_deploy_opts") or [])
@@ -1523,7 +1535,7 @@ class Queue:
         if out.get("changed"):
             out["left_by"] = job["id"]
             out["suspects"] = mount_state.suspects(
-                self.cfg.get("lustre_tree"),
+                scripts_tree(self.cfg),
                 job["suite"],
                 att.get("only") or job.get("tests"),
             )
@@ -3070,6 +3082,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     if must_run:
         out["must_run"] = must_run
     cfg = state.get("config") or {}
+    if cfg.get("image_lustre"):
+        out["image_lustre"] = cfg["image_lustre"]
     if cfg.get("interop"):
         out["interop"] = {
             **cfg["interop"],
@@ -3365,15 +3379,106 @@ def default_qdir() -> Path:
     return suite_run.results_root() / time.strftime("queue-%Y%m%d-%H%M%S")
 
 
+def scripts_tree(cfg: dict[str, Any]) -> str | None:
+    """The tree whose lustre/tests the queue plans from: --lustre-tree,
+    or with --image-lustre the copy of the image's test scripts."""
+    image = cfg.get("image_lustre")
+    if image:
+        return str(image["scripts"])
+    return cfg.get("lustre_tree")
+
+
+# What --image-lustre cannot go with: each needs a tree or ships
+# something into the machines.
+_IMAGE_LUSTRE_EXCLUDES = (
+    ("--lustre-tree", "lustre_tree"),
+    ("--server-tree", "server_tree"),
+    ("--zfs", "zfs"),
+    ("--deploy-opt", "deploy_opt"),
+    ("--changed-since", "changed_since"),
+)
+
+
+def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The Lustre in the image the queue's machines boot, with a copy
+    of its test scripts to plan from (read from the image, no VM).
+    Dies when that image has no Lustre."""
+    from .image_store import current_image
+    from .target_config import TargetConfig
+    from .vm_state import DEFAULT_TARGET, lustre_libdir
+
+    for flag, dest in _IMAGE_LUSTRE_EXCLUDES:
+        if getattr(args, dest, None):
+            die(f"--image-lustre runs the image's Lustre; drop {flag}")
+    target = args.os_target or DEFAULT_TARGET
+    try:
+        tc = TargetConfig(target)
+        image_dir = tc.image_output_dir(args.kernel)
+    except ValueError as e:
+        die(f"--image-lustre: {e}")
+    image = current_image(image_dir)
+    meta = {}
+    with contextlib.suppress(OSError, ValueError):
+        meta = json.loads((image_dir / "meta.json").read_text())
+    version = meta.get("lustre_version") if isinstance(meta, dict) else None
+    if image is None or not version:
+        die(
+            f"--image-lustre: the {target} image in {image_dir} has no "
+            f"Lustre; fetch one that does: ltvm target fetch {target}"
+        )
+    real = image.resolve()
+    key = hashlib.sha256(str(real).encode()).hexdigest()[:16]
+    root = suite_run.state_root() / "image-scripts" / key
+    tests = root / "lustre" / "tests"
+    if not (tests / "test-framework.sh").is_file():
+        if shutil.which("debugfs") is None:
+            die(
+                "--image-lustre reads the image's test scripts with debugfs "
+                "(e2fsprogs), which is not installed"
+            )
+        tmp = root.with_name(f".{key}.{os.getpid()}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        (tmp / "lustre").mkdir(parents=True)
+        # rdump keeps the directory's name, tests.  It cannot chown as a
+        # user and says so on stderr, which is harmless here.
+        src = f"{lustre_libdir(tc.os_family)}/tests"
+        subprocess.run(
+            ["debugfs", "-R", f"rdump {src} {tmp / 'lustre'}", str(real)],
+            capture_output=True,
+            timeout=300,
+        )
+        if not (tmp / "lustre" / "tests" / "test-framework.sh").is_file():
+            shutil.rmtree(tmp, ignore_errors=True)
+            die(f"--image-lustre: {real} has no {src}/test-framework.sh")
+        shutil.rmtree(root, ignore_errors=True)
+        tmp.rename(root)
+    return {
+        "version": version,
+        "target": target,
+        "kernel": image_dir.name,
+        "image": str(real),
+        "scripts": str(root),
+    }
+
+
 def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
-    tree = Path(os.path.abspath(os.path.expanduser(args.lustre_tree)))
+    image_lustre = (
+        image_lustre_from_args(args)
+        if getattr(args, "image_lustre", False)
+        else None
+    )
+    tree = (
+        None
+        if image_lustre
+        else Path(os.path.abspath(os.path.expanduser(args.lustre_tree)))
+    )
     prefix = args.prefix or DEFAULT_PREFIX
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", prefix):
         die(f"bad --prefix {prefix!r}: use letters, digits and ._-")
     max_vms = DEFAULT_MAX_VMS if args.max_vms is None else args.max_vms
     if max_vms < 1:
         die("--max-vms must be at least 1")
-    interop = interop_from_args(args, tree)
+    interop = interop_from_args(args, tree) if tree else None
     max_clusters = getattr(args, "max_clusters", None)
     if max_clusters is None:
         # An interop queue runs on clusters alone, so it takes the
@@ -3394,7 +3499,8 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     if placed is None:
         placed = getattr(args, "subtests_key", None) == "split"
     cfg = {
-        "lustre_tree": str(tree),
+        "lustre_tree": str(tree) if tree else None,
+        "image_lustre": image_lustre,
         "target": args.os_target,
         "kernel": args.kernel,
         "vcpus": args.vcpus,
@@ -3617,7 +3723,8 @@ def selections_from_args(
     # its default cluster.
     single = default if cfg.get("interop") else suite_shape.SINGLE
     split = args.subtests_key == "split"
-    tree = Path(cfg["lustre_tree"]) if cfg.get("lustre_tree") else None
+    planned = scripts_tree(cfg)
+    tree = Path(planned) if planned else None
     from_file: dict[str, suite_plan.Selection] = {}
     splits: dict[str, suite_plan.Split] = {}
     if args.subtests_file:
@@ -3888,6 +3995,8 @@ def dial_from_args(
         die("--dial-rotate wants 2 or more")
     if key is not None and rotate is None:
         die("--dial-key goes with --dial-rotate")
+    if rotate and key is None and cfg.get("image_lustre"):
+        key = str(cfg["image_lustre"]["version"])
     if rotate and key is None:
         tree = cfg["lustre_tree"]
         try:
@@ -4178,7 +4287,7 @@ def print_plan(
             + (f", {gbh['total']:.1f} GB-hours" if gbh else "")
             + f"; about {_fmt(total / n if n else 0)} on {n} {what}"
         )
-    for line in interop_lines(cfg):
+    for line in interop_lines(cfg) + image_lustre_lines(cfg):
         print(line)
     for line in must_run_lines(must_run) if must_run else []:
         print(line)
@@ -4186,6 +4295,17 @@ def print_plan(
         print(line)
     for line in cost_lines(cost) if cost else []:
         print(line)
+
+
+def image_lustre_lines(cfg: dict[str, Any]) -> list[str]:
+    """Which Lustre an --image-lustre queue runs, for the plan."""
+    img = cfg.get("image_lustre")
+    if not img:
+        return []
+    return [
+        f"lustre: {img['version']}, the image's ({img['target']} "
+        f"{img['kernel']}); no tree is deployed"
+    ]
 
 
 def interop_lines(cfg: dict[str, Any]) -> list[str]:
@@ -4257,8 +4377,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         prepare_resume(q)
         return _run(q, held)
 
-    if not args.lustre_tree:
-        die("--lustre-tree is required")
+    if not args.lustre_tree and not getattr(args, "image_lustre", False):
+        die("--lustre-tree is required, or --image-lustre to run the image's")
     if getattr(args, "full", False) and getattr(args, "review", False):
         die("--full and --review are two suite lists; give one")
     if getattr(args, "full", False) or getattr(args, "review", False):
@@ -4294,7 +4414,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         def cut(chunk: float) -> list[dict[str, Any]]:
             return suite_plan.plan(
                 fitted,
-                Path(cfg["lustre_tree"]),
+                Path(str(scripts_tree(cfg))),
                 chunk,
                 fstype="zfs" if cfg["zfs"] else "ldiskfs",
                 selections=selections,
@@ -4326,7 +4446,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             jobs = cut(chunk)
         cfg["chunk_minutes"] = round(chunk / 60, 1)
         mark_fresh(jobs)
-        stray = unclassified(args, specs, Path(cfg["lustre_tree"]))
+        stray = unclassified(args, specs, Path(str(scripts_tree(cfg))))
     except suite_plan.PlanError as e:
         die(str(e))
     if not jobs:

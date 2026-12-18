@@ -5,7 +5,9 @@ result when it knows what the run used, and the queue destroys the VM
 right after.  So once a run ends, before its machine goes, ltvm writes
 inputs.json into the collected results: the subtests that actually ran,
 in order and with repeats; the Lustre and kernel build and the GNU build
-ID of every Lustre module on each node; hashes of the test scripts; the
+ID of every Lustre module on each node, and whether that Lustre is the
+one the node's image was built with or a deploy installed it (lustre_from,
+per node and for the run); hashes of the test scripts; the
 topology and devices from cfg/local.sh; the backend; the environment the
 run was given; and how the known random choices fell.
 
@@ -128,6 +130,7 @@ except OSError:
             text=True, timeout=10).stdout.strip()
     except Exception as e:
         out["errors"]["lustre_version"] = str(e)
+out["deployed"] = os.path.exists(sys.argv[5])
 try:
     mods = {}
     top = "/lib/modules/" + os.uname().release
@@ -438,6 +441,7 @@ def compare_staging(
 
 
 def _probe(node: str, libdir: str, detail: bool) -> dict[str, Any]:
+    from .deploy import DEPLOYED_FILES
     from .suite_run import _ssh
 
     argv = [
@@ -445,6 +449,7 @@ def _probe(node: str, libdir: str, detail: bool) -> dict[str, Any]:
         "1" if detail else "0",
         " ".join(ENV_ALLOWLIST),
         DEVICE_VARS,
+        DEPLOYED_FILES,
     ]
     r = _ssh(
         node,
@@ -541,6 +546,8 @@ def build(
                 except Exception as e:  # noqa: BLE001
                     nodes[n] = {"errors": {"probe": str(e)}}
         for n, p in nodes.items():
+            if "deployed" in p:
+                p["lustre_from"] = "deploy" if p.pop("deployed") else "image"
             v = p.get("lustre_version") or ""
             p["lustre_commit"] = _lustre_commit(v)
             topo = (rec["topology"].get("nodes") or {}).get(n) or {}
@@ -559,6 +566,9 @@ def build(
                 p["lustre_commit"] = st["tree"]["head"]
                 p["lustre_commit_from"] = "build tree HEAD at record time"
         config = nodes.get(target.exec_node, {}).pop("config", {}) or {}
+    froms = {p.get("lustre_from") for p in nodes.values()}
+    if froms and None not in froms:
+        rec["lustre_from"] = froms.pop() if len(froms) == 1 else "mixed"
     rec["config"] = config
     rec["nodes"] = nodes
     rec["random_inputs"] = random_inputs(
@@ -595,6 +605,27 @@ def write(
     return rec
 
 
+def describe_lustre(rec: dict[str, Any]) -> str | None:
+    """One line saying which Lustre the run used and where it came
+    from, or None when the record does not say."""
+    nodes = rec.get("nodes") or {}
+    where = {"image": "the image's", "deploy": "deployed from a tree"}
+    rows = {
+        n: (p.get("lustre_version") or "?", p.get("lustre_from"))
+        for n, p in nodes.items()
+        if p.get("lustre_from")
+    }
+    if not rows or len(rows) < len(nodes):
+        return None
+    if len(set(rows.values())) == 1:
+        version, src = next(iter(rows.values()))
+        every = " on every node" if len(rows) > 1 else ""
+        return f"Lustre {version}, {where[src]}{every}"
+    return "Lustre " + "; ".join(
+        f"{n} {v}, {where[src]}" for n, (v, src) in sorted(rows.items())
+    )
+
+
 def load(dest: Path) -> dict[str, Any] | None:
     try:
         data = json.loads((dest / RECORD).read_text())
@@ -618,6 +649,7 @@ def _inputs(rec: dict[str, Any]) -> dict[str, Any]:
     for n, p in (rec.get("nodes") or {}).items():
         flat[f"{n}.kernel"] = p.get("kernel")
         flat[f"{n}.lustre_version"] = p.get("lustre_version")
+        flat[f"{n}.lustre_from"] = p.get("lustre_from")
         flat[f"{n}.scripts"] = (p.get("scripts") or {}).get("tree_sha256")
         for m, row in (p.get("modules") or {}).items():
             flat[f"{n}.module.{m}"] = row.get("loaded") or row.get("installed")

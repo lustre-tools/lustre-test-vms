@@ -729,8 +729,10 @@ class TestClusterDeployArgs:
         assert rc == EXIT_OK
         ns = self._ns_call()
         assert ns.name == "co1"
-        # Default --build is "." (cwd).
-        assert ns.lustre_source == "."
+        # No --build: cmd_cluster_deploy builds the cwd, and
+        # --image-lustre can tell that none was given.
+        assert ns.lustre_source is None
+        assert ns.image_lustre is False
         assert ns.mount is False
         assert ns.server_only is False
         assert ns.force_compat is False

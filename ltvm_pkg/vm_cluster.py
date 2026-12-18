@@ -1621,9 +1621,21 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for n in node_specs:
         partner = f" of {n.failover_for}" if n.failover_for else ""
         print(f"  {n.name:<20} {n.ip:<18} {'+'.join(n.roles)}{partner}")
+    if getattr(args, "image_lustre", False):
+        print()
+        _deploy_image_lustre(
+            argparse.Namespace(
+                name=cluster_name,
+                image_lustre=True,
+                mount=getattr(args, "mount", False),
+            )
+        )
+        return
     print(
         f"\nNext: ltvm cluster deploy {cluster_name} "
-        f"--build /path/to/lustre-release [--mount]"
+        f"--build /path/to/lustre-release [--mount]\n"
+        f"  or, with no tree: ltvm cluster deploy {cluster_name} "
+        f"--image-lustre [--mount]"
     )
 
 
@@ -2229,10 +2241,182 @@ def _staged_zfs(
     return zfs_staging
 
 
-def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+def _node_vm_family(cluster: ClusterInfo, name: str) -> tuple[VMInfo, str]:
+    """A node's VM record and the OS family of its target."""
+    try:
+        vm = VMInfo.load(name)
+    except VMNotFound as e:
+        die(f"cluster {cluster.name!r}: cannot load node: {e}")
+    if not vm.os_id:
+        return vm, "rhel"
+    from .target_config import TargetConfig
+
+    # Not DEFAULT_TARGET on a bad target: that deployed rocky9 modules
+    # onto whatever the cluster ran.
+    try:
+        return vm, TargetConfig(vm.os_id, arch=vm.arch or None).os_family
+    except ValueError as e:
+        die(f"cluster {cluster.name!r}: target {vm.os_id!r}: {e}")
+
+
+# Run on each node by --image-lustre: the Lustre its image holds, or
+# why it cannot run its roles from it.  argv: libdir, server (0 or 1),
+# the deploy record.
+_IMAGE_LUSTRE_PROBE = r"""
+libdir=$1 server=$2 deployed=$3
+if [ -e "$deployed" ]; then echo "a deploy installed Lustre over it"; exit 3; fi
+v=$(modinfo -F version lustre 2>/dev/null)
+if [ -z "$v" ]; then echo "no lustre.ko in its image"; exit 2; fi
+missing=
+[ -f "$libdir/tests/test-framework.sh" ] || missing="$missing $libdir/tests"
+if [ "$server" = 1 ]; then
+	for m in mgs mdt ofd osd_ldiskfs; do
+		modinfo -F filename "$m" >/dev/null 2>&1 || missing="$missing $m.ko"
+	done
+fi
+if [ -n "$missing" ]; then echo "its image lacks$missing"; exit 2; fi
+echo "$v"
+"""
+
+
+def image_lustre_versions(
+    cluster: ClusterInfo,
+    nodes: list[ClusterNode],
+    node_ips: dict[str, str],
+    node_families: dict[str, str],
+) -> dict[str, str]:
+    """The Lustre version each node's image holds; dies naming every
+    node that cannot run its roles from its image."""
+    from .deploy import DEPLOYED_FILES
+
+    def probe(n: ClusterNode) -> tuple[str, int, str]:
+        cmd = shlex.join(
+            [
+                "bash",
+                "-c",
+                _IMAGE_LUSTRE_PROBE,
+                "ltvm-image-lustre",
+                lustre_libdir(node_families[n.name]),
+                "1" if n.is_server else "0",
+                DEPLOYED_FILES,
+            ]
+        )
+        try:
+            r = run_ssh(node_ips[n.name], cmd, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            return n.name, 1, str(e)
+        out = (r.stdout or "").strip().splitlines()
+        return (
+            n.name,
+            r.returncode,
+            out[-1] if out else (r.stderr or "").strip(),
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+        results = list(ex.map(probe, nodes))
+    bad = [f"  {name}: {msg}" for name, rc, msg in results if rc]
+    if bad:
+        die(
+            f"cluster {cluster.name!r} cannot run on its images' Lustre:\n"
+            + "\n".join(bad)
+            + "\n  a node whose image has no Lustre needs `ltvm target fetch "
+            "<target>`; one deployed to needs recreating, or `ltvm cluster "
+            "deploy --build <tree>`"
+        )
+    return {name: msg for name, _, msg in results}
+
+
+def _deploy_image_lustre(args: argparse.Namespace) -> None:
+    """`cluster deploy --image-lustre`: configure the cluster to run the
+    Lustre its images were built with, building and installing nothing."""
+    given = [
+        opt
+        for opt, dest in (
+            ("--build", "lustre_source"),
+            ("--userspace-only", "userspace_only"),
+            ("--server-only", "server_only"),
+            ("--client-only", "client_only"),
+            ("--zfs", "zfs"),
+            ("--zfs-version", "zfs_version"),
+            ("--zfs-source", "zfs_source"),
+            ("--configure", "configure"),
+            ("--force-compat", "force_compat"),
+        )
+        if getattr(args, dest, None)
+    ]
+    if given:
+        die(f"--image-lustre builds and installs nothing; drop {given[0]}")
+    if getattr(args, "fstype", None) == "zfs":
+        die("--image-lustre runs on ldiskfs: the published images have no ZFS")
     cluster = ClusterInfo.load(args.name)
     nodes = cluster.get_nodes()
-    src = Path(args.lustre_source).expanduser().resolve()
+    names = [n.name for n in nodes]
+    vm_claim.require_all(names, "deploy to")
+    try:
+        for name in names:
+            vm_claim.auto_claim(name)
+    except vm_claim.ClaimHeld as e:
+        die(str(e))
+    try:
+        vm_claim.require_no_deploy(sorted(names))
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    lnet = probe_mgs_lnet(cluster, ip_family)
+    node_families: dict[str, str] = {}
+    node_ips: dict[str, str] = {}
+    for n in nodes:
+        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
+        node_ips[n.name] = vm.ip
+    os_family = _cluster_os_family(node_families)
+
+    print(
+        f"=== Configuring cluster '{cluster.name}' to run its images' "
+        f"Lustre (nothing built or installed) ===",
+        flush=True,
+    )
+    versions = image_lustre_versions(cluster, nodes, node_ips, node_families)
+    for n in nodes:
+        print(f"    {n.name:<20} {versions[n.name]}  ({'+'.join(n.roles)})")
+
+    ost_count_arg = getattr(args, "ost_count", None)
+    if ost_count_arg is not None and ost_count_arg < 0:
+        die("--ost-count must be 0 or more")
+    ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    recorded_placement = cluster.mdt_placement
+    placement_arg = getattr(args, "mdt_placement", None)
+    if placement_arg is not None:
+        cluster.mdt_placement = (
+            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
+        )
+    _configure_cluster(
+        cluster,
+        nodes,
+        node_families,
+        os_family,
+        fstype="ldiskfs",
+        lnet=lnet,
+        ip_family=ip_family,
+        ost_count=ost_count,
+        ost_count_arg=ost_count_arg,
+        recorded_placement=recorded_placement,
+        prune=True,
+        mount=args.mount,
+        mount_timeout=getattr(args, "mount_timeout", None),
+    )
+    print(
+        f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
+        f"({', '.join(sorted(set(versions.values())))}) ==="
+    )
+
+
+def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    if getattr(args, "image_lustre", False):
+        _deploy_image_lustre(args)
+        return
+    cluster = ClusterInfo.load(args.name)
+    nodes = cluster.get_nodes()
+    src = Path(args.lustre_source or ".").expanduser().resolve()
     _validate_lustre_source(src)
     build = str(src)
     vm_claim.require_all([n.name for n in nodes], "deploy to")
@@ -2281,26 +2465,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     groups: dict[tuple[str, str | None, str, str], list[str]] = {}
     node_families: dict[str, str] = {}
     for n in nodes:
-        try:
-            vm = VMInfo.load(n.name)
-        except VMNotFound as e:
-            die(f"cluster {cluster.name!r}: cannot load node: {e}")
+        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
         target = vm.os_id or DEFAULT_TARGET
-        # Let ValueError from TargetConfig propagate up with a clear
-        # error.  Previously a broad `except (..., ValueError, ...): pass`
-        # silently fell back to DEFAULT_TARGET, which deployed rocky9 .ko
-        # files onto whatever the cluster actually ran.
-        if vm.os_id:
-            from .target_config import TargetConfig
-
-            try:
-                node_families[n.name] = TargetConfig(
-                    target, arch=vm.arch or None
-                ).os_family
-            except ValueError as e:
-                die(f"cluster {cluster.name!r}: target {target!r}: {e}")
-        else:
-            node_families[n.name] = "rhel"
         # vm.kernel points at .../kernels/<name>/vmlinuz; extract <name>
         kernel_name = Path(vm.kernel).parent.name if vm.kernel else None
         key = (target, kernel_name, vm.arch or "x86_64", vm.variant)
@@ -2560,6 +2726,47 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
 
+    _configure_cluster(
+        cluster,
+        nodes,
+        node_families,
+        os_family,
+        fstype=fstype,
+        lnet=lnet,
+        ip_family=ip_family,
+        ost_count=ost_count,
+        ost_count_arg=ost_count_arg,
+        recorded_placement=recorded_placement,
+        prune=not userspace_only,
+        server_only=server_only,
+        mount=args.mount,
+        mount_timeout=getattr(args, "mount_timeout", None),
+    )
+
+    print(f"\n=== Cluster '{cluster.name}' deployed ===")
+
+
+def _configure_cluster(
+    cluster: ClusterInfo,
+    nodes: list[ClusterNode],
+    node_families: dict[str, str],
+    os_family: str,
+    *,
+    fstype: str,
+    lnet: ClusterLnet,
+    ip_family: str,
+    ost_count: int,
+    ost_count_arg: int | None,
+    recorded_placement: str,
+    prune: bool,
+    server_only: bool = False,
+    mount: bool = False,
+    mount_timeout: int | None = None,
+) -> None:
+    """The half of a deploy that makes the nodes one cluster, whatever
+    Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
+    the Lustre directory links and every node's cluster block, then the
+    record and, with ``mount``, the mount."""
     # After each node's own disk block, so the cluster topology wins.
     disk_sizes = {}
     for node in nodes:
@@ -2580,7 +2787,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             ost_count,
             node_ips,
             disk_sizes,
-            prune=not userspace_only,
+            prune=prune,
         )
     # Again on every deploy: a cluster made before create wrote it, or a
     # node whose write failed then, gets it here.
@@ -2661,9 +2868,9 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 
-    if args.mount:
+    if mount:
         print("=== Mounting Lustre filesystem ===")
-        timeout = getattr(args, "mount_timeout", None)
+        timeout = mount_timeout
         if timeout is None:
             from ltvm_pkg.deploy import llmount_timeout
 
@@ -2684,8 +2891,6 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             else "=== Lustre mounted ==="
         )
 
-    print(f"\n=== Cluster '{cluster.name}' deployed ===")
-
 
 def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
     """Refuse to mount from a node whose cfg/local.sh does not describe
@@ -2703,7 +2908,8 @@ def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
             f"{node.name}'s cfg/local.sh has no cluster configuration, so "
             f"llmount.sh would format a single-node filesystem on it.  "
             f"Write it first: ltvm cluster deploy {cluster.name} --build "
-            f"<lustre tree> --userspace-only"
+            f"<lustre tree> --userspace-only, or --image-lustre to run the "
+            f"images' Lustre"
         )
 
 

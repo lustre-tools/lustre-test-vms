@@ -28,9 +28,6 @@ here starts, say so in its entry; when it lands, delete the entry.
   (vmcoreinfo, pvpanic, panic pauses instead of rebooting), so guests
   stop reserving `crashkernel` (a sixth of a 3 GB VM) and running
   kdump.  In-guest kdump stays behind an option.
-- **Stock clusters from the image's Lustre.**  A mounted cluster from
-  the Lustre packages in the published images, no checkout or build,
-  for reference runs and quick checks.
 
 ## Higher priority
 

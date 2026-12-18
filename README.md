@@ -21,6 +21,8 @@ sudo ./ltvm install                              # one-time host setup; macOS: n
 ./ltvm target fetch rocky9                       # container + kernel + image + Lustre
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single                          # mount Lustre inside the VM
+sudo ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 \
+    client:co2-c --image-lustre --mount          # a mounted cluster, no build
 ```
 
 **Build everything from scratch:**
@@ -396,6 +398,7 @@ ltvm cluster destroy <name>...  Destroy clusters and every node (root)
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node
 ltvm cluster deploy <name>      Build + deploy Lustre to every node
+                                (--image-lustre: run the images' own)
 ltvm cluster llmount <name>     Mount Lustre across the cluster
 ltvm cluster llumount <name>    Unmount it and unload the modules
 ltvm cluster status <name>      Nodes, targets, recovery and client imports
@@ -415,6 +418,20 @@ and accepts `--force`/`--yes` anyway. `cluster llmount` and `cluster
 deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
+
+`cluster deploy --image-lustre` builds and installs nothing: the nodes
+run the Lustre their images were built with (a fetched image's packaged
+Lustre), and the deploy only makes them one cluster: `/etc/hosts`,
+pdsh, the guest helpers and the cluster block in `cfg/local.sh`. It
+first checks that each node's image has the Lustre its roles need and
+that no deploy replaced it, and prints each node's version. It is
+ldiskfs only, since the published images carry no ZFS. `cluster create
+--image-lustre [--mount]` does the same after creating, so one command
+gives a mounted reference cluster with no checkout. A suite run's
+summary then names the Lustre it ran, and its `inputs.json` records
+`lustre_from` (`image`, `deploy` or `mixed`) for the run and each node.
+`suite queue --image-lustre` runs a queue this way, planning from the
+image's own test scripts.
 
 With more than one MDS node, `cluster deploy` places the MDTs
 round-robin across them, as Autotest does: with two MDS nodes of two
