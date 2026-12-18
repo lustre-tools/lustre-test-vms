@@ -1361,7 +1361,9 @@ class TestCmdRun:
 
         nodes = ["co2-c1", "co2-mds", "co2-oss"]
         target = suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes)
-        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda _: object())
+        monkeypatch.setattr(
+            suite_run.ClusterInfo, "load", lambda name: ClusterInfo(name, [])
+        )
         monkeypatch.setattr(
             cluster_failover, "require_no_moved_facets", lambda *_: None
         )

@@ -232,7 +232,11 @@ class TestStartAndCollect:
         monkeypatch.setattr(suite_run, "_ssh", guest)
         monkeypatch.setattr(suite_run, "_ensure_layout", lambda *a: None)
         monkeypatch.setattr(vc, "_os_family_for_vm", lambda vm, ctx="": "rhel")
-        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda n: None)
+        monkeypatch.setattr(
+            suite_run.ClusterInfo,
+            "load",
+            lambda n: suite_run.ClusterInfo(n, []),
+        )
         monkeypatch.setattr(cf, "require_no_moved_facets", lambda c, w: None)
         suite_run.start(
             cluster, RID, "sanity", suite_run.RunOptions(census=True)

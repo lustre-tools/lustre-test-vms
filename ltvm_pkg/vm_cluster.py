@@ -33,6 +33,7 @@ from . import (
     vm_claim,
     whpx_create,
 )
+from .nic_spec import NicSpec
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
@@ -114,13 +115,26 @@ def _ltvm() -> list[str]:
 def parse_node_spec(spec: str) -> ClusterNode:
     """Parse a node spec like 'mgs+mds:myvm:1' or 'oss:myoss:3'.
 
-    Format: roles:vmname[:diskcount[:ostcount]].  A node with both the
-    mds and oss roles takes diskcount MDTs and diskcount OSTs, or
-    ostcount OSTs when that is given ('mgs+mds+oss:srv:2:4').
+    Format: roles:vmname[:diskcount[:ostcount]][@NETS].  A node with
+    both the mds and oss roles takes diskcount MDTs and diskcount OSTs,
+    or ostcount OSTs when that is given ('mgs+mds+oss:srv:2:4').  NETS
+    lists the node's LNet NICs (docs/LNET_ROUTING.md):
+    'client:c1@tcp2', 'router:r1@tcp1,tcp2'.
     """
-    parts = spec.split(":")
+    from .lnet_routing import ROUTER_ROLE, NetListError, parse_net_list
+
+    spec_part, at, nets_part = spec.partition("@")
+    nics: list[str] = []
+    if at:
+        try:
+            nics = [str(n) for n in parse_net_list(nets_part)]
+        except NetListError as e:
+            die(f"node spec '{spec}': {e}")
+    parts = spec_part.split(":")
     if len(parts) < 2 or len(parts) > 4:
-        die(f"invalid node spec '{spec}': need roles:name[:disks[:osts]]")
+        die(
+            f"invalid node spec '{spec}': need roles:name[:disks[:osts]][@nets]"
+        )
 
     roles_str = parts[0]
     name = parts[1]
@@ -144,8 +158,23 @@ def parse_node_spec(spec: str) -> ClusterNode:
 
     roles = roles_str.lower().split("+")
     for r in roles:
-        if r not in ("mgs", "mds", "oss", "client"):
+        if r not in ("mgs", "mds", "oss", "client", ROUTER_ROLE):
             die(f"unknown role '{r}' in spec '{spec}'")
+    if ROUTER_ROLE in roles:
+        # A router's LNet must outlive the framework's module unloads,
+        # which a Lustre role on the same node would trigger.
+        if roles != [ROUTER_ROLE]:
+            die(
+                f"node spec '{spec}': router is a role of its own "
+                f"(router:name@net1,net2)"
+            )
+        if len(parts) > 2:
+            die(f"node spec '{spec}': a router has no disks")
+        if len({NicSpec.parse(n).net for n in nics}) < 2:
+            die(
+                f"node spec '{spec}': a router needs NICs on two nets or "
+                f"more (router:{name}@tcp1,tcp2)"
+            )
 
     ost_count = disk_count
     if len(parts) > 3:
@@ -173,6 +202,7 @@ def parse_node_spec(spec: str) -> ClusterNode:
         roles=roles,
         mdt_disks=mdt_disks,
         ost_disks=ost_disks,
+        nics=nics,
     )
 
 
@@ -219,10 +249,85 @@ def failover_partners(
         seen[primary] = partner
         partners.append(
             ClusterNode(
-                name=partner, roles=[FAILOVER_ROLE], failover_for=primary
+                name=partner,
+                roles=[FAILOVER_ROLE],
+                failover_for=primary,
+                nics=list(node.nics),
             )
         )
     return partners
+
+
+def server_reach(nodes: list[ClusterNode]) -> list[tuple[list[str], str]]:
+    """The nets of each server that every other node must reach.
+
+    The MGS is reached on its first net, which MGSNID names; any other
+    server on any of its nets, since it registers them all.
+    """
+    from .lnet_routing import nic_nets
+
+    out: list[tuple[list[str], str]] = []
+    for n in nodes:
+        nets = nic_nets([NicSpec.parse(x) for x in n.nics])
+        if n.is_mgs and nets:
+            out.append((nets[:1], f"the MGS {n.name}"))
+        elif n.is_server and nets:
+            out.append((nets, f"server {n.name}"))
+    return out
+
+
+def node_nic_lists(
+    nodes: list[ClusterNode], cluster_nics: list[str], shmrdma: str
+) -> dict[str, list[NicSpec]]:
+    """Each node's own NICs from its @NET list, or {} when no node has one.
+
+    Every node must then have one, and the cluster-wide --nic and
+    --shmrdma are refused: a net of one name would otherwise sit on
+    different wires on different nodes.  Dies on a layout a router
+    cannot join (docs/LNET_ROUTING.md).
+    """
+    from .lnet_routing import NodeNets, reach_problem, wire_problem
+
+    listed = [n for n in nodes if n.nics]
+    if not listed:
+        return {}
+    bare = [n.name for n in nodes if not n.nics]
+    if bare:
+        die(
+            f"{', '.join(bare)} {'has' if len(bare) == 1 else 'have'} no "
+            f"@NET list while {listed[0].name} has one: in a cluster with "
+            f"network lists, every node needs one (client:NAME@tcp1)"
+        )
+    if cluster_nics:
+        die(
+            "--nic gives every node the same NICs; with @NET lists in the "
+            "node specs, give each node's NICs there instead"
+        )
+    if shmrdma:
+        die(
+            "--shmrdma puts every node's eth0 on o2ib0; with @NET lists, "
+            "name an o2ib net in each node's list instead (@o2ib1)"
+        )
+    node_nics = {n.name: [NicSpec.parse(x) for x in n.nics] for n in nodes}
+    problem = wire_problem(node_nics)
+    if problem:
+        die(problem)
+    for n in nodes:
+        problem = nic_network_problem(node_nics[n.name])
+        if problem:
+            die(f"{n.name}: {problem}")
+    graph = [
+        NodeNets(
+            name=n.name,
+            router=n.is_router,
+            nids=tuple((nic.net, "", "") for nic in node_nics[n.name]),
+        )
+        for n in nodes
+    ]
+    problem = reach_problem(graph, server_reach(nodes))
+    if problem:
+        die(problem)
+    return node_nics
 
 
 # What a node's LNet will run on: the networks= value of its lnet.conf,
@@ -1406,6 +1511,7 @@ def _print_cluster_plan(
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
             + (f"  variant={own_variant}" if own_variant else "")
+            + (f"  nics={' '.join(node.nics)}" if node.nics else "")
         )
     mem_desc = f"{vm.mem} MB" if vm.mem is not None else "target default"
     arch_desc = f" arch={options.arch}" if options.arch else ""
@@ -1904,19 +2010,25 @@ class _CommonOptions:
 
 
 def _common_options(
-    args: argparse.Namespace, nic_specs: list[Any], options: _NodeOptions
+    args: argparse.Namespace,
+    nic_specs: list[Any],
+    node_nics: dict[str, list[NicSpec]],
+    options: _NodeOptions,
 ) -> _CommonOptions:
     from .vm_commands import _validate_kernel_args
 
     vm = VMOptions.from_args(args)
     kernel_args = _validate_kernel_args(vm.kernel_args)
-    problem = nic_numa_problem(nic_specs, vm.numa_nodes)
-    if problem:
-        die(problem)
-    shared_ram = bool(vm.shmrdma) or any(n.on_switch for n in nic_specs)
+    for own in [nic_specs, *node_nics.values()]:
+        problem = nic_numa_problem(own, vm.numa_nodes)
+        if problem:
+            die(problem)
+    # Every NIC any node has, for the checks that cover them all.
+    all_nics = nic_specs + [x for own in node_nics.values() for x in own]
+    shared_ram = bool(vm.shmrdma) or any(n.on_switch for n in all_nics)
     backend = whpx_create.backend_for(args)
     if backend:
-        whpx_create.check_shared(args, nic_specs)
+        whpx_create.check_shared(args, all_nics)
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
@@ -1930,7 +2042,7 @@ def _common_options(
         )
         or shmrdma_req.refusal(
             shmrdma_req.features_of(
-                vm.shmrdma, nic_specs, vm.host_node, vm.p2pmem
+                vm.shmrdma, all_nics, vm.host_node, vm.p2pmem
             ),
             arch=_node_arch(options.target, options.arch),
             backend=backend,
@@ -2041,6 +2153,7 @@ def _shared_boots(
                 or options.own_variants[n.name]
                 or options.nvme[n.name]
                 or placement.nics.get(n.name)
+                or n.nics
             )
         ]
     )
@@ -2246,6 +2359,7 @@ def _cluster_info(
                 **({"addr": n.addr} if n.addr else {}),
                 **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
                 **({"mgt_disk": True} if n.mgt_disk else {}),
+                **({"nics": n.nics} if n.nics else {}),
             }
             for n in nodes
         ],
@@ -2312,8 +2426,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         )
     _validate_disk_options(args)
     nic_specs = _cluster_nics(asked.nic)
+    node_nics = node_nic_lists(node_specs, list(asked.nic), asked.shmrdma)
+    if node_nics and partners:
+        # The framework formats --failnode from the partner's hostname,
+        # which names its management address, not a NID on its nets.
+        die(
+            "--failover is not supported with @NET lists: the test "
+            "framework would give the targets a failover NID on the "
+            "management network"
+        )
     placement = _Placement(*_placement(args, spec_nodes, partners, nic_specs))
-    common = _common_options(args, nic_specs, options)
+    common = _common_options(args, nic_specs, node_nics, options)
 
     if dry_run:
         # Everything above is validation and reads -- name rules,
@@ -2342,7 +2465,11 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             target=options.target_of(node.name),
             kernel=options.kernel_of(node.name),
             variant=options.variant_of(node.name),
-            nic=(*common.vm.nic, *placement.nics.get(node.name, [])),
+            nic=(
+                *common.vm.nic,
+                *placement.nics.get(node.name, []),
+                *node.nics,
+            ),
             nvme=tuple(_size_label(size) for size in options.nvme[node.name]),
             share_disks=node.name in shared,
             backend=whpx_create.node_option(common.backend),
@@ -2665,6 +2792,154 @@ def _set_up_power(cluster: str) -> None:
         return
     if endpoint is not None:
         print(f"  host power service: {endpoint.url}")
+
+
+def lnet_graph(cluster: ClusterInfo) -> list[Any]:
+    """Each node's nets and NIDs, from its VM record, for plan_routes."""
+    from .lnet_routing import NodeNets
+
+    graph = []
+    for n in cluster.get_nodes():
+        try:
+            vm = VMInfo.load(n.name)
+        except VMNotFound as e:
+            die(f"cluster node missing: {e}")
+        nids = tuple(
+            (
+                nic.net,
+                vm.nic_ips[i] if i < len(vm.nic_ips) else "",
+                vm.nic_ip6s[i] if i < len(vm.nic_ip6s) else "",
+            )
+            for i, nic in enumerate(vm.nics)
+            if nic.net
+        )
+        graph.append(NodeNets(name=n.name, router=n.is_router, nids=nids))
+    return graph
+
+
+def _configure_node_lnet(
+    node_name: str, node_ip: str, script: str
+) -> tuple[str, int, str]:
+    """Run one node's config_script as root.  Returns (name, rc, output)."""
+    from ltvm_pkg.deploy import step_timeout
+
+    try:
+        r = subprocess.run(
+            sshpass_ssh_argv(node_ip, "bash -s", extra_opts=SSH_KEEPALIVE_OPTS),
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=step_timeout(),
+        )
+    except subprocess.TimeoutExpired as e:
+        return node_name, 1, f"timed out after {e.timeout}s"
+    return node_name, r.returncode, (r.stdout + r.stderr).rstrip("\n")
+
+
+def configure_cluster_lnet(
+    cluster: ClusterInfo,
+    ssh_hosts: dict[str, str],
+    ip_family: str,
+    restart_routers: frozenset[str],
+) -> None:
+    """Write every node's routes and router config, and start the routers.
+
+    A router named in *restart_routers* is restarted, to load a new
+    build or YAML; any other is started only if its LNet is down.
+    """
+    from .lnet_routing import (
+        ROUTER_RESTART,
+        ROUTER_START,
+        config_script,
+        plan_routes,
+    )
+
+    nodes = cluster.get_nodes()
+    # Only a cluster made with @NET lists can have routes, or the files
+    # an earlier deploy wrote for them.
+    if not any(n.nics for n in nodes):
+        return
+    ipv6 = ip_family == "ipv6"
+    plans = plan_routes(lnet_graph(cluster), ipv6=ipv6)
+    routers = cluster.router_nodes()
+    if any(plans.values()) or routers:
+        print("\n--- LNet routes:")
+        for n in nodes:
+            routes = plans[n.name]
+            what = ", ".join(f"{r.net} via {r.gateway}" for r in routes)
+            print(
+                f"  {n.name}: "
+                + ("forwarding; " if n.is_router else "")
+                + (what or "no routes")
+            )
+    failed = _parallel_cluster_op(
+        nodes,
+        lambda node: _configure_node_lnet(
+            node.name,
+            ssh_hosts[node.name],
+            config_script(plans[node.name], node.is_router, ipv6),
+        ),
+        success_verb="LNet config written",
+        failure_verb="LNet config FAILED",
+    )
+    if failed:
+        die(f"LNet config failed for: {', '.join(failed)}")
+    if not routers:
+        return
+    failed = _parallel_cluster_op(
+        routers,
+        lambda node: _run_on_node(
+            node.name,
+            ssh_hosts[node.name],
+            ROUTER_RESTART if node.name in restart_routers else ROUTER_START,
+        ),
+        success_verb="forwarding",
+        failure_verb="router start FAILED",
+    )
+    if failed:
+        die(f"LNet router start failed for: {', '.join(failed)}")
+
+
+def _run_on_node(
+    node_name: str, node_ip: str, command: str
+) -> tuple[str, int, str]:
+    """Run a router command on a node.  Returns (name, rc, output)."""
+    from ltvm_pkg.deploy import step_timeout
+
+    from .lnet_routing import ROUTER_READY_SECONDS
+
+    try:
+        r = run_ssh(
+            node_ip,
+            command,
+            timeout=max(step_timeout(), ROUTER_READY_SECONDS + 60),
+        )
+    except subprocess.TimeoutExpired as e:
+        return node_name, 1, f"timed out after {e.timeout}s"
+    return node_name, r.returncode, (r.stdout + r.stderr).rstrip("\n")
+
+
+def start_routers(cluster: ClusterInfo) -> None:
+    """Bring up any router whose LNet is down, before a mount."""
+    from .lnet_routing import ROUTER_START
+
+    routers = cluster.router_nodes()
+    if not routers:
+        return
+    ips: dict[str, str] = {}
+    for n in routers:
+        try:
+            ips[n.name] = VMInfo.load(n.name).ssh_host
+        except VMNotFound as e:
+            die(f"cluster node missing: {e}")
+    failed = _parallel_cluster_op(
+        routers,
+        lambda node: _run_on_node(node.name, ips[node.name], ROUTER_START),
+        success_verb="forwarding",
+        failure_verb="router start FAILED",
+    )
+    if failed:
+        die(f"LNet router start failed for: {', '.join(failed)}")
 
 
 def _ensure_pdsh(
@@ -3204,6 +3479,18 @@ def _nodes_in_hand(names: list[str]) -> Iterator[None]:
         die(str(e))
 
 
+def _deploy_ip_family(args: argparse.Namespace, cluster: ClusterInfo) -> str:
+    """The address family of the NIDs: --ip-family's, else the one the
+    cluster's last deploy used."""
+    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    if ip_family == "ipv6" and any(n.nics for n in cluster.get_nodes()):
+        die(
+            "--ip-family ipv6 is not supported on a cluster with @NET "
+            "lists: their nets share one IPv6 subnet (docs/LNET_ROUTING.md)"
+        )
+    return ip_family
+
+
 def _deploy_image_lustre(args: argparse.Namespace) -> None:
     """`cluster deploy --image-lustre`: configure the cluster to run the
     Lustre its images were built with, building and installing nothing."""
@@ -3246,7 +3533,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         vm_claim.require_no_deploy(sorted(names))
     except vm_claim.DeployInProgress as e:
         die(str(e))
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    ip_family = _deploy_ip_family(args, cluster)
     lnet = probe_mgs_lnet(cluster, ip_family)
     node_families: dict[str, str] = {}
     node_ips: dict[str, str] = {}
@@ -3853,7 +4140,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
 
     # Before the build: a cluster whose MGS cannot name its NID is an
     # error to report now, not after every node is deployed.
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    ip_family = _deploy_ip_family(args, cluster)
     lnet = probe_mgs_lnet(cluster, ip_family)
 
     groups, node_families = _build_groups(cluster, nodes, scope.names)
@@ -3896,6 +4183,11 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             server_only=scope.server_only,
             mount=args.mount,
             mount_timeout=getattr(args, "mount_timeout", None),
+            restart_routers=frozenset(
+                n.name
+                for n in scope.nodes
+                if n.is_router and not opts.userspace_only
+            ),
         )
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
@@ -3918,11 +4210,14 @@ def _configure_cluster(
     mount: bool = False,
     mount_timeout: int | None = None,
     fstypes: dict[str, str] | None = None,
+    restart_routers: frozenset[str] = frozenset(),
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
-    the Lustre directory links and every node's cluster block, then the
-    record and, with ``mount``, the mount."""
+    the Lustre directory links, every node's cluster block and its LNet
+    routes, then the record and, with ``mount``, the mount.
+
+    *restart_routers* names the routers that got new kernel modules."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
@@ -4020,6 +4315,10 @@ def _configure_cluster(
 
     if failed_sh:
         die(f"local.sh distribution failed for: {', '.join(failed_sh)}")
+
+    configure_cluster_lnet(
+        cluster, ssh_hosts, ip_family, restart_routers=restart_routers
+    )
 
     # Only once every node holds the new local.sh, so the record always
     # describes what the nodes run.
@@ -4305,7 +4604,11 @@ def _run_llmount(
                 timeout,
                 quiet=True,
             )
+        # Not a router: it mounts nothing, and its lustre_rmmod would
+        # stop the routing the mount needs.
         for n in cluster.get_nodes():
+            if n.is_router:
+                continue
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run(
                     sshpass_ssh_argv(
@@ -4315,6 +4618,8 @@ def _run_llmount(
                     timeout=180,
                 )
             watch.check(f"the sweep before {script}")
+
+        start_routers(cluster)
 
     print(f"Running {script} from {node.name}...", flush=True)
     try:
