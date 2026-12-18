@@ -97,6 +97,7 @@ from .vm_state import (
     ClusterNotFound,
     VMInfo,
     VMNotFound,
+    default_disk_cache,
     drop_orphan_clusters,
     lustre_libdir,
     nic_ip6,
@@ -1182,10 +1183,9 @@ def _print_create_report(vm: VMInfo, args: argparse.Namespace) -> None:
                 if vm.disks_from
                 else f"  disks: {vm.mdt_disks} MDT + {vm.ost_disks} OST"
                 + (", shared" if vm.share_disks else "")
-                + _disk_option_desc(
-                    vm.disk_dir, vm.disk_cache, vm.disk_prealloc
-                )
+                + _disk_option_desc(vm.disk_dir, vm.disk_prealloc)
             )
+            + f"\n  cache: {_cache_desc(vm)}"
             + (
                 f"\n  nvme:  {nvme_summary(vm.nvme_sizes)}"
                 if vm.nvme_sizes
@@ -1194,16 +1194,23 @@ def _print_create_report(vm: VMInfo, args: argparse.Namespace) -> None:
         )
 
 
-def _disk_option_desc(disk_dir: str, cache: str, prealloc: str) -> str:
-    """The disk options in use, as ", in DIR, cache=MODE, ..."."""
+def _disk_option_desc(disk_dir: str, prealloc: str) -> str:
+    """The disk options in use, as ", in DIR, preallocated (MODE)"."""
     parts = []
     if disk_dir:
         parts.append(f"in {disk_dir}")
-    if cache:
-        parts.append(f"cache={cache}")
     if prealloc:
         parts.append(f"preallocated ({prealloc})")
     return "".join(f", {p}" for p in parts)
+
+
+def _cache_desc(vm: VMInfo) -> str:
+    """The QEMU cache mode of *vm*'s disks, as `create` reports it."""
+    mode = vm.cache_mode + ("" if vm.disk_cache else " (default)")
+    has_data = vm.mdt_disks + vm.ost_disks > 0 or vm.disks_from
+    if has_data and vm.data_cache_mode != vm.cache_mode:
+        return f"{mode}, {vm.data_cache_mode} on the shared data disks"
+    return mode
 
 
 def _print_create_plan(
@@ -1302,10 +1309,19 @@ def _print_create_plan(
             + (", shared" if getattr(args, "share_disks", False) else "")
             + _disk_option_desc(
                 getattr(args, "disk_dir", "") or "",
-                getattr(args, "disk_cache", "") or "",
                 getattr(args, "disk_prealloc", "") or "",
             )
         )
+    planned = VMInfo(
+        name=args.name,
+        ip="",
+        mdt_disks=args.mdt_disks,
+        ost_disks=args.ost_disks,
+        share_disks=plan["share_disks"],
+        disks_from=plan["disks_from"],
+        disk_cache=plan["disk_cache"],
+    )
+    print(f"  cache:   {_cache_desc(planned)}")
     if plan["nvme_sizes"]:
         print(f"  nvme:    {nvme_summary(plan['nvme_sizes'])}")
     print(f"  root:    {_size_label(root_size)}")
@@ -2726,6 +2742,12 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
                 "nvme_sizes": vm.nvme_sizes,
+                # QEMU cache mode of the root overlay and NVMe disks,
+                # and of the data disks (none when shared)
+                "disk_cache": {
+                    "root": vm.cache_mode,
+                    "data": vm.data_cache_mode,
+                },
                 "disk": disk_mb,
                 "root_size_mb": vm.root_size // 1048576,
                 "created": vm.created,
@@ -4093,7 +4115,8 @@ def cmd_set(args: argparse.Namespace) -> None:
                 f"shared disks are always cache=none"
             )
         changes.append(
-            f"disk cache {vm.disk_cache or 'default'} -> {cache or 'default'}"
+            f"disk cache {vm.disk_cache or 'default'} -> "
+            f"{cache or 'default (' + default_disk_cache() + ')'}"
         )
         vm.disk_cache = cache
     if speed_arg is not None and speed != vm.eth0_speed:

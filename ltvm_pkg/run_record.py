@@ -327,6 +327,8 @@ def _vm_fields(name: str) -> dict[str, Any]:
         "mdt_disks": vm.mdt_disks,
         "ost_disks": vm.ost_disks,
         "disk_size": vm.disk_size,
+        "disk_cache": vm.data_cache_mode,
+        "root_cache": vm.cache_mode,
         "kver": vm.kver,
         "image_id": vm.image_id,
         "kernel_id": vm.kernel_id,

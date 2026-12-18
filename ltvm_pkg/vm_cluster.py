@@ -44,6 +44,7 @@ from .vm_state import (
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
     MDT_PLACEMENTS,
+    SHARED_DISK_CACHE,
     SOCKETS,
     ClusterInfo,
     ClusterNode,
@@ -51,6 +52,7 @@ from .vm_state import (
     VMInfo,
     VMNotFound,
     cluster_ssh_timeout,
+    default_disk_cache,
     lustre_libdir,
     mdt_layout,
 )
@@ -1042,8 +1044,10 @@ def _print_cluster_plan(
         print(f"  root:    {root_size} each")
     if disk_dir:
         print(f"  disks:   in {disk_dir}")
-    if disk_cache:
-        print(f"  cache:   {disk_cache}")
+    cache = disk_cache or f"{default_disk_cache()} (default)"
+    if any(n.failover_for for n in node_specs):
+        cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
+    print(f"  cache:   {cache}")
     if disk_prealloc:
         print(f"  prealloc: {disk_prealloc}")
     if disk_floor is not None:

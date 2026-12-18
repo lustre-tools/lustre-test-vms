@@ -49,6 +49,7 @@ from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
     GATEWAY,
+    SHARED_DISK_CACHE,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
@@ -1400,14 +1401,6 @@ def smp_args(
     return args
 
 
-# The cache mode of a disk that two QEMUs open at once.  Both must use
-# the same one: a write one process holds in the host page cache is
-# invisible to the other's O_DIRECT reads, and the MMP block is exactly
-# such a write.  "none" bypasses the host cache on both sides, as a
-# shared SAN LUN would.
-SHARED_DISK_CACHE = "none"
-
-
 def _raw_disk_arg(drive_id: str, disk: Path, cache: str, prealloc: str) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
     zeroes = (
@@ -1429,9 +1422,10 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     primary (``share_disks``) and the partner both do.  A VM with
     neither gets its own disks exactly as before.
 
-    ``disk_cache`` adds cache=MODE.  Preallocated disks ignore the
-    guest's discards and zero writes, which would otherwise punch holes
-    in them (mkfs discards the whole device).
+    Each takes the VM's cache mode, or SHARED_DISK_CACHE when shared.
+    Preallocated disks ignore the guest's discards and zero writes,
+    which would otherwise punch holes in them (mkfs discards the whole
+    device).
     """
     if vm.disks_from:
         try:
@@ -1451,7 +1445,7 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     else:
         source = vm
         shared = vm.share_disks
-    cache = SHARED_DISK_CACHE if shared else vm.disk_cache
+    cache = SHARED_DISK_CACHE if shared else vm.cache_mode
     disks = source.disk_paths()
     if disks and source.disk_dir and not source.disk_dir_path.is_dir():
         die(
@@ -1484,7 +1478,7 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _raw_disk_arg(drive_id, disk, vm.disk_cache, vm.disk_prealloc)
+        drive = _raw_disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
         args += [
             "-drive",
             drive,
@@ -2335,7 +2329,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         "-device",
         f"{blk_driver},drive=rootfs",
         "-drive",
-        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none",
+        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
+        f"cache={vm.cache_mode}",
         "-netdev",
         (
             f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"

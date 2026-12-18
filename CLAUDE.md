@@ -1003,12 +1003,26 @@ disks of its own.
   sudo and chowned back, as `overlays/` is.  Snapshots cover only the
   overlay, so nothing there changes.
 - `--disk-cache MODE` (`DISK_CACHE`: none, writeback, writethrough,
-  directsync, unsafe) appends `cache=MODE` to each data disk's
-  `-drive`.  Unset adds nothing, so the command line of a VM without it
-  is unchanged and QEMU's default (writeback, through the host page
-  cache) applies.  `ltvm vm set --disk-cache MODE|default` changes it on
-  a stopped VM.  A shared disk (`--share-disks`, `--disks-from`) is
-  always `cache=none`, so any other mode is refused there.  ltvm sets no
+  directsync, unsafe) sets `cache=MODE` on the root overlay's, each data
+  disk's and each NVMe disk's `-drive`.  Unset (an empty `DISK_CACHE`,
+  which is also what an older `.info` loads as) is ltvm's default,
+  `VMInfo.cache_mode`, read at every start: `[storage] disk_cache` in
+  /etc/ltvm.conf, else `unsafe`.  QEMU turns each guest flush into a
+  host fdatasync under every other mode; unsafe keeps the flushes'
+  ordering inside the guest and drops only their durability across a
+  host crash, which a test VM does not need, and a sanity VM spent 7%
+  of its time in those flushes.  QEMU still writes everything to the
+  host page cache, so host reads (snapshot copies, `qemu-img` on a
+  stopped VM) see it.  Nothing that must outlive a VM is opened through
+  this path: base images are the overlays' read-only backing files, and
+  image builds run no QEMU.  `ltvm vm set --disk-cache MODE|default`
+  changes it on a stopped VM.  A shared disk (`--share-disks`,
+  `--disks-from`) is always `cache=none` (`SHARED_DISK_CACHE`,
+  `VMInfo.data_cache_mode`) whatever the default, and any other
+  explicit mode is refused there; such a VM's root overlay and NVMe
+  disks still take the default.  `create`, `create --dry-run`,
+  `cluster create --dry-run` and `list --json` (`disk_cache: {root,
+  data}`) report the mode, and run records carry it.  ltvm sets no
   `aio=`, so QEMU uses its thread pool, which works with every mode;
   `aio=native` would need none or directsync.  none and directsync open
   the file `O_DIRECT`, which the filesystem must support (tmpfs did not
@@ -1024,10 +1038,11 @@ disks of its own.
   `--disk-prealloc rocky9` reads the target as the mode and is refused.
 
 All three keys load as empty from an older `.info`, which is exactly
-the old behaviour.  An older ltvm ignores the keys: it looks for a
-`--disk-dir` VM's disks in `overlays/` and refuses to start it, starts a
-`--disk-cache` VM with QEMU's default cache, and its `vm set` (a full
-`.info` rewrite) drops all three.
+the old behaviour, except that an empty `DISK_CACHE` now starts the VM
+with ltvm's default cache rather than QEMU's.  An older ltvm ignores
+the keys: it looks for a `--disk-dir` VM's disks in `overlays/` and
+refuses to start it, starts every VM with QEMU's default cache, and its
+`vm set` (a full `.info` rewrite) drops all three.
 
 **Resizing:** vCPUs and memory are not fixed: `ltvm vm set <name>
 --vcpus N --mem MB` rewrites them in the stopped VM's `.info`, which
