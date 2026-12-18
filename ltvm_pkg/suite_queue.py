@@ -824,14 +824,16 @@ class Ops:
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
 
+    # Each run says whether it is a timewarp run by its id: a queue
+    # with --timewarp also runs ordinary ones (a --snapshots mount).
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
-        if self.cfg.get("timewarp"):
+        if suite_run.is_timewarp_run_id(run_id):
             time.sleep(min(seconds, 10))
             return None
         return suite_run.wait_for(self._t(vm), run_id, seconds, progress=True)
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
-        if self.cfg.get("timewarp"):
+        if suite_run.is_timewarp_run_id(run_id):
             found = suite_run.query(
                 self._t(vm),
                 run_id,
@@ -851,7 +853,7 @@ class Ops:
         terminal: RunStatus | None = None,
     ) -> bool:
         try:
-            if self.cfg.get("timewarp"):
+            if suite_run.is_timewarp_run_id(run_id):
                 suite_run.collect(
                     self._t(vm),
                     run_id,

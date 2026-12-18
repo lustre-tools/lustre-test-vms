@@ -280,7 +280,7 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert start.call_args.kwargs["timewarp"]
     sleep = Mock()
     monkeypatch.setattr(suite_queue.time, "sleep", sleep)
-    ops.wait("vm", "run", 4)
+    ops.wait("vm", "run-timewarp", 4)
     sleep.assert_called_once_with(4)
     with pytest.raises(SystemExit):
         suite_queue.cmd_suite_queue(
@@ -1051,10 +1051,12 @@ def test_stop_before_launch(
     ops = FakeOps({})
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
-    job.update(vm="tt-q1", state="running", attempts=[{"run_id": "before"}])
+    job.update(
+        vm="tt-q1", state="running", attempts=[{"run_id": "before-timewarp"}]
+    )
     q.stop()
-    assert (tmp_path / "runs/before/clock-stop").is_file()
-    launch = suite_run.launch_command("before", {}, timewarp=True)
+    assert (tmp_path / "runs/before-timewarp/clock-stop").is_file()
+    launch = suite_run.launch_command("before-timewarp", {}, timewarp=True)
     assert shell("tt-q1", launch).returncode != 0
     monkeypatch.setattr(
         ops, "status", lambda vm, rid: suite_queue.Ops.status(ops, vm, rid)
@@ -2336,3 +2338,26 @@ def test_reap_orphans_leaves_the_suite_child() -> None:
     assert not Path(f"/proc/{orphan.pid}").exists()
     assert Path(f"/proc/{suite.pid}").exists()
     assert suite.wait() == 0
+
+
+def test_queue_ops_choose_the_mode_by_run_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A --timewarp queue also runs ordinary runs (a --snapshots mount),
+    which must be followed and collected as ordinary ones."""
+    ops = suite_queue.Ops({"timewarp": True}, tmp_path)
+    monkeypatch.setattr(ops, "_t", lambda name: SimpleNamespace(name=name))
+    collect = Mock()
+    query = Mock(return_value=[])
+    monkeypatch.setattr(suite_run, "collect", collect)
+    monkeypatch.setattr(suite_run, "query", query)
+    warped = "sanity.20261218-120000" + suite_run.TIMEWARP_RUN_SUFFIX
+    plain = "sanity.mount.20261218-120000"
+    assert ops.collect("vm", warped, tmp_path / "a")
+    assert ops.collect("vm", plain, tmp_path / "b")
+    assert collect.call_args_list[0].kwargs["timewarp"] is True
+    assert "timewarp" not in collect.call_args_list[1].kwargs
+    ops.status("vm", warped)
+    ops.status("vm", plain)
+    assert query.call_args_list[0].kwargs.get("timewarp") is True
+    assert "timewarp" not in query.call_args_list[1].kwargs
