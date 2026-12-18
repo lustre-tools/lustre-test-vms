@@ -1,0 +1,52 @@
+TestGroup:
+    test_group: acc-sm-co1-single
+    testhost: co1-single
+    submission: Fri Dec 18 01:05:34 UTC 2026
+    user_name: root
+project: LUSTRE
+
+Tests:
+-
+        name: sanity
+        description: auster sanity
+        submission: Fri Dec 18 01:05:34 UTC 2026
+        report_version: 2
+        SubTests:
+        -
+            name: test_setup
+            status: PASS
+            duration: 1
+            return_code: 0
+            error:
+        -
+            name: test_0a
+            status: PASS
+            duration: 0
+            return_code: 0
+            error:
+        -
+            name: test_24H
+            status: SKIP
+            duration: 0
+            return_code: 0
+            error: 'needs >= 2 MDTs'
+        -
+            name: test_77n
+            status: PASS
+            duration: 0
+            return_code: 0
+            error:
+        -
+            name: test_100
+            status: SKIP
+            duration: 0
+            return_code: 0
+            error: 'useless for local single node setup'
+        -
+            name: test_cleanup
+            status: PASS
+            duration: 0
+            return_code: 0
+            error:
+        duration: 4
+        status: PASS

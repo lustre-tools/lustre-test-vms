@@ -475,6 +475,18 @@ def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
     return merged or None
 
 
+def wrapped_suite(tree: Path, suite: str) -> str | None:
+    """The suite whose script *suite*'s script runs, if it runs one."""
+    path = suite_script(tree, suite)
+    if path is None:
+        return None
+    for line in path.read_text(errors="replace").splitlines():
+        w = _WRAPS.match(line)
+        if w:
+            return w.group(1) if w.group(1) != suite else None
+    return None
+
+
 def basetest(name: str) -> str:
     """test-framework.sh's basetest: 56 for 56a; ONLY=56 runs all 56*."""
     if name[:1].islower():
@@ -900,7 +912,7 @@ def _resolve_specs(
             env, suite_only = _take_suite_only(env, spec.suite)
             if suite_only:
                 picked = select(listed, only or [], spec.suite)
-                only = picked + _framework_only(listed, suite_only)
+                only = picked + framework_only(listed, suite_only)
         if only is not None or "EXCEPT" in vars_:
             sels.append(Selection(only, _words(vars_.get("EXCEPT", ""))))
         if listed is not None and ("START_AT" in vars_ or "STOP_AT" in vars_):
@@ -1374,7 +1386,7 @@ def _take_suite_only(env: list[str], suite: str) -> tuple[list[str], str]:
     return rest, values.get(name, "") or values.get(name.upper(), "")
 
 
-def _framework_only(tests: list[str], value: str) -> list[str]:
+def framework_only(tests: list[str], value: str) -> list[str]:
     """The framework unions suite-specific ONLY words with auster's ONLY."""
     names = set()
     ranges = []

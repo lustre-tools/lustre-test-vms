@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import mount_state, run_record, vm_claim
+from . import mount_state, run_record, suite_require, vm_claim
 from .qemu_run import die, is_running
 from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
@@ -50,6 +50,7 @@ from .vm_state import (
     EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_TIMEOUT,
+    EXIT_UNMET,
     EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNotFound,
@@ -664,14 +665,23 @@ def _results_files(root: Path) -> list[Path]:
 def summarize(root: Path) -> dict[str, Any]:
     """Counts by status, the failures, and the subtests that never got
     a status (the suite stopped during them), from every results.yml
-    under *root*."""
+    under *root*.
+
+    The framework's setup and cleanup rows are counted apart, under
+    "framework", so a run of nothing but skips does not show passes;
+    a failed setup is still a failure.  A run that saved what it was
+    asked for (suite_require.REQUESTED_FILE) gets "requested": each
+    requested subtest's result; None otherwise."""
     counts: dict[str, int] = {}
+    framework: dict[str, int] = {}
     failures: list[dict[str, Any]] = []
     unfinished: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []
+    parsed: list[dict[str, Any]] = []
     files = _results_files(root)
     for path in files:
         for s in parse_results(path.read_text(errors="replace")):
+            parsed.append(s)
             suites.append(
                 {
                     "name": s["name"],
@@ -685,14 +695,24 @@ def summarize(root: Path) -> dict[str, Any]:
                 if not st:
                     unfinished.append(row)
                     continue
-                counts[st] = counts.get(st, 0) + 1
+                into = (
+                    framework
+                    if suite_require.is_framework(t["name"])
+                    else counts
+                )
+                into[st] = into.get(st, 0) + 1
                 if st not in ("PASS", "SKIP"):
                     failures.append(row)
+    requested = suite_require.load(root)
     return {
         "counts": counts,
+        "framework": framework,
         "suites": suites,
         "failures": failures,
         "unfinished": unfinished,
+        "requested": (
+            suite_require.judge(requested, parsed) if requested else None
+        ),
         "results_files": [str(p) for p in files],
     }
 
@@ -846,6 +866,20 @@ def print_summary(
         )
     for u in summary["unfinished"]:
         print(f"  unfinished {u['suite']} {u['name']}")
+    req = summary.get("requested")
+    if req:
+        c = req["counts"]
+        total = sum(c.values())
+        print(
+            f"  requested: {c['passed']} of {total} passed ({req['selection']})"
+        )
+        if req["not_passed"]:
+            print(
+                f"  warning: {total - c['passed']} requested subtest(s) "
+                "did not pass:"
+            )
+        for t in req["not_passed"]:
+            print(f"    {suite_require.describe(t)}")
     if not summary["results_files"]:
         print(
             "  no results.yml: the suite never started a subtest; "
@@ -988,6 +1022,82 @@ def start(
         )
 
 
+_SCRIPT_MARK = "@@ltvm-script"
+_SCRIPT_PATH = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._+-]*(\.d/[A-Za-z0-9][A-Za-z0-9._+-]*\.ltsh)?$"
+)
+
+
+def scripts_command(libdir: str, suite: str) -> str:
+    """Print the suite's script and its .ltsh files, each after a
+    `_SCRIPT_MARK path` line."""
+    q = shlex.quote(suite)
+    return "\n".join(
+        [
+            f"cd {libdir}/tests || exit 1",
+            f"for f in {q}.sh {q} {q}.d/*.ltsh; do",
+            "\t[[ -f $f ]] || continue",
+            f"\tprintf '\\n{_SCRIPT_MARK} %s\\n' \"$f\"",
+            '\tcat -- "$f"',
+            "done",
+            "exit 0",
+        ]
+    )
+
+
+def parse_scripts(text: str, tests_dir: Path) -> int:
+    """Write the files scripts_command printed under *tests_dir*;
+    returns how many."""
+    files: dict[str, list[str]] = {}
+    cur: list[str] | None = None
+    for line in text.splitlines():
+        if line.startswith(_SCRIPT_MARK + " "):
+            name = line[len(_SCRIPT_MARK) + 1 :]
+            cur = (
+                files.setdefault(name, []) if _SCRIPT_PATH.match(name) else None
+            )
+            continue
+        if cur is not None:
+            cur.append(line)
+    for name, lines in files.items():
+        path = tests_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+    return len(files)
+
+
+def deployed_subtests(t: SuiteTarget, suite: str) -> list[str] | None:
+    """The suite's subtests in run order, read from the test scripts
+    deployed on the target (suite_plan.list_subtests), or None when they
+    cannot be read or listed."""
+    import tempfile
+
+    from . import suite_plan
+    from .vm_commands import _os_family_for_vm
+
+    libdir = lustre_libdir(
+        _os_family_for_vm(VMInfo.load(t.exec_node), "libdir")
+    )
+    with tempfile.TemporaryDirectory(prefix="ltvm-scripts-") as d:
+        tree = Path(d)
+        tests_dir = tree / "lustre" / "tests"
+        tests_dir.mkdir(parents=True)
+        name: str | None = suite
+        seen: set[str] = set()
+        # A suite that runs another's script lists that one's subtests.
+        while name and name not in seen and len(seen) < 3:
+            seen.add(name)
+            try:
+                r = _ssh(t.exec_node, scripts_command(libdir, name))
+            except Unreachable:
+                return None
+            if r.returncode != 0:
+                return None
+            parse_scripts(r.stdout, tests_dir)
+            name = suite_plan.wrapped_suite(tree, name)
+        return suite_plan.list_subtests(tree, suite)
+
+
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
@@ -1110,6 +1220,10 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             "--debug-logs only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
+    # None is the default: "pass" for a run with an explicit selection.
+    asked = getattr(args, "require", None)
+    if asked not in (None, "none") and not args.wait:
+        die("--require only applies with --wait")
     chosen = {
         "only": " ".join(args.only) if args.only else None,
         "except_": " ".join(getattr(args, "except_", None) or []) or None,
@@ -1130,6 +1244,20 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             getattr(args, "json", False),
         )
         chosen[key] = value
+    sel = suite_require.selection(
+        args.suite,
+        chosen["only"],
+        chosen["except_"],
+        chosen["start_at"],
+        chosen["stop_at"],
+        env,
+    )
+    if asked not in (None, "none") and sel is None:
+        die(
+            f"--require needs subtests to require: --only, or ONLY= or "
+            f"{args.suite.replace('-', '_')}_ONLY= in --env"
+        )
+    require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
     vm_claim.require_all(t.nodes, "run a suite on")
@@ -1149,6 +1277,7 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
     dest = results_dest(results_dir, t.name, run_id)
     if args.wait:
         check_dest(dest)
+    requested = requested_subtests(t, args.suite, sel) if sel else None
     try:
         start(
             t,
@@ -1167,6 +1296,8 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
         die(str(e), EXIT_UNREACHABLE)
     except RuntimeError as e:
         die(str(e))
+    if requested:
+        save_requested(t, run_id, requested)
 
     if not args.wait:
         if args.json:
@@ -1199,7 +1330,55 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
         args.json,
         dest,
         getattr(args, "debug_logs", False),
+        requested=requested,
+        require=require,
     )
+
+
+def _warn(msg: str) -> None:
+    """A warning on stderr, which keeps stdout for the run id or JSON."""
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+
+def requested_subtests(
+    t: SuiteTarget, suite: str, sel: dict[str, str]
+) -> dict[str, Any]:
+    """Resolve an explicit selection against the deployed scripts, and
+    say at once what names no subtest."""
+    listed = deployed_subtests(t, suite)
+    requested = suite_require.resolve(suite, sel, listed)
+    if listed is None:
+        _warn(
+            f"cannot list {suite}'s subtests on {t.exec_node}; "
+            "requested subtests are matched to results by name",
+        )
+    if requested["unknown"]:
+        _warn(
+            f"{suite} has no subtest "
+            f"{' '.join(requested['unknown'])}: reported as missing",
+        )
+    return requested
+
+
+def save_requested(
+    t: SuiteTarget, run_id: str, requested: dict[str, Any]
+) -> None:
+    """Keep the selection in the run, so a later `suite collect` judges
+    it too; a run that cannot keep it still runs."""
+    try:
+        r = _ssh(
+            t.exec_node,
+            f"cat > {run_dir(run_id)}/{suite_require.REQUESTED_FILE}",
+            stdin=json.dumps(requested, indent=1) + "\n",
+        )
+        ok = r.returncode == 0
+    except Unreachable:
+        ok = False
+    if not ok:
+        _warn(
+            f"could not save the requested subtests in "
+            f"{run_dir(run_id)}; only `run --wait` will report them",
+        )
 
 
 def _wait_and_collect(
@@ -1209,6 +1388,9 @@ def _wait_and_collect(
     use_json: bool,
     dest: Path,
     debug_logs: bool = False,
+    *,
+    requested: dict[str, Any] | None = None,
+    require: str | None = None,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -1253,13 +1435,29 @@ def _wait_and_collect(
 
     skipped = collect(t, run_id, dest, debug_logs)
     run_record.write(t, run_id, dest)
+    if requested:
+        suite_require.save(dest, requested)
     learn(dest)
     summary = summarize(dest)
+    unmet = (
+        suite_require.unmet(summary["requested"], require) if require else []
+    )
     if use_json:
-        _emit(_collect_json(t, status, summary, dest, skipped))
+        data = _collect_json(t, status, summary, dest, skipped)
+        if require and summary["requested"]:
+            data["require"] = require
+            data["unmet"] = unmet
+        _emit(data)
     else:
         print_summary(status, summary, dest, skipped)
-    return EXIT_ERROR if failed(status, summary) else EXIT_OK
+        if unmet:
+            print(
+                f"  --require {require}: {len(unmet)} requested subtest(s) "
+                f"not met; exit {EXIT_UNMET}"
+            )
+    if failed(status, summary):
+        return EXIT_ERROR
+    return EXIT_UNMET if unmet else EXIT_OK
 
 
 def _collect_json(

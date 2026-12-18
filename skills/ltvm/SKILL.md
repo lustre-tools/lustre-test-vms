@@ -831,6 +831,21 @@ ltvm suite collect co1-single $id    # logs to ./ltvm-suite/..., summary
 ltvm suite collect co1-single $id --debug-logs   # the debug logs as well
 ```
 
+A `--only` run reports each requested subtest as passed, failed,
+skipped (with the reason) or missing (a typo, or the run stopped
+first): `requested: 2 of 5 passed` and a warning in the text summary,
+`requested.not_passed` under `--json`. Setup and cleanup rows are not
+counted as passes. With `--wait`, such a run exits 5 when nothing
+failed but a requested subtest did not pass (a failure still exits 1).
+`--require ran` allows skips but not missing subtests, and `--require
+none` only reports, for the rare run where a skip is expected. Whole
+suite and `--start-at`/`--stop-at` runs are unaffected:
+
+```bash
+ltvm suite run co1-single sanity --only '24H 100' --wait                 # exit 5 if 24H skips
+ltvm suite run co1-single sanity --only '24H 100' --wait --require ran   # skips allowed
+```
+
 Split a suite with `--start-at`/`--stop-at` (or `--only`, `--except`),
 never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
 before each suite, so as environment they ran the whole suite on every
@@ -886,7 +901,11 @@ file, a changed `test_X` function or `run_test X` line, and the ONLY
 subtests of the commits' Test-Parameters.  `--must-run SUITE=LIST` names
 more.  Mandatory subtests run whatever `--dial` does, and the dial
 ranks only the rest; the plan lists each with its reason, and changed
-helpers with their callers (not made mandatory).
+helpers with their callers (not made mandatory).  They must also pass:
+the queue fails (exit 5 when nothing else failed) if one fails, skips
+or has no result, and the summary lists each one's outcome.
+`--require ran` lets a mandatory subtest skip (still printed as a
+warning); `--require none` only reports.
 The plan ends with the whole queue's estimated cost in GB-hours of
 guest RAM: what the dial ranked and kept, mandatory subtests, those
 that always run, and each job's fixed setup.  The dial's own share is
