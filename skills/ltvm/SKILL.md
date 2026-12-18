@@ -1255,6 +1255,11 @@ ltvm bisect stop DIR; ltvm bisect resume DIR  # nothing decided is redone
   `ltvm=` must be an ltvm with bisect (a checkout copied there will
   do), and commits travel as git bundles (`seed=URL` fetches the bulk
   from a public URL first).  Name each host's VMs with `prefix=`.
+- A subtest that fails in a long run and passes alone: `ltvm bisect
+  subtests --lustre-tree T [--commit REV] --suite sanity --subtest 857
+  [--candidates '51a..56c']` finds the earlier subtests it needs (delta
+  debugging, a fresh VM per case, judged on --subtest only) and prints
+  the `ONLY` list to rerun.  Same hosts, policy and resume/status/stop.
 - Everything is in the bisect dir (`--dir`): `bisect.json`, `bisect.log`,
   `builds/`, `rounds/<n>/<host>/` (each a suite queue's directory, with
   every run's logs and inputs.json) and `report.json`.

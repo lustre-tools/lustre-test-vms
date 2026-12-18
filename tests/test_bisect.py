@@ -391,6 +391,7 @@ class Fake:
         mp.setattr(
             bh.Git, "remove_worktree", lambda g, p: self.removed.append(p)
         )
+        mp.setattr(bh.Git, "holds", lambda g, p, s: self.trees.get(p) == s)
         mp.setattr(bh, "build", self.build)
         mp.setattr(bh, "start_queue", self.start_queue)
         mp.setattr(

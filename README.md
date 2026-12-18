@@ -283,7 +283,9 @@ ltvm llmount <vm>               Mount Lustre in a VM
 ltvm llumount <vm>              Unmount (same as llmount --cleanup)
 ltvm bisect    <action> ...    Find the commit that broke a test, several
                                 commits a round, on VMs here and on other
-                                hosts (commits, status, resume, stop)
+                                hosts, or the earlier subtests a failing
+                                one needs (commits, subtests, status,
+                                resume, stop)
 ltvm clean                      Prune superseded artifacts and dead podman
                                 images, list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
@@ -975,6 +977,8 @@ ltvm bisect commits ... --host local:vms=2 \
     --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
 ltvm bisect status DIR                    # verdicts so far, the report
 ltvm bisect stop DIR; ltvm bisect resume DIR
+ltvm bisect subtests --lustre-tree ~/lustre-release --suite sanity \
+    --subtest 857 --candidates '51a..56c'  # which earlier ones it needs
 ```
 
 A run is a pass, a failure, a skip, a missing subtest or an
@@ -994,6 +998,15 @@ queue under `rounds/`, and `report.json` (`ltvm bisect status DIR
 commit that passed above the first failure (not one regression); 3 that
 the endpoints did not hold; 1 that a host stopped answering mid-round,
 to be resumed.
+
+`ltvm bisect subtests` answers a different question with the same
+machinery: a subtest fails in a long run and passes alone, so which
+earlier subtests does it need? It runs cases (some of the earlier
+subtests, then the failing one, in the suite's order, each on a fresh
+VM), several a round, and narrows the set by delta debugging until no
+single subtest can be dropped. It first checks that the subtest fails
+after all the candidates and passes alone. The answer is an `ONLY` list
+to rerun.
 
 ### Fast networking between VMs: shmrdma
 

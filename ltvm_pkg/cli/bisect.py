@@ -1,4 +1,4 @@
-"""CLI layer for ``ltvm bisect``: commits / resume / status / stop over
+"""CLI layer for ``ltvm bisect``: commits / subtests / resume / status / stop over
 ``ltvm_pkg.bisect``."""
 
 from __future__ import annotations
@@ -42,3 +42,8 @@ def cmd_bisect_status(args: argparse.Namespace) -> int:
 def cmd_bisect_stop(args: argparse.Namespace) -> int:
     """Stop a bisect's runner."""
     return _call("cmd_bisect_stop", args)
+
+
+def cmd_bisect_subtests(args: argparse.Namespace) -> int:
+    """Find the earlier subtests a failing subtest needs."""
+    return _call("cmd_bisect_subtests", args)
