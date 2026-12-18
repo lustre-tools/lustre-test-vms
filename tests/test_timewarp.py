@@ -37,6 +37,9 @@ from tests.test_suite_run import FakeGuest, _run_args, vm_target  # noqa: F401
 from tests.test_vm_create_phases import _create_env, tmp_vmdir  # noqa: F401
 from timewarp import guest
 
+# The guest supervisor reads /proc.
+guest_side = pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+
 
 def test_switches_are_independent() -> None:
     parser = ltvm.build_parser()
@@ -576,6 +579,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     return settime
 
 
+@guest_side
 @pytest.mark.parametrize("mounted", [False, True])
 def test_repeated_cleanup(
     tmp_path: Path,
@@ -605,6 +609,7 @@ def test_repeated_cleanup(
     assert not guest.STATE.exists()
 
 
+@guest_side
 @pytest.mark.parametrize(
     "cut", ["selected", "deselected", "unload", "wall", "sync"]
 )
@@ -634,6 +639,7 @@ def test_recover_interrupted(
     assert (guest.IPV4 / guest.KEEPALIVE[1]).read_text() == "75\n"
 
 
+@guest_side
 @pytest.mark.parametrize("failure", [True, False])
 def test_teardown(
     tmp_path: Path,
@@ -1214,6 +1220,7 @@ def test_broadcast_timer(
         guest.check_timers()
 
 
+@guest_side
 def test_ibt_error(
     tmp_path: Path, machine: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1686,6 +1693,7 @@ def test_timewarp_admission_precedes_guest_changes(
     changed.assert_not_called()
 
 
+@guest_side
 def test_timewarp_launch_refuses_live_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1885,6 +1893,7 @@ def test_ordinary_summary_ignores_stray_clock_stats(tmp_path: Path) -> None:
     )
 
 
+@guest_side
 def test_active_marker_clears_after_reset_and_cleanup(
     tmp_path: Path, machine: Mock
 ) -> None:
@@ -1899,6 +1908,7 @@ def test_active_marker_clears_after_reset_and_cleanup(
     assert not guest.ACTIVE.exists()
 
 
+@guest_side
 @pytest.mark.parametrize("before_state", [False, True])
 def test_active_marker_clears_on_setup_exit(
     tmp_path: Path,
@@ -2322,6 +2332,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     assert jobs[0]["state"] == "failed"
 
 
+@guest_side
 def test_reap_orphans_leaves_the_suite_child() -> None:
     def zombie() -> subprocess.Popen[bytes]:
         p = subprocess.Popen(["true"])
