@@ -3310,8 +3310,6 @@ gh issue list / view <n> / create --title ... --body ...
   -- running ltvm under a nested hypervisor.
 - [docs/SOFTROCE_SETUP.md](docs/SOFTROCE_SETUP.md) -- LNet
   o2iblnd over SoftRoCE.
-- [docs/SYSTEM_TEST_PLAN.md](docs/SYSTEM_TEST_PLAN.md) --
-  end-to-end test matrix.
 - [docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) -- what a
   guest costs the host in KVM exits and polling, and what changes it.
 - [docs/VM_OWNERSHIP.md](docs/VM_OWNERSHIP.md) -- the
