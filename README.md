@@ -911,6 +911,16 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
 ltvm suite queue --status     # every queue running on this host
 ```
 
+### Chasing a flaky subtest: suite flake
+
+`ltvm suite flake SUITE SUBTEST --lustre-tree DIR --workers N` runs a
+subtest over and over on N short-lived VMs or clusters until it fails,
+then keeps the failing machine paused with its logs, its Lustre debug
+buffer and, with `--dump`, a memory dump of every node.  It reports the
+failure rate with a confidence interval, and counts VMs that die or
+lose ssh apart from the failures.  See
+[docs/FLAKE_FARM.md](docs/FLAKE_FARM.md).
+
 ### Fast networking between VMs: shmrdma
 
 `--shmrdma` gives a VM an RDMA device whose transfers to other VMs on

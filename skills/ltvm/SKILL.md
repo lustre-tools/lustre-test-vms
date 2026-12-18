@@ -1,6 +1,6 @@
 ---
 name: ltvm
-description: This skill should be used to get a Lustre test VM and put a build on it with ltvm - "create a test VM", "spin up a Lustre VM", "deploy my tree to a VM", "build Lustre for the VM", "mount Lustre and run sanity", "make a two-node cluster", "my VM is hung", "collect the crash from that VM", "the VM kernel does not match my build". Covers VM and cluster lifecycle, deploying a Lustre tree, artifacts, and the root rules.
+description: This skill should be used to get a Lustre test VM and put a build on it with ltvm - "create a test VM", "spin up a Lustre VM", "deploy my tree to a VM", "build Lustre for the VM", "mount Lustre and run sanity", "make a two-node cluster", "my VM is hung", "collect the crash from that VM", "the VM kernel does not match my build", "reproduce this intermittent failure", "run 56x until it fails", "how often does this subtest fail". Covers VM and cluster lifecycle, deploying a Lustre tree, running suites and chasing flaky subtests, artifacts, and the root rules.
 version: 0.1.0
 ---
 
@@ -882,6 +882,38 @@ deploy --image-lustre`.  The plan comes from the image's own test
 scripts, which ltvm reads out of the image file (debugfs, no VM), and
 its last line names the version.  It does not go with `--zfs`,
 `--server-tree`, `--deploy-opt` or `--changed-since`.
+
+**For a subtest that fails now and then, use `ltvm suite flake`**
+rather than looping `ONLY=` by hand.  Reach for it whenever the job is
+"reproduce this intermittent failure", "how often does 56x fail", or
+"get me a node right after it fails": it runs the subtest in batches
+(auster `ONLY_REPEAT`, no remount between iterations) on `--workers`
+machines until the stop rule is met, and the machine that fails is
+caught before cleanup: its auster logs with the debug logs dumped at
+the failure, `lctl dk`, dmesg and any kdump crash from every node are
+saved, its nodes are paused with QMP stop, and `--dump` writes each
+node's memory to a vmcore that `lustre-crash`/drgn open.  A VM that
+dies or loses ssh is counted as infrastructure trouble, not as a
+reproduction, and remade:
+
+```bash
+ltvm suite flake sanity 56x --lustre-tree ~/lustre-release --workers 4 \
+    --prefix co3f --dump                       # until the first failure
+ltvm suite flake sanityn 77k --shape cluster:servers=combined,clients=2 \
+    --lustre-tree ... --failures 3 --time 120  # 3 failures or 2 hours
+ltvm suite flake sanity 56x --on co1-single    # a VM already deployed
+ltvm suite flake sanity 56x ... --failures 0 --iterations 2000  # a rate
+ltvm suite flake --status DIR      # rate with its 95% interval, workers
+ltvm suite flake --thaw DIR        # unpause the frozen nodes, then ssh
+ltvm suite flake --release DIR     # destroy them when done
+```
+
+The runner stays in the foreground: start it in the background and
+read `--status DIR` (`--json` for the numbers).  It runs where its VMs
+run; on a busy host, run it on the spillover host instead.  A subtest
+that only skips on the shape stops the farm.  `--prep SCRIPT` runs a
+script on every node first (a fail_loc hook, a test of your own).
+docs/FLAKE_FARM.md has the details.
 
 `--dial PCT` (try it with `--dry-run` first) runs only the subtests
 with the most bugs caught per GB-hour of VM RAM (by Autotest's last

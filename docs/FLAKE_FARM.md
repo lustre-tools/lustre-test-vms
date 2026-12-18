@@ -1,0 +1,162 @@
+# Flake farm: `ltvm suite flake`
+
+`ltvm suite flake` runs one Lustre subtest (or a short list) over and
+over on several VMs or clusters until it fails, then keeps the machine
+that failed paused, with its logs, its Lustre debug buffer and
+optionally a memory dump of every node.  Use it for a subtest that
+fails once in tens or hundreds of runs: by hand that meant making VMs,
+looping `ONLY=` under auster, and racing the test's cleanup to the
+failing node.
+
+```bash
+# sanity 56x on 4 VMs until it fails once, with a vmcore of the failure
+ltvm suite flake sanity 56x --lustre-tree ~/lustre-release --workers 4 \
+    --prefix co3f --dump
+
+# a cluster shape, three failures, at most two hours
+ltvm suite flake sanityn 77k --shape cluster:servers=combined,clients=2 \
+    --lustre-tree ~/lustre-release --workers 2 --failures 3 --time 120
+
+# machines you already deployed (never destroyed by the farm)
+ltvm suite flake sanity 56x --on co1-single --on co2-single
+
+# the rate of a subtest that may not fail at all: 2000 iterations
+ltvm suite flake sanity 56x --lustre-tree ... --failures 0 --iterations 2000
+
+ltvm suite flake --status DIR [--json]   # rate, workers, frozen machines
+ltvm suite flake --stop DIR              # stop a running farm
+ltvm suite flake --thaw DIR              # unpause frozen machines to ssh in
+ltvm suite flake --release DIR           # destroy them when done
+ltvm suite flake --collect DIR           # rewrite summary.json
+```
+
+The runner stays in the foreground and prints a line per batch; run it
+in the background (or under nohup) and read `--status` from elsewhere.
+Its directory defaults to `./ltvm-suite/flake-SUITE-<time>/`.
+
+## What a run looks like
+
+```
+flake farm .../flake-flaky-demo-...: flaky-demo 1 on single, ended (failures), 9m02s
+  rule: stop at the first failure
+  412 iterations, 1 reproduction: rate 0.24% (95% CI 0.043% to 1.4%)
+  ...
+  FROZEN co47-f3 (1 FAIL): evidence in .../frozen/co47-f3
+    paused; to log in: ltvm suite flake --thaw DIR, then ssh co47-f3
+    vmcore of co47-f3: .../frozen/co47-f3/co47-f3/vmcore
+  release: ltvm suite flake --release DIR
+```
+
+## How it works
+
+**Iterations without a remount.**  A worker runs the subtest in
+batches.  A batch is one auster run with `ONLY_REPEAT=--batch` (default
+20) and `ONLY_MINUTES=--batch-minutes` (default 10): test-framework's
+`run_test` repeats the subtest that many times, removing `$tdir` and
+`$tfile` between runs, with no cleanup or setup in between.  The batch
+also passes auster `--stop-on-error` with the subtests, so the first
+failure makes the suite exit at once (auster's `STOP_NOW_RC`, 111)
+without cleaning up: the node stays in the state the failure left.  A
+batch that passed leaves Lustre mounted and the next one reuses it, as
+`suite queue` does (`keep_mounted`, `REUSE_CHECK`).  Setup is paid once
+per machine, and each iteration costs the subtest plus about half a
+second; the batch's own start costs a few seconds.  A list of subtests
+runs each `--batch` times in turn, in the order given.
+
+**On a failure** the worker stops at once and, while the guest still
+runs, copies the batch with its debug logs to `frozen/<machine>/auster/`
+and from every node saves `lctl-dk.log` (the debug buffer),
+`lctl-params.txt`, `dmesg.txt`, `uptime-boot.txt`, and a kdump crash
+(`crash-dmesg.txt`, `crash/`) if the node crashed.  test-framework's
+`error()` already dumped every node's debug buffer at the moment of the
+failure, into `auster/logs/*/*/*.debug_log.*`, so that is where the
+failure's trace is; `lctl-dk.log` holds what the node logged after it.  Then it pauses every
+node with QMP `stop` (`--no-pause` leaves them running): the guest's
+clocks stop, so no timer fires and no client is evicted while it waits
+for you.  With `--dump` (format `elf`, or `kdump-zlib`) QEMU writes each
+node's memory to `frozen/<machine>/<node>/vmcore` with
+`dump-guest-memory`; the guest is not killed and stays paused.  An ELF
+dump of a 2 GB guest takes about a second and 2 GB of disk; kdump-zlib
+takes 4 to 10 s and 160 to 900 MB, depending on how much of the guest's
+memory is in use.
+
+`lustre-crash recipes overview --vmlinux <vmlinux> --vmcore vmcore` and
+`drgn -c vmcore -s <vmlinux>` read an ELF dump directly.  The vmlinux
+is the target's kernel artifact,
+`artifacts/<target>/<arch>/kernels/<kver>/vmlinux`.  A kdump-zlib dump
+needs `drgn --architecture x86_64`, since QEMU leaves the machine name
+empty in its header; `crash` opens both.  This needs QEMU's
+`vmcoreinfo` device, which every ltvm VM now has: a VM started before
+that change must be restarted before its dump is readable.
+
+**A crash** (a node rebooted during the batch: its boot_id changed) is
+a reproduction too, counted apart from failures.  The node is back up
+after kdump; the farm saves `/var/crash` and freezes it like a failure.
+
+**Infrastructure trouble is not a reproduction.**  A machine whose QEMU
+is gone, that does not answer ssh for 10 minutes, that cannot be made,
+deployed or prepared, or whose batch ended without running the subtest
+(setup failed, a framework step failed) is counted under `infra` and
+reported apart.  The worker destroys and remakes its machine, up to
+`--max-remakes` times (default 2); a machine given with `--on` is not
+remade, and its worker ends.
+
+**The stop rule** is checked over all workers once a second:
+`--failures N` reproductions (default 1; 0 turns it off),
+`--iterations N` in total, or `--time MIN`.  Until it is met, the other
+workers run on after one freezes, so `--failures 3` freezes three
+machines.  When it is met, the running batches are stopped (an
+iteration cap instead lets them end: each batch asked for no more than
+its share of what was left) and the farm destroys every machine it made
+that is not frozen.  A subtest that only skips on the shape stops the
+farm (`skipped`).
+
+**The rate.**  The failure rate is reproductions over iterations, with a
+Wilson score interval (`--confidence`, default 0.95).  With no failure
+the summary gives the interval's upper bound ("rate below 0.7% at
+95%").  `runs_for_95` in the JSON is how many iterations it takes to
+see a failure with 95% probability at the measured rate.  The summary
+also gives the mean subtest duration from results.yml, and the farm's
+iterations per hour of wall time with the batch time per iteration,
+which is what an iteration costs once auster's start and the farm's
+looks are counted.
+
+**Machines** are made with the queue's own Ops: `ltvm create --wait`
+(the host memory budget and its wait apply) and `deploy-lustre`, or
+`cluster create --wait` and `cluster deploy` for a cluster shape (one
+cluster create at a time).  `--shape` takes `single`, `cluster`, a
+preset (`ipv6`, `interop`, `dne-selinux-ssk`) or a SPEC as for `suite
+queue --shape` (`cluster:clients=1,servers=combined`, `single:mdts=1`).
+Names are `PREFIX1`... or `PREFIX-cl1`... (default prefix `ltvmf`), and
+each machine's owner is `suite-flake:<dir>`: the farm deploys to and
+destroys only its own.  `--prep SCRIPT` runs a bash script as root on
+every node before the first batch, for installing a test or setting a
+fail_loc hook.
+
+**Another host.**  The farm runs where its VMs run.  To use a second
+host (Sookie, say), run a second farm there with the same subtest and
+read both with `--status`; the two do not share a stop rule.
+
+## Files
+
+The farm directory holds:
+
+- `farm.json`: the state, rewritten on every change (config, stop rule,
+  each worker's state, tally and frozen record, events);
+- `farm.log`: the runner's lines;
+- `vms/<machine>.log`: create, deploy and destroy output;
+- `workers/<machine>/<run-id>/`: each batch, as `ltvm suite collect`
+  leaves it;
+- `frozen/<machine>/`: the evidence (above);
+- `summary.json`: what `--status --json` prints, written at the end.
+
+## Trying it
+
+`docs/flake-farm/flaky-demo-prep.sh` installs `flaky-demo.sh`, a suite
+whose test 1 writes a file to Lustre and then fails with probability
+`FLAKY_PCT` percent:
+
+```bash
+ltvm suite flake flaky-demo 1 --env FLAKY_PCT=2 --workers 4 --dump \
+    --prep docs/flake-farm/flaky-demo-prep.sh --lustre-tree ~/lustre-release
+```

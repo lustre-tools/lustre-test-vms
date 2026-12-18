@@ -2691,6 +2691,37 @@ line gives its own total.  The dial's own line counts only the ranked
 share: at `--dial 25` the ldiskfs split review plan ranks and keeps
 9.3 of the 25.2 GB-hours the queue costs (54.9 at `--dial 100`).
 
+**A flaky subtest: `ltvm suite flake`**
+([ltvm_pkg/suite_flake.py](ltvm_pkg/suite_flake.py), statistics in
+[flake_stats.py](ltvm_pkg/flake_stats.py), capture in
+[flake_capture.py](ltvm_pkg/flake_capture.py); the user's view is
+[docs/FLAKE_FARM.md](docs/FLAKE_FARM.md)).  It is built from the
+queue's parts rather than beside them: `suite_queue.config_from_args`
+reads a namespace the farm builds from its own options
+(`_queue_args`), so `--shape` means what a queue shape means, and the
+queue's `Ops` makes, deploys and destroys machines (owner
+`suite-flake:<dir>`).  Each worker is a thread running batches through
+`suite_run.start` with `ONLY_REPEAT`/`ONLY_MINUTES` in the environment,
+`keep_mounted` and `reuse` as the queue's same-suite jobs use them, and
+`stop_on_error` (auster's `--stop-on-error`: the suite exits with
+`STOP_NOW_RC` 111 at the first failure, skipping cleanup).
+`judge()` turns a batch into pass, failure, crash (a node's boot_id
+changed), skipped or infra.  Every iteration is its own results.yml
+entry under ONLY_REPEAT, so `batch_rows` counts them, with the
+framework's setup and cleanup entries left out.  `follow` waits in
+`WAIT_WINDOW` windows; between them it reads the live count
+(`progress_command`), checks the farm's stop flag (and stops the run's
+session with `kill_command` when the rule says so), and treats a node
+whose QEMU is gone, or that is silent for `LOST_SECONDS`, as a lost
+machine.  That includes a cluster server dying under a run that goes
+on waiting on its client.  A failure or crash goes to `Farm.freeze`:
+collect with debug logs, `capture_node` per node, QMP stop, and with
+`--dump` `dump_memory` per node.  The stop rule is checked by the main
+thread each second over the summed tallies (`flake_stats.stop_reason`);
+`batch_repeat` sizes each batch to its share of an iteration cap.  The
+QEMU command line carries `-device vmcoreinfo` for these dumps: without
+it drgn refuses a dump-guest-memory core.
+
 ## Target Configuration
 
 Targets live in [targets/targets.yaml](targets/targets.yaml).
