@@ -883,6 +883,24 @@ ltvm suite run co1-single sanity --only '24H 100' --wait                 # exit 
 ltvm suite run co1-single sanity --only '24H 100' --wait --require ran   # skips allowed
 ```
 
+`--random-order` runs the selected subtests (or the whole suite) in a
+random order, to find subtests that depend on the ones before them.
+ltvm picks a seed and prints it with the command that replays the same
+order; `--random-seed N` gives the seed yourself. The seed is in the
+summary (`random_order` under `--json`), in `random-order.json` beside
+the results and in `inputs.json`, and the summary says whether the
+subtests started in the planned order. The order is a sort by a hash
+of the seed and each subtest's name, so a narrower `--only` with the
+same seed keeps the order of the subtests it still has: useful for
+cutting a failing order down. Expect failures that file order never
+shows; most are order dependencies in the suites, not Lustre bugs:
+
+```bash
+ltvm suite run co1-single sanity --only 0-30 --random-order --wait
+ltvm suite run co1-single sanity --only 0-30 --random-seed 81234 --wait  # replay
+ltvm suite queue sanity ... --random-order   # each job's subtests shuffled
+```
+
 Split a suite with `--start-at`/`--stop-at` (or `--only`, `--except`),
 never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
 before each suite, so as environment they ran the whole suite on every

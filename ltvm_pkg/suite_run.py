@@ -47,7 +47,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec
 
-from . import mount_state, run_record, suite_require, vm_claim
+from . import mount_state, random_order, run_record, suite_require, vm_claim
 from .qemu_run import die, is_running
 from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
@@ -287,8 +287,14 @@ def run_script(
     stop_on_error: str | None = None,
     mount_only: bool = False,
     check_pi: bool = False,
+    random_seed: int | None = None,
+    random_record: dict[str, Any] | None = None,
 ) -> str:
     """The run.sh a suite run executes in the guest.
+
+    *random_seed* runs the subtests in that seed's order (random_order),
+    and *random_record* is kept beside the results as
+    random_order.RECORD_FILE.
 
     *keep_mounted* leaves Lustre mounted when the suite passes, for the
     next run of the same suite to *reuse*, as Autotest runs a whole
@@ -298,6 +304,8 @@ def run_script(
     """
     if mount_only and not keep_mounted:
         raise ValueError("mount_only needs keep_mounted")
+    if mount_only and random_seed is not None:
+        raise ValueError("mount_only runs no subtest to order")
     d = run_dir(run_id)
     copy_auster = keep_mounted or check_pi
     auster = [f"{d}/auster" if copy_auster else "./auster", "-k", "-v"]
@@ -350,6 +358,8 @@ def run_script(
         f" cut -d- -f2 > {d}/fstype",
         DEBUG_SIZE_EXPORT,
     ]
+    if random_seed is not None:
+        lines += random_order.run_lines(d, random_record)
     assigns = env_assignments(env or [])
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
     if reuse:
@@ -400,7 +410,17 @@ def run_script(
                 f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
                 f"echo rc=1 > {d}/done; exit 1; }}"
             )
-    run = [*assigns, *(["bash"] if copy_auster else []), shlex.join(auster)]
+    ordered = (
+        random_order.env(random_seed, suite, d)
+        if random_seed is not None
+        else []
+    )
+    run = [
+        *assigns,
+        *ordered,
+        *(["bash"] if copy_auster else []),
+        shlex.join(auster),
+    ]
     if timewarp:
         lines.append(
             f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
@@ -891,6 +911,7 @@ def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
             suite_require.judge(requested, parsed) if requested else None
         ),
         "results_files": [str(p) for p in files],
+        "random_order": random_order.report(root),
     }
     if timewarp:
         summary["timewarp"] = clock_stats(root)
@@ -1236,6 +1257,12 @@ def print_summary(
             )
         for t in req["not_passed"]:
             print(f"    {suite_require.describe(t)}")
+    order = summary.get("random_order")
+    if order:
+        warn = "" if order["matches"] else "warning: "
+        print(f"  {warn}{random_order.describe(order)}")
+        if order.get("replay"):
+            print(f"  replay this order: {order['replay']}")
     if not summary["results_files"]:
         print(
             "  no results.yml: the suite never started a subtest; "
@@ -1384,6 +1411,8 @@ def start(
     reuse: bool = False,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    random_seed: int | None = None,
+    random_record: dict[str, Any] | None = None,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -1449,6 +1478,8 @@ def start(
         stop_on_error=stop_on_error,
         mount_only=mount_only,
         check_pi=check_pi,
+        random_seed=random_seed,
+        random_record=random_record,
     )
     if timewarp:
         script = payload(exec_vm, script)
@@ -1751,6 +1782,35 @@ def _run_suite(args: argparse.Namespace) -> int:
         else:
             check_dest(dest, run_id, check_marker=False)
     requested = requested_subtests(t, args.suite, sel) if sel else None
+    seed = random_order.from_args(args)
+    order_rec = None
+    if seed is not None:
+        names = (
+            requested["tests"]
+            if requested
+            else deployed_subtests(t, args.suite)
+        )
+        order_rec = random_order.record(
+            seed,
+            args.suite,
+            random_order.order(seed, args.suite, names)
+            if names is not None
+            else None,
+            random_order.replay_command(
+                sys.argv[1:], seed, drop=("--results-dir", "--dest")
+            ),
+        )
+        # stderr: without --wait, stdout carries only the run id.
+        print(
+            f"random order, seed {seed}; replay it with: {order_rec['replay']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if names is None:
+            _warn(
+                f"cannot list {args.suite}'s subtests; the run is ordered "
+                "but its order cannot be checked"
+            )
     try:
         start(
             t,
@@ -1765,6 +1825,8 @@ def _run_suite(args: argparse.Namespace) -> int:
             slow=args.slow,
             short_timeouts=getattr(args, "short_timeouts", False),
             timewarp=timewarp,
+            random_seed=seed,
+            random_record=order_rec,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
@@ -1786,6 +1848,11 @@ def _run_suite(args: argparse.Namespace) -> int:
                     "node": t.exec_node,
                     "dir": run_dir(run_id),
                     "results_dir": str(dest),
+                    **(
+                        {"random_order": order_rec}
+                        if order_rec is not None
+                        else {}
+                    ),
                 }
             )
         else:

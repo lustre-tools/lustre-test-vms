@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -69,6 +70,7 @@ from . import (
     mem_watch,
     mount_state,
     queue_share,
+    random_order,
     run_record,
     suite_changes,
     suite_plan,
@@ -806,6 +808,12 @@ class Ops:
         only = job.get("only")
         omitted = (job.get("except") or []) + retry_exclusions(job, only)
         excl = " ".join(x for x in [sel.get("except_"), " ".join(omitted)] if x)
+        seed = random_seed(self.cfg)
+        order_rec = (
+            job_order_record(self.cfg, job, only or job.get("tests"))
+            if seed is not None
+            else None
+        )
         try:
             suite_run.start(
                 self._t(vm),
@@ -821,6 +829,8 @@ class Ops:
                 timewarp=bool(self.cfg.get("timewarp")),
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
+                random_seed=seed,
+                random_record=order_rec,
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -2064,7 +2074,10 @@ class Queue:
         limit = self.job_timeout(job)
         order = {
             t: i
-            for i, t in enumerate(att.get("only") or job.get("tests") or [])
+            for i, t in enumerate(
+                run_order(self.cfg, job, att.get("only") or job.get("tests"))
+                or []
+            )
         }
         lost_since: float | None = None
         current: str | None = None
@@ -2673,6 +2686,9 @@ class Queue:
                 )
             )
             self.log_mandatory(vm, job)
+            order = summary.get("random_order")
+            if order and not order["matches"]:
+                self.log(f"{vm}: {job['id']} {random_order.describe(order)}")
             # Every subtest has its result; a machine a node crashed in
             # is not reused.
             return Outcome("done", rebuild=crashed)
@@ -2831,7 +2847,7 @@ class Queue:
         Resume after an interruption for a hang or dead run. Retry the
         interrupted subtest after a reboot. None selects the whole job."""
         only: list[str] | None = att.get("only")
-        tests: list[str] | None = only or job.get("tests")
+        tests = run_order(self.cfg, job, only or job.get("tests"))
         if (
             verdict in ("setup-fail", "launch-failed", "collection-failed")
             or not tests
@@ -3824,6 +3840,50 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
+def random_seed(cfg: dict[str, Any]) -> int | None:
+    """The queue's --random-order seed, or None for file order."""
+    ro = cfg.get("random_order")
+    return int(ro["seed"]) if ro else None
+
+
+def run_order(
+    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
+) -> list[str] | None:
+    """*tests* in the order the job's run takes them: file order, or the
+    queue's random order (the same for a retry's fewer subtests)."""
+    seed = random_seed(cfg)
+    if seed is None or tests is None:
+        return tests
+    return random_order.order(seed, job["suite"], tests)
+
+
+def job_order_record(
+    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
+) -> dict[str, Any]:
+    """What a job's run keeps as random_order.RECORD_FILE.  Its replay
+    is one `suite run` of the job's subtests, which gives them the same
+    order."""
+    seed = random_seed(cfg)
+    assert seed is not None
+    planned = run_order(cfg, job, tests)
+    replay = None
+    if tests:
+        replay = shlex.join(
+            [
+                "ltvm",
+                "suite",
+                "run",
+                "VM",
+                job["suite"],
+                "--only",
+                " ".join(tests),
+                "--random-seed",
+                str(seed),
+            ]
+        )
+    return random_order.record(seed, job["suite"], planned, replay)
+
+
 def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
     """Siblings a retry's bare number would include from the original job."""
     selected = set(only or [])
@@ -4110,6 +4170,17 @@ def mandatory_line(m: dict[str, Any]) -> str:
     return f"{m['tag']} {suite_require.describe(m)}"
 
 
+def _order_check(qdir: Path, att: dict[str, Any]) -> dict[str, Any]:
+    """A random-order attempt's check of its order, for the summary."""
+    if not att.get("dest"):
+        return {}
+    rep = random_order.report(qdir / att["dest"])
+    if rep is None:
+        return {}
+    keep = ("applied", "matches", "planned", "started", "hook")
+    return {"random_order": {k: rep[k] for k in keep if k in rep}}
+
+
 def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     suites: dict[str, dict[str, Any]] = {}
     jobs_out: list[dict[str, Any]] = []
@@ -4266,6 +4337,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             else {}
                         ),
                         **({"start": a["start"]} if a.get("start") else {}),
+                        **_order_check(qdir, a),
                     }
                     for a in job["attempts"]
                 ],
@@ -4318,6 +4390,21 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     snaps = _snapshot_summary(state)
     if snaps:
         out["snapshots"] = snaps
+    ro = (state.get("config") or {}).get("random_order")
+    if ro:
+        checks = [
+            (j["id"], a["random_order"])
+            for j in jobs_out
+            for a in j["attempts"]
+            if "random_order" in a
+        ]
+        out["random_order"] = {
+            **ro,
+            "attempts_checked": len(checks),
+            "not_as_planned": sorted(
+                {jid for jid, c in checks if not c["matches"]}
+            ),
+        }
     if state.get("dial"):
         out["dial"] = state["dial"]
     must_run = must_run_record(state)
@@ -4660,6 +4747,19 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  dial {d['pct']}%: {d['left_out']} subtests left out of this "
             f"run, listed in {where}"
         )
+    ro = summary.get("random_order")
+    if ro:
+        off = ro["not_as_planned"]
+        print(
+            f"  random order: seed {ro['seed']}; "
+            + (
+                f"warning: {len(off)} job(s) did not run in the planned "
+                f"order ({', '.join(off)})"
+                if off
+                else f"{ro['attempts_checked']} attempts ran in the planned order"
+            )
+        )
+        print(f"  replay: {ro['replay']}")
     if summary.get("fail_reasons"):
         print(f"  result: fail ({'; '.join(summary['fail_reasons'])})")
 
@@ -4812,6 +4912,33 @@ def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def random_order_config(args: argparse.Namespace) -> dict[str, Any]:
+    """The config's random_order (seed, and the command that replays the
+    queue), or nothing for file order."""
+    seed = random_order.from_args(args)
+    if seed is None:
+        return {}
+    replay = random_order.replay_command(
+        sys.argv[1:],
+        seed,
+        drop=("--queue-dir",),
+        drop_flags=("--dry-run", "-n"),
+    )
+    return {"random_order": {"seed": seed, "replay": replay}}
+
+
+def random_order_lines(cfg: dict[str, Any]) -> list[str]:
+    """The queue's random order, for the plan."""
+    ro = cfg.get("random_order")
+    if not ro:
+        return []
+    return [
+        f"random order: seed {ro['seed']}, each job's subtests shuffled "
+        "within the job",
+        f"  replay: {ro['replay']}",
+    ]
+
+
 def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     image_lustre = (
         image_lustre_from_args(args)
@@ -4875,6 +5002,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
+        **random_order_config(args),
         "job_timeout": args.job_timeout,
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
@@ -5664,6 +5792,8 @@ def print_plan(
         )
     for line in interop_lines(cfg) + image_lustre_lines(cfg):
         print(line)
+    for line in random_order_lines(cfg):
+        print(line)
     for line in snapshot_lines(cfg, sorted(by)):
         print(line)
     for line in must_run_lines(must_run) if must_run else []:
@@ -5755,6 +5885,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             die("--resume continues a queue; give no suites with it")
         if getattr(args, "dial", None) is not None:
             die("--resume keeps the queue's own dial; give no --dial with it")
+        if getattr(args, "random_order", False) or (
+            getattr(args, "random_seed", None) is not None
+        ):
+            die(
+                "--resume keeps the queue's own order; give no "
+                "--random-order or --random-seed with it"
+            )
         if getattr(args, "changed_since", None) or getattr(
             args, "must_run", None
         ):
@@ -5872,6 +6009,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             jobs = cut(chunk)
         cfg["chunk_minutes"] = round(chunk / 60, 1)
         mark_fresh(jobs)
+        for j in jobs if random_seed(cfg) is not None else []:
+            j["order"] = run_order(cfg, j, j.get("only") or j.get("tests"))
         stray = unclassified(args, specs, Path(str(scripts_tree(cfg))))
     except suite_plan.PlanError as e:
         die(str(e))

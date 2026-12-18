@@ -35,6 +35,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from . import random_order
+
 RECORD = "inputs.json"
 SCHEMA = 1
 PROBE_TIMEOUT = 30
@@ -314,6 +316,26 @@ def random_inputs(
     return out
 
 
+def subtest_order(dest: Path, env: dict[str, str]) -> dict[str, Any]:
+    """File order, or the --random-order seed and whether the suite took
+    it: the hook writes random_order.ORDER_FILE, every subtest the
+    script names in the order it called them (ONLY then filters)."""
+    seed = random_order.seed_of(env)
+    if seed is None:
+        return {"state": "file order"}
+    try:
+        n: int | None = len(
+            (dest / random_order.ORDER_FILE).read_text().split()
+        )
+    except OSError:
+        n = None
+    return {
+        "state": "seeded" if n is not None else "seeded, not applied",
+        "seed": seed,
+        "ordered": n,
+    }
+
+
 def _vm_fields(name: str) -> dict[str, Any]:
     from .vm_state import VMInfo
 
@@ -577,6 +599,9 @@ def build(
     rec["random_inputs"] = random_inputs(
         out["tests"], out["t32"], rec.get("env") or {}, config
     )
+    rec["random_inputs"]["subtest_order"] = subtest_order(
+        dest, rec.get("env") or {}
+    )
     rec["errors"] = errors
     return rec
 
@@ -664,6 +689,9 @@ def _inputs(rec: dict[str, Any]) -> dict[str, Any]:
         "start": (rec.get("start") or {}).get("from"),
     }
     for k, v in (rec.get("env") or {}).items():
+        # Paths in the run's own directory, different in every run.
+        if k in (random_order.ENV_HOOK, random_order.ENV_LOG):
+            continue
         flat[f"env.{k}"] = v
     for k, v in (rec.get("config") or {}).items():
         flat[f"config.{k}"] = v

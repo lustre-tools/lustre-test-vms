@@ -2206,6 +2206,66 @@ and sanityn about 3.5 times, with the same results.  Design, the
 meaning of idle, blind spots and limits:
 [docs/TIMEWARP.md](docs/TIMEWARP.md).
 
+**Random order: `--random-order`, `--random-seed N`** on `suite run`
+and `suite queue` ([ltvm_pkg/random_order.py](ltvm_pkg/random_order.py)).
+A suite script calls run_test in file order and ONLY only filters, so
+the order is changed inside the one suite process rather than by one
+auster per subtest: on a 4 vCPU single VM with Lustre left mounted, 12
+sanity subtests took 85 s and 93 s as 12 invocations against 13 s and
+6 s as one, about 7 s more per subtest.  run.sh writes the hook
+(`random_order.HOOK`) into the run dir and appends `CONFIG_LINE` to
+the deployed cfg/local.sh once; the line sources the hook only when
+the auster command line sets `LTVM_RANDOM_HOOK`, so other runs read
+local.sh as before, and the user's tree is not touched.  init_test_env
+sources the config after test-framework.sh defined run_test and
+complete_test, so the hook wraps them, for the suite named in
+`LTVM_RANDOM_SUITE` only (`TESTSUITE`; sanity inside sanity-compr keeps
+file order): run_test records the name, message and `ERROR_TYPE`
+(run_test_must_fail), and complete_test, which every suite calls once
+at its end, first takes the `.ltsh` subtests not yet taken
+(ltsh_run_before), then runs every recorded subtest through the
+original run_test with `LTSH_RUNNING` set, sorted by sha256 of
+`SEED:SUITE:NAME` (python3 in the guest, else sha256sum).  ONLY,
+EXCEPT, START_AT and STOP_AT behave as before: the original run_test
+filters each, and the spans are exclusions from the script's list
+before any subtest runs.  Top-level code between run_test lines now
+runs before every subtest, and that and every other order dependency
+the shuffle uncovers belong to the suites.  A suite that only runs
+another's script (parallel-scale-nfsv3) keeps file order.  Because the
+order is a sort by key, two subtests keep their relative order in any
+selection with the same seed: a narrower `--only`, a queue job, a
+retry.  ltvm computes the same order (`random_order.order`) on the
+host.  With no seed it picks one (`new_seed`, below 10^9), prints it on
+stderr with the replay command (the command line with `--random-seed
+N` in place of `--random-order`, less `--results-dir`), and keeps
+`random-order.json` (seed, suite, planned order of the requested or
+listed subtests, replay) in the run dir; the hook writes
+`random-order`, every subtest it ordered.  `summarize` adds
+`random_order` (`report`: applied, and whether the subtests the `out`
+file shows starting followed the plan); the text summary prints the
+seed, the check and the replay, and warns when the order differs or
+the hook did not run.  inputs.json has the seed and hook state under
+`random_inputs.subtest_order` and the variables in `env`;
+`run_record.diff` compares the seed but not the per-run paths.  Results
+are scored by name, so the order changes no count.
+
+In the queue the seed is the queue's (`config.random_order`, kept by
+`--resume`, which refuses a new one) and the shuffle is within a job:
+chunking, `--dial`, `--must-run`, subtest needs and placement pick each
+job's subtests in file order first, so `tests`, `only` and the plan's
+spans stay in file order, and `order` in the job is its run order.
+Every job's run gets the seed (a job run whole too), and the worker's
+progress and `remainder` read the attempt's subtests in run order
+(`run_order`): a crash retries from the interrupted subtest and the
+rest of the run order, a hang or loss from the one after.  Kept mounts
+and snapshots are unchanged: the mount-state check still decides
+whether a mount is reused.  Mandatory subtests are judged by name, so
+`--require` checks them whatever the order.  Each attempt's check is in
+summary.json (`jobs[].attempts[].random_order`), and `random_order`
+there has the seed, the replay and `not_as_planned` jobs; the job's
+`random-order.json` replays it alone as `ltvm suite run VM SUITE --only
+'<its subtests>' --random-seed N`.
+
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
 [ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than
