@@ -19,10 +19,9 @@ here starts, say so in its entry; when it lands, delete the entry.
 
 ## Higher priority
 
-- **`ltvm bisect` over subtests.**  `ltvm bisect commits` is in; a
-  second mode searches subtests instead of commits: find the earlier
-  subtests a failure needs (857 fails only after 51f), on the same
-  parallel machinery.  Cluster snapshots would make each step cheaper.
+- **Cluster snapshots for `ltvm bisect`.**  Each bisect run, and each
+  `bisect subtests` case on its fresh VM, pays create, deploy and mount;
+  restoring a mounted snapshot would cut that.
 - **Debug and coverage builds.**  One line of work: kernels and
   Lustre builds that find more bugs and say what ran.
   - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,

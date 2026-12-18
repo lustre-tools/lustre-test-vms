@@ -27,6 +27,7 @@ from ltvm_pkg.cli.bisect import (
     cmd_bisect_resume,
     cmd_bisect_status,
     cmd_bisect_stop,
+    cmd_bisect_subtests,
 )
 from ltvm_pkg.cli.build import (
     _do_build_container,
@@ -314,6 +315,7 @@ __all__ = [
     "cmd_bisect_resume",
     "cmd_bisect_status",
     "cmd_bisect_stop",
+    "cmd_bisect_subtests",
     "cmd_make_install",
     "cmd_make_reinstall",
     "cmd_make_uninstall",

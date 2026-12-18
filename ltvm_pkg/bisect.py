@@ -125,9 +125,12 @@ def short(sha: str) -> str:
 # -- judging a queue's runs ---------------------------------------------
 
 
-def matches(name: str, word: str) -> bool:
+def matches(name: str, word: str, exact: bool = False) -> bool:
     """Whether result row *name* is subtest *word*: the name itself, or
-    a lettered subtest of a bare number, as ONLY selects them."""
+    (unless *exact*) a lettered subtest of a bare number, as ONLY
+    selects them."""
+    if exact:
+        return name == word
     return name == word or (
         word[:1].isdigit()
         and word == suite_plan.basetest(word)
@@ -199,6 +202,7 @@ def judge_attempt(
     setup_fail_is_bad: bool = False,
     iterations: int = 1,
     suite: str | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """One attempt of a job, judged on the *decisive* subtests (a bare
     number stands for each of its lettered subtests): its outcome and
@@ -221,7 +225,7 @@ def judge_attempt(
         for t in s["subtests"]:
             name = suite_plan.subtest_name(t["name"])
             every.append({**t, "name": name})
-            if any(matches(name, w) for w in decisive):
+            if any(matches(name, w, exact) for w in decisive):
                 rows.append({**t, "name": name})
     failed = [r for r in rows if r.get("status") == "FAIL"]
     if failed and (verdict in VERDICTS or att.get("collected") is True):
@@ -248,7 +252,7 @@ def judge_attempt(
     ]
     if (
         last
-        and any(matches(last, w) for w in decisive)
+        and any(matches(last, w, exact) for w in decisive)
         and len(done_rows) < max(1, iterations)
     ):
         # Started and not finished: a crash after it ended (in the
@@ -301,7 +305,9 @@ def judge_attempt(
         out.update(outcome=INFRA, why="the suite failed with no failed subtest")
         return out
     absent = [
-        w for w in decisive if not any(matches(r["name"], w) for r in rows)
+        w
+        for w in decisive
+        if not any(matches(r["name"], w, exact) for r in rows)
     ]
     if absent:
         out.update(
@@ -341,6 +347,7 @@ def judge_queue(
     decisive: list[str],
     setup_fail_is_bad: bool = False,
     iterations: int = 1,
+    exact: bool = False,
 ) -> list[dict[str, Any]]:
     """Every run of a finished (or given up) queue: one record per job,
     from its last attempt that was not evicted; a job never run is
@@ -375,8 +382,11 @@ def judge_queue(
                 setup_fail_is_bad,
                 iterations,
                 job.get("suite"),
+                exact,
             )
         rec["commit"] = commit
+        if (job.get("bisect") or {}).get("case"):
+            rec["case"] = job["bisect"]["case"]
         rec["job"] = job["id"]
         out.append(rec)
     return out
@@ -639,7 +649,7 @@ class Bisect:
     def host_round(self, h: Host, rnd: dict[str, Any], shas: list[str]) -> None:
         q = rnd["queues"].get(h.name)
         if q is None or not q.get("qdir") and not q.get("skipped"):
-            built = self.build_all(h, rnd, shas)
+            built = self.build_all(h, rnd, self.to_build(h, rnd, shas))
             if not built:
                 self.log(f"{h.name}: nothing built; no runs")
                 with self.lock:
@@ -652,6 +662,17 @@ class Bisect:
         self.follow_queue(h, rnd, q)
 
     # -- building
+
+    def to_build(
+        self, h: Host, rnd: dict[str, Any], units: list[str]
+    ) -> list[str]:
+        """The commits *h* builds for the round's *units* (its commits)."""
+        return units
+
+    def build_key(self, h: Host, sha: str) -> str:
+        """Where a build is kept in the state: a commit is built on one
+        host."""
+        return sha
 
     def worktree_for(self, h: Host, sha: str, taken: set[str]) -> str:
         """The worktree *sha* builds in on *h*: the one holding it
@@ -718,20 +739,24 @@ class Bisect:
                 # Charged to the host by judge_round, with the cause.
                 self.log(f"{h.name}: {short(sha)}: {e}")
                 with self.lock:
-                    rnd.setdefault("build_errors", {})[sha] = str(e)[:300]
+                    rnd.setdefault("build_errors", {})[
+                        self.build_key(h, sha)
+                    ] = str(e)[:300]
                     self.save()
 
         def one_build(sha: str) -> None:
             tree = trees[sha]
-            prev = self.state["builds"].get(sha) or {}
+            key = self.build_key(h, sha)
+            prev = self.state["builds"].get(key) or {}
             if (
-                prev.get("round") == rnd["n"]
-                and prev.get("host") == h.name
+                prev.get("host") == h.name
                 and prev.get("tree") == tree
                 and self.state["worktrees"][h.name].get(tree) == sha
+                and (prev.get("round") == rnd["n"] or prev.get("ok"))
                 and (not prev.get("ok") or self.gits[h.name].holds(tree, sha))
             ):
-                # Built in this round before a resume, and still there.
+                # Built in this round before a resume, or built before
+                # and still checked out there, unchanged.
                 if prev.get("ok"):
                     built[sha] = tree
                 return
@@ -788,7 +813,7 @@ class Bisect:
                 + f" in {_fmt(took)}"
             )
             with self.lock:
-                self.state["builds"][sha] = {
+                self.state["builds"][key] = {
                     "host": h.name,
                     "ok": ok,
                     "kind": kind,
@@ -797,7 +822,7 @@ class Bisect:
                     "tree": tree,
                     "round": rnd["n"],
                 }
-                rnd.setdefault("build_seconds", {})[sha] = round(took, 1)
+                rnd.setdefault("build_seconds", {})[key] = round(took, 1)
                 self.save()
             if ok:
                 built[sha] = tree
@@ -814,6 +839,22 @@ class Bisect:
 
     # -- the queue
 
+    def queue_units(
+        self, h: Host, rnd: dict[str, Any], built: dict[str, str]
+    ) -> list[dict[str, Any]]:
+        """What the host's queue runs this round: per commit that built,
+        its runs of the test on its own tree."""
+        return [
+            {
+                "id": short(sha),
+                "tree": tree,
+                "only": list(self.cfg["only"]),
+                "runs": int(rnd["runs"][sha]),
+                "bisect": {"commit": sha},
+            }
+            for sha, tree in built.items()
+        ]
+
     def make_queue(
         self, h: Host, rnd: dict[str, Any], built: dict[str, str]
     ) -> tuple[dict[str, Any], str]:
@@ -828,14 +869,15 @@ class Bisect:
         env = list(c.get("env") or [])
         if int(c.get("iterations") or 1) > 1:
             env.append(f"ONLY_REPEAT={int(c['iterations'])}")
-        only = list(c["only"])
-        for sha, tree in built.items():
+        for u in self.queue_units(h, rnd, built):
+            sha = u["bisect"]["commit"]
             name = f"c{short(sha)}"
-            shapes[name] = {**shape0, "lustre_tree": tree}
-            for k in range(int(rnd["runs"][sha])):
+            shapes[name] = {**shape0, "lustre_tree": u["tree"]}
+            only = u["only"]
+            for k in range(u["runs"]):
                 jobs.append(
                     {
-                        "id": f"{short(sha)}-r{rnd['n']}-{k + 1}",
+                        "id": f"{u['id']}-r{rnd['n']}-{k + 1}",
                         "tag": c["suite"],
                         "kind": shape0["kind"],
                         "shape": name,
@@ -843,7 +885,7 @@ class Bisect:
                         "env": env,
                         "tests": only,
                         "only": only,
-                        "except": [],
+                        "except": list(u.get("except") or []),
                         "weights": {},
                         "est": int(c.get("est") or DEFAULT_EST),
                         "sources": {},
@@ -852,7 +894,7 @@ class Bisect:
                         "attempts": [],
                         "max_attempts": 1,
                         "fresh": bool(c.get("fresh_vm")),
-                        "bisect": {"commit": sha, "round": rnd["n"]},
+                        "bisect": {**u["bisect"], "round": rnd["n"]},
                     }
                 )
         cluster = shape0["kind"] == suite_shape.CLUSTER
@@ -1076,7 +1118,9 @@ class Bisect:
                             "outcome": INFRA,
                             "why": "the host's round failed: "
                             + (
-                                (rnd.get("build_errors") or {}).get(sha)
+                                (rnd.get("build_errors") or {}).get(
+                                    self.build_key(h, sha)
+                                )
                                 or "; ".join(errors)
                                 or "queue not run"
                             ),
@@ -1110,8 +1154,14 @@ class Bisect:
 
     # -- the end
 
+    def report(self) -> dict[str, Any]:
+        return build_report(self)
+
+    def report_text(self, rep: dict[str, Any]) -> list[str]:
+        return report_lines(rep)
+
     def finish(self) -> int:
-        report = build_report(self)
+        report = self.report()
         (self.bdir / REPORT).write_text(json.dumps(report, indent=1))
         with self.lock:
             self.state["finished"] = now() if not self.stopping else None
@@ -1124,7 +1174,7 @@ class Bisect:
         if self.use_json:
             print(json.dumps(report, indent=2))
         else:
-            print("\n".join(report_lines(report)))
+            print("\n".join(self.report_text(report)))
         st = report["result"]["status"]
         if st == "found":
             return EXIT_OK
@@ -1410,6 +1460,7 @@ def _words(values: list[str] | None) -> list[str]:
 
 
 def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """`bisect commits`: the test, then what every bisect takes."""
     script_text = None
     script_path = None
     if args.script:
@@ -1438,6 +1489,25 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         ]
         if stray:
             die(f"--judge {' '.join(stray)}: not in --only")
+    if args.ways < 1:
+        die("--ways must be at least 1")
+    return {
+        "suite": suite,
+        "only": only,
+        "judge": judge,
+        "script": script_text,
+        "script_path": script_path,
+        "ways": args.ways,
+        "check_ends": not args.no_check_ends,
+        # Runs that share a boot are not independent trials, and the
+        # confidence --fail-rate gives assumes they are.
+        "fresh_vm": args.fresh_vm or args.fail_rate is not None,
+        **run_config(args),
+    }
+
+
+def run_config(args: argparse.Namespace) -> dict[str, Any]:
+    """The policy, builds, machines and runs, as every bisect takes them."""
     if getattr(args, "arch", None):
         die(
             "ltvm bisect builds and runs for each host's own architecture; "
@@ -1488,27 +1558,15 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         die("--job-timeout must be a positive number of minutes")
     if args.disk_floor is not None:
         args.disk_floor = suite_queue._disk_floor_arg(args.disk_floor)
-    if args.ways < 1:
-        die("--ways must be at least 1")
     return {
-        "suite": suite,
-        "only": only,
-        "judge": judge,
-        "script": script_text,
-        "script_path": script_path,
         "env": env,
         "iterations": args.iterations,
         "policy": policy.to_dict(),
-        "ways": args.ways,
-        "check_ends": not args.no_check_ends,
         "target": target,
         "kernel": args.kernel,
         "zfs": args.zfs,
         "configure": args.configure,
         "shape": shape,
-        # Runs that share a boot are not independent trials, and the
-        # confidence --fail-rate gives assumes they are.
-        "fresh_vm": args.fresh_vm or args.fail_rate is not None,
         "slow": args.slow,
         "short_timeouts": args.short_timeouts,
         "debug_logs": args.debug_logs,
@@ -1673,15 +1731,39 @@ def load_state(bdir: Path) -> dict[str, Any]:
     return state
 
 
+def runner_for(bdir: Path, state: dict[str, Any], use_json: bool) -> Bisect:
+    """The runner a bisect directory's state belongs to."""
+    if state.get("kind") == "subtests":
+        from ltvm_pkg.bisect_deps import Deps
+
+        if "order" not in state.get("config", {}):
+            die(
+                f"{bdir} was started by an earlier ltvm bisect subtests, "
+                "whose cases ran under other rules; start it again"
+            )
+        return Deps(bdir, state, use_json)
+    return Bisect(bdir, state, use_json)
+
+
+def cmd_bisect_subtests(args: argparse.Namespace) -> int:
+    from ltvm_pkg.bisect_deps import cmd_bisect_subtests as cmd
+
+    return cmd(args)
+
+
 def cmd_bisect_resume(args: argparse.Namespace) -> int:
     bdir = _bdir_of(args.dir)
     held = suite_queue._lock(bdir)
     state = load_state(bdir)
     if args.ways is not None:
+        if state.get("kind") == "subtests":
+            die(
+                "--ways is for bisect commits; a subtests search runs each step whole"
+            )
         if args.ways < 1:
             die("--ways must be at least 1")
         state["config"]["ways"] = args.ways
-    b = Bisect(bdir, state, args.json)
+    b = runner_for(bdir, state, args.json)
     b.log(f"resuming {bdir}")
     return _run(b, held)
 
@@ -1689,14 +1771,14 @@ def cmd_bisect_resume(args: argparse.Namespace) -> int:
 def cmd_bisect_status(args: argparse.Namespace) -> int:
     bdir = _bdir_of(args.dir)
     state = load_state(bdir)
-    b = Bisect(bdir, state, args.json)
-    rep = build_report(b)
+    b = runner_for(bdir, state, args.json)
+    rep = b.report()
     rep["runner"] = suite_queue.runner_alive(bdir)
     if args.json:
         print(json.dumps(rep, indent=2))
     else:
         print("runner: " + ("running" if rep["runner"] else "not running"))
-        print("\n".join(report_lines(rep)))
+        print("\n".join(b.report_text(rep)))
     return EXIT_OK
 
 
