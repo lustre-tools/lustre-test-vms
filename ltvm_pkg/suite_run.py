@@ -277,6 +277,7 @@ def run_script(
     short_timeouts: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
+    stop_on_error: str | None = None,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -300,6 +301,10 @@ def run_script(
         auster += ["--start-at", start_at]
     if stop_at:
         auster += ["--stop-at", stop_at]
+    if stop_on_error:
+        # The suite exits at once, without cleanup, when one of these
+        # fails (auster's STOP_NOW_RC): the state stays for debugging.
+        auster += ["--stop-on-error", stop_on_error]
     lines = [
         "#!/bin/bash",
         *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
@@ -978,6 +983,7 @@ def start(
     short_timeouts: bool = False,
     keep_mounted: bool = False,
     reuse: bool = False,
+    stop_on_error: str | None = None,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -1008,6 +1014,7 @@ def start(
         short_timeouts=short_timeouts,
         keep_mounted=keep_mounted,
         reuse=reuse,
+        stop_on_error=stop_on_error,
     )
     boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
     r = _ssh(
