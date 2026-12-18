@@ -477,6 +477,8 @@ class Guest:
     - rebooted: nodes that rebooted under the run
     - hang: runs until the farm kills it
     - lost: the machine's QEMU goes at start
+    - server_lost: the QEMU of a node other than the run's goes at
+      start; the run itself hangs, waiting on it
     - silent: ssh stops answering at start, QEMU still up
     - start_error: start raises
     - after: a machine whose first start this one waits for
@@ -550,13 +552,15 @@ class Guest:
             }
             if script.get("lost"):
                 self.down.update(t.nodes)
+            if script.get("server_lost"):
+                self.down.update(n for n in t.nodes if n != t.exec_node)
             if script.get("silent"):
                 self.silent.add(t.name)
         self._event(t.name).set()
 
     def _gone(self, t: SuiteTarget) -> bool:
         with self.lock:
-            return bool(self.down & set(t.nodes)) or t.name in self.silent
+            return t.exec_node in self.down or t.name in self.silent
 
     def wait_for(
         self, t: SuiteTarget, run_id: str, seconds: int, **kw: Any
@@ -577,6 +581,10 @@ class Guest:
         if killed:
             # kill_command's rc=stopped, which _int reads as None.
             return [RunStatus(run_id, "done", rc=None)]
+        if r.get("server_lost"):
+            with self.lock:
+                gone = [n for n in t.nodes if n in self.down]
+            return [RunStatus(run_id, "running", unreachable=gone)]
         if r.get("hang"):
             return [RunStatus(run_id, "running")]
         return [
@@ -941,6 +949,22 @@ class TestFarm:
         assert "infrastructure trouble, not counted: 1 event(s)" in out
         assert "    ltvmf1: QEMU gone on ltvmf1" in out
         assert "FROZEN" not in out
+
+    def test_a_cluster_node_gone_under_the_run_is_infra(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        # The run's own node answers and the run "goes on", waiting on
+        # a server whose QEMU died: that is lost, not a slow batch.
+        guest.nodes_per = 2
+        guest.scripts = {"ltvmf1": [{"server_lost": True}, {"pass": True}]}
+        argv = ["--workers", "1", "--batch", "2", "--iterations", "2"]
+        farm, ops = _farm(tmp_path, guest, *argv)
+        assert _run(farm) == sf.EXIT_OK
+        _no_worker_error(farm)
+        t = Tally.from_dict(farm.state["workers"]["ltvmf1"]["tally"])
+        assert (t.iterations, t.reproductions, t.infra) == (2, 0, 1)
+        assert farm.state["events"][0]["reason"] == "QEMU gone on ltvmf1-n1"
+        assert ops.did("create", "ltvmf1") == 2
 
     def test_ssh_lost_is_infra_and_remade(
         self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch

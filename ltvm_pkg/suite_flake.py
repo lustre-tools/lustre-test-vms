@@ -439,7 +439,6 @@ class Farm:
             try:
                 suite_run.wait_for(t, run_id, WAIT_WINDOW)
                 st = suite_run.query(t, run_id, report_done=True)
-                silent_since = None
             except Unreachable:
                 if self.nodes_down(name):
                     return None, killed
@@ -453,6 +452,16 @@ class Farm:
                 return None, killed
             if status.state != "running" or status.rebooted:
                 return status, killed
+            # The run goes on on its node while another node of a
+            # cluster is gone or silent (a server whose QEMU died).
+            if status.unreachable:
+                if self.nodes_down(name):
+                    return None, killed
+                silent_since = silent_since or now()
+                if now() - silent_since > LOST_SECONDS:
+                    return None, killed
+            else:
+                silent_since = None
             try:
                 r = suite_run._ssh(
                     t.exec_node, progress_command(run_id), timeout=30
@@ -785,6 +794,12 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             )
     end = state.get("ended") or now()
     events = state.get("events", [])
+    tp = throughput(total.iterations, workers, end - state["started"])
+    stats = flake_stats.rate(total, conf)
+    # results.yml durations are whole seconds and leave out auster's own
+    # time, so a worker's real pace comes from its batch time.
+    per = tp["batch_seconds_per_iteration"]
+    stats["per_hour"] = 3600 / per if per else None
     return {
         "dir": str(fdir),
         "suite": cfg["suite"],
@@ -795,7 +810,7 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "stop_reason": state.get("stop_reason"),
         "elapsed_seconds": end - state["started"],
         "total": {
-            **flake_stats.rate(total, conf),
+            **stats,
             "failures": total.failures,
             "crashes": total.crashes,
             "skips": total.skips,
@@ -805,9 +820,7 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "workers": workers,
         "frozen": frozen,
         "infra_events": [e for e in events if e["kind"] == "infra"],
-        "throughput": throughput(
-            total.iterations, workers, end - state["started"]
-        ),
+        "throughput": tp,
     }
 
 
