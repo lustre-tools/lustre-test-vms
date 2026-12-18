@@ -406,7 +406,6 @@ ltvm cluster status <name>      Nodes, targets, recovery and client imports
 ltvm cluster snapshot <name> [tag]  Save the running cluster whole (RAM,
                                 devices, disks); --list, --delete TAG
 ltvm cluster restore <name> <tag>   Bring it back to that moment, mounted
-                                (--wait-recovery SECS waits for recovery)
 ltvm cluster failover <name> <node> [--how H]   Fault a server, mount on partner
 ltvm cluster failback <name> <node>             Restore it, move targets back
 ltvm cluster exec <name> <role> <cmd>...   Run on every node with that role

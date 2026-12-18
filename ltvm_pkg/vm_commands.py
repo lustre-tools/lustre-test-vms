@@ -2481,8 +2481,11 @@ def cmd_destroy(args: argparse.Namespace) -> None:
     # A cluster whose nodes were destroyed one by one would otherwise
     # keep its record, and `cluster create` of the same name refuses.
     if getattr(args, "drop_cluster_records", True):
+        from . import mem_snapshot
+
         for cname in drop_orphan_clusters(set(args.names)):
             print(f"removed cluster record {cname}: all its VMs are gone")
+            mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cname)
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
@@ -3733,6 +3736,8 @@ def _triage_vmcore(
 def cmd_snapshot(args: argparse.Namespace) -> None:
     vm_claim.require(args.name, "snapshot")
     vm = VMInfo.load(args.name)
+    if args.tag and not getattr(args, "delete", None):
+        _refuse_memory_tag(args.tag, "create")
 
     # --delete: remove a named snapshot from the overlay.  Kept small
     # on purpose: no VM restart dance since qemu-img snapshot -d works
@@ -3791,6 +3796,10 @@ def _refuse_memory_tag(tag: str, verb: str) -> None:
             f"'{tag[len(prefix) :]}'; {verb} it with --memory, or with "
             f"ltvm cluster snapshot/restore for a cluster"
         )
+    if tag.isdigit():
+        # qemu-img takes a number as a snapshot ID before a tag, which
+        # can select a memory snapshot's root disk.
+        die(f"'{tag}' is a number, which qemu-img reads as a snapshot ID")
 
 
 def _parse_snapshot_tags(qemu_img_output: str) -> set[str]:

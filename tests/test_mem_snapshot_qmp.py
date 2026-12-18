@@ -96,7 +96,9 @@ def test_pause_all_rolls_back(
     together = Barrier(len(nodes), timeout=5)
     script = ScriptedQmp(
         mds=[("stop", {}), ("cont", {})],
-        oss=[("stop", RuntimeError("stop failed"))],
+        # A stop that failed may still have paused the node (a lost
+        # reply), so it is resumed too.
+        oss=[("stop", RuntimeError("stop failed")), ("cont", {})],
         client=[("stop", {}), ("cont", resume_error)],
     )
 
@@ -119,7 +121,7 @@ def test_pause_all_rolls_back(
     assert all(name in str(caught.value) for name in expected)
     assert [command for _, command, _, _ in script.calls] == ["stop"] * 3 + [
         "cont"
-    ] * 2
+    ] * 3
     script.drained()
 
 
@@ -296,6 +298,9 @@ def test_save_ram_timeout_cancels(nodes: list[VMInfo], tmp_path: Path) -> None:
             ("query-migrate", {"status": "active"}),
             ("query-migrate", {"status": "active"}),
             ("migrate_cancel", {}),
+            # The guest is not resumed until the cancel has finished.
+            ("query-migrate", {"status": "cancelling"}),
+            ("query-migrate", {"status": "cancelled"}),
         ]
     )
     clock = FakeClock()
@@ -309,8 +314,9 @@ def test_save_ram_timeout_cancels(nodes: list[VMInfo], tmp_path: Path) -> None:
             clock=clock,
             sleep=clock.sleep,
         )
-    assert clock.now == 0.08
-    assert qmp.calls[-2][3] == pytest.approx(0.03)
+    assert clock.now == pytest.approx(0.13)
+    assert qmp.calls[-4][3] == pytest.approx(0.03)
+    assert qmp.calls[-3][1] == "migrate_cancel"
     qmp.drained()
 
 

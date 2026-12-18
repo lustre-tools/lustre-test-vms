@@ -113,18 +113,28 @@ Restore:
    Their state is being thrown away, so there is no guest sync.
 3. Apply each root disk's internal snapshot and copy each data disk
    back.
-4. Start each node's QEMU with its normal command line plus `-S
-   -incoming defer`, then `migrate-incoming` from its RAM file, all
-   nodes in parallel, and wait until each is `paused`.
+4. Start each node's QEMU, one after another, with its normal command
+   line plus `-S -incoming defer`.  Then `migrate-incoming` from each
+   RAM file, all nodes in parallel, and wait until each is `paused`.
 5. QMP `cont` on every node together.
 
-Each node's deploy lock is held throughout, so a deploy cannot write
-into a node while it is saved or put back.
+Each node's deploy lock is held throughout, and the restored deploy
+records are written before it is released, so a deploy cannot write
+into a node while it is saved or put back.  Two gaps remain.  `ltvm
+start`, `stop` and `set` do not take that lock, so one run by hand on a
+node while it is being restored races the restore.  And `cluster
+deploy` writes its cluster record after the per-node locks are
+released, so a snapshot taken in that moment can record the previous
+deploy's cluster fields.
 
-A failed snapshot deletes what it wrote and resumes every node.  A
-failed restore stops every node it started and says so: their old state
-is gone, and their disks may be part restored.  Restore again to fix
-it; a plain `ltvm start` would boot whatever mix is on disk.
+A snapshot needs every node `running`: one paused (by the suite queue,
+or by hand) is refused rather than resumed.  A failed or interrupted
+snapshot (Ctrl-C included) deletes what it wrote and resumes every
+node it tried to pause, including one whose `stop` reply was lost.  A
+failed or interrupted restore stops every node and says so, naming any
+that would not stop: their old state is gone, and their disks may be
+part restored.  Restore again to fix it; a plain `ltvm start` would
+boot whatever mix is on disk.
 
 ### Clocks
 
@@ -171,17 +181,20 @@ Refused, each naming the node and the feature:
   state is in shmrdmad, outside QEMU, with RAM shared with the daemon.
 - `--p2pmem` (ivshmem on shared memory), passthrough NICs (vfio) and
   local NVMe disks (QEMU's NVMe device cannot migrate).
-- macOS hosts.
-- A stopped node, a failover partner whose primary is not in the
+- macOS hosts, and hosts that run VMs as root (the classic layout
+  without `sudo ltvm install`, or ltvm run under sudo).  There QEMU
+  writes its RAM file 0600 as root and the overlays directory is
+  root's, so the user's ltvm can neither finish nor restore the
+  snapshot.
+- A stopped or paused node, a failover partner whose primary is not in the
   snapshot, and `vm snapshot --memory` of a cluster node (restored alone
   it would rewind under its peers).
 
 Allowed but not yet run end to end: failover pairs (both QEMUs are
 stopped before their one shared disk is replaced, and both reopen the
-copy), SoftRoCE and extra TCP NICs, aarch64 guests, `--disk-prealloc`
-disks (copied without holes), and a VM whose QEMU runs as root.  QEMU
-creates the RAM file 0600 as the user it runs as, so a snapshot taken by
-a root QEMU can only be restored by one.
+copy; a test cluster for this was refused for host memory and not
+run), SoftRoCE and extra TCP NICs, aarch64 guests, and
+`--disk-prealloc` disks (copied without holes).
 
 ### Repeated restores
 
@@ -198,10 +211,25 @@ shmrdmad sockets, owner).  A restore refuses before anything is stopped
 when any of them differs, naming the field: vCPUs, memory, NUMA, NICs,
 MAC and IP, disk counts and sizes, disk cache and prealloc, kernel and
 image identity, creation time (a VM destroyed and made again), and the
-rest.  It also refuses when the cluster's node list changed, the QEMU
-build changed (ltvm's machine type is unversioned, so another QEMU may
-not load the state), a RAM file's size is not what was written, a disk
-copy is missing, or an overlay lacks its internal snapshot.  The deploy
+rest.  It also refuses when the cluster's node list changed, the
+nodes' data disk paths changed, the QEMU build changed (ltvm's machine
+type is unversioned, so another QEMU may not load the state), a RAM
+file's or disk copy's size is not what was written, a disk copy is
+missing, an overlay lacks its internal snapshot, or the base image or
+kernel fails the check a start makes.  Two host settings that change
+the QEMU command line without being in `.info` are recorded and
+compared as well: the machine type and the free page reporting
+balloon (a migration stream with the balloon does not load into a
+QEMU without it).  A snapshot is refused when a node's running QEMU
+is older than the installed one, which is the one a restore would
+start.
+
+These checks are not a full fingerprint of the virtual hardware.  A
+change to how ltvm builds the QEMU command line, between the ltvm that
+took a snapshot and the one restoring it, can still pass them; QEMU
+then refuses the stream, the restore fails after the disks were put
+back, and the nodes are left stopped.  Sizes are checked, not
+checksums, so a disk copy damaged in place is not caught.  The deploy
 record (`LAST_DEPLOY`, `BUILD_PATH`, `KVER`, and the cluster's deploy
 fields) is written back, since the disks now hold that deploy.
 
