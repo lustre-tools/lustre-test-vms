@@ -807,6 +807,19 @@ ltvm suite collect co1-single $id    # logs to ./ltvm-suite/..., summary
 ltvm suite collect co1-single $id --debug-logs   # the debug logs as well
 ```
 
+A `--only` run reports each requested subtest as passed, failed,
+skipped (with the reason) or missing (a typo, or the run stopped
+first): `requested: 2 of 5 passed` and a warning in the text summary,
+`requested.not_passed` under `--json`. Setup and cleanup rows are not
+counted as passes. Without `--require` such a run still exits 0 when
+nothing failed; to make it fail, add `--require` (every requested
+subtest must pass) or `--require ran` (skips allowed, missing not),
+which exit 5 when unmet:
+
+```bash
+ltvm suite run co1-single sanity --only '24H 100' --wait --require
+```
+
 Split a suite with `--start-at`/`--stop-at` (or `--only`, `--except`),
 never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
 before each suite, so as environment they ran the whole suite on every

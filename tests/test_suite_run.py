@@ -461,7 +461,9 @@ class TestResults:
         logs.mkdir(parents=True)
         shutil.copy(FIXTURE, logs / "results.yml")
         s = suite_run.summarize(tmp_path)
-        assert s["counts"] == {"PASS": 6, "FAIL": 1, "SKIP": 2}
+        # setup and cleanup rows, the nested suite's included, apart.
+        assert s["counts"] == {"PASS": 2, "FAIL": 1, "SKIP": 2}
+        assert s["framework"] == {"PASS": 4}
         assert [(f["suite"], f["name"]) for f in s["failures"]] == [
             ("sanity", "test_39r")
         ]
@@ -852,7 +854,7 @@ class TestCmdRun:
         )
         assert rc == 0
         assert claimed == [["co1-single"]]
-        node, cmd, stdin = guest.calls[-1]
+        node, cmd, stdin = next(c for c in guest.calls if "keyctl" in c[1])
         assert node == "co1-single"
         assert "keyctl session -" in cmd
         assert stdin is not None
@@ -1005,7 +1007,7 @@ class TestCmdRun:
         assert rc == suite_run.EXIT_ERROR
         out = capsys.readouterr().out
         assert "== t 1 ==" in out
-        assert "6 pass, 1 fail, 2 skip" in out
+        assert "2 pass, 1 fail, 2 skip" in out
         assert "FAIL sanity test_39r (12s): atime not updated on disk" in out
         # Under the working directory, named in full at both ends.
         (dest,) = dests
@@ -1268,7 +1270,7 @@ class TestCmdCollect:
         cap = capsys.readouterr()
         data = json.loads(cap.out)
         assert data["status"]["state"] == "done"
-        assert data["counts"] == {"PASS": 6, "FAIL": 1, "SKIP": 2}
+        assert data["counts"] == {"PASS": 2, "FAIL": 1, "SKIP": 2}
         assert data["failures"][0]["name"] == "test_39r"
         assert data["dest"] == str(dest)
         assert f"collecting {RID} to {dest}" in cap.err

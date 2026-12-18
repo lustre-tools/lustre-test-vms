@@ -3767,6 +3767,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --wait, stop waiting after SECONDS (the suite keeps "
         "running)",
     )
+    srp.add_argument(
+        "--require",
+        nargs="?",
+        const="pass",
+        default=None,
+        choices=("pass", "ran"),
+        help="With --wait and --only, exit 5 unless every requested "
+        "subtest passed (pass, the default) or ran without failing, a "
+        "skip allowed (ran); a missing subtest fails both",
+    )
     _srp_results = srp.add_argument(
         "--results-dir",
         dest="results_dir",

@@ -2011,6 +2011,37 @@ become auster's own options: auster's `run_suites()` unsets ONLY,
 EXCEPT, START_AT and STOP_AT before each suite, so `run` takes them out
 of `--env` and passes them as options (`suite_run.split_selection()`).
 
+**Requested subtests and `--require`**
+([ltvm_pkg/suite_require.py](ltvm_pkg/suite_require.py)).  results.yml
+has a row for the framework's setup and cleanup, and none for a name
+the suite does not have or a subtest the run never reached, so `--only
+"24H 100 99999"` on one VM used to exit 0 with "2 pass, 2 skip" while
+nothing asked for ran.  `summarize` now counts setup and cleanup rows
+under `framework`, not in `counts` (a failed setup is still a failure;
+the queue's per-job counts change the same way).  A run with an
+explicit selection (`--only`, or `ONLY=`/`<suite>_ONLY=` in `--env`)
+reads the suite's script and `.ltsh` files from the target before it
+starts (`deployed_subtests`, one ssh; a wrapping suite's too),
+resolves the words as build_test_filter does (a bare number takes its
+lettered subtests, `N-M` a numeric span), narrows them by `--except`,
+`--start-at` and `--stop-at`, warns at once about a word naming no
+subtest, and keeps the result as `requested.json` in the run dir (and
+the collected dir), so `suite collect` judges it too.  The summary's
+`requested` (null for a run without a selection) gives each requested
+subtest as passed, failed, skipped (with the framework's reason) or
+missing (an unknown name, or the run ended first), its counts and
+`not_passed`; the text summary prints `requested: N of M passed` and a
+warning listing the rest.  A suite whose subtests cannot be listed
+takes each word as a name and matches rows as the framework would.
+`--require [pass|ran]` (with `--wait`; refused without a selection)
+exits 5 (`EXIT_UNMET`) when the requested subtests are not met: `pass`
+(the default) wants every one passed, `ran` accepts a skip but not a
+missing one.  A failed subtest, a died run or a failed setup still
+exits 1, as before.  JSON adds `require` and `unmet`.  Runs without a
+selection (whole suites, spans) behave as before: their skips are
+legal.  The queue has its own check (planned subtests with no result
+fail it) and takes no `--require`.
+
 Collected results go to `./ltvm-suite/<target>/<run-id>/` under the
 working directory (`suite_run.results_root()`), where people look for
 them.  `--results-dir DIR` (on `collect`, where `--dest` is its old
