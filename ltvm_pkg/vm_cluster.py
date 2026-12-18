@@ -2844,7 +2844,7 @@ def _configure_cluster(
         except VMNotFound:
             continue
         disk_sizes[node.name] = vm.disk_size
-        if vm.ost_pi:
+        if node.is_oss and vm.ost_pi:
             ost_pi[node.name] = vm.ost_pi
             try:
                 nvme_pi.require_devices(vm.ip, node.name, vm.ost_disks)

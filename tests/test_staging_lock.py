@@ -502,6 +502,7 @@ class TestClusterDeploy:
             variant="base",
             kernel=f"/a/kernels/{kernel_dir}/vmlinuz",
             ip="10.0.0.5",
+            ost_pi="",
         )
         seen: dict = {"streams": []}
 
@@ -581,6 +582,7 @@ class TestClusterDeploy:
             variant="base",
             kernel="/a/kernels/5.14-rhel9.7/vmlinuz",
             ip="10.0.0.5",
+            ost_pi="",
         )
         with (
             patch.object(ClusterInfo, "load", return_value=cluster),
