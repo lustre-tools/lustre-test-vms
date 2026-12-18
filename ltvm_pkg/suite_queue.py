@@ -742,10 +742,16 @@ class Ops:
         found = suite_run.query(self._t(vm), run_id, report_done=True)
         return found[0] if found else None
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self, vm: str, run_id: str, dest: Path, timeout: float | None = None
+    ) -> bool:
         try:
             suite_run.collect(
-                self._t(vm), run_id, dest, bool(self.cfg.get("debug_logs"))
+                self._t(vm),
+                run_id,
+                dest,
+                bool(self.cfg.get("debug_logs")),
+                timeout=timeout,
             )
         except (SystemExit, OSError, Unreachable, subprocess.SubprocessError):
             return False

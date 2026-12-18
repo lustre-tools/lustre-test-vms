@@ -762,17 +762,27 @@ def count_debug_logs(t: SuiteTarget, run_id: str) -> tuple[int, int] | None:
 
 
 def collect(
-    t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    debug_logs: bool = False,
+    timeout: float | None = None,
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
-    were and they could be counted."""
+    were and they could be counted.  With *timeout*, rsync gives up
+    after that long, or after 5 minutes without I/O
+    (subprocess.TimeoutExpired)."""
     dest.mkdir(parents=True, exist_ok=True)
+    argv = rsync_argv(t, run_id, dest, debug_logs)
+    if timeout is not None:
+        argv.insert(1, "--timeout=300")
     try:
         r = subprocess.run(
-            rsync_argv(t, run_id, dest, debug_logs),
+            argv,
             capture_output=True,
             text=True,
             start_new_session=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         die("rsync is not installed on this host")
