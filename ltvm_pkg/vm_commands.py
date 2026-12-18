@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import itertools
 import json
 import os
 import re
@@ -3042,6 +3043,9 @@ def _qmp_nmi(qmp_path: Path) -> None:
     qmp_execute(qmp_path, "inject-nmi")
 
 
+_QMP_IDS = itertools.count(1)
+
+
 def qmp_execute(
     qmp_path: Path,
     command: str,
@@ -3088,20 +3092,37 @@ def qmp_execute(
         # frame so we don't lose data spilled past the newline.
         _, _, rest = bytes(data).partition(b"\n")
         buf = bytearray(rest)
-        # Negotiate capabilities and read the response (one full line).
-        s.sendall(json.dumps({"execute": "qmp_capabilities"}).encode() + b"\n")
-        _recv_json_line(s, buf)
-        request: dict[str, Any] = {"execute": command}
+        tag = f"ltvm-{os.getpid()}-{next(_QMP_IDS)}"
+
+        def reply(rid: str) -> dict[str, Any]:
+            # Skip async events (e.g. NMI, RESET), and the reply to a
+            # request another client sent before it gave up: QEMU can
+            # run that request after this connection opened (a busy
+            # main loop, as while it loads a memory snapshot), and the
+            # reply then comes here.  QMP responses carry "return" or
+            # "error", and the request's "id".
+            while True:
+                got = _recv_json_line(s, buf)
+                if ("return" in got or "error" in got) and got.get(
+                    "id", rid
+                ) == rid:
+                    return got
+
+        s.sendall(
+            json.dumps(
+                {"execute": "qmp_capabilities", "id": f"{tag}-caps"}
+            ).encode()
+            + b"\n"
+        )
+        # A stale qmp_capabilities leaves this connection negotiated
+        # already, which QEMU answers with an error: either way the
+        # connection takes commands now.
+        reply(f"{tag}-caps")
+        request: dict[str, Any] = {"execute": command, "id": tag}
         if arguments:
             request["arguments"] = arguments
         s.sendall(json.dumps(request).encode() + b"\n")
-        # Skip async events (e.g. NMI, RESET) until we get the response
-        # frame for our request.  QMP responses always carry "return" or
-        # "error"; events carry "event" instead.
-        while True:
-            result = _recv_json_line(s, buf)
-            if "return" in result or "error" in result:
-                break
+        result = reply(tag)
         if "error" in result:
             raise RuntimeError(
                 result["error"].get("desc", str(result["error"]))

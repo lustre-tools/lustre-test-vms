@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import subprocess
@@ -2379,6 +2380,34 @@ class TestQmpNmi:
             pytest.raises(RuntimeError, match="inject-nmi not supported"),
         ):
             vm_commands._qmp_nmi(qmp)
+
+    def test_skips_a_stale_reply_and_negotiation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QEMU busy loading a snapshot can run a request another client
+        gave up on after this connection opened: its reply comes here,
+        and its qmp_capabilities leaves this one negotiated already."""
+        monkeypatch.setattr(vm_commands, "_QMP_IDS", itertools.count(7))
+        monkeypatch.setattr(vm_commands.os, "getpid", lambda: 1)
+        frames = [
+            b'{"QMP": {"version": "8"}}\n',
+            b'{"return": {}, "id": "ltvm-9-1-caps"}\n',
+            b'{"event": "RESUME"}\n',
+            b'{"error": {"class": "CommandNotFound", "desc": "Capabilities '
+            b'negotiation is already complete, command ignored"}, '
+            b'"id": "ltvm-1-7-caps"}\n',
+            b'{"return": {"status": "running"}, "id": "ltvm-9-1"}\n',
+            b'{"return": {"status": "paused"}, "id": "ltvm-1-7"}\n',
+        ]
+        sock = self._fake_socket(frames)
+        with patch("socket.socket", return_value=sock):
+            got = vm_commands.qmp_execute(tmp_path / "q.qmp", "query-status")
+        assert got == {"status": "paused"}
+        sent = [json.loads(c.args[0]) for c in sock.sendall.call_args_list]
+        assert [m["execute"] for m in sent] == [
+            "qmp_capabilities",
+            "query-status",
+        ]
 
     def test_socket_closed_before_greeting_raises(self, tmp_path: Path) -> None:
         qmp = tmp_path / "q.qmp"
