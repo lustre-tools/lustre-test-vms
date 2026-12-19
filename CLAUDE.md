@@ -1516,6 +1516,42 @@ side, the sanity subset of
 against 178 s on 4-vCPU guests (251 host CPU-s against 300), and 185 s
 against 183 s on 2-vCPU ones: pin VMs of 4 vCPUs or more.
 
+**L3 binding:** every VM's QEMU runs on the CPUs of one L3 cache group
+(an EPYC CCX), by default on a bare-metal Linux host with more than one
+([ltvm_pkg/l3_bind.py](ltvm_pkg/l3_bind.py)).  `--l3-bind` /
+`--no-l3-bind` (`create`, `cluster create`; `vm set --l3-bind
+on|off|default` on a stopped VM) is `L3_BIND` in the `.info` (1, 0, or
+empty for the host's `[host] l3_bind = on|off` in /etc/ltvm.conf, on
+unless set).  The groups come from
+`/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, less CPUs
+outside ltvm's own affinity.  Inside `_launch_lock` each start takes the
+group with the fewest vCPUs of running ltvm VMs bound to it (`L3_CPUS`
+in their `.info`, which `kill_qemu` clears; a pinned VM counts against
+each group its `PIN_CPUS` touch), then one whose NUMA node has the
+guest's memory free (`MemFree` in the node's sysfs `meminfo`), then the
+least busy over 0.2 s of `/proc/stat`, within `--host-node`'s node if
+set.  QEMU starts under
+`taskset -c <group>` (with `--host-node` and a QEMU without libnuma,
+`numactl --physcpubind --membind`), so every thread, vCPUs included,
+inherits it from the start and guest memory faults in on the group's
+node while that node has free memory (it is not bound there: a full
+node spills to another, as for any process, which is why the choice
+looks at free memory); nothing is moved afterwards.  Not bound: a `--pin` VM (pinning
+is finer and wins), a VM with more vCPUs than a group has CPUs, and
+any VM on macOS, on a host that is itself a VM (`l3_bind.host_is_vm`,
+the `hypervisor` cpuinfo flag: WSL2, cloud, nested) or on a host with
+one group; a note says so only when the VM asked by name.  `ltvm list`
+shows `l3=<cpus>` (`l3_cpus` in `--json`), and the start prints the
+group.  A snapshot restore starts QEMU through the same path, so the
+VM is bound again (`L3_BIND` and `L3_CPUS` are not part of the
+config a restore compares).  On Sookie (16 groups of 4 cores, 8
+threads), with about two 4-vCPU VMs per group running whole suites,
+bound VMs took 9% less QEMU host CPU and 5% less wall time than
+unbound ones, and 16% less CPU bound and tickless
+([docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md), which also has
+the sanity 101h repeat that cleared binding as a default: a rare flake
+after 101g's remount, bound or not).
+
 **NMI:** an x86 guest boots with the NMI panic knobs set
 (`qemu_run.NMI_PANIC_ARGS`: `unknown_nmi_panic` and `sysctl.kernel.*`
 on the cmdline, which needs 5.8; create and start also write

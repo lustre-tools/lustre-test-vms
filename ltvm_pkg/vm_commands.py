@@ -1134,6 +1134,7 @@ def _allocate_and_persist_vm(
             shmrdma=getattr(args, "shmrdma", "") or "",
             host_node=getattr(args, "host_node", -1),
             pin=getattr(args, "pin", None),
+            l3_bind=getattr(args, "l3_bind", None),
             page_reporting=getattr(args, "page_reporting", None),
             guest_reclaim=getattr(args, "guest_reclaim", None),
             kdump=getattr(args, "kdump", None),
@@ -1262,6 +1263,7 @@ def _print_create_plan(
         "numa_dist": getattr(args, "numa_dist", "") or "",
         "no_ksm": bool(getattr(args, "no_ksm", False)),
         "pin": getattr(args, "pin", None),
+        "l3_bind": getattr(args, "l3_bind", None),
         "page_reporting": getattr(args, "page_reporting", None),
         "guest_reclaim": getattr(args, "guest_reclaim", None),
         "kdump": getattr(args, "kdump", None),
@@ -1300,6 +1302,8 @@ def _print_create_plan(
         print(f"  ksm:     {_NO_KSM_DESC}")
     if plan["pin"] is not None:
         print(f"  pin:     {'on' if plan['pin'] else 'off'}")
+    if plan["l3_bind"] is not None:
+        print(f"  l3 bind: {'on' if plan['l3_bind'] else 'off'}")
     if plan["page_reporting"] is not None:
         print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
     if plan["guest_reclaim"] is not None:
@@ -2790,6 +2794,8 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "kdump": vm.kdump,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
+                "l3_bind": vm.l3_bind,
+                "l3_cpus": vm.l3_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
                 "ost_disks": vm.ost_disks,
                 "nvme_sizes": vm.nvme_sizes,
@@ -2893,6 +2899,8 @@ def cmd_list(args: argparse.Namespace) -> None:
                 cluster += " no-ksm"
             if e.get("pin_cpus"):
                 cluster += f" pinned={e['pin_cpus']}"
+            if e.get("l3_cpus"):
+                cluster += f" l3={e['l3_cpus']}"
             print(
                 f"{e['name']:<20} {e['ip']:<18} {shown:<8} "
                 f"{os_id:<8} {disks:<14} mem={mem:<12} "
@@ -4014,6 +4022,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
+    l3 = getattr(args, "l3_bind", None)
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
     kdump = getattr(args, "kdump", None)
@@ -4037,6 +4046,7 @@ def cmd_set(args: argparse.Namespace) -> None:
         and p2p is None
         and ksm is None
         and pin is None
+        and l3 is None
         and reporting is None
         and reclaim is None
         and kdump is None
@@ -4045,8 +4055,9 @@ def cmd_set(args: argparse.Namespace) -> None:
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --page-reporting, --guest-reclaim, "
-            "--kdump, --eth0-speed and/or --current-kernel"
+            "--p2pmem, --ksm, --pin, --l3-bind, --page-reporting, "
+            "--guest-reclaim, --kdump, --eth0-speed and/or "
+            "--current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -4115,6 +4126,13 @@ def cmd_set(args: argparse.Namespace) -> None:
                     f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}"
                 )
                 vm.pin = want
+        if l3 is not None:
+            want = {"on": True, "off": False, "default": None}[l3]
+            if want != vm.l3_bind:
+                changes.append(
+                    f"l3 bind {_pin_label(vm.l3_bind)} -> {_pin_label(want)}"
+                )
+                vm.l3_bind = want
         if reporting is not None:
             want = {"on": True, "off": False, "default": None}[reporting]
             if want != vm.page_reporting:

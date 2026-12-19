@@ -75,6 +75,60 @@ Tickless was as fast as the periodic tick on whole suites and took 8%
 less host CPU, so it became the default.  The differences in wall time
 among the bound arms are within the 2 to 4 minutes between rounds.
 
+## L3 binding
+
+Binding each VM's QEMU to the CPUs of one L3 cache group is now the
+default on a bare-metal Linux host with more than one group
+(`ltvm_pkg/l3_bind.py`; CLAUDE.md "L3 binding").  On Zen 1 a group is
+one CCX: 4 cores, 8 threads, 8 MB of L3; Sookie has 16.  Unbound, the
+scheduler moves a vCPU thread between CCXs and the guest loses its warm
+cache each time.  In the whole suite run above, binding alone took 9%
+off the QEMU processes' host CPU (5905 to 5389 CPU-s) and 5% off the
+wall time, with about two 4-vCPU VMs per group; tickless guests on top
+took it to 16%.  There a sampler set the affinity of every QEMU thread
+within 2 s of its start; ltvm starts QEMU under `taskset` instead.
+
+One subtest kept binding from being the default at first: sanity 101h
+("expected miss 1 but got 2", a readahead miss count) failed in 3 of 4
+rounds in two of the bound arms with the periodic tick, and never
+unbound or bound and tickless.  It has never failed in CI.  So it was repeated on 2026-12-19, on Sookie,
+Lustre d3c4863212 (2.17.63_105), rocky9 with the 9.7 kernel, 4 vCPU
+and 2 GiB per VM, three VMs per arm at once.  Six other 4-vCPU VMs ran
+whole suites beside them as load, bound to the same six L3 groups as
+the bound arms, so each group held one test VM and one load VM.  Other
+users' VMs ran unbound on the host as well (load average 15 to 25).
+
+| run | unbound, tickless | bound, tickless | bound, `nohz=off` |
+|---|---|---|---|
+| 101h alone, `ONLY_REPEAT=40` per VM | 0 of 120 | 0 of 120 | 0 of 120 |
+| 101g then 101h, 30 runs per VM | 1 of 90 | 0 of 90 | 1 of 90 |
+| sanity 0a..103a whole, one run per VM | 0 of 3 | 0 of 3 | 0 of 3 |
+
+101h alone never failed.  It fails only when it follows 101g, which
+remounts the client just before it, as in a whole sanity run, and then
+it failed once unbound and once bound with the periodic tick.  The
+six-way's 3 of 4 did not repeat: whole sanity runs passed 101h in all
+nine VMs.  So 101h is a rare flake of the remount before it, which
+binding does not cause, and the bound tickless arm, the new default,
+had no failure in 213 runs.  The scripts and per-run logs are in
+/home/paf/astra-runs/l3bind.
+
+Checked on Sookie with real VMs.  Six 4-vCPU VMs started one after
+another, with ltvm itself limited by `taskset` to three groups, took
+two per group, and every one of their QEMU threads (15 to 35 per VM)
+had its group's CPUs.  Then, with all 16 groups, four VMs took four
+groups on three nodes, `ltvm list` showed `l3=<cpus>`, and each one's
+memory was on its group's node (340 to 357 MB there, under 10 MB
+elsewhere), where a `--no-l3-bind` VM's was spread over five nodes.  A
+12-vCPU VM and the `--no-l3-bind` VM ran on all 128 CPUs, a stopped
+and started VM was bound again (to another group), and so was a VM
+restored from a memory snapshot.
+
+Most of Sookie's nodes had under 200 MB free during this, and a process
+whose node is full gets its memory from another node.  So the choice
+of group, after the count of bound vCPUs, prefers a node with the
+guest's memory free.
+
 ## Nested hosts
 
 Before tickless became the default everywhere, ltvm kept guests

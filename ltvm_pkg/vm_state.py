@@ -751,6 +751,13 @@ class VMInfo:
     # The host CPUs this VM's QEMU was pinned to at its last start, a
     # cpulist.  They are held only while that QEMU runs.
     pin_cpus: str = ""
+    # --l3-bind / --no-l3-bind: True or False as the VM asked, None for
+    # the host's default ([host] l3_bind in /etc/ltvm.conf).  See
+    # l3_bind.py.
+    l3_bind: bool | None = None
+    # The L3 group's CPUs this VM's QEMU was bound to at its last start,
+    # a cpulist.  Held only while that QEMU runs.
+    l3_cpus: str = ""
 
     # P2PDMA memory (--p2pmem SIZE[:near=NIC]): an ivshmem device whose
     # BAR the guest's ltvm_p2pmem.ko publishes as P2P memory.  Empty is
@@ -937,6 +944,8 @@ class VMInfo:
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
             f"PIN={'' if self.pin is None else int(self.pin)}\n"
             f"PIN_CPUS={self.pin_cpus}\n"
+            f"L3_BIND={'' if self.l3_bind is None else int(self.l3_bind)}\n"
+            f"L3_CPUS={self.l3_cpus}\n"
             f"P2PMEM={self.p2pmem}\n"
             f"SHM_SOCKETS={'|'.join(self.shm_sockets)}\n"
             f"SHM_DAEMON={self.shm_daemon}\n"
@@ -1040,6 +1049,10 @@ class VMInfo:
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
         self._update_field("PIN_CPUS", cpus)
+
+    def update_l3_cpus(self, cpus: str) -> None:
+        self.l3_cpus = cpus
+        self._update_field("L3_CPUS", cpus)
 
     def update_last_boot(self, epoch: int) -> None:
         self.last_boot = epoch
@@ -1159,6 +1172,8 @@ class VMInfo:
             host_node=int(vals.get("HOST_NODE") or -1),
             pin=vals["PIN"] == "1" if vals.get("PIN") else None,
             pin_cpus=vals.get("PIN_CPUS", ""),
+            l3_bind=vals["L3_BIND"] == "1" if vals.get("L3_BIND") else None,
+            l3_cpus=vals.get("L3_CPUS", ""),
             p2pmem=vals.get("P2PMEM", ""),
             shm_sockets=[
                 s for s in vals.get("SHM_SOCKETS", "").split("|") if s
