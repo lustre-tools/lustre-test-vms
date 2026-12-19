@@ -563,6 +563,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
                 "vetoes": "2",
                 "nudges": "3",
                 "packets": "5",
+                "wall_ns": "busy 25\nsocket 5\nidle_lock_cpu_ns 1\n",
             }.items():
                 (guest.PARAMS / key).write_text(value)
         else:
@@ -605,6 +606,12 @@ def test_repeated_cleanup(
         stats = json.loads((tmp_path / "timewarp.json").read_text())
         assert stats["run_id"] == tmp_path.name
         assert stats["jumps"] == 4 and stats["skipped_ns"] == 20
+        assert stats["packets"] == 5
+        assert stats["wall_ns"] == {
+            "busy": 25,
+            "socket": 5,
+            "idle_lock_cpu_ns": 1,
+        }
         assert stats["wall_ahead_ns"] == (i * 20 if mounted else 0)
         assert (guest.IPV4 / guest.KEEPALIVE[0]).read_text() == "7200\n"
         assert guest.STATE.exists() == mounted
@@ -850,7 +857,7 @@ def test_socket_appears_between_renewals(
     assert (tmp_path / "grant").read_text() == "44"
     (tmp_path / "tcp").write_text(f"header\n0: 01:22 02:42 {state}\n")
     guest.renew()
-    assert (tmp_path / "grant").read_text() == "0"
+    assert (tmp_path / "grant").read_text() == "socket"
 
 
 @pytest.mark.parametrize(("freq", "tick"), [(1, 10000), (0, 9999)])

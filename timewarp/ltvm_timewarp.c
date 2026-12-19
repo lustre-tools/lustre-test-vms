@@ -34,6 +34,75 @@ static unsigned long allowed, lease_end;
 static unsigned int external_connects;
 static bool selected;
 
+enum wall_reason {
+	WALL_BUSY,
+	WALL_JUMP,
+	WALL_SOCKET,
+	WALL_PACKET,
+	WALL_LEASE,
+	WALL_CONNECTING,
+	WALL_OVERFLOW,
+	WALL_REFRESH,
+	WALL_RUNNABLE,
+	WALL_IOWAIT,
+	WALL_BLOCK,
+	WALL_INTERRUPT,
+	WALL_STALE,
+	WALL_NO_EVENT,
+	WALL_SHORT,
+	WALL_BUDGET,
+	WALL_REASONS,
+};
+
+static const char * const wall_names[WALL_REASONS] = {
+	[WALL_BUSY] = "busy",
+	[WALL_JUMP] = "jump_to_idle_hook",
+	[WALL_SOCKET] = "socket",
+	[WALL_PACKET] = "packet",
+	[WALL_LEASE] = "lease",
+	[WALL_CONNECTING] = "connecting",
+	[WALL_OVERFLOW] = "overflow",
+	[WALL_REFRESH] = "refresh",
+	[WALL_RUNNABLE] = "runnable",
+	[WALL_IOWAIT] = "iowait",
+	[WALL_BLOCK] = "block",
+	[WALL_INTERRUPT] = "interrupt",
+	[WALL_STALE] = "stale",
+	[WALL_NO_EVENT] = "no_event",
+	[WALL_SHORT] = "short",
+	[WALL_BUDGET] = "budget",
+};
+
+static cpumask_t in_idle;
+static u64 wall_ns[WALL_REASONS], wall_last, idle_lock_cpu_ns;
+static enum wall_reason wall_reason, no_grant = WALL_LEASE;
+
+static void wall_update(u64 now, enum wall_reason reason)
+{
+	if (wall_last && now >= wall_last)
+		wall_ns[wall_reason] += now - wall_last;
+	wall_last = now;
+	wall_reason = reason;
+}
+
+static int wall_get(char *buf, const struct kernel_param *kp)
+{
+	u64 ns[WALL_REASONS], lock_ns;
+	unsigned long flags;
+	int i, len = 0;
+
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	memcpy(ns, wall_ns, sizeof(ns));
+	lock_ns = idle_lock_cpu_ns;
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+	for (i = 0; i < WALL_REASONS; i++)
+		len += sysfs_emit_at(buf, len, "%s %llu\n", wall_names[i], ns[i]);
+	return len + sysfs_emit_at(buf, len, "idle_lock_cpu_ns %llu\n", lock_ns);
+}
+
+static const struct kernel_param_ops wall_ops = { .get = wall_get };
+module_param_cb(wall_ns, &wall_ops, NULL, 0444);
+
 module_param(jumps, ulong, 0444);
 module_param(skipped_ns, ulong, 0444);
 module_param(longest_ns, ulong, 0444);
@@ -71,6 +140,8 @@ static void clock_disable(struct clocksource *cs)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&idle_lock, flags);
+	wall_update(real_ns(), WALL_BUSY);
+	wall_last = 0;
 	selected = false;
 	lease_end = 0;
 	raw_spin_unlock_irqrestore(&idle_lock, flags);
@@ -90,12 +161,21 @@ static struct clocksource source = {
 /* Only a fresh scan of the guest's sockets can release a network hold. */
 static int grant(const char *val, const struct kernel_param *kp)
 {
-	unsigned long flags, seq;
-	int rc = kstrtoul(val, 10, &seq);
+	unsigned long flags, seq = 0;
+	enum wall_reason refusal = WALL_LEASE;
+	int rc = 0;
+
+	if (sysfs_streq(val, "socket"))
+		refusal = WALL_SOCKET;
+	else if (sysfs_streq(val, "packet"))
+		refusal = WALL_PACKET;
+	else
+		rc = kstrtoul(val, 10, &seq);
 
 	if (rc)
 		return rc;
 	raw_spin_lock_irqsave(&idle_lock, flags);
+	no_grant = refusal;
 	allowed = seq;
 	lease_end = seq && selected ? real_ns() + 3 * NSEC_PER_SEC : 0;
 	raw_spin_unlock_irqrestore(&idle_lock, flags);
@@ -316,23 +396,39 @@ static void softirq_entry(void *data, unsigned int vec)
 	activity(raw_smp_processor_id());
 }
 
-static bool advance(unsigned int cpu, struct cpumask *stale)
+static enum wall_reason advance(unsigned int cpu, struct cpumask *stale)
 {
 	ktime_t first = KTIME_MAX;
 	s64 delta;
 	int c;
 
-	if (skipped_ns >= skip_limit_ns ||
-	    !lease_end || allowed != packets || real_ns() >= lease_end ||
-	    READ_ONCE(overflow) || external_connects ||
-	    !cpumask_equal(&halted, cpu_online_mask) ||
-	    need_resched() || running() || iowait() || atomic_read(&inflight))
-		return false;
+	if (!cpumask_equal(&in_idle, cpu_online_mask))
+		return WALL_BUSY;
+	if (skipped_ns >= skip_limit_ns)
+		return WALL_BUDGET;
+	if (!lease_end)
+		return no_grant;
+	if (allowed != packets)
+		return external_connects ? WALL_CONNECTING : WALL_PACKET;
+	if (real_ns() >= lease_end)
+		return WALL_LEASE;
+	if (READ_ONCE(overflow))
+		return WALL_OVERFLOW;
+	if (external_connects)
+		return WALL_CONNECTING;
+	if (!cpumask_equal(&halted, cpu_online_mask))
+		return WALL_REFRESH;
+	if (need_resched() || running())
+		return WALL_RUNNABLE;
+	if (iowait())
+		return WALL_IOWAIT;
+	if (atomic_read(&inflight))
+		return WALL_BLOCK;
 
 	for_each_online_cpu(c) {
 		/* An interrupt can run before the idle exit tracepoint. */
 		if (c != cpu && (ct_rcu_watching_cpu_acquire(c) & CT_RCU_WATCHING))
-			return false;
+			return WALL_INTERRUPT;
 	}
 	for_each_online_cpu(c) {
 		/* Another interrupt can end idle before the wake IPI arrives. */
@@ -346,49 +442,64 @@ static bool advance(unsigned int cpu, struct cpumask *stale)
 		cpumask_andnot(&halted, &halted, stale);
 		vetoes++;
 		nudges += cpumask_weight(stale);
-		return false;
+		return WALL_STALE;
 	}
 	if (running() || need_resched())
-		return false;
+		return WALL_RUNNABLE;
 	if (first == KTIME_MAX)
-		return false;
+		return WALL_NO_EVENT;
 
 	delta = first - ktime_get();
 	if (delta < 100 * NSEC_PER_USEC)
-		return false;
+		return WALL_SHORT;
 	delta = min_t(s64, delta, NSEC_PER_SEC);
 	delta = min_t(u64, delta, skip_limit_ns - skipped_ns);
 	smp_store_release(&skipped_ns, skipped_ns + delta);
 	longest_ns = max_t(unsigned long, longest_ns, delta);
 	jumps++;
 	cpumask_clear(&halted);
-	return true;
+	return WALL_JUMP;
 }
 
 static void idle(void *data, unsigned int state, unsigned int cpu)
 {
 	struct cpumask *stale = per_cpu_ptr(&stale_cpus, cpu);
 	unsigned long flags;
-	bool kick = false;
+	u64 before = READ_ONCE(selected) ? real_ns() : 0;
+	u64 now;
+	enum wall_reason reason = WALL_BUSY;
 
 	raw_spin_lock_irqsave(&idle_lock, flags);
+	now = selected ? real_ns() : 0;
+	if (before && now >= before)
+		idle_lock_cpu_ns += now - before;
+	if (state == (unsigned int)-1 || !state)
+		cpumask_clear_cpu(cpu, &in_idle);
+	else
+		cpumask_set_cpu(cpu, &in_idle);
 	if (state == (unsigned int)-1)
 		cpumask_clear_cpu(cpu, &pending_work);
 	if (state == (unsigned int)-1 || !state || need_resched() ||
 	    !llist_empty(per_cpu_ptr(call_queue, cpu)) ||
 	    !llist_empty(per_cpu_ptr(irq_work_queue, cpu))) {
 		cpumask_clear_cpu(cpu, &halted);
+		if (cpumask_equal(&in_idle, cpu_online_mask))
+			reason = need_resched() ? WALL_RUNNABLE : WALL_REFRESH;
+		if (now)
+			wall_update(now, reason);
 		raw_spin_unlock_irqrestore(&idle_lock, flags);
 		return;
 	}
 	per_cpu(deadline, cpu) = next_event();
 	cpumask_set_cpu(cpu, &halted);
 	cpumask_clear(stale);
-	kick = advance(cpu, stale);
+	reason = advance(cpu, stale);
+	if (now)
+		wall_update(now, reason);
 	raw_spin_unlock_irqrestore(&idle_lock, flags);
 
 	/* The timer vector stays pending through the local STI and HLT. */
-	if (kick)
+	if (reason == WALL_JUMP)
 		apic->send_IPI_all(LOCAL_TIMER_VECTOR);
 	else if (!cpumask_empty(stale))
 		apic->send_IPI_mask(stale, RESCHEDULE_VECTOR);
