@@ -360,21 +360,23 @@ def terminate(child: subprocess.Popen[bytes]) -> None:
 def reap_orphans(child: subprocess.Popen[bytes] | None) -> None:
     """As subreaper, reap the zombies of orphaned descendants (daemons
     a test started and killed), so pgrep no longer sees them."""
-    me = os.getpid()
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        pid = int(p.name)
-        if child is not None and pid == child.pid:
-            continue
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    while True:
         try:
-            stat = (p / "stat").read_text()
-        except OSError:
-            continue
-        fields = stat.rsplit(")", 1)[-1].split()
-        if len(fields) > 1 and fields[0] == "Z" and int(fields[1]) == me:
+            exited = os.waitid(os.P_ALL, 0, flags)
+        except ChildProcessError:
+            return
+        if exited is None:
+            return
+        if (
+            child is not None
+            and child.returncode is None
+            and exited.si_pid == child.pid
+        ):
+            child.poll()
+        else:
             with suppress(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+                os.waitpid(exited.si_pid, os.WNOHANG)
 
 
 def supervise(directory: Path, argv: list[str]) -> int:

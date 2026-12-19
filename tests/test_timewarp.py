@@ -2333,9 +2333,9 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
 
 
 @guest_side
-def test_reap_orphans_leaves_the_suite_child() -> None:
-    def zombie() -> subprocess.Popen[bytes]:
-        p = subprocess.Popen(["true"])
+def test_reap_orphans_preserves_suite_exit_code() -> None:
+    def zombie(code: int) -> subprocess.Popen[bytes]:
+        p = subprocess.Popen(["sh", "-c", f"exit {code}"])
         stat = Path(f"/proc/{p.pid}/stat")
         for _ in range(200):
             if stat.read_text().rsplit(")", 1)[-1].split()[0] == "Z":
@@ -2343,11 +2343,11 @@ def test_reap_orphans_leaves_the_suite_child() -> None:
             time.sleep(0.01)
         raise AssertionError("child did not exit")
 
-    suite, orphan = zombie(), zombie()
+    suite, orphan = zombie(7), zombie(0)
     guest.reap_orphans(suite)
     assert not Path(f"/proc/{orphan.pid}").exists()
-    assert Path(f"/proc/{suite.pid}").exists()
-    assert suite.wait() == 0
+    assert not Path(f"/proc/{suite.pid}").exists()
+    assert suite.wait() == 7
 
 
 def test_queue_ops_choose_the_mode_by_run_id(
