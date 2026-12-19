@@ -229,7 +229,7 @@ start from the same state.
 
 The manifest records each node's configuration: every `.info` field but
 the ones a start or deploy changes (PID, last boot, deploy, pinned CPUs,
-shmrdmad sockets, owner).  A restore refuses before anything is stopped
+L3 binding, shmrdmad sockets, owner).  A restore refuses before anything is stopped
 when any of them differs, naming the field: vCPUs, memory, NUMA, NICs,
 MAC and IP, disk counts and sizes, disk cache and prealloc, kernel and
 image identity, creation time (a VM destroyed and made again), and the

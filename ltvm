@@ -2129,6 +2129,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _vm_create_args.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Run all of QEMU's threads on the CPUs of one L3 cache group "
+            "(an EPYC CCX), the one with the fewest bound vCPUs, so the "
+            "vCPUs keep their cache.  On by default on a bare-metal "
+            "Linux host with more than one L3 group; on a dual EPYC "
+            "7551 it cut host CPU 9%% and test time 5%%.  Not done for "
+            "a --pin VM or one with more vCPUs than a group has CPUs.  "
+            "--no-l3-bind overrides [host] l3_bind in /etc/ltvm.conf; "
+            "`ltvm vm set --l3-bind` changes it."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--shmrdma",
         dest="shmrdma",
         nargs="?",
@@ -2563,6 +2579,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pin each vCPU to a host core of its own ('default' for "
         "[host] pin in /etc/ltvm.conf), as `ltvm create --pin`",
+    )
+    vsetp.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Bind QEMU to one L3 cache group ('default' for [host] "
+        "l3_bind in /etc/ltvm.conf), as `ltvm create --l3-bind`",
     )
     vsetp.add_argument(
         "--shmrdma",
@@ -3352,6 +3376,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pin every node's vCPUs to host cores of their own, as "
         "`ltvm create --pin`",
+    )
+    ccp.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Bind each node's QEMU to one L3 cache group, as "
+        "`ltvm create --l3-bind`",
     )
     ccp.add_argument(
         "--shmrdma",

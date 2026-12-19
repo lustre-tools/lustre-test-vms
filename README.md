@@ -116,7 +116,8 @@ install` included. WSL2 needs a few settings first:
 After changing `.wslconfig` or `/etc/wsl.conf`, run `wsl --shutdown` from
 Windows and open the distribution again. `ltvm install` switches WSL2 to
 `iptables-legacy` itself, and `ltvm doctor` checks the rest. vCPU pinning
-(`--pin`) does nothing on WSL2, whose CPUs are virtual processors.
+(`--pin`) and L3 binding (`--l3-bind`) do nothing on WSL2, whose CPUs are
+virtual processors.
 
 ```bash
 git clone git@github.com:lustre-tools/lustre-test-vms.git

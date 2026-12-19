@@ -51,8 +51,8 @@ LOAD_TIMEOUT = 600.0
 _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # .info fields that change on every start or deploy, or only describe
-# who made the VM; everything else shapes QEMU or the guest and must
-# match for a restore.
+# who made the VM or where on the host its QEMU runs; everything else
+# shapes QEMU or the guest and must match for a restore.
 _VOLATILE = frozenset(
     {
         "pid",
@@ -61,6 +61,8 @@ _VOLATILE = frozenset(
         "build_path",
         "kver",
         "pin_cpus",
+        "l3_bind",
+        "l3_cpus",
         "shm_sockets",
         "shm_daemon",
         "owner_id",

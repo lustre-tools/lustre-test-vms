@@ -661,6 +661,7 @@ def _create_one_node(
     nvme_sizes: list[int] | None = None,
     ost_pi: str = "",
     pin: bool | None = None,
+    l3_bind: bool | None = None,
     page_reporting: bool | None = None,
     guest_reclaim: bool | None = None,
     kdump: bool | None = None,
@@ -759,6 +760,8 @@ def _create_one_node(
         cmd += ["--host-node", str(host_node)]
     if pin is not None:
         cmd.append("--pin" if pin else "--no-pin")
+    if l3_bind is not None:
+        cmd.append("--l3-bind" if l3_bind else "--no-l3-bind")
     if page_reporting is not None:
         cmd.append(
             "--page-reporting" if page_reporting else "--no-page-reporting"
@@ -1566,6 +1569,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     nvme_sizes=node_nvme[node.name],
                     ost_pi=ost_pi,
                     pin=getattr(args, "pin", None),
+                    l3_bind=getattr(args, "l3_bind", None),
                     page_reporting=getattr(args, "page_reporting", None),
                     guest_reclaim=getattr(args, "guest_reclaim", None),
                     kdump=getattr(args, "kdump", None),

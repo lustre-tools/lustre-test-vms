@@ -408,6 +408,15 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_l3(_scratch_base: Path) -> object:
+    """An empty cache sysfs: no L3 groups, so no launch is L3 bound
+    and none samples /proc/stat, whatever host runs the suite."""
+    tmp = _scratch(_scratch_base, "l3")
+    with patch("ltvm_pkg.l3_bind.SYS_CPU", tmp):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_ksm(_scratch_base: Path) -> object:
     """Keep doctor, install and the memory check off the host's real KSM.
 

@@ -198,6 +198,17 @@ ltvm cluster create co1 mgs+mds:co1-mds:1 oss:co1-oss:2 client:co1-c --no-ksm
 ltvm stop co1-timing && ltvm vm set co1-timing --ksm on && ltvm start co1-timing
 ```
 
+On a bare-metal Linux host with more than one L3 cache (an AMD EPYC,
+for one), each VM's QEMU runs on the CPUs of one L3 group, the one with
+the fewest bound vCPUs, so the vCPUs keep their cache: on Sookie it cut
+host CPU 9%. Nothing to do; the start prints the group and `ltvm list`
+shows `l3=<cpus>`. A VM with more vCPUs than a group has CPUs, a `--pin`
+VM, and any VM on WSL2, macOS or a cloud VM are left alone.
+`--no-l3-bind` (or `ltvm vm set <name> --l3-bind off` on the stopped
+VM) turns it off for one VM, for example to compare a race with and
+without it; `[host] l3_bind = off` in /etc/ltvm.conf is the admin's
+switch for the host.
+
 Every VM has a virtio-balloon with free page reporting, so memory the
 guest frees goes back to the host within seconds instead of staying
 with the VM. The guest keeps all of its `--mem`; nothing to do. A guest

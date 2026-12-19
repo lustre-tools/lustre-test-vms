@@ -28,6 +28,7 @@ from . import (
     guest_reclaim,
     host_dump,
     host_ksm,
+    l3_bind,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -2475,8 +2476,12 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         qemu_args += ["-S", "-incoming", "defer"]
 
     pin_plan = vcpu_pin.plan_for(vm)
-    if vm.host_node >= 0:
-        # QEMU's threads inherit the affinity across -daemonize.
+    l3 = l3_bind.plan_for(vm) if pin_plan is None else None
+    # QEMU's threads inherit the affinity across -daemonize.
+    l3_prefix = l3_bind.launch_prefix(l3, vm.host_node, bind_node >= 0)
+    if l3_prefix:
+        qemu_args = [*l3_prefix, *qemu_args]
+    elif vm.host_node >= 0:
         qemu_args = [
             *host_node_prefix(vm.host_node, bind_node >= 0),
             *qemu_args,
@@ -2579,6 +2584,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         host_dump.start_watcher(vm, 0, _guest_scope(vm) if scope else [])
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
+    elif l3 is not None and l3_prefix:
+        vm.update_l3_cpus(vcpu_pin.format_cpulist(l3.cpus))
+        print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2670,6 +2678,8 @@ def kill_qemu(vm: VMInfo) -> None:
         vm.update_pid(0)
         if vm.pin_cpus:
             vm.update_pin_cpus("")
+        if vm.l3_cpus:
+            vm.update_l3_cpus("")
     except VMNotFound:
         # Race with cmd_destroy: the .info file was removed between
         # VMInfo.load and now.  We're tearing the VM down anyway, so
