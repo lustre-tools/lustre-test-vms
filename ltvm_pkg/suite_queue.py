@@ -1465,23 +1465,27 @@ class Queue:
         what = "" if shape == "single" else f" ({shape})"
         try:
             self.gate(vm, shape)
-        except Retire:
-            with self.lock:
-                rec["destroyed"] = now()
-                rec["result"] = "not made"
-                self.save()
+            self.still_wanted(vm, shape)
+        except (Retire, NoWork):
+            self.not_made(rec)
             raise
-        self.log(f"{vm}: creating{what}")
         if kind == suite_shape.CLUSTER:
             if not self.cluster_create.acquire(blocking=False):
                 with self.held(vm, "cluster_lock"):
                     self.cluster_create.acquire()
             try:
+                try:
+                    self.still_wanted(vm, shape)
+                except NoWork:
+                    self.not_made(rec)
+                    raise
+                self.log(f"{vm}: creating{what}")
                 with self.held(vm, "create"):
                     ok = self.ops.create(vm, shape)
             finally:
                 self.cluster_create.release()
         else:
+            self.log(f"{vm}: creating{what}")
             with self.held(vm, "create"):
                 ok = self.ops.create(vm, shape)
         if ok:
@@ -1531,6 +1535,30 @@ class Queue:
             + (f" (held {_fmt(waited)}: {why})" if waited >= 5 else "")
         )
         return True
+
+    def still_wanted(self, vm: str, shape: str) -> None:
+        """Raise NoWork when pending jobs of *shape* no longer outnumber
+        the other machines being made for them (machines already up took
+        them while *vm* waited).  The claim is given back at once, so of
+        two creates waiting for one job, one is still made."""
+        with self.lock:
+            if self.pending_of(shape) >= self.creating.get(shape, 0):
+                return
+            self.creating[shape] -= 1
+        self.log(f"{vm}: no job left for it; not made")
+        raise NoWork(vm)
+
+    def not_made(self, rec: dict[str, Any]) -> None:
+        """Close the record of a machine whose create was given up
+        before it began, and give back the disk room it was let
+        through for."""
+        with self.lock:
+            rec["destroyed"] = now()
+            rec["result"] = "not made"
+            rec["waiting"] = None
+            self.save()
+        if self.disk is not None and rec.get("disk_admitted"):
+            self.disk.unreserve()
 
     @staticmethod
     def _add_wait(rec: dict[str, Any], reason: str, secs: float) -> None:
@@ -2904,6 +2932,10 @@ class Queue:
                     return shape
             return None
 
+    def unclaim(self, shape: str) -> None:
+        with self.lock:
+            self.creating[shape] -= 1
+
     def worker(
         self,
         idx: int,
@@ -2962,9 +2994,13 @@ class Queue:
                     t0 = now()
                     try:
                         up = self.bring_up(vm, idx, shape)
-                    finally:
-                        with self.lock:
-                            self.creating[shape] -= 1
+                    except NoWork:
+                        # still_wanted gave the claim back.
+                        continue
+                    except BaseException:
+                        self.unclaim(shape)
+                        raise
+                    self.unclaim(shape)
                     if not up and self.watch and self.watch.killed_build(t0):
                         self.log(
                             f"{vm}: the watcher killed a build during its "
@@ -3678,6 +3714,15 @@ class DiskWatch:
         with self.cond:
             self.cond.wait(seconds)
 
+    def unreserve(self) -> None:
+        """A machine let through was not made: publish the queue's
+        reservation without it now, not at the next tick, and wake the
+        queue's creates waiting for room."""
+        with disk_reserve.host_lock(self.reserve_dir):
+            self.publish()
+        with self.cond:
+            self.cond.notify_all()
+
     def start(self) -> None:
         self.thread = threading.Thread(
             target=self.run, name="disk-watch", daemon=True
@@ -3799,6 +3844,11 @@ def control_values(want: dict[str, Any]) -> dict[str, Any]:
 class Retire(Exception):
     """A worker slot over its kind's limit, lowered by --set, while it
     waited to make a machine: the slot stops rather than make it."""
+
+
+class NoWork(Exception):
+    """A machine whose create waited has no job left to run: it is not
+    made (Queue.still_wanted)."""
 
 
 class NotOurs(RuntimeError):

@@ -398,6 +398,43 @@ class TestDiskWatch:
         assert jobs[0]["state"] == "done"
         assert "held" in _log(tmp_path)
 
+    def test_a_create_that_waited_past_the_last_job_is_not_made(
+        self, tmp_path: Path
+    ) -> None:
+        # Room for one machine: the second waits for disk while the
+        # first runs both jobs, and must not be made once let through.
+        jobs = [_job("a", ["1"], 60), _job("b", ["1"], 50)]
+        ops = HookOps({"a": [_pass(["1"])], "b": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=2, disk_size="2G")
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 30 * G}))
+        q.disk.wait = lambda seconds: time.sleep(0.01)  # type: ignore[method-assign]
+        t = threading.Thread(target=q.run, daemon=True)
+        t.start()
+        t.join(10)
+        assert not t.is_alive()
+        assert all(j["state"] == "done" for j in jobs)
+        creates = [vm for w, vm in ops.calls if w == "create"]
+        assert len(creates) == 1
+        assert ops.vms == set()
+        log = _log(tmp_path)
+        assert "waiting for disk space" in log
+        assert "no job left for it; not made" in log
+        idle = [r for r in q.state["vms"] if r["name"] not in creates]
+        assert [r["result"] for r in idle] == ["not made"]
+        assert all(r["destroyed"] is not None for r in q.state["vms"])
+
+    def test_of_two_creates_waiting_for_one_job_one_is_made(
+        self, tmp_path: Path
+    ) -> None:
+        q = _queue(tmp_path, [_job("a", ["1"], 60)], HookOps({}))
+        assert q.claim_machine("single") == "single"
+        q.creating["single"] = 2  # a second claimed before a job ended
+        with pytest.raises(sq.NoWork):
+            q.still_wanted("tt-q1", "single")
+        assert q.creating["single"] == 1
+        q.still_wanted("tt-q2", "single")
+        assert q.creating["single"] == 1
+
     def test_io_error_is_reported_and_resumed_once_there_is_room(
         self, tmp_path: Path
     ) -> None:
