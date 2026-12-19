@@ -129,8 +129,31 @@ class TestConfig:
 
         monkeypatch.delenv("LTVM_ARTIFACTS_DIR", raising=False)
         _site(tmp_path, monkeypatch, "[memory]\novercommit = 2\n")
-        assert self._reload() == cfg.REPO_ROOT / "artifacts"
+        assert self._reload() == cfg.main_checkout(cfg.REPO_ROOT) / "artifacts"
         assert storage.hot_source() == "default"
+
+    def test_a_linked_worktree_shares_the_main_checkouts(
+        self, tmp_path: Path
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+
+        main = tmp_path / "ltvm"
+        (main / "targets").mkdir(parents=True)
+        gitdir = main / ".git" / "worktrees" / "wt"
+        gitdir.mkdir(parents=True)
+        (gitdir / "commondir").write_text("../..\n")
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        (wt / ".git").write_text(f"gitdir: {gitdir}\n")
+        assert cfg.main_checkout(wt) == main.resolve()
+        assert cfg.main_checkout(main) == main
+
+    def test_a_plain_clone_keeps_its_own(self, tmp_path: Path) -> None:
+        import ltvm_pkg.target_config as cfg
+
+        (tmp_path / ".git").mkdir()
+        assert cfg.main_checkout(tmp_path) == tmp_path
+        assert cfg.main_checkout(tmp_path / "missing") == tmp_path / "missing"
 
     def test_relative_hot_warns_and_is_ignored(
         self,
@@ -142,7 +165,7 @@ class TestConfig:
 
         monkeypatch.delenv("LTVM_ARTIFACTS_DIR", raising=False)
         _site(tmp_path, monkeypatch, "[storage]\nhot = cache/ltvm\n")
-        assert self._reload() == cfg.REPO_ROOT / "artifacts"
+        assert self._reload() == cfg.main_checkout(cfg.REPO_ROOT) / "artifacts"
         err = capsys.readouterr().err
         assert "ignoring [storage] hot" in err
         assert "not an absolute path" in err

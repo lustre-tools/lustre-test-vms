@@ -322,7 +322,10 @@ that runs out fails late with nothing naming the cause.
 
 `target_config.ARTIFACTS_DIR` is `LTVM_ARTIFACTS_DIR`, else `[storage]
 hot` in `/etc/ltvm.conf`, else `<repo>/artifacts`, resolved once at
-import ([ltvm_pkg/storage.py](ltvm_pkg/storage.py), parsed the way
+import.  In a linked git worktree `<repo>` is the main checkout
+(`target_config.main_checkout`), so a new worktree shares what is
+already built; images are never replaced in place, so a branch that
+rebuilds one cannot move another checkout's VMs' base ([ltvm_pkg/storage.py](ltvm_pkg/storage.py), parsed the way
 `[memory]` and `[build]` are: configparser, a bad value warns once and
 is ignored).  `[storage] cold` is read at call time and used only by
 `ltvm target archive`/`restore`; `storage.cold_root()` refuses one that

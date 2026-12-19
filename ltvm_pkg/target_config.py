@@ -42,14 +42,45 @@ REPO_ROOT = find_ltvm_root()
 TARGETS_DIR = REPO_ROOT / "targets"
 
 
+def main_checkout(root: Path) -> Path:
+    """The main checkout of *root*, when *root* is a linked git worktree.
+
+    Worktrees share the main checkout's artifacts, so a new one does not
+    start with nothing built.  Images are never replaced in place
+    (image_store), so a branch that rebuilds one cannot move the base
+    of another checkout's VMs.
+    """
+    try:
+        text = (root / ".git").read_text()
+    except OSError:
+        return root
+    if not text.startswith("gitdir:"):
+        return root
+    gitdir = Path(text[len("gitdir:") :].strip())
+    if not gitdir.is_absolute():
+        gitdir = root / gitdir
+    try:
+        common = (gitdir / "commondir").read_text().strip()
+    except OSError:
+        return root
+    common_dir = Path(common)
+    if not common_dir.is_absolute():
+        common_dir = gitdir / common_dir
+    main = common_dir.resolve().parent
+    if common_dir.resolve().name != ".git" or not (main / "targets").is_dir():
+        return root
+    return main
+
+
 def _resolve_artifacts_dir() -> Path:
     """Resolve the artifacts-cache directory.
 
     ``LTVM_ARTIFACTS_DIR`` (one user or one command), then ``[storage]
-    hot`` in /etc/ltvm.conf (the host), then ``<repo>/artifacts``; see
-    storage.py.  If the legacy ``<repo>/output`` directory exists and
-    the default location does not, it is renamed in place so prior
-    caches are preserved across the rename.
+    hot`` in /etc/ltvm.conf (the host), then ``<repo>/artifacts`` of the
+    main checkout (main_checkout); see storage.py.  If the legacy
+    ``<repo>/output`` directory exists and the default location does
+    not, it is renamed in place so prior caches are preserved across the
+    rename.
     """
     if "LTVM_ARTIFACTS_DIR" in os.environ:
         return Path(os.environ["LTVM_ARTIFACTS_DIR"])
@@ -58,8 +89,9 @@ def _resolve_artifacts_dir() -> Path:
     hot = storage.configured("hot")
     if hot is not None:
         return hot
-    new = REPO_ROOT / "artifacts"
-    legacy = REPO_ROOT / "output"
+    root = main_checkout(REPO_ROOT)
+    new = root / "artifacts"
+    legacy = root / "output"
     if not new.exists() and legacy.is_dir():
         try:
             legacy.rename(new)
