@@ -74,6 +74,8 @@ def l3_groups() -> list[Group]:
     Read from ``cpu*/cache/index3/shared_cpu_list``; a group with no
     allowed CPU (a cpuset that excludes it) is left out.
     """
+    if not hasattr(os, "sched_getaffinity"):
+        return []
     allowed = set(os.sched_getaffinity(0))
     seen: dict[str, Group] = {}
     for d in SYS_CPU.glob("cpu[0-9]*"):

@@ -80,7 +80,20 @@ class TestGroups:
 
     def test_no_l3(self, tmp_path: Path) -> None:
         (tmp_path / "cpu0").mkdir()
-        with patch.object(l3_bind, "SYS_CPU", tmp_path):
+        with (
+            patch.object(l3_bind, "SYS_CPU", tmp_path),
+            patch.object(
+                l3_bind.os, "sched_getaffinity", create=True, return_value={0}
+            ),
+        ):
+            assert l3_bind.l3_groups() == []
+
+    def test_no_affinity_call(self, tmp_path: Path) -> None:
+        _sysfs(tmp_path, ["0-1", "2-3"], 4)
+        with (
+            patch.object(l3_bind, "SYS_CPU", tmp_path),
+            patch.object(l3_bind, "os", MagicMock(spec=[])),
+        ):
             assert l3_bind.l3_groups() == []
 
 
