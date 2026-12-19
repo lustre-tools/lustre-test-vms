@@ -291,7 +291,11 @@ def _wait_run(
     monkeypatch.setattr(suite_run, "query", lambda t, rid=None: next(states))
 
     def fake_collect(
-        t: Any, run_id: str, dest: Path, debug_logs: bool = False
+        t: Any,
+        run_id: str,
+        dest: Path,
+        debug_logs: bool = False,
+        final: bool = True,
     ) -> None:
         _place(dest, results)
 
@@ -495,7 +499,11 @@ class TestCmdRun:
         )
 
         def fake_collect(
-            t: Any, run_id: str, dest: Path, debug_logs: bool = False
+            t: Any,
+            run_id: str,
+            dest: Path,
+            debug_logs: bool = False,
+            final: bool = True,
         ) -> None:
             _place(dest, ALL_SKIP)
             suite_require.save(dest, _req("24H 100"))

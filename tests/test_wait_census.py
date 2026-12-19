@@ -137,6 +137,35 @@ class TestRunScript:
         assert lines[-2] == f": > {wait_census.ROOT}/{RID}/stop"
         assert lines[-1] == f"echo rc=$rc > /root/ltvm-suite/{RID}/done"
 
+    def test_with_a_kept_mount_and_random_order(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            reuse=True,
+            random_seed=7,
+            census=True,
+        )
+        lines = s.splitlines()
+        src = lines.index(f". {wait_census.ROOT}/census.sh")
+        auster = next(
+            i
+            for i, x in enumerate(lines)
+            if f"/root/ltvm-suite/{RID}/auster -k" in x
+        )
+        reuse = next(i for i, x in enumerate(lines) if "reused" in x)
+        assert reuse < src < auster
+        assert "LTVM_RANDOM_SEED=7" in lines[auster]
+        assert lines[auster + 1] == "rc=$?"
+        assert lines[-1] == f"echo rc=$rc > /root/ltvm-suite/{RID}/done"
+
+    def test_not_with_timewarp(self) -> None:
+        with pytest.raises(ValueError):
+            suite_run.run_script(
+                RID, "/usr/lib64/lustre", "sanity", timewarp=True, census=True
+            )
+
     @needs_bash5
     def test_setup_installs_hooks_once_and_samples(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -193,7 +222,7 @@ class TestStartAndCollect:
             suite_run.VMInfo,
             "load",
             lambda name: SimpleNamespace(
-                ip=f"10.0.0.{len(name)}", os_id="rocky9"
+                ip=f"10.0.0.{len(name)}", os_id="rocky9", ost_pi=False
             ),
         )
         return suite_run.SuiteTarget(
