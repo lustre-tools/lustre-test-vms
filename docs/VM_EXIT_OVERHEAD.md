@@ -7,13 +7,19 @@ desktop (i7-14700KF, nested KVM under Hyper-V, QEMU 9.2).
 
 ## Result
 
-An x86_64 KVM guest now boots with `nohz=off` (`qemu_run.KVM_TICK_ARGS`)
-on bare metal, and tickless on a host that is itself a VM (see "Nested
-hosts" below).
-The tickless default reprograms the guest's TSC deadline timer on every
-idle entry and exit, and each of those is an MSR write KVM traps, so a
-guest that sleeps and wakes per RPC pays two exits on every wake-up.
-With a periodic tick the timer is written once per tick instead.
+Guests boot tickless, the kernel's default (since 2026-12-18).
+`[host] tick = periodic` in /etc/ltvm.conf, or `--kernel-args nohz=off`
+for one VM, gives a periodic tick instead.
+
+From 2026-11-14 to 2026-12-18 x86_64 KVM guests on bare metal booted
+with `nohz=off`, on the measurement below: the tickless default
+reprograms the guest's TSC deadline timer on every idle entry and exit,
+and each of those is an MSR write KVM traps, so a guest that sleeps and
+wakes per RPC pays two exits on every wake-up.  With a periodic tick
+the timer is written once per tick instead.
+
+That measurement was a fixed sanity subset on a quiet host.  Whole
+suites on a loaded one did not bear it out; see "Whole suites" below.
 
 On Sookie, pairs of 4-vCPU rocky10 guests, means of two alternating
 rounds (the default first):
@@ -49,19 +55,33 @@ intel_pstate and amd-pstate-epp in active mode are left alone; they
 were not measured.  The C-state made no difference: C2's exit latency
 is not what a woken vCPU waits for.
 
+## Whole suites (2026-12-18)
+
+Six arms ran at once on Sookie, five VMs each, all on Lustre
+bf782e1fb7, each running sanity 0a..103a, recovery-small 1..56,
+sanity-quota and sanity-lnet; four rounds (CPU from three).  Results
+are in /home/paf/astra-runs/sixway/results.md.
+
+| arm | QEMU host CPU-s | vs baseline | wall time |
+|---|---|---|---|
+| baseline (`nohz=off`, unbound) | 5905 | | 126.7 min |
+| bound to one L3 group | 5389 | -9% | -5% |
+| bound, tickless | 4959 | -16% | -6% |
+| bound, `mitigations=off` | 5261 | -11% | -5% |
+| bound, KSM, `init_on_free` and page reporting off | 5162 | -13% | -6% |
+| bound, `cache=unsafe` | 5431 | -8% | -6% |
+
+Tickless was as fast as the periodic tick on whole suites and took 8%
+less host CPU, so it became the default.  The differences in wall time
+among the bound arms are within the 2 to 4 minutes between rounds.
+
 ## Nested hosts
 
-On a host that is itself a VM the tick is not worth it, so ltvm leaves
-those guests tickless.  `qemu_run.host_is_vm` reads the `hypervisor`
-flag in the host's /proc/cpuinfo: every x86 hypervisor sets that CPUID
-bit for its guests (Hyper-V under WSL2, cloud VMs, nested KVM) and bare
-metal never has it.  `[host] tick = periodic` or `tickless` in
-/etc/ltvm.conf overrides it for the whole host, and `--kernel-args
-nohz=on` or `nohz=off` for one VM.
-
-Each guest timer interrupt and halt wake-up is then a nested exit,
-handled first by the outer hypervisor, and its cost grows with the
-host's load.  Measured 2026-12-14 on the WSL2 desktop (i7-14700KF, 28
+Before tickless became the default everywhere, ltvm kept guests
+tickless on a host that is itself a VM.  There, with a periodic tick,
+each guest timer interrupt and halt wake-up is a nested exit, handled
+first by the outer hypervisor, and its cost grows with the host's
+load.  Measured 2026-12-14 on the WSL2 desktop (i7-14700KF, 28
 CPUs, nested KVM under Hyper-V), a pair of 4-vCPU 2.5 GB rocky9 guests
 side by side, one with `nohz=off` and one tickless, each QEMU's
 task-clock over 60 s, both measured at once:

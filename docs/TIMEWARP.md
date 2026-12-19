@@ -21,7 +21,7 @@ ltvm suite run co1-clock recovery-small --timewarp --wait
 ```
 
 The create option sets `nohz=on ibt=off`. The first lets Linux stop the
-periodic tick in idle, including where ltvm normally sets `nohz=off`.
+periodic tick in idle, even on a host set to `[host] tick = periodic`.
 It costs extra timer programming on busy workloads. The second disables
 kernel indirect branch tracking for this VM. This removes a protection
 against invalid indirect calls. Use it only for disposable test guests.

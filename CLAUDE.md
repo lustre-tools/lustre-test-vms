@@ -1438,22 +1438,17 @@ Root's filesystem only: a whole `sync` on a Lustre client whose
 servers are gone would hang.  An unreachable guest is warned about and
 stopped anyway; `--force` skips the sync.
 
-**Guest tick:** an x86_64 guest under KVM boots with `nohz=off`
-(`qemu_run.KVM_TICK_ARGS`).  Tickless idle reprograms the TSC deadline
-timer on every idle entry and exit, a trapped MSR write each, so every
-wake-up of an RPC-bound guest paid two exits; on Sookie (Zen 1) the
-fixed sanity subset in
-[docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) went from 251 s to
-196 s and small LNet RPC rates rose a third, on a fifth fewer host
-CPU-seconds.  The price is idle: a 4-vCPU guest doing nothing takes
-0.15 of a host CPU instead of 0.01.  `--kernel-args nohz=on` undoes it (the last
-`nohz=` wins).  Not under TCG or HVF, where it was not measured.
-Nor on a host that is itself a VM (`qemu_run.host_is_vm`: the
-`hypervisor` flag in /proc/cpuinfo, so WSL2 and any cloud or nested
-host): there each tick is a nested exit, and an idle guest's tick cost
-grows with the host's load, to a whole host CPU on a busy WSL2 desktop
-(docs/VM_EXIT_OVERHEAD.md).  `[host] tick = periodic|tickless|auto` in
-/etc/ltvm.conf forces either way (`qemu_run.periodic_tick`).
+**Guest tick:** guests boot tickless, the kernel's default.  In
+November a periodic tick (`nohz=off`) made a fixed sanity subset on
+Sookie 22% faster, because tickless idle reprograms the TSC deadline
+timer (a trapped MSR write) on every idle entry and exit.  But whole
+suites (sanity 0a..103a, recovery-small, sanity-quota, sanity-lnet) ran
+as fast tickless and took 8% less host CPU, and a periodic idle 4-vCPU
+guest takes 0.15 of a host CPU instead of 0.01
+([docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md)).
+`[host] tick = periodic` in /etc/ltvm.conf gives x86_64 KVM guests
+`nohz=off` (`qemu_run.periodic_tick`); `--kernel-args nohz=off` does it
+for one VM (the last `nohz=` wins).
 
 **Host cpufreq:** `ltvm doctor` reports a load-following governor
 (schedutil, ondemand, conservative, powersave) and `--fix` sets

@@ -1949,36 +1949,17 @@ NMI_PANIC_ARGS = (
     " sysctl.kernel.panic_on_io_nmi=1"
 )
 
-# A tickless guest reprograms its TSC deadline timer, a trapped MSR
-# write, on every idle entry and exit (docs/VM_EXIT_OVERHEAD.md).
+# With [host] tick = periodic (docs/VM_EXIT_OVERHEAD.md).
 KVM_TICK_ARGS = " nohz=off"
-CPUINFO = Path("/proc/cpuinfo")
 TICK_SETTINGS = ("auto", "periodic", "tickless")
-
-
-def host_is_vm() -> bool:
-    """Whether this host is itself a virtual machine.
-
-    Every x86 hypervisor sets the CPUID hypervisor bit for its guests
-    (Hyper-V under WSL2 among them) and bare metal never has it.
-    """
-    try:
-        with CPUINFO.open() as f:
-            for line in f:
-                if line.startswith("flags"):
-                    return "hypervisor" in line.split()
-    except OSError:
-        pass
-    return False
 
 
 def periodic_tick() -> bool:
     """Whether an x86_64 KVM guest boots with ``nohz=off``.
 
-    On bare metal it saves exits on every wake-up of a busy guest.
-    Nested, each tick is a nested exit, and on a loaded host an idle
-    guest's tick costs up to a host CPU, so ``auto`` leaves it tickless.
-    ``[host] tick = periodic | tickless`` in /etc/ltvm.conf forces one.
+    Whole suites ran as fast tickless as with the tick and took 8% less
+    host CPU (docs/VM_EXIT_OVERHEAD.md), so ``auto`` is tickless.
+    ``[host] tick = periodic`` in /etc/ltvm.conf turns the tick on.
     """
     parser = configparser.ConfigParser()
     try:
@@ -1992,8 +1973,6 @@ def periodic_tick() -> bool:
             f"tick must be one of {', '.join(TICK_SETTINGS)}, not {setting!r}"
         )
         setting = "auto"
-    if setting == "auto":
-        return not host_is_vm()
     return setting == "periodic"
 
 
