@@ -789,7 +789,7 @@ same open file as it is unpacked.  The sums are pinned in
 unpinned version takes its sum from the release's
 `zfs-<ver>.sha256.asc` and keeps it in the user's own cache.
 
-rocky8 pins 2.3.4 rather than 2.4.0: 2.4 dropped support
+rocky8 pins 2.3.4 rather than 2.4.4: 2.4 dropped support
 for the 4.18 EL8 kernel.
 
 `--zfs-source DIR` (on `build zfs`, `build lustre`, `build
@@ -873,9 +873,9 @@ Built per (target, arch, kernel, version):
 | target | kernel | ZFS |
 |---|---|---|
 | rocky8 | 4.18 | 2.3.4 |
-| rocky9 | 5.14 | 2.4.0, 2.3.4 |
-| rocky10 | 6.12 | 2.4.0 |
-| ubuntu2404 | 6.8 | 2.4.0 |
+| rocky9 | 5.14 | 2.4.4, 2.3.4 |
+| rocky10 | 6.12 | 2.4.4 |
+| ubuntu2404 | 6.8 | 2.4.4 |
 
 ### Publishing
 
@@ -3291,7 +3291,7 @@ Per-target keys:
 | os_name / os_version | rocky / 9.7 | Distro + version |
 | container_image | rockylinux:9 | Build-container base |
 | lustre.mode | server_ldiskfs | Compat gate mode |
-| zfs.version | 2.4.0 | ZFS release `--zfs` builds (does not enable it) |
+| zfs.version | 2.4.4 | ZFS release `--zfs` builds (does not enable it) |
 | kernels.default | 5.14-rhel9.7 | Default kernel |
 | kernels.available | [5.14-rhel9.7, ...] | Buildable kernels |
 | kernels.config | {CONFIG_XEN_PVH: y} | Per-target config overrides (null whites out a shared entry) |

@@ -60,7 +60,7 @@ INNER_SCRIPT = Path(__file__).parent / "zfs-build-inner.sh"
 # version".  Only the fallback: a target may name its own under a
 # `zfs: {version: ...}` block in targets.yaml, and --zfs-version
 # overrides both.
-DEFAULT_ZFS_VERSION = "2.4.0"
+DEFAULT_ZFS_VERSION = "2.4.4"
 
 _RELEASE_URL = (
     "https://github.com/openzfs/zfs/releases/download/"
@@ -445,6 +445,7 @@ def fresh_zfs_dir(
 # publishes for the release assets (and the signed zfs-<ver>.sha256.asc).
 # Other versions take their sum from that .sha256.asc.
 _PINNED_SHA256 = {
+    "2.4.4": "2a3c70d55a37cc71618a95a60e81ad66530201eb118d37741dc92efcf848c8b1",
     "2.4.0": "7bdf13de0a71d95554c0e3e47d5e8f50786c30d4f4b63b7c593b1d11af75c9ee",
     "2.3.4": "9ec397cf360133161a1180035f3e7d6962186ed2b3457953a28d45aa883fa495",
 }

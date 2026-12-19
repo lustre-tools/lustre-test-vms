@@ -43,7 +43,7 @@ targets:
     status: working
     # Version `--zfs` builds for this target.  Declaring it does not
     # turn ZFS on; it only says which release to use when asked.
-    # 2.3.x rather than the 2.4.0 lustre/ChangeLog recommends: 2.4
+    # 2.3.x rather than the 2.4.4 lustre/ChangeLog recommends: 2.4
     # dropped support for the 4.18 EL8 kernel.
     zfs:
       version: 2.3.4
@@ -84,7 +84,7 @@ targets:
     # turn ZFS on; it only says which release to use when asked.
     # Tracks the "Recommended ZFS version" line in lustre/ChangeLog.
     zfs:
-      version: 2.4.0
+      version: 2.4.4
     variants:
       mofed-24:
         container_overlay: rocky9/variants/mofed-24.container.Dockerfile
@@ -135,7 +135,7 @@ targets:
     srpm_url: https://dl.rockylinux.org/pub/rocky/9/BaseOS/source/tree/Packages/k
     status: working
     zfs:
-      version: 2.4.0
+      version: 2.4.4
   rocky10:
     configure_args:
     - --enable-gss=yes
@@ -179,7 +179,7 @@ targets:
     srpm_url: https://dl.rockylinux.org/pub/rocky/10/BaseOS/source/tree/Packages/k
     status: working
     zfs:
-      version: 2.4.0
+      version: 2.4.4
   rocky10-kasan:
     # rocky10 with a memory-debugging kernel: KASAN, UBSAN and SLUB
     # debugging report use-after-free, out-of-bounds and slab poison or
@@ -218,7 +218,7 @@ targets:
     srpm_url: https://dl.rockylinux.org/pub/rocky/10/BaseOS/source/tree/Packages/k
     status: working
     zfs:
-      version: 2.4.0
+      version: 2.4.4
   # 16 KiB-page aarch64, the largest page size Apple Silicon HVF can
   # run natively (it has only the 4K and 16K translation granules, so
   # rocky9-64k needs LTVM_FORCE_TCG there).  For finding Lustre
@@ -254,7 +254,7 @@ targets:
     srpm_url: https://dl.rockylinux.org/pub/rocky/10/BaseOS/source/tree/Packages/k
     status: experimental
     zfs:
-      version: 2.4.0
+      version: 2.4.4
   # Vanilla kernel.org kernels on a Rocky 10 userspace.  Exists to get
   # Lustre building and running against mainline before any distro
   # ships it -- so it is expected to be ahead of lustre/ChangeLog, and
@@ -303,7 +303,7 @@ targets:
     os_version: '10.1'
     status: experimental
     zfs:
-      version: 2.4.0
+      version: 2.4.4
   # SLES 15 kernels on an openSUSE Leap 15.6 userspace, for Lustre
   # clients.  Public SLES kernel SRPMs are scarce, but SUSE publishes
   # each released kernel as an rpm-<version>-<release> tag in two
