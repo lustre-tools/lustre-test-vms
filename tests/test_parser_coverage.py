@@ -349,6 +349,7 @@ _SUITE_ARGS: dict[str, list[str]] = {
     "flake": ["sanity", "56x", "--lustre-tree", "/t", "--workers", "2"],
     "timings": ["sanity"],
     "dial": ["--zfs"],
+    "waits": ["/runs"],
 }
 
 

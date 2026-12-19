@@ -2327,6 +2327,27 @@ there has the seed, the replay and `not_as_planned` jobs; the job's
 `random-order.json` replays it alone as `ltvm suite run VM SUITE --only
 '<its subtests>' --random-seed N`.
 
+**Wait census: `--wait-census` and `ltvm suite waits`**
+([ltvm_pkg/wait-census.sh](ltvm_pkg/wait-census.sh),
+[ltvm_pkg/wait_census.py](ltvm_pkg/wait_census.py),
+[ltvm_pkg/wait_report.py](ltvm_pkg/wait_report.py)).  With
+`--wait-census` on `suite run` or `suite queue`, `start` installs
+`/var/tmp/ltvm-waits/census.sh` on every node, hooks it into
+cfg/local.sh (which rpc.sh sources on the servers) and starts a 1 s
+/proc/stat sampler; run.sh sources it before auster.  It exports a bash
+`sleep` function that logs each call with TESTNAME and the call stack,
+using builtins only, so the wrapped sleep costs no fork beyond the real
+one.  `collect` brings each node's `waits/` back to `<dest>/waits/<node>/`
+and stops the samplers once the run is over.  Measured overhead: sanity
+0a to 65n took 944 s plain and 952 s with the census, same results.
+Only bash's `sleep` is seen: sleeps in C, perl, or `sh -c` on a guest
+whose sh is dash are not.  `ltvm suite waits DIR...` splits wall time
+into sleep, other idle (every node under `--idle-cpu` CPUs) and busy, per
+suite and subtest, and ranks call sites and framework helpers; `--source
+TESTS_DIR` reads each site's line, which also marks sleeps sized by a
+timeout.  Without `--wait-census` nothing in the run changes.  It is
+refused with `--timewarp`, whose guest clock skips idle time.
+
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
 [ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than

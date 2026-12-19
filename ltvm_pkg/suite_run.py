@@ -47,7 +47,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec
 
-from . import mount_state, random_order, run_record, suite_require, vm_claim
+from . import (
+    mount_state,
+    random_order,
+    run_record,
+    suite_require,
+    vm_claim,
+    wait_census,
+)
 from .qemu_run import die, is_running
 from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
@@ -289,8 +296,11 @@ def run_script(
     check_pi: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
+    census: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
+
+    *census* logs its waits (wait_census).
 
     *random_seed* runs the subtests in that seed's order (random_order),
     and *random_record* is kept beside the results as
@@ -306,6 +316,8 @@ def run_script(
         raise ValueError("mount_only needs keep_mounted")
     if mount_only and random_seed is not None:
         raise ValueError("mount_only runs no subtest to order")
+    if census and timewarp:
+        raise ValueError("the wait census cannot time a timewarp run")
     d = run_dir(run_id)
     copy_auster = keep_mounted or check_pi
     auster = [f"{d}/auster" if copy_auster else "./auster", "-k", "-v"]
@@ -426,7 +438,16 @@ def run_script(
             f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
         )
         return "\n".join(lines) + "\n"
-    lines += [" ".join(run), f"echo rc=$? > {d}/done"]
+    if census:
+        lines += [
+            *wait_census.run_lines(run_id),
+            " ".join(run),
+            "rc=$?",
+            f": > {wait_census.run_dir(run_id)}/stop",
+            f"echo rc=$rc > {d}/done",
+        ]
+    else:
+        lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
@@ -1044,7 +1065,10 @@ def _rsync(
     debug_logs: bool,
     timeout: float | None,
 ) -> None:
-    argv = rsync_argv(t, run_id, dest, debug_logs)
+    _run_rsync(rsync_argv(t, run_id, dest, debug_logs), t.exec_node, timeout)
+
+
+def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
     if timeout is not None:
         argv.insert(1, "--timeout=300")
     try:
@@ -1059,10 +1083,39 @@ def _rsync(
         die("rsync is not installed on this host")
     # 24: files vanished while copying, which a running suite does.
     if r.returncode not in (0, 24):
-        die(
-            f"rsync from {t.exec_node} failed (rc={r.returncode}): "
-            f"{r.stderr.strip()}"
-        )
+        die(f"rsync from {node} failed (rc={r.returncode}): {r.stderr.strip()}")
+
+
+def census_rsync_argv(node: str, run_id: str, dest: Path) -> list[str]:
+    ip = VMInfo.load(node).ip
+    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    return [
+        "rsync",
+        "-a",
+        "-e",
+        ssh,
+        f"root@{ip}:{wait_census.run_dir(run_id)}/",
+        f"{dest}/waits/{node}/",
+    ]
+
+
+def collect_census(
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    final: bool = True,
+    timeout: float | None = None,
+) -> None:
+    """Copy each node's wait census into dest/waits/<node>/; when the
+    run is over (*final*), stop its samplers first."""
+    for node in t.nodes:
+        if final:
+            try:
+                _ssh(node, wait_census.stop_command(run_id), timeout=30)
+            except Unreachable:
+                continue
+        (dest / "waits" / node).mkdir(parents=True, exist_ok=True)
+        _run_rsync(census_rsync_argv(node, run_id, dest), node, timeout)
 
 
 def collect(
@@ -1073,11 +1126,13 @@ def collect(
     timeout: float | None = None,
     terminal: RunStatus | None = None,
     timewarp: bool = False,
+    final: bool = True,
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
     were and they could be counted.  With *timeout*, rsync gives up
     after that long, or after 5 minutes without I/O
-    (subprocess.TimeoutExpired)."""
+    (subprocess.TimeoutExpired).  A run with the wait census brings
+    each node's back too; *final* (the run is over) stops its samplers."""
     dest.mkdir(parents=True, exist_ok=True)
     if not timewarp:
         if (dest / "timewarp-requested").is_file():
@@ -1088,6 +1143,8 @@ def collect(
             )
             raise CollectionRejected(EXIT_ERROR)
         _rsync(t, run_id, dest, debug_logs, timeout)
+        if wait_census.enabled(dest):
+            collect_census(t, run_id, dest, final, timeout)
         if debug_logs:
             return None
         skipped = count_debug_logs(t, run_id)
@@ -1413,8 +1470,10 @@ def start(
     mount_only: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
+    census: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
+    *census* sets up the wait census on every node first.
 
     Raises Unreachable when the node does not answer and RuntimeError
     when the launch fails; a bad layout still dies, as for `suite run`.
@@ -1423,6 +1482,8 @@ def start(
 
     if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
         raise RuntimeError("--timewarp requires a single VM, not a cluster")
+    if census and timewarp:
+        raise RuntimeError("--wait-census cannot be used with --timewarp")
     exec_vm = VMInfo.load(t.exec_node)
     check_pi = bool(exec_vm.ost_pi) or (
         t.kind == "cluster"
@@ -1480,7 +1541,10 @@ def start(
         check_pi=check_pi,
         random_seed=random_seed,
         random_record=random_record,
+        census=census,
     )
+    if census:
+        start_census(t, run_id, libdir)
     if timewarp:
         script = payload(exec_vm, script)
     else:
@@ -1499,6 +1563,24 @@ def start(
         raise RuntimeError(
             f"could not start {run_id} on {t.exec_node}: {r.stderr.strip()}"
         )
+
+
+def start_census(t: SuiteTarget, run_id: str, libdir: str) -> None:
+    """Install the wait census on every node and start its samplers."""
+    text = wait_census.script_text()
+    for node in t.nodes:
+        role = "exec" if node == t.exec_node else "node"
+        r = _ssh(
+            node,
+            wait_census.setup_command(run_id, libdir, role),
+            stdin=text,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"could not set up the wait census on {node}: "
+                f"{r.stderr.strip()}"
+            )
 
 
 _SCRIPT_MARK = "@@ltvm-script"
@@ -1758,6 +1840,9 @@ def _run_suite(args: argparse.Namespace) -> int:
     timewarp = getattr(args, "timewarp", False)
     if timewarp and t.kind != "vm":
         die("--timewarp requires a single VM, not a cluster")
+    census = getattr(args, "wait_census", False)
+    if census and timewarp:
+        die("--wait-census cannot be used with --timewarp")
     vm_claim.require_all(t.nodes, "run a suite on")
     _require_up(t, t.nodes)
     if not timewarp:
@@ -1827,6 +1912,7 @@ def _run_suite(args: argparse.Namespace) -> int:
             timewarp=timewarp,
             random_seed=seed,
             random_record=order_rec,
+            census=census,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
@@ -2174,6 +2260,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
             args.run_id,
             dest,
             getattr(args, "debug_logs", False),
+            final=status.state != "running",
         )
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
@@ -2209,5 +2296,11 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
 
 def cmd_suite_dial(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_dial as run
+
+    return run(args)
+
+
+def cmd_suite_waits(args: argparse.Namespace) -> int:
+    from .wait_report import cmd_suite_waits as run
 
     return run(args)
