@@ -4,42 +4,158 @@ Ideas worth doing, roughly in priority order within each section.
 Bugs go in GitHub issues; this file is for features.  When something
 here starts, say so in its entry; when it lands, delete the entry.
 
+Sources: the two brainstorms of December 2026 (round 1 in
+`~/brainstorm/TRIAGE.md`, round 2 in `~/brainstorm2/TRIAGE.md`) and
+`lustre_design_docs/plans/ltvm-test-time/ANGLES.md`.
+
 ## In progress
 
 - **LNet routers and multi-fabric clusters** (PR #129, on hold).  A
   router role in `cluster create`, nodes on different LNet networks
   (tcp, o2ib over shmrdma) with routes between them, and multi-rail
   nodes.  Needs a rebase onto master before it can land.
-- **NVMe protection information on OSTs** (branch `nvme-pi`, Codex
-  building it as a PR).  A VM and cluster shape whose ldiskfs OSTs sit
-  on QEMU NVMe namespaces with T10 PI, mounted without dm-flakey (which
-  hides the capability), so osd-ldiskfs's integrity path runs.  The
-  queue routes the subtests that need it (sanity 77k to 77n and other
-  T10 tests) to that shape.  Mixed 512 and 4K OSTs expose the sanity
-  77l/77n test bug now in the garage.
 
-## Higher priority
+## Performance
 
-- **Timewarp for clusters.**  Start once the single VM version
-  is solid in real use.  The single VM timewarp
-  (`docs/TIMEWARP.md`) skips guest time when every vCPU is idle.
-  A cluster needs the offset, each node's idle state and next deadline
-  in a page shared by all nodes (QEMU's ivshmem), one coordinator
-  (probably the host) deciding each jump, and a doorbell to wake the
-  other nodes after it.  Every node moves together, since Lustre
-  compares times across nodes for leases and recovery.  A jump needs
-  every node idle and nothing on the wire: each node counts packets
-  sent and received on the cluster network, and the totals must match
-  (shmnet makes this easier, since ltvm owns that transport).  Outside
-  work must be visible: move ltvm's control traffic off the cluster
-  network (vsock or virtio-serial) and have the host hold jumps in the
-  shared page while it has a command in flight, so that only
-  unexpected traffic blocks jumps.  Expect shmrdma-sized effort: a few
-  days across several models, with Codex review.  The design note is
-  the "Clusters" section of that doc.  The single VM version's open
-  limits are listed under its "Known limits".
-- **Debug and coverage builds.**  One line of work: kernels and
-  Lustre builds that find more bugs and say what ran.
+Most of round 2 is here.  Already done from it: guests boot tickless,
+each VM is bound to one L3 cache group, disks use `cache=unsafe`, and
+the six-way measurement settled the tick, binding, mitigations and
+memory savers (`docs/VM_EXIT_OVERHEAD.md`).
+
+### Timewarp on one VM
+
+`docs/TIMEWARP.md`; its open limits are under "Known limits" there.
+
+- **Report queue status without ssh.**  Each status probe the queue
+  makes over ssh counts as network traffic and stops the clock.  A
+  one-way completion signal from the guest (virtio-serial or vsock)
+  avoids it.  The same channel is what timewarp for clusters needs to
+  take ltvm's control traffic off the cluster network.
+- **Plan timewarp jobs by their timewarp time.**  Chunks are cut by
+  ordinary durations, so under timewarp recovery chunks finish in
+  minutes while sanity chunks set the tail.  Keep a second timing
+  store of wall seconds under timewarp, per subtest, and order jobs by
+  it.  Work-bound jobs belong on fast cores, wait-bound ones on wide
+  hosts (Sookie's cores are about 3 times slower per thread than this
+  desktop's).
+- **Count CPU in admission under timewarp.**  Wall time drops and CPU
+  per wall second rises by the same factor, so a timewarp queue is
+  bound by CPU, not memory.
+- **Make each jump cheaper or rarer.**  recovery-small is 94% idle, a
+  ceiling of about 16 times, but gets 4.9.  Most suites make 40 to 80
+  jumps per skipped second, so an idle Lustre node has a timer every
+  10 to 25 ms.  Measure the cost per jump.  If it dominates, wake only
+  the CPU whose timer is due.  If the timers are the limit, an option
+  to let a jump land a few ms past the next deadline when the
+  following timers are that close.
+- **Look at the long jumps.**  In round 1, conf-sanity skipped 25 days
+  of guest time and lustre-rsync-test 34 hours.  Most likely wait
+  loops spinning on a condition that never came (the zombie bug fixed
+  since); check that current runs no longer do it.
+- **Run the flake farm under timewarp too.**  Timer-driven events
+  happen much sooner relative to I/O and CPU work, so timewarp is a
+  cheap second schedule for races.  Read a failure that only happens
+  under timewarp as a possible Lustre bug first.
+
+### Timewarp for clusters
+
+Start once the single VM version is solid in real use.  Every node
+moves together, since Lustre compares times across nodes for leases
+and recovery.  A jump needs every node idle and nothing on the wire.
+Expect shmrdma-sized effort.  Three designs, cheapest to try first:
+
+- **Nest the cluster in one outer VM.**  The nodes run as KVM guests
+  inside one VM that runs the single VM timewarp.  The outer kernel
+  already knows what the cluster design would have to build: every
+  node idle (halted vCPU threads), the earliest timer of any node, and
+  packets and disk I/O in flight.  It needs the module to ignore the
+  inner bridge and to request a clock update on every inner VM after a
+  jump.  First measure nesting's cost: replay-single on a 2-node
+  cluster, plain against nested, no timewarp.  Under 2.5 times slower
+  makes it worth building.  It also gives a cluster that is one file to
+  copy, start many times, pause and snapshot as a unit.
+- **Shared page and coordinator** (the "Clusters" section of
+  `docs/TIMEWARP.md`).  The offset, each node's idle state and next
+  deadline in a page shared by all nodes (ivshmem), one coordinator on
+  the host deciding each jump, and a doorbell to wake the others.
+  Nothing on the wire: compare each virtqueue's used and available
+  indexes in the guest, and make the coordinator the network switch
+  (QEMU `-netdev stream`), so "nothing on the wire" means "nothing in
+  its buffers".  That exact test also closes single VM gaps.  Move
+  ltvm's control traffic off the cluster network (above), and have the
+  host hold jumps while it has a command in flight.
+- **Host-side timewarp through KVM, no guest module.**  Works for every
+  guest kernel and for clusters without nesting.  A QEMU patch and a
+  coordinator; weeks.
+
+### Host and guest cost
+
+- **Guest profile and wake count.**  One guest profile with hardware
+  cycles on Sookie (sanity, conf-sanity, recovery-small, sanity-sec),
+  and a host count of what wakes halted vCPUs (timer, IPI, virtio).
+  Says where the next saving is.
+- **A tick only while busy.**  Tickless is now the default; whole
+  suites showed no loss, but the November subset was 22% faster with
+  a periodic tick.  A tick kept for the first halt after work and
+  stopped after that would take both, if the subset gain is real.
+  Measure on the subset before building anything.
+- **ssh connection reuse set in the image.**  30 to 40% of a cluster
+  subtest's time on trees without Lustre change 69318.
+- **Huge pages under guests.**  78% of guest memory is on 4 KB host
+  pages.  Unknown gain; measure.
+- **Strip module DWARF for queue guests**, keeping the originals on
+  the host for crash analysis.  About 313 MiB less unpacked per deploy.
+- **Decode debug logs only when someone reads them.**  The failure
+  collector runs `lctl dk` to text on every node; keep the raw file and
+  decode on demand.
+
+### Queue scheduling
+
+- **Start uncommon VM shapes earlier.**  About 10 minutes of a 2 hour
+  ZFS queue.
+- **Lend free slots to clusters.**  About 18 minutes per cluster
+  worker.
+- **Keep bisect's snapshot across rounds.**  Each round's queue
+  destroys its machines, so every round pays one create, deploy and
+  mount per machine.  Matters most for `bisect subtests`, where every
+  round runs the same commit.
+- **Memory snapshots on cluster shapes** for the queue's
+  `--snapshots`, and for shmrdma and p2pmem nodes (the daemon's RDMA
+  state would have to be saved too).  It stays opt-in: it changes how a
+  test's setup happens, and saves only about 30 s a job beside mount
+  reuse.
+
+### Test time
+
+- **Cut the shared waits the wait census finds** (A25).  The census
+  (`suite run --wait-census`, `suite waits`) is in; what is left is
+  running it across the suites and shortening the waits it ranks.
+- **Recovery and eviction timeouts tuned for local VMs** (A19):
+  TIMEOUT, at_min/at_max, recovery windows.  Timewarp keeps the
+  timeouts as written, so this matters most for runs without it.
+- **Per-job fixed cost** (A8): reformat, teardown, `llmountcleanup`
+  when nothing is mounted; fewer, longer chunks.
+- **Retest only the failed subtests** (A27).
+
+### Lustre changes that cut test cost
+
+These go to Gerrit as Lustre changes, not into ltvm.
+
+- **Cache the debug log's per-call-site work.**  `libcfs_debug_msg`
+  runs strlen, strchr and strrchr on file and function names for every
+  message, and a strstr over the format with raw pointers.  8.7% of a
+  sanity guest's CPU, and 38% of busy metadata cycles at the ordinary
+  mask (77% at full debug).  Production systems with debug on gain too.
+- **Smaller LDLM hash heads outside hash debug builds.**  16 MiB of
+  kernel memory per MDT.
+- **Fewer processes in the framework's local queries.**
+- **large-scale 3a's empty first cleanup and statahead's cleanup
+  process launches**, about a minute each.
+
+## Coverage and correctness
+
+- **Debug and coverage builds.**  Kernels and Lustre builds that find
+  more bugs and say what ran.
   - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,
     KFENCE and KCSAN (KCSAN builds as a target entry; never run on
     Lustre yet).
@@ -49,42 +165,24 @@ here starts, say so in its entry; when it lands, delete the entry.
     lines, and which add nothing the others do not.
   - Until those exist, a cheap check that a test reached the functions
     it names, through tracefs.
-- **shmrdma with per-device adapter limits.**  Let each shmrdma device
-  advertise its own queue and work request limits, so o2ib's queue
-  sizing and its fallbacks run against more than one adapter shape.
-- **Memory snapshot follow-ups** (docs/CLUSTER_SNAPSHOTS.md).  Support
-  shmrdma and p2pmem nodes (the daemon's RDMA state would have to be
-  saved too).  For the queue's `--snapshots`: run it on cluster shapes.
-  It stays opt-in: it changes how a test's setup happens, and it saves
-  only about 30 s a job beside mount reuse.
-
-## Test time
-
-From `lustre_design_docs/plans/ltvm-test-time/ANGLES.md`, the angles
-not yet done or dropped.
-
-- **Wait census** (A25): hours of a run spent in sleeps, polls and
-  timeouts, by call site and framework helper, then cut the shared
-  waits.
-- **Recovery and eviction timeouts tuned for local VMs** (A19):
-  TIMEOUT, at_min/at_max, recovery windows.
-- **Per-job fixed cost** (A8): reformat, teardown, `llmountcleanup`
-  when nothing is mounted; fewer, longer chunks.
+- **Fix-proving runs.**  Run a fix's new test on the parent and on the
+  candidate: it should fail on one and pass on the other.  Builds on
+  bisect's machinery.
 - **Skipped and unexercised test audit.**  Which subtests skip in
   ltvm runs and in autotest, and why, and which run but never reach
-  the code they are named for (sanity 77n passes with T10 checksums on
-  the client while osd-ldiskfs's integrity path never runs, because no
-  test disk carries protection information).
+  the code they are named for.
 - **Pairwise configuration matrix.**  Cluster settings (ldiskfs or
   ZFS, MDT count, network type, distro, nodemap, ...) are too many to
   test in every combination, but most bugs from mixing settings need
-  only two of them to interact.  Pick a small set of cluster plans in
-  which every pair of values appears at least once (the brainstorm
-  found nine plans covered every pair).  Good idea, needs more
-  reflection first: which settings, which values, and what a run of
-  the set should check.
+  only two of them to interact.  A small set of cluster plans in which
+  every pair of values appears at least once (nine plans covered every
+  pair).  Needs more reflection first: which settings, which values,
+  and what a run of the set should check.
 - **Distro coverage** (A24): Autotest runs its groups across many
   client and server distro pairings; an ltvm run uses one target.
+- **Smaller ideas:** an md RAID geometry fixture, a cross-client MPI
+  checkpoint workload, syzkaller, ASan for the userspace tools,
+  Pacemaker-managed clusters, a sparse possible-CPU mask.
 
 ## Storage emulation
 
@@ -107,6 +205,9 @@ not yet done or dropped.
 
 ## Hardware emulation
 
+- **shmrdma with per-device adapter limits.**  Let each shmrdma device
+  advertise its own queue and work request limits, so o2ib's queue
+  sizing and its fallbacks run against more than one adapter shape.
 - **GPUDirect Storage without a GPU.**  A guest module standing in for
   nvidia-fs, backed by `--p2pmem`, so Lustre's GDS hooks run in CI.
 - **P2PDMA GPU memory.**  The same for GPU memory used through the
@@ -125,8 +226,11 @@ not yet done or dropped.
   of the system run, to change which side of a race usually wins:
   everything uniformly slow (guest time faster than real time), one
   node's clock skewed, jumped or fast, disks only, network only.
-  Builds on the timewarp module.  Look for prior art first.
-  Lower priority for now; Patrick has more thoughts on it.
+  Builds on the timewarp module.  A related mode: a clock that does not
+  count time the host denied the VM, so test timeouts stop depending
+  on host load and a host can be loaded past its core count without
+  timing flakes.  Look for prior art first.  Lower priority for now;
+  Patrick has more thoughts on it.
 
 ## Debugging and observability
 
