@@ -16,6 +16,7 @@ BUILD=2
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi shmrdma ivshmem-plain"
+FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)

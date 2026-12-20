@@ -61,14 +61,15 @@ def wanted(vm: VMInfo) -> bool:
     if vm.backend:
         from . import whpx
 
-        if vm.shared_ram:
+        features = whpx.qemu_features()
+        if vm.shared_ram and "shmrdma-reclaim" not in features:
             if vm.page_reporting:
                 print(
-                    "note: Windows page reporting needs private guest RAM",
+                    "note: Windows shared RAM page reporting needs a newer ltvm QEMU",
                     file=sys.stderr,
                 )
             return False
-        if "ram-discard" in whpx.qemu_features():
+        if "ram-discard" in features:
             return True
         if vm.page_reporting:
             print(

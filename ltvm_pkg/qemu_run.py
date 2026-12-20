@@ -1361,6 +1361,7 @@ def smp_args(
     dist: str = "",
     shared: bool = False,
     host_node: int = -1,
+    shared_backend: str = shmrdma.SHARED_RAM_BACKEND,
 ) -> list[str]:
     """-smp, -m and, for a simulated NUMA layout, -numa arguments.
 
@@ -1375,7 +1376,7 @@ def smp_args(
     guest RAM to that host NUMA node.  Either makes, without NUMA nodes,
     the backend ``ram0``, which -machine must name.
     """
-    backend = shmrdma.SHARED_RAM_BACKEND if shared else "memory-backend-ram"
+    backend = shared_backend if shared else "memory-backend-ram"
     share = ",share=on" if shared else ""
     if host_node >= 0:
         share += f",host-nodes={host_node},policy=bind"
@@ -2632,42 +2633,65 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         die(f"{vm.name}: {problem}")
     try:
         whpx.ensure_qemu()
-        if vm.p2pmem and "ivshmem-plain" not in whpx.qemu_features():
+        features = whpx.qemu_features()
+        if vm.p2pmem and "ivshmem-plain" not in features:
             die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
         problem = whpx.vm_problem(vm) or whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
-        _shmrdma_preflight(vm)
+        if vm.shared_ram:
+            _shmrdma_preflight(vm)
         whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
-        shm_endpoint = whpx.ensure_shmrdmad() if vm.shared_ram else None
+        standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
+        shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
+        if vm.shmrdma:
+            shm_sockets.add(standalone_pipe)
+        shm_endpoints = {
+            sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
+        }
     except whpx.WhpxError as e:
         die(f"{vm.name}: {e}")
 
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     machine = f"q35,accel={whpx.accel()}"
-    memory_args = []
-    shm_device = ""
-    if shm_endpoint:
-        pipe, pid = shm_endpoint
+    backend = "memory-backend-win32-shared"
+    if shm_endpoints and vm.numa_nodes <= 1:
         machine += ",memory-backend=ram0"
-        memory_args = [
-            "-object",
-            f"memory-backend-win32-shared,id=ram0,size={vm.mem}M",
-        ]
-        shm_device = (
-            f"virtio-win32-shm-pci,memdev=ram0,pipe={pipe},daemon-pid={pid}"
-        )
+
+    def shm_device(socket: str) -> str:
+        pipe, pid = shm_endpoints[socket]
+        device = f"virtio-win32-shm-pci,pipe={pipe},daemon-pid={pid}"
+        if "shmrdma-regions" not in features:
+            device += ",memdev=ram0"
+        return device
+
+    rdma = vm.shmrdma or any(nic.type == "shmrdma" for nic in vm.nics)
+    shared_bar = bool(vm.p2pmem and rdma)
+    p2p = p2pmem.qemu_plan(
+        vm, backend if shared_bar else "memory-backend-ram", shared=shared_bar
+    )
+
+    def rdma_bus(nic: str) -> str:
+        return f",bus={p2p.rdma_bus}" if p2p and p2p.near == nic else ""
+
     qemu_args = [
         whpx.qemu_binary(),
         "-name",
         vm.name,
         "-machine",
         machine,
-        *memory_args,
         "-cpu",
         "host",
-        *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),
+        *smp_args(
+            vm.vcpus,
+            vm.mem,
+            vm.numa_nodes,
+            vm.numa_dist,
+            shared=bool(shm_endpoints),
+            shared_backend=backend,
+        ),
+        *(p2p.args if p2p else []),
         "-kernel",
         whpx.win_path(kernel_copy),
         "-append",
@@ -2702,9 +2726,16 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     for idx, nic, _tap, mac in vm.extra_nics():
         if nic.on_switch:
             tso = "on" if nic.tso else "off"
-            qemu_args += ["-device", f"{shm_device},net=on,mac={mac},tso={tso}"]
+            device = f"{shm_device(nic.socket)},id=shmnet{idx},net=on,mac={mac},tso={tso}"
+            if "shmnet-mq" in features:
+                device += f",queues={nic.queues}"
+            qemu_args += ["-device", device]
             if nic.type == "shmrdma":
-                qemu_args += ["-device", f"{shm_device},tag=shmrdma@eth{idx}"]
+                qemu_args += [
+                    "-device",
+                    f"{shm_device(nic.socket)},tag=shmrdma@eth{idx}"
+                    + rdma_bus(f"eth{idx}"),
+                ]
             continue
         qemu_args += [
             "-netdev",
@@ -2714,13 +2745,14 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
             + speed_device_opts(nic.speed),
         ]
     if vm.shmrdma:
-        qemu_args += ["-device", f"{shm_device},tag=shmrdma"]
+        qemu_args += [
+            "-device",
+            f"{shm_device(standalone_pipe)},tag=shmrdma" + rdma_bus("eth0"),
+        ]
     qemu_args += data_disk_args(vm)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
     qemu_args += host_dump.qemu_args(vm)
-    if p2p := p2pmem.qemu_plan(vm, "memory-backend-ram", shared=False):
-        qemu_args += p2p.args
     placement = whpx_placement.plan_for(vm)
     if placement is not None:
         qemu_args += ["-S"]

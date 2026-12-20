@@ -328,18 +328,30 @@ def shm_problem(
     shared_nics = [nic for nic in nics if nic.on_switch]
     if not shmrdma and not shared_nics:
         return None
-    if "shmrdma" not in qemu_features():
+    features = qemu_features()
+    if "shmrdma" not in features:
         return (
             "the whpx backend has no shmrdma or shmnet with this QEMU: "
             "a build with the shmrdma feature is required for Windows shared RAM"
         )
-    if shmrdma not in ("", "auto") or any(nic.socket for nic in shared_nics):
-        return (
-            "WHPX shmrdma and shmnet use the Windows daemon, not a Unix socket"
-        )
-    if any(nic.queues > 1 for nic in shared_nics):
-        return "WHPX shmnet supports one queue pair per NIC"
-    if numa_nodes > 1 or any(nic.node is not None for nic in shared_nics):
+    sockets = [nic.socket for nic in shared_nics if nic.socket]
+    if shmrdma not in ("", "auto"):
+        sockets.append(shmrdma)
+    for name in sockets:
+        if "shmrdma-control" not in features or not _LOCAL_SHM_PIPE.fullmatch(
+            name
+        ):
+            return (
+                "WHPX uses a Windows named pipe such as //./pipe/my-daemon "
+                "with a matching Windows QEMU bundle; Unix sockets are native only"
+            )
+    if "shmnet-mq" not in features and any(
+        nic.queues > 1 for nic in shared_nics
+    ):
+        return "this WHPX QEMU supports only one queue pair per shmnet NIC"
+    if "shmrdma-regions" not in features and (
+        numa_nodes > 1 or any(nic.node is not None for nic in shared_nics)
+    ):
         return "WHPX shared-memory devices need a single guest RAM section"
     return None
 
@@ -371,7 +383,7 @@ def vm_problem(vm: Any) -> str | None:
     problem = shm_problem(vm.shmrdma, vm.nics, vm.numa_nodes)
     if problem:
         return problem
-    if vm.p2pmem and vm.shared_ram:
+    if vm.p2pmem and vm.shared_ram and "shmrdma-regions" not in qemu_features():
         return (
             "--p2pmem with shmrdma needs QEMU support for shared BAR mappings"
         )
@@ -931,18 +943,52 @@ def _detached(argv: list[str], log: Path) -> subprocess.Popen[bytes]:
         )
 
 
-def ensure_shmrdmad() -> tuple[str, int]:
-    """Start or find the Windows daemon for this user and QEMU bundle."""
+_LOCAL_SHM_PIPE = re.compile(r"//\./pipe/([a-zA-Z0-9_.-]{1,90})")
+
+
+def shmrdma_pipe(external: str = "") -> str:
+    """The Windows name of a daemon, including an explicitly chosen pipe."""
+    if external:
+        match = _LOCAL_SHM_PIPE.fullmatch(external)
+        if not match:
+            raise WhpxError("expected a local Windows pipe, //./pipe/NAME")
+        name = match[1]
+    else:
+        owner = invoking_user()
+        user = owner[0] if owner else str(os.getuid())
+        exe = qemu_dir() / "shmrdmad.exe"
+        identity = hashlib.sha256(
+            os.fsencode(f"{user}/{exe.resolve()}")
+        ).hexdigest()[:24]
+        name = f"ltvm-shmrdma-{identity}"
+    return rf"\\.\pipe\{name}"
+
+
+def shmrdma_request(pipe: str, line: str, timeout: float) -> str:
+    """Send a link command using the Windows daemon's client."""
+    exe = qemu_dir() / "shmrdmad.exe"
+    try:
+        result = subprocess.run(
+            [str(exe), "--control", pipe, line],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=_interop_cwd(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WhpxError(f"Windows shmrdmad request failed: {exc}") from exc
+    if result.returncode:
+        raise WhpxError(f"cannot reach the Windows shmrdmad at {pipe}")
+    return result.stdout
+
+
+def ensure_shmrdmad(external: str = "") -> tuple[str, int]:
+    """Start the default daemon or find the selected Windows daemon."""
     exe = qemu_dir() / "shmrdmad.exe"
     if not exe.is_file():
         raise WhpxError(f"the Windows QEMU bundle is missing {exe.name}")
-    owner = invoking_user()
-    user = owner[0] if owner else str(os.getuid())
-    identity = hashlib.sha256(
-        os.fsencode(f"{user}/{exe.resolve()}")
-    ).hexdigest()[:24]
-    name = f"ltvm-shmrdma-{identity}"
-    pipe = rf"\\.\pipe\{name}"
+    pipe = shmrdma_pipe(external)
+    name = pipe.rsplit("\\", 1)[1]
     log = store() / "log" / f"{name}.log"
 
     def probe() -> int:
@@ -956,6 +1002,13 @@ def ensure_shmrdmad() -> tuple[str, int]:
         return int(result.stdout) if result.returncode == 0 else 0
 
     try:
+        if external:
+            pid = probe()
+            if not pid:
+                raise WhpxError(
+                    f"no matching Windows shmrdmad listening at {external}"
+                )
+            return pipe, pid
         with _lock(name):
             pid = probe()
             if pid:
