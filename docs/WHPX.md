@@ -86,14 +86,18 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Network.**  Every guest NIC is a TCP connection (QEMU's `-netdev
   stream`) to `ltvm-vswitch`, a small learning switch that runs on
   Windows, so traffic between guests does not leave Windows.  One tap
-  on ltvm's bridge, `ltvm-whpx0`, is joined to the switch by
+  on ltvm's bridge, `ltvm-whpx<switch_port>`, is joined to the switch by
   `ltvm-taprelay`, which puts the guests on the bridge with their
   usual addresses: ssh, DNS and the gateway work as for a native VM.
   Both programs are built on first use, the switch by the C# compiler
   Windows ships and the relay by `cc`, into `<store>/bin`; their
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
-  the last VM stops.  If the switch dies, start any whpx VM and it
-  comes back; running guests reconnect by themselves.
+  the last VM stops. Each switch port has its own relay and TAP. The
+  relay opens the TAP after the switch acknowledges the connection.
+  If the switch dies, start any whpx VM on that port and it comes back.
+  Running guests and the relay reconnect by themselves. When upgrading
+  a switch that uses `ltvm-whpx0`, drain its guests and stop its old
+  switch and relay before reusing its port.
 - **MTU.**  The links have no segmentation offload, so the guests'
   NICs advertise an MTU of 65521.  At 1500 a 300 MB Lustre write took
   three times as long.

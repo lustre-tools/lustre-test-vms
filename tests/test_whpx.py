@@ -299,6 +299,20 @@ class TestWindowsMemory:
         whpx._working_sets.cache_clear()
 
 
+def test_uplink_requires_relay_for_that_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whpx, "_relay_running", lambda port: port == 44901)
+    tap = tmp_path / "ltvm-whpx44901"
+    tap.mkdir()
+    carrier = tap / "carrier"
+    carrier.write_text("1\n")
+    assert whpx._uplink_up(44901, tap)
+    assert not whpx._uplink_up(44900, tap)
+    carrier.write_text("0\n")
+    assert not whpx._uplink_up(44901, tap)
+
+
 class TestPruneStore:
     def test_keeps_what_is_named_and_what_is_fresh(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

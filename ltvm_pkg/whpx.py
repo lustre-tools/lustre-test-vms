@@ -76,7 +76,6 @@ _QEMU_EXE = "qemu-system-x86_64.exe"
 GUEST_OVERHEAD_MB = 300
 COMMIT_RESERVE_MB = 2048
 
-UPLINK_TAP = "ltvm-whpx0"
 # The switch link has no segmentation offload, so a large MTU is what
 # keeps bulk traffic between guests fast: a 300 MB Lustre write took
 # 2.4 s at 1500 and 0.8 s at 64K.
@@ -793,53 +792,39 @@ def _bin() -> Path:
     return store() / "bin"
 
 
-def _stale(built: Path, source: Path) -> bool:
-    """Whether *built* was made from a different *source* than today's."""
-    stamp = built.with_name(built.name + ".src")
-    try:
-        return not built.exists() or stamp.read_bytes() != source.read_bytes()
-    except OSError:
-        return True
-
-
-def _stamp(built: Path, source: Path) -> None:
-    shutil.copyfile(source, built.with_name(built.name + ".src"))
-
-
-def build_switch() -> Path:
+def build_switch(port: int) -> Path:
     """ltvm-vswitch.exe, compiled by the C# compiler Windows ships."""
     source = SOURCES / "ltvm-vswitch.cs"
-    exe = _bin() / "ltvm-vswitch.exe"
-    if not _stale(exe, source):
+    version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    exe = _bin() / f"ltvm-vswitch-{port}-{version}.exe"
+    if exe.exists():
         return exe
     _bin().mkdir(parents=True, exist_ok=True)
-    cs = _bin() / source.name
-    shutil.copyfile(source, cs)
-    tmp = _bin() / f"ltvm-vswitch.{os.getpid()}.exe"
-    powershell(
-        f"Add-Type -Path '{win_path(cs)}' -OutputAssembly '{win_path(tmp)}' "
-        f"-OutputType ConsoleApplication",
-        timeout=120,
-    )
-    if not tmp.exists():
-        raise WhpxError("compiling ltvm-vswitch produced no executable")
+    cs = exe.with_suffix(f".{os.getpid()}.cs")
+    tmp = cs.with_suffix(".exe")
     try:
+        shutil.copyfile(source, cs)
+        input_path = win_path(cs).replace("'", "''")
+        output_path = win_path(tmp).replace("'", "''")
+        powershell(
+            f"Add-Type -Path '{input_path}' -OutputAssembly '{output_path}' "
+            f"-OutputType ConsoleApplication",
+            timeout=120,
+        )
+        if not tmp.exists():
+            raise WhpxError("compiling ltvm-vswitch produced no executable")
         os.replace(tmp, exe)
-    except OSError as e:
-        # Windows will not replace a running executable.
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        if not exe.exists():
-            raise WhpxError(f"could not install {exe}: {e}") from e
-        return exe
-    _stamp(exe, source)
+    finally:
+        cs.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     return exe
 
 
 def build_relay() -> Path:
     source = SOURCES / "ltvm-taprelay.c"
-    relay = _bin() / "ltvm-taprelay"
-    if not _stale(relay, source):
+    version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    relay = _bin() / f"ltvm-taprelay-{version}"
+    if relay.exists():
         return relay
     cc = shutil.which("cc") or shutil.which("gcc")
     if not cc:
@@ -848,7 +833,7 @@ def build_relay() -> Path:
             "(apt install gcc)"
         )
     _bin().mkdir(parents=True, exist_ok=True)
-    tmp = _bin() / f"ltvm-taprelay.{os.getpid()}"
+    tmp = relay.with_suffix(f".{os.getpid()}")
     r = subprocess.run(
         [cc, "-O2", "-pthread", "-o", str(tmp), str(source)],
         capture_output=True,
@@ -857,7 +842,6 @@ def build_relay() -> Path:
     if r.returncode != 0:
         raise WhpxError(f"building ltvm-taprelay failed: {r.stderr.strip()}")
     os.replace(tmp, relay)
-    _stamp(relay, source)
     return relay
 
 
@@ -873,10 +857,21 @@ def _detached(argv: list[str], log: Path) -> subprocess.Popen[bytes]:
         )
 
 
-def _uplink_up() -> bool:
-    """Whether the uplink tap exists with a relay holding it open."""
+def _relay_running(port: int) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(f"\0ltvm-whpx-relay-{port}")
+        except OSError:
+            return False
+    return True
+
+
+def _uplink_up(port: int, tap: Path) -> bool:
+    """The relay opens this TAP only after its switch answers the hello."""
+    if not _relay_running(port):
+        return False
     try:
-        carrier = Path(f"/sys/class/net/{UPLINK_TAP}/carrier").read_text()
+        carrier = (tap / "carrier").read_text()
     except OSError:
         return False
     return carrier.strip() == "1"
@@ -885,47 +880,75 @@ def _uplink_up() -> bool:
 def ensure_network() -> None:
     """Start the switch and its uplink to ltvm's bridge, if not running."""
     port = switch_port()
-    with _lock("net"):
+    tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
+    with _lock(f"net-{port}"):
         logs = store() / "log"
         logs.mkdir(parents=True, exist_ok=True)
+        switch_log = logs / f"vswitch-{port}.log"
+        relay_log = logs / f"taprelay-{port}.log"
         if not _listening(port):
-            exe = build_switch()
-            _detached([str(exe), str(port)], logs / "vswitch.log")
+            exe = build_switch(port)
+            switch = _detached([str(exe), str(port)], switch_log)
             deadline = time.monotonic() + 10
             while not _listening(port):
-                if time.monotonic() > deadline:
+                if switch.poll() is not None or time.monotonic() > deadline:
+                    if switch.poll() is None:
+                        switch.terminate()
                     raise WhpxError(
                         f"ltvm-vswitch did not start listening on "
-                        f"127.0.0.1:{port}; see {logs / 'vswitch.log'}"
+                        f"127.0.0.1:{port}; see {switch_log}"
                     )
                 time.sleep(0.2)
-            pin_processes("$_.Name -eq 'ltvm-vswitch.exe'")
-        if not _uplink_up():
+            pin_processes(f"$_.Name -eq '{exe.name}'")
+        if _uplink_up(port, tap):
+            return
+        relay_proc = None
+        if not _relay_running(port):
             relay = build_relay()
-            owner = invoking_user()
-            user = owner[0] if owner else "root"
-            sudo_run(["ip", "link", "del", UPLINK_TAP], check=False, quiet=True)
+            if not tap.exists():
+                owner = invoking_user()
+                user = owner[0] if owner else "root"
+                sudo_run(
+                    [
+                        "ip",
+                        "tuntap",
+                        "add",
+                        "dev",
+                        tap.name,
+                        "mode",
+                        "tap",
+                        "user",
+                        user,
+                    ],
+                    quiet=True,
+                )
             sudo_run(
-                ["ip", "tuntap", "add", "dev", UPLINK_TAP, "mode", "tap"]
-                + ["user", user],
+                [
+                    "ip",
+                    "link",
+                    "set",
+                    tap.name,
+                    "mtu",
+                    str(GUEST_MTU),
+                    "master",
+                    vm_state.BRIDGE,
+                    "up",
+                ],
                 quiet=True,
             )
-            sudo_run(
-                ["ip", "link", "set", UPLINK_TAP, "mtu", str(GUEST_MTU)]
-                + ["master", vm_state.BRIDGE, "up"],
-                quiet=True,
-            )
-            _detached(
-                [str(relay), UPLINK_TAP, str(port)], logs / "taprelay.log"
-            )
-            deadline = time.monotonic() + 5
-            while not _uplink_up():
-                if time.monotonic() > deadline:
-                    raise WhpxError(
-                        f"ltvm-taprelay did not attach to {UPLINK_TAP}; "
-                        f"see {logs / 'taprelay.log'}"
-                    )
-                time.sleep(0.1)
+            relay_proc = _detached([str(relay), tap.name, str(port)], relay_log)
+        deadline = time.monotonic() + 5
+        while not _uplink_up(port, tap):
+            if (
+                relay_proc is not None and relay_proc.poll() is not None
+            ) or time.monotonic() > deadline:
+                if relay_proc is not None and relay_proc.poll() is None:
+                    relay_proc.terminate()
+                raise WhpxError(
+                    f"ltvm-taprelay did not connect {tap.name} to the "
+                    f"switch on 127.0.0.1:{port}; see {relay_log} and {switch_log}"
+                )
+            time.sleep(0.1)
 
 
 def netdev(netdev_id: str) -> str:
