@@ -180,8 +180,9 @@ Refused, each naming the node and the feature:
 
 - shmrdma devices and shmnet or shmrdma NICs: vhost-user devices whose
   state is in shmrdmad, outside QEMU, with RAM shared with the daemon.
-- `--p2pmem` (ivshmem on shared memory), passthrough NICs (vfio) and
-  local NVMe disks (QEMU's NVMe device cannot migrate).
+- `--p2pmem` backed by shared memory, passthrough NICs (vfio) and local
+  NVMe disks (QEMU's NVMe device cannot migrate). WHPX can snapshot
+  `--p2pmem` backed by private RAM with the `ivshmem-plain` QEMU feature.
 - macOS hosts, and hosts that run VMs as root (the classic layout
   without `sudo ltvm install`, or ltvm run under sudo).  There QEMU
   writes its RAM file 0600 as root and the overlays directory is
@@ -318,8 +319,8 @@ wall time compares with a job that formats.
 **Shapes.**  Shapes the snapshot cannot save run as without the flag,
 and the plan says which: failover pairs (a target may be on either
 node of a pair, and these never keep a mount), `--no-keep-mounted`,
-and shmrdma or shmnet NICs, passthrough NICs, `--p2pmem` and local
-NVMe given through `--create-opt` or `--cluster-create-opt`.  Each
+and shmrdma or shmnet NICs, passthrough NICs, shared-memory `--p2pmem`
+and local NVMe given through `--create-opt` or `--cluster-create-opt`. Each
 machine also asks `mem_snapshot.unsupported` of its nodes once made,
 and a machine refused there formats, with the reason in the log and
 the summary.
