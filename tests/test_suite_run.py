@@ -580,6 +580,8 @@ class TestResults:
         finds.clear()
         assert suite_run.collect(t, RID, tmp_path, debug_logs=True) is None
         assert finds == []
+        assert suite_run.collect(t, RID, tmp_path, count=False) is None
+        assert finds == []
 
 
 # -- status -----------------------------------------------------------------

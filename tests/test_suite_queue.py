@@ -1466,6 +1466,20 @@ class TestReviewFixes:
         assert got[1]["only"] == "185 186" and got[1]["except_"] == "185a"
         assert got[1]["start_at"] is None
 
+    def test_collect_does_not_count_debug_logs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The queue drops the count, so it costs no ssh to make."""
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "collect", lambda *a, **kw: got.append(kw)
+        )
+        ops = sq.Ops({}, tmp_path)
+        monkeypatch.setattr(ops, "_t", lambda vm: vm)
+        assert ops.collect("tt-q1", "sanity.1", tmp_path)
+        assert ops.collect("tt-q1", "sanity.2-timewarp", tmp_path)
+        assert [kw["count"] for kw in got] == [False, False]
+
     def test_a_worker_error_drops_the_attempt_and_goes_on(
         self, tmp_path: Path
     ) -> None:

@@ -875,6 +875,7 @@ class Ops:
                     timeout=timeout,
                     terminal=terminal,
                     timewarp=True,
+                    count=False,
                 )
             else:
                 suite_run.collect(
@@ -883,6 +884,7 @@ class Ops:
                     dest,
                     bool(self.cfg.get("debug_logs")),
                     timeout=timeout,
+                    count=False,
                 )
         except suite_run.CollectionRejected:
             raise

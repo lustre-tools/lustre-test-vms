@@ -1150,9 +1150,11 @@ def collect(
     terminal: RunStatus | None = None,
     timewarp: bool = False,
     final: bool = True,
+    count: bool = True,
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
-    were and they could be counted.  With *timeout*, rsync gives up
+    were and they could be counted (*count*: one more ssh, for callers
+    that report them).  With *timeout*, rsync gives up
     after that long, or after 5 minutes without I/O
     (subprocess.TimeoutExpired).  A run with the wait census brings
     each node's back too; *final* (the run is over) stops its samplers."""
@@ -1168,7 +1170,7 @@ def collect(
         _rsync(t, run_id, dest, debug_logs, timeout)
         if wait_census.enabled(dest):
             collect_census(t, run_id, dest, final, timeout)
-        if debug_logs:
+        if debug_logs or not count:
             return None
         skipped = count_debug_logs(t, run_id)
         return skipped if skipped and skipped[0] else None
@@ -1192,7 +1194,7 @@ def collect(
         _check_collection(src, dest, run_id)
         _publish_results(src, dest)
         (dest / "ltvm-run-id").write_text(run_id + "\n")
-    if debug_logs:
+    if debug_logs or not count:
         return None
     skipped = count_debug_logs(t, run_id)
     return skipped if skipped and skipped[0] else None
