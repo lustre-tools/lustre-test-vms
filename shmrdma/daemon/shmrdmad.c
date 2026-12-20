@@ -27,6 +27,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include "../include/win32-shm-protocol.h"
 #else
 #include <poll.h>
 #include <sys/mman.h>
@@ -344,7 +345,11 @@ struct vdev {
 	uint64_t features;
 	uint64_t pfeatures;
 	int nmap;
+#ifdef _WIN32
+	struct mapping map[WIN_SHM_REGIONS];
+#else
 	struct mapping map[VU_MAX_REGIONS];
+#endif
 	/* old mappings kept until teardown: cached pointers may use them */
 	int nold;
 	struct mapping old[64];

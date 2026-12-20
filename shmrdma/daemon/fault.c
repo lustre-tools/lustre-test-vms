@@ -413,7 +413,6 @@ static bool fault_net_drop_copy(struct netport *o, uint64_t flen)
 /* ---------------------------------------------------------------- */
 /* control socket                                                   */
 
-#ifndef _WIN32
 static bool parse_ip(const char *s, uint8_t *gid)
 {
 	struct in_addr a4;
@@ -659,6 +658,7 @@ bad:
 	ctl_printf(o, "error: bad argument %s\n", tok);
 }
 
+#ifndef _WIN32
 /* a control connection: one request, one reply */
 static void ctl_accept(void)
 {
