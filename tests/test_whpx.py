@@ -303,7 +303,8 @@ class TestVmProblem:
         )
         vm = _vm(
             shmrdma="auto",
-            numa_nodes=2,
+            numa_nodes=8,
+            vcpus=8,
             nics=[
                 NicSpec.parse("shmnet:socket=//./pipe/test-backend,queues=2")
             ],
@@ -311,26 +312,31 @@ class TestVmProblem:
         )
         assert whpx.vm_problem(vm) is None
         assert whpx.shmrdma_pipe(vm.nics[0].socket) == r"\\.\pipe\test-backend"
+        vm.numa_nodes = 25
+        assert "at most 24" in (whpx.vm_problem(vm) or "")
 
     def test_windows_link_rules_follow_each_nics_pipe(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from ltvm_pkg import shmlink
 
-        monkeypatch.setattr(
-            whpx, "qemu_features", _returns({"shmrdma-control"})
-        )
         vm = _vm(
-            shmrdma="//./pipe/rdma",
+            shmrdma="auto",
             nics=[NicSpec.parse("shmnet:socket=//./pipe/net")],
         )
+        vm.save()
+        exe = Path("/mnt/c/windows-bundle-at-launch/shmrdmad.exe")
+        vm.update_whpx_shm_control(str(exe), r"\\.\pipe\rdma")
+        monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/different-bundle")
+        vm = VMInfo.load(vm.name)
         eth1 = shmlink.link_of(vm, "eth1")
         replies = {
             r"\\.\pipe\rdma": f"link ip={vm.ip} down=1\nok\n",
             r"\\.\pipe\net": f"link mac={eth1.mac} delay_ms=3\nok\n",
         }
 
-        def request(pipe: str, line: str, timeout: float) -> str:
+        def request(client: Path, pipe: str, line: str, timeout: float) -> str:
+            assert client == exe
             assert line == "list"
             return replies[pipe]
 

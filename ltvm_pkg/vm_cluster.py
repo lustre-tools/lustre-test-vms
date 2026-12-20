@@ -1453,7 +1453,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     shmrdma_flag = getattr(args, "shmrdma", "") or ""
     host_node = getattr(args, "host_node", -1)
     shared_ram = bool(shmrdma_flag) or any(n.on_switch for n in nic_specs)
-    from . import whpx
+    from . import whpx, whpx_placement
     from .vm_commands import _backend_for
 
     backend = _backend_for(args)
@@ -1466,10 +1466,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
-        host_node_problem(host_node)
+        (
+            whpx_placement.host_node_problem(host_node)
+            if backend
+            else host_node_problem(host_node)
+        )
         or (
             shared_numa_problem(numa_nodes, _node_arch(os_target, arch))
-            if shared_ram
+            if shared_ram and not backend
             else None
         )
         or shmrdma_req.refusal(

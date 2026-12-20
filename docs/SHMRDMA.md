@@ -340,7 +340,9 @@ The Windows bundle supports `shmnet:queues=N` up to eight pairs,
 `tso=off`, guest NUMA, and P2P BAR memory next to an RDMA device.
 These require the matching `shmnet-mq` or `shmrdma-regions` QEMU
 feature. The daemon maps each section once per QEMU and knows where
-its guest physical ranges, including the P2P BAR, appear.
+its guest physical ranges, including the P2P BAR, appear. Windows
+supports up to 24 guest NUMA nodes with shared RAM. The remaining
+mapping slots cover the Q35 address splits and the P2P BAR.
 
 With `shmrdma-control`, `ltvm vm link` controls faults and shared
 Ethernet carrier. A custom daemon listens on a local named pipe, for
@@ -348,7 +350,8 @@ example `shmrdmad.exe \\.\pipe\vm-lab` from the QEMU bundle.
 Use `--nic shmnet:socket=//./pipe/vm-lab` or
 `--shmrdma=//./pipe/vm-lab` to connect to it. The process must come
 from the same Windows QEMU bundle. ltvm starts its default daemon
-automatically and looks up a custom daemon when the VM starts.
+automatically and looks up a custom daemon when the VM starts. Link
+commands use the daemon client and pipe recorded at that start.
 
 The `shmrdma-reclaim` feature discards pages in QEMU's view and tells
 each daemon which ranges to trim from its working set. Reclaim reduces

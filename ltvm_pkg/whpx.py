@@ -412,6 +412,10 @@ def shm_problem(
         numa_nodes > 1 or any(nic.node is not None for nic in shared_nics)
     ):
         return "WHPX shared-memory devices need a single guest RAM section"
+    # The 32 protocol slots include six Q35 low RAM splits, the PCI
+    # hole and a shared P2P BAR.
+    if numa_nodes > 24:
+        return "WHPX shared RAM supports at most 24 guest NUMA nodes"
     return None
 
 
@@ -1175,9 +1179,8 @@ def shmrdma_pipe(external: str = "") -> str:
     return rf"\\.\pipe\{name}"
 
 
-def shmrdma_request(pipe: str, line: str, timeout: float) -> str:
+def shmrdma_request(exe: Path, pipe: str, line: str, timeout: float) -> str:
     """Send a link command using the Windows daemon's client."""
-    exe = qemu_dir() / "shmrdmad.exe"
     try:
         result = subprocess.run(
             [str(exe), "--control", pipe, line],
