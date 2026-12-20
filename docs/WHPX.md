@@ -191,6 +191,7 @@ The patches are meant for upstream QEMU:
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
 | `0030` target/i386/whpx | Freezes partition time after QMP stop. The next vCPU run resumes the partition clock. |
 | `0031` block/file-win32 | Aligns unbuffered I/O so a Windows QEMU can open and use a qcow2 root disk with `cache=none` or `directsync`. |
+| `0032` block/win32-aio | Preserves EOF zero padding for aligned bounce reads and releases failed AIO submissions. |
 
 With patch `0030`, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a
@@ -209,5 +210,9 @@ per-CPU synthetic timers on the supported Rocky kernels.
   and `--pin`.
 - `--l3-bind` uses the native Linux CPU affinity implementation.
 - KSM has no Windows equivalent for QEMU's private guest RAM.
+- Guest hardware performance counters require PMU support from the Windows
+  Hypervisor Platform. When WHP reports no PMU, `perf stat -e
+  instructions,cycles true` reports both events as unsupported. The
+  `.wslconfig` hardware performance counter setting applies to the WSL VM.
 - Sharing data disks with a native VM.
 - Only x86_64 guests.
