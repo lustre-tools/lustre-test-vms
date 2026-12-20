@@ -906,36 +906,43 @@ def cached_image(image: str | Path) -> Path:
     """
     src = Path(os.path.realpath(image))
     dst = store() / "images" / _cache_name(src, ".qcow2")
-    with _lock("images"):
-        if dst.exists():
-            _touch(dst)
-            return dst
+    key = hashlib.sha256(os.fsencode(str(dst.resolve()).casefold())).hexdigest()
+    with _lock(f"image-{key[:24]}"):
+        with _lock("images"):
+            if dst.exists():
+                _touch(dst)
+                return dst
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(dst.name + f".tmp{os.getpid()}")
-        print(f"Copying {src.name} to the whpx store (once per image)...")
-        r = subprocess.run(
-            [
-                vm_state.QEMU_IMG,
-                "convert",
-                "-f",
-                "raw",
-                "-O",
-                "qcow2",
-                str(src),
-                str(tmp),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise WhpxError(
-                f"copying {src} to {dst.parent} failed: "
-                f"{(r.stderr or r.stdout).strip()}"
+        try:
+            print(f"Copying {src.name} to the whpx store (once per image)...")
+            r = subprocess.run(
+                [
+                    vm_state.QEMU_IMG,
+                    "convert",
+                    "-f",
+                    "raw",
+                    "-O",
+                    "qcow2",
+                    str(src),
+                    str(tmp),
+                ],
+                capture_output=True,
+                text=True,
             )
-        os.replace(tmp, dst)
-        _touch(dst)
+            if r.returncode != 0:
+                raise WhpxError(
+                    f"copying {src} to {dst.parent} failed: "
+                    f"{(r.stderr or r.stdout).strip()}"
+                )
+            with _lock("images"):
+                # A launcher from an older checkout may have filled the cache.
+                if not dst.exists():
+                    os.replace(tmp, dst)
+                _touch(dst)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
     return dst
 
 

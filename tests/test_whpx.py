@@ -428,6 +428,26 @@ def test_store_lock_accepts_an_existing_read_only_file(store: Path) -> None:
             fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_image_conversion_releases_shared_prune_lock(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = store.parent / "base.ext4"
+    source.touch()
+
+    def convert(argv: list[str], **_kw: object) -> subprocess.CompletedProcess:
+        with (store.parent / ".whpx-images.lock").open() as peer:
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not list((store / "images").glob("*.qcow2"))
+            Path(argv[-1]).write_bytes(b"converted")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(whpx.subprocess, "run", convert)
+    cached = whpx.cached_image(source)
+    assert cached.read_bytes() == b"converted"
+    assert whpx._used_mark(cached).is_file()
+    assert whpx.cached_image(source) == cached
+
+
 class TestHostProblem:
     def test_needs_wsl2(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
