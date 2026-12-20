@@ -21,7 +21,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/ltvm-qemu-win.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+	rc=$?
+	if ((rc)); then
+		for log in "$work/configure.log" "$work/build.log" "$work/install.log"; do
+			if [[ -f $log ]]; then
+				cat "$log"
+			fi
+		done
+	fi
+	rm -rf "$work"
+}
+trap cleanup EXIT
 
 git clone -q --depth 1 --branch "$QEMU_TAG" \
 	https://gitlab.com/qemu-project/qemu.git "$work/qemu"
@@ -38,16 +49,17 @@ podman build -q -t "$image" \
 	-f tests/docker/dockerfiles/fedora-win64-cross.docker \
 	tests/docker/dockerfiles > /dev/null
 
-podman run --rm -v "$work:/work:z" -w /work/qemu "$image" bash -euc '
+podman run --rm -v "$work:/work:z" -w /work/qemu \
+	--env "LTVM_QEMU_BUILD_JOBS=${LTVM_QEMU_BUILD_JOBS:-8}" "$image" bash -euc '
 	mkdir build && cd build
 	../configure --cross-prefix=x86_64-w64-mingw32- \
 		--target-list=x86_64-softmmu --enable-whpx --enable-slirp \
 		--disable-docs --disable-sdl --disable-gtk --disable-opengl \
 		--disable-rust --disable-werror --disable-guest-agent \
 		--disable-tools --with-pkgversion="ltvm '"$VERSION"'" \
-		--prefix=/qemu > /work/configure.log
-	ninja > /work/build.log
-	DESTDIR=/work/stage ninja install > /dev/null
+		--prefix=/qemu > /work/configure.log 2>&1
+	ninja -j "$LTVM_QEMU_BUILD_JOBS" > /work/build.log 2>&1
+	DESTDIR=/work/stage ninja -j "$LTVM_QEMU_BUILD_JOBS" install > /work/install.log 2>&1
 
 	# The DLLs the executable loads, found by walking its imports.
 	bundle=/work/bundle
