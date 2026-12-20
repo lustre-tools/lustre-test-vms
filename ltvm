@@ -4006,8 +4006,9 @@ def build_parser() -> argparse.ArgumentParser:
     srp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time during tests (one x86_64 Rocky 9, Rocky 10, "
-        "Debian 13 or mainline VM, with its kernel build tree and container)",
+        help="Skip idle guest time during tests (one x86_64 Rocky 8/9/10, "
+        "Debian 13, mainline or Ubuntu 26.04 server VM, with its kernel build "
+        "tree and container)",
     )
     srp.add_argument(
         "--timewarp-budget",
@@ -4431,8 +4432,9 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time during tests (one x86_64 Rocky 9, Rocky 10, "
-        "Debian 13 or mainline VM, with its kernel build tree and container)",
+        help="Skip idle guest time during tests (one x86_64 Rocky 8/9/10, "
+        "Debian 13, mainline or Ubuntu 26.04 server VM, with its kernel build "
+        "tree and container)",
     )
     sqp.add_argument(
         "--timewarp-budget",

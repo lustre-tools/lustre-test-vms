@@ -21,6 +21,10 @@ static struct clocksource *base;
 static ktime_t (*next_event)(void);
 static unsigned int (*iowait)(void);
 static unsigned int (*running)(void);
+#if !defined(CT_RCU_WATCHING) && !defined(RCU_DYNTICKS_IDX)
+#define LTVM_LEGACY_RCU_IDLE
+static bool (*rcu_idle)(int cpu);
+#endif
 
 static DEFINE_RAW_SPINLOCK(idle_lock);
 static struct llist_head __percpu *call_queue;
@@ -326,7 +330,7 @@ static bool cpu_rcu_watching(int cpu)
 #elif defined(RCU_DYNTICKS_IDX)
 	return ct_dynticks_cpu_acquire(cpu) & RCU_DYNTICKS_IDX;
 #else
-#error "ltvm_timewarp needs per-CPU RCU context tracking"
+	return !rcu_idle(cpu);
 #endif
 }
 
@@ -476,15 +480,24 @@ static int __init clock_init(void)
 	unsigned long (*lookup)(const char *);
 	int i, rc;
 
+#ifdef X86_FEATURE_IBT
 	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
 		pr_err("ltvm_timewarp: kernel IBT is enabled, boot with ibt=off\n");
 		return -EOPNOTSUPP;
 	}
+#endif
 	rc = register_kprobe(&kp);
 	if (rc)
 		return rc;
 	lookup = (void *)kp.addr;
 	unregister_kprobe(&kp);
+#ifdef LTVM_LEGACY_RCU_IDLE
+	rcu_idle = (void *)lookup("rcu_is_idle_cpu");
+	if (!rcu_idle) {
+		pr_err("ltvm_timewarp: kernel lacks a cross-CPU RCU idle query\n");
+		return -ENODEV;
+	}
+#endif
 	if (!strcmp(base_clock, "kvm-clock")) {
 		base = (void *)lookup("kvm_clock");
 	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
