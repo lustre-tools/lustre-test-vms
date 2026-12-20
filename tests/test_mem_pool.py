@@ -254,6 +254,33 @@ class TestEvictability:
         r = mem_pool.plan(9e9, 0, [], [], [(2048, NODE, False, True)], P, True)
         assert r.need == math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
 
+    def test_a_guest_under_prior_mem_holds_what_a_2_gib_one_does(self) -> None:
+        mean, sd = mem_pool.PRIORS[(True, SINGLE)]
+        small = mem_pool.plan(
+            9e9, 0, [], [], [(1536, SINGLE, False, True)], P, True
+        )
+        full = mem_pool.plan(
+            9e9, 0, [], [], [(2048, SINGLE, False, True)], P, True
+        )
+        assert small.need == full.need == math.ceil(mean * 2048)
+        assert small.margin == full.margin
+        # Never more than all of its own -m.
+        assert mem_pool.expected_share(0.72, 1024) == 1.0
+        assert mem_pool.expected_share(mean, 4096) == mean
+        r = mem_pool.plan(
+            9e9, 0, [], [], [(1024, SINGLE, False, True)], P, False
+        )
+        assert r.need == 1024
+        assert qemu_run.queue_want(1536, SINGLE, False)[0] == full.need
+
+    def test_observed_share_is_of_prior_mem_under_it(self) -> None:
+        guests = [_q(f"g{i}", 1200, mem=1536) for i in range(3)]
+        r = mem_pool.plan(
+            50000, 0, guests, [], [(1536, SINGLE, False, True)], P, True
+        )
+        assert r.shares[SINGLE] == round(1200 / 2048, 3)
+        assert r.need == 1200
+
     def test_ksm_priors_are_sookies_review_mix(self) -> None:
         # Sookie, 2026-12-14: the single-VM review suites with KSM's
         # scan-time advisor on; nodes scaled from single VMs.

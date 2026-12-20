@@ -5,12 +5,12 @@ its shapes in its config, by name, each resolved to a dict of every
 setting, so a --resume makes the same machines:
 
     single                    one VM, from --vcpus (default 4), --mem
-                              (default 2048 MiB, 2560 with --zfs),
+                              (default 1792 MiB, 2048 with --zfs),
                               --mdt-disks (default 2), --ost-disks
                               (default 4) ...
     cluster                   the October layout: an MGS+MDS host with 2
                               MDTs, an OSS host with 4 OSTs, 2 clients;
-                              --vcpus (default 4) and 2048 MB per node,
+                              --vcpus (default 4) and 1536 MB per node,
                               3 GB disks
 
 `--shape NAME=SPEC` defines another, or redefines one of those two.  A
@@ -84,6 +84,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from . import host_dump
 from .nvme_pi import layout_problem
 from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
@@ -94,16 +95,21 @@ KINDS = (SINGLE, CLUSTER)
 # vCPUs per VM, single or cluster node, unless --vcpus or the shape
 # says otherwise.  Fewer hide races.
 DEFAULT_VCPUS = 4
-# MiB per VM unless --mem or the shape says otherwise.
-SINGLE_MEM = 2048
-SINGLE_MEM_ZFS = 2560
+# MiB per VM unless --mem or the shape says otherwise, for a guest that
+# dumps from the host and so reserves no crash kernel (host_dump.py).
+SINGLE_MEM = 1792
+SINGLE_MEM_ZFS = 2048
+# A guest booted with in-guest kdump ([crash] kdump = on) reserves this
+# much for the crash kernel at those sizes: added to every default and
+# memory floor here (kdump_mem).
+KDUMP_MEM = 512
 # MDTs and OSTs on a single VM unless --mdt-disks, --ost-disks or the
 # shape says otherwise.  Fewer skip hundreds of subtests Autotest's DNE
 # groups (4 MDTs, 8 OSTs) run; the few that want more are in
 # SUBTEST_NEEDS.
 SINGLE_MDTS = 2
 SINGLE_OSTS = 4
-CLUSTER_MEM = 2048
+CLUSTER_MEM = 1536
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
     "oss": 1,
@@ -258,7 +264,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "48f": MDS2,
         "51b": "disk>=5G",
         "51c": "disk>=5G",
-        "51f": "mem>=3072",
+        "51f": "mem>=2560",
         "51k": "mdts>=4",
         "56xc": "disk>=5G",
         "78": REMOTE,
@@ -272,14 +278,15 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "310a": "mdts>=4",
         "310b": "mdts>=4",
         "310c": "mdts>=4",
-        "398c": "mem>=3072",
+        "398c": "mem>=2560",
         # No floor for 857: after 51f it hits LU-21428's LBUG every time.
     },
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
     "sanity-quota": {"16b": "mdts>=4", "96": "disk>=5G"},
-    # Five fsx processes at once, OOM-killed at 2048 MiB on both backends.
-    "sanityn": {"16k": "mem>=3072"},
+    # Five fsx processes at once, OOM-killed at 2048 MiB under kdump's
+    # reserve on both backends.
+    "sanityn": {"16k": "mem>=2560"},
 }
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
@@ -295,7 +302,8 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "kind": SINGLE,
         "vcpus": int(cfg.get("vcpus") or DEFAULT_VCPUS),
         "mem": int(
-            cfg.get("mem") or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM)
+            cfg.get("mem")
+            or (SINGLE_MEM_ZFS if cfg.get("zfs") else SINGLE_MEM) + kdump_mem()
         ),
         "mdts": int(cfg.get("mdt_disks") or SINGLE_MDTS),
         "osts": int(cfg.get("ost_disks") or SINGLE_OSTS),
@@ -312,8 +320,14 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def kdump_mem() -> int:
+    """KDUMP_MEM when this host boots guests with in-guest kdump, else 0."""
+    return KDUMP_MEM if host_dump.site_kdump() else 0
+
+
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
+    d["mem"] += kdump_mem()
     if cfg.get("interop"):
         d["interop"] = str(cfg["interop"]["label"])
     if cfg.get("vcpus"):
@@ -486,7 +500,9 @@ def subtest_shape(
     items = parse_need(need)
     fit = fit_need(name, items, shapes)
     if fit is None and any(
-        k == "mem" and op == ">=" and int(v) >= int(shapes[name]["mem"])
+        k == "mem"
+        and op == ">="
+        and int(v) + kdump_mem() >= int(shapes[name]["mem"])
         for k, op, v in items
     ):
         return name
@@ -517,8 +533,14 @@ def fit_need(
             continue
         have = _need_value(key, want[key])
         bound = _need_value(key, value)
+        if key == "mem":
+            bound += kdump_mem()
         if (op == ">=" and have < bound) or (op == "<=" and have > bound):
-            want[key] = int(value) if key in _INT else value.upper()
+            want[key] = (
+                bound
+                if key == "mem"
+                else (int(value) if key in _INT else value.upper())
+            )
             parts.append(f"{key}{value.lower()}")
     for key, _, settings in need:
         if key != CLUSTER:

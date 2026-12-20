@@ -896,6 +896,7 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
     """What a queue's new guest of *mem* MiB waits for: its expected
     hold with KSM merging (all of it unmerged) and its expected CPU."""
     share, _ = mem_pool.prior(kind, True)
+    share = mem_pool.expected_share(share, mem)
     mb = mem if unmerged else math.ceil(share * mem)
     return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
 

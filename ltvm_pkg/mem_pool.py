@@ -105,6 +105,13 @@ with 40 guests there, 80 to 170 MB/s with 7 here); RISE_MB_S times
 Per suite priors were not worth it: on Sookie the suites' mean RSS
 shares spread from 0.4 to 0.78, the high end the shapes with more
 disks, and the observed mean above covers a mix that holds more.
+
+Those shares are of 2 GiB guests' ``-m`` (PRIOR_MEM).  A smaller guest
+holds about what a 2 GiB one does, not less in proportion: sanity 0a
+to 103a on ldiskfs held a mean 725 MiB of PSS at 1536 MiB and 758 at
+2048 (Sookie, 2026-12-20).  So a guest under PRIOR_MEM is expected to
+hold its share of PRIOR_MEM, up to its own ``-m`` (expected_share), and
+the observed mean is taken over the same basis.
 """
 
 from __future__ import annotations
@@ -147,6 +154,9 @@ PEAKS: dict[str, float] = {SINGLE: 0.86, NODE: 0.79}
 # 0.98).  Their run-queue wait was 2 to 3% of their run time.
 CPU_PRIORS: dict[str, float] = {SINGLE: 0.72, NODE: 0.62}
 RISE_MB_S = 45.0
+# The -m the priors were measured at; a smaller guest is expected to
+# hold as much as one of this size (expected_share).
+PRIOR_MEM = 2048
 # A queue guest counts toward the observed mean once it has run this
 # long: boot and deploy hold less than tests do.
 SETTLED_S = 300
@@ -279,6 +289,17 @@ def worst_share(kind: str, ksm: bool) -> float:
     return PEAKS[kind if kind in (SINGLE, NODE) else SINGLE]
 
 
+def basis(mem: int) -> int:
+    """The -m a guest's prior share is a share of."""
+    return max(mem, PRIOR_MEM)
+
+
+def expected_share(share: float, mem: int) -> float:
+    """A prior or observed *share* (of basis(mem)) as a share of the
+    guest's own -m, at most all of it."""
+    return min(1.0, share * basis(mem) / mem) if mem else share
+
+
 def fixed_share(kind: str, ksm: bool, floor: float, overcommit: float) -> float:
     """The share of -m a guest nobody may evict is counted at: its worst
     case divided by ``[memory] overcommit``, as the reserved count
@@ -288,13 +309,15 @@ def fixed_share(kind: str, ksm: bool, floor: float, overcommit: float) -> float:
 
 
 def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
-    """The mean share of -m the settled evictable guests hold, per kind
-    (and "<kind> reclaim" for guests booted with guest reclaim), where
-    at least three have settled."""
+    """The mean share of basis(-m) the settled evictable guests hold,
+    per kind (and "<kind> reclaim" for guests booted with guest
+    reclaim), where at least three have settled."""
     by: dict[str, list[float]] = {}
     for g in guests:
         if g.evictable and not g.unmerged and g.age >= SETTLED_S and g.mem:
-            by.setdefault(_label(g.kind, g.reclaim), []).append(g.held / g.mem)
+            by.setdefault(_label(g.kind, g.reclaim), []).append(
+                g.held / basis(g.mem)
+            )
     return {k: statistics.mean(v) for k, v in by.items() if len(v) >= 3}
 
 
@@ -340,12 +363,12 @@ def plan(
     owners: dict[str, Usage] = {}
     for g in guests:
         mean, sd = prior(g.kind, ksm, g.reclaim)
-        share = share_of(g.kind, g.reclaim)
+        share = expected_share(share_of(g.kind, g.reclaim), g.mem)
         if g.unmerged:
             expect = g.mem
         elif g.evictable:
             expect = max(g.held, math.ceil(share * g.mem))
-            var += (sd * g.mem) ** 2
+            var += (sd * basis(g.mem)) ** 2
             pooled += 1
         else:
             peak = packing.others
@@ -377,16 +400,15 @@ def plan(
             need += mem
             fixed += 0 if evict else mem
             continue
+        mean = expected_share(share_of(kind, reclaim), mem)
         if not evict:
-            share = fixed_share(
-                kind, ksm, share_of(kind, reclaim), packing.overcommit
-            )
+            share = fixed_share(kind, ksm, mean, packing.overcommit)
             worst = math.ceil(share * mem)
             need += worst
             fixed += worst
             continue
-        need += math.ceil(share_of(kind, reclaim) * mem)
-        var += (sd * mem) ** 2
+        need += math.ceil(mean * mem)
+        var += (sd * basis(mem)) ** 2
         pooled += 1
     margin = packing.k * math.sqrt(var) + RISE_MB_S * packing.react * (
         math.sqrt(pooled)

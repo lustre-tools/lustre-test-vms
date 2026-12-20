@@ -1689,8 +1689,8 @@ class TestDial:
         cfg = sq.config_from_args(args)
         dial = sq.dial_from_args(args, cfg)
         assert dial is not None
-        # A 3072 MB VM; 4 and 5 nodes of 2048 MB.
-        assert dial.shape_gb == {"single": 3.0, "cluster": 8.0, "c3": 10.0}
+        # A 3072 MB VM; 4 and 5 nodes of 1536 MB.
+        assert dial.shape_gb == {"single": 3.0, "cluster": 6.0, "c3": 7.5}
 
     def test_rotation_key_and_refusals(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

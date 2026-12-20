@@ -2786,8 +2786,9 @@ def build_parser() -> argparse.ArgumentParser:
     hcp.add_argument(
         "--mem",
         type=int,
-        default=2048,
-        help="MiB per VM for the admit counts (default 2048)",
+        default=1792,
+        help="MiB per VM for the admit counts (default 1792, the suite "
+        "queue's single VM)",
     )
     hcp.add_argument(
         "--vcpus",
@@ -4209,9 +4210,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mem",
         type=int,
         default=None,
-        help="MiB per single VM (default 2048, 2560 with --zfs; some "
+        help="MiB per single VM (default 1792, 2048 with --zfs; some "
         "subtests have a higher floor; a cluster node takes its shape's "
-        "mem=, default 2048)",
+        "mem=, default 1536; 512 more each on a host with [crash] "
+        "kdump = on)",
     )
     sqp.add_argument(
         "--mdt-disks",
@@ -4299,7 +4301,7 @@ def build_parser() -> argparse.ArgumentParser:
         "fo=cluster:failover=mds+oss, slow=single:slow=1 (SLOW=yes) or "
         "v6=cluster:ipv6=1 (NIDs on IPv6); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 4 vCPU and 2048 MB per node; ipv6 and "
+        "(4 OSTs), 2 clients, 4 vCPU and 1536 MB per node; ipv6 and "
         "dne-selinux-ssk are defined already, as Autotest's "
         "review-dne-ipv6 and review-dne-selinux-ssk.  With "
         "--subtests-key split the subtests file's _shapes come first",

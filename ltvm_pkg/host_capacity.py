@@ -99,7 +99,7 @@ def admit_counts(
     return out
 
 
-def report(mem: int = 2048, vcpus: int = 4) -> dict[str, Any]:
+def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     """The capacity report; ``{"version", "packing", "error"}`` when
     the host's packing is not pooled or its memory cannot be read."""
     from . import qemu_run

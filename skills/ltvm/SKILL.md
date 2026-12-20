@@ -1023,11 +1023,11 @@ only the first of these.
 
 A job runs on a shape: `single` (the `--vcpus`, `--mem`, `--mdt-disks`
 VM) or `cluster` (an MGS+MDS host with 2 MDTs, an OSS with 4 OSTs, two
-clients, 2048 MB a node).  Every VM gets 4 vCPUs by default, because
+clients, 1536 MB a node).  Every VM gets 4 vCPUs by default, because
 fewer hide races; `--vcpus` or a shape's `vcpus=` changes it.  A single
-VM gets 2048 MiB (2560 with `--zfs`), 2 MDTs and 4 OSTs unless `--mem`, `--mdt-disks`,
+VM gets 1792 MiB (2048 with `--zfs`), 2 MDTs and 4 OSTs unless `--mem`, `--mdt-disks`,
 `--ost-disks` or a shape's settings change them.  The subtests that
-need more (4 MDTs, 8 OSTs, 3 GiB, bigger disks, a client on its own
+need more (4 MDTs, 8 OSTs, 2.5 GiB, bigger disks, a client on its own
 node, MDTs on two hosts) or one MDT run together in jobs of their own
 on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  Jobs
 are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines

@@ -51,7 +51,7 @@ class TestShapes:
             "client:q-cl1-c1",
             "client:q-cl1-c2",
         ]
-        assert ss.size(c) == (4, 8, 8192)
+        assert ss.size(c) == (4, 8, 6144)
         assert ss.tag(c) == "cluster"
         assert ss.failover_pairs("q-cl1", c) == []
 
@@ -263,7 +263,7 @@ class TestClusterOps:
             "--vcpus",
             "2",
             "--mem",
-            "2048",
+            "1536",
             "--disk-size",
             "3G",
             "--pin",
@@ -1132,7 +1132,7 @@ class TestCommandWithShapes:
                 "--lustre-tree",
                 str(tmp_path),
                 "--shape",
-                "single-mem3072=single:osts=4",
+                "single-mem2560=single:osts=4",
                 "--mem",
                 "4096",
                 f"--create-opt={option}=2048",
@@ -1148,16 +1148,16 @@ class TestCommandWithShapes:
         jobs = out["jobs"]
         assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
             (["398d"], "single", []),
-            (["51f"], "single-mem3072-2", []),
+            (["51f"], "single-mem2560-2", []),
         ]
         assert {
             row["subtest"]: row["shape_gb"] for row in out["dial_table"]
         } == {
-            "51f": 3.0,
+            "51f": 2.5,
             "398d": 2.0,
         }
         ops = sq.Ops(out["config"], tmp_path)
-        for job, mem in zip(jobs, (2048, 3072), strict=True):
+        for job, mem in zip(jobs, (2048, 2560), strict=True):
             argv = ops.create_argv("test-q1", job["shape"])
             assert argv[argv.index("--mem") + 1] == str(mem)
             assert not any(a.startswith(f"{option}=") for a in argv)
@@ -1165,7 +1165,7 @@ class TestCommandWithShapes:
     @pytest.mark.parametrize(
         ("layout", "big_shape", "mem"),
         [
-            ("single:mem=2048,mgs=1", "chosen-mem3072", 3072),
+            ("single:mem=2048,mgs=1", "chosen-mem2560", 2560),
             ("single:mem=4096,mgs=1", "chosen", 4096),
             ("cluster:mem=2048", "chosen", 2048),
         ],
@@ -1250,12 +1250,12 @@ class TestCommandWithShapes:
         out = json.loads(capsys.readouterr().out)
         assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
             (["50", "51g", "400"], "single", False),
-            (["51f", "398c"], "single-mem3072", True),
+            (["51f", "398c"], "single-mem2560", True),
         ]
         assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
         shapes = out["config"]["shapes"]
-        assert shapes["single"]["mem"] == (2560 if zfs else 2048)
-        assert shapes["single-mem3072"]["mem"] == 3072
+        assert shapes["single"]["mem"] == (2048 if zfs else 1792)
+        assert shapes["single-mem2560"]["mem"] == 2560
 
     def test_dry_run_split(
         self,
@@ -1647,7 +1647,7 @@ class TestCombinedServers:
             "client:x-c1",
         ]
         assert ss.node_names("x", c2) == ["x-srv", "x-c1"]
-        assert ss.size(c2) == (2, 4, 4096)
+        assert ss.size(c2) == (2, 4, 3072)
         assert ss.tag(c2) == "cluster:clients=1,servers=combined"
         assert "1 server x 2 MDT + 4 OST, 1 client" in ss.describe(c2)
         c3 = ss.parse("cluster:servers=combined", CFG)
@@ -1739,27 +1739,40 @@ class TestQueueDefaults:
         assert ss.tag(shapes["cluster"], cfg) == "cluster"
 
     def test_memory_defaults(self) -> None:
-        assert ss.single_default({})["mem"] == 2048
-        assert ss.single_default({"zfs": False})["mem"] == 2048
-        assert ss.single_default({"zfs": True})["mem"] == 2560
-        assert ss.cluster_default({})["mem"] == 2048
-        assert ss.cluster_default({"zfs": True})["mem"] == 2048
+        assert ss.single_default({})["mem"] == 1792
+        assert ss.single_default({"zfs": False})["mem"] == 1792
+        assert ss.single_default({"zfs": True})["mem"] == 2048
+        assert ss.cluster_default({})["mem"] == 1536
+        assert ss.cluster_default({"zfs": True})["mem"] == 1536
         for spec in (
             "cluster:clients=3",
             "cluster:servers=combined,clients=1",
             "cluster:servers=combined,clients=2,mgs=separate",
         ):
-            assert ss.parse(spec, {})["mem"] == 2048
-        # 1536 passed the memory trial, but is not a default.
+            assert ss.parse(spec, {})["mem"] == 1536
+        assert ss.parse("cluster:mem=2048", {})["mem"] == 2048
+
+    def test_kdump_hosts_get_the_crash_kernels_memory_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ss.host_dump, "site_kdump", lambda: True)
+        assert ss.single_default({})["mem"] == 2304
+        assert ss.single_default({"zfs": True})["mem"] == 2560
+        assert ss.single_default({"mem": 4096})["mem"] == 4096
+        assert ss.cluster_default({})["mem"] == 2048
         assert ss.parse("cluster:mem=1536", {})["mem"] == 1536
+        shapes = {"single": ss.single_default({})}
+        big = ss.fit_need("single", ss.parse_need("mem>=2560"), shapes)
+        assert big is not None and shapes[big]["mem"] == 3072
+        assert ss.subtest_shape("sanity", "51f", "single", shapes) == big
 
     def test_explicit_memory_wins(self) -> None:
         args = self._parse("--mem", "4096", "--zfs")
         cfg = {"mem": args.mem, "zfs": args.zfs}
         assert ss.single_default(cfg)["mem"] == 4096
         # --mem is per single VM; a cluster node takes its shape's mem=.
-        assert ss.cluster_default(cfg)["mem"] == 2048
-        assert ss.parse("cluster:mem=1536", cfg)["mem"] == 1536
+        assert ss.cluster_default(cfg)["mem"] == 1536
+        assert ss.parse("cluster:mem=1024", cfg)["mem"] == 1024
         assert ss.parse("single:mem=2048", cfg)["mem"] == 2048
         assert self._parse().mem is None
 
@@ -1768,11 +1781,11 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 2560)
-        assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
-        assert sq._default_size(cfg, "c2") == (2, 8, 4096)
-        assert sq._default_size({}, "cluster") == (4, 16, 8192)
-        assert sq._default_size({}, "single") == (1, 4, 2048)
+        assert sq._default_size(cfg, "single") == (1, 4, 2048)
+        assert sq._default_size(cfg, "cluster") == (4, 16, 6144)
+        assert sq._default_size(cfg, "c2") == (2, 8, 3072)
+        assert sq._default_size({}, "cluster") == (4, 16, 6144)
+        assert sq._default_size({}, "single") == (1, 4, 1792)
 
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4
@@ -2051,7 +2064,7 @@ class TestFileShapes:
         cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
         assert cfg["shapes"]["c2"]["servers"] == "combined"
         assert cfg["shapes"]["c2"]["clients"] == 1
-        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 4096)
+        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 3072)
 
     def test_a_shape_flag_of_the_same_name_wins(self, tmp_path: Path) -> None:
         f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})

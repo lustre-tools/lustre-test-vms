@@ -1046,8 +1046,8 @@ def _guest_mem_mb(vm: VMInfo) -> int:
     """The guest kernel's MemTotal in MiB, else the VM's ``-m``.
 
     ZFS sizes the ARC from what the kernel manages, which is the VM's
-    memory less kdump's reserve (crashkernel=, 512 MiB from 2 GiB up)
-    and the kernel's own: 1448 MiB of a 2048 MiB VM.
+    memory less the kernel's own and any kdump reserve (crashkernel=,
+    512 MiB from 2 GiB up): 1958 MiB of a 2048 MiB VM, 1448 with kdump.
     """
     try:
         r = run_ssh(

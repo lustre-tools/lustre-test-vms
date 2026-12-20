@@ -772,8 +772,10 @@ It also caps the ARC (`deploy.configure_zfs_arc`), in
 more, and a VM running the client and every server on ZFS ran out of
 memory under it.  `auto`, the default, is a quarter of the guest's
 MemTotal with a 640 MiB floor, and no cap where that would not be under
-ZFS's own (`zfs_arc_max_bytes`).  MemTotal rather than `-m`, because
-kdump's reserve (512 MiB from 2 GiB up) leaves a 2048 MiB VM 1448 MiB.
+ZFS's own (`zfs_arc_max_bytes`).  MemTotal rather than `-m`, because the
+kernel's own memory and, under `--kdump`, the crash kernel's reserve (512
+MiB from 2 GiB up) come out of it: a 2048 MiB VM has 1958 MiB, 1448 with
+kdump.  Either way its cap is the 640 MiB floor.
 The floor is there because a transaction whose memory reservation is
 larger than the ARC target is never assigned: the MDT thread retries
 forever.  Unlinking a 2000-stripe file (sanity 27Cd) reserves 504 MiB
@@ -1208,7 +1210,11 @@ running one `packing_others` of it when set; an unmerged one at its
 nothing under pooled packing: on Sookie, 28 such guests with 110 GB of
 `-m` and 31 GB held left 3 GB of room out of 70 GB available.  The share is the
 larger of the `PRIORS` mean and what the settled evictable guests
-(SETTLED_S) hold now.  A guest booted with guest reclaim's arguments
+(SETTLED_S) hold now.  Both are shares of `basis(-m)`, which is `-m` but
+no less than `PRIOR_MEM` (2048): the priors were measured on 2 GiB
+guests, and a smaller one holds about what they did, so a 1536 MiB
+guest is expected to hold its share of 2048 MiB, up to all of its own
+(`expected_share`).  A guest booted with guest reclaim's arguments
 (`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
 QEMU's `-append`; a new guest's from `guest_reclaim.expected()`, passed
 as `plan(..., reclaim)`) takes `RECLAIM_PRIORS` (0.27 single, 0.22
@@ -1323,7 +1329,8 @@ queue dir, weight, pid, user, start, `target_minutes`) once its watcher
 starts and holds an flock on it for the run; a create waiting for room
 (at the gate, or in `launch_qemu` after its first refusal, for a queue
 guest only) holds one on a `w-*.json` (owner, `want_mb`, `want_cpus`:
-`qemu_run.queue_want`, the KSM prior share of `-m` and `CPU_PRIORS`).
+`qemu_run.queue_want`, the KSM prior share of `basis(-m)` and
+`CPU_PRIORS`).
 Files are opened `O_NOFOLLOW`, written 0644 and closed on exec.  A
 file whose lock can be taken is a dead holder's: skipped and removed
 when this user may.  One that cannot be opened or parsed is skipped,
@@ -1339,7 +1346,7 @@ available, reserve, margin, the four classes' count, `held_mb` and
 `admittable_mb` = that plus everything counted, pressure), `ksm`,
 `cpu` (busy share over 2 s, target, `free_cpus`, CPU PSI, vCPUs and
 ceiling), `admit_now` (how many more guests of `--mem`/`--vcpus`,
-default 2048 and 4, by binary search over `plan()`: `queue_single`,
+default 1792 and 4, by binary search over `plan()`: `queue_single`,
 `queue_node` as evictable guests also held to the CPU target,
 `single`, `node` as ordinary ones; all under the vCPU ceiling),
 `queue_capacity` and `queues` (`queue_share.describe`: weight, `share`
@@ -2424,13 +2431,25 @@ shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
 allowed but loses that coverage.
 
-Single VMs default to 2048 MiB on ldiskfs and 2560 MiB on ZFS
-(`SINGLE_MEM_ZFS`), and cluster nodes to 2048 MiB.  On Sookie the ZFS
-review set at 2560 MiB had no OOM kills or memory failures and took
-0.6% longer than at 3072 MiB, with about 230 MiB less QEMU RSS per VM
-(17% fewer GB-hours); at 2048 MiB it had four OOM kills and three
-crashes (`lustre_design_docs` plans/ltvm-test-time,
-`data/sookie-zfs2560-1215`).  `--mem` sets a
+Single VMs default to 1792 MiB on ldiskfs and 2048 MiB on ZFS
+(`SINGLE_MEM_ZFS`), and cluster nodes to 1536 MiB.  These are for
+guests that dump from the host and reserve no crash kernel; on a host
+with `[crash] kdump = on` every default and memory floor is 512 MiB
+more (`KDUMP_MEM`).  The sizes were 2048, 2560 and 2048 while every
+guest reserved 512 MiB for kdump, and on Sookie (2026-12-20, sanity 0a
+to 103a without 51f, recovery-small, replay-single on a cluster) the
+new ones give the same results as the old: ldiskfs sanity passed 516
+at 1792 MiB in two runs and at 2048, with at least 329 MiB available
+against 578; ZFS sanity passed 502 at 2048 and at 2560, with 298 MiB
+against 640; recovery-small passed 130 on both backends (264 MiB left
+at 1536 on ldiskfs, 349 at 2048 on ZFS); and replay-single's nodes at
+1536 MiB kept 812 MiB.  ldiskfs at 1536 MiB failed a read-ahead
+subtest in each of two sanity runs (101c, then 101h, which never fail
+in CI), with as little as 110 MiB available.  ZFS at 2048 MiB has the
+memory the old 2560 MiB VM had under kdump, which ran the ZFS review
+set with no OOM kills or memory failures, where 2048 MiB under kdump
+had four OOM kills and three crashes (`lustre_design_docs`
+plans/ltvm-test-time, `data/sookie-zfs2560-1215`).  `--mem` sets a
 single VM's memory and a shape's `mem=` sets its memory.  Admission
 and the summary's GB-hours use each VM's actual size.
 
@@ -2465,16 +2484,20 @@ summary.  A subtest whose shape already meets its need stays where it
 is, except that a memory floor at or above the shape's memory still
 gets a job of its own on that shape.  For example, a queue at the
 default memory, ldiskfs or ZFS, runs sanity 51f and 398c in one
-`single-mem3072` job, and a queue at `--mem 3072` in one `single`
-job.  A placed job holding a subtest with a memory floor is marked
+`single-mem2560` job, and a queue at `--mem 2560` in one `single`
+job.  The floors were 3072 MiB under kdump's reserve; at 2560 on a
+fresh VM 51f and 398c passed with at least 721 MiB available on
+ldiskfs and 496 on ZFS, and sanityn 16k with 1169 and 1092.  A placed job holding a subtest with a memory floor is marked
 `fresh` (`mark_fresh`) and runs only on a VM that has run no other
 job (`ran` in its machine record): a VM that has run one leaves it to
-a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB on
-ZFS sanity 51f ran out of memory after 470 other subtests on one VM,
+a new VM (`pending_for`), and a new VM takes it first.  At 3072 MiB
+less kdump's 512 MiB reserve, as it was then, on ZFS sanity 51f ran
+out of memory after 470 other subtests on one VM,
 and on a later run after a passing sanity job whose mount the floor
 job reused; on a fresh VM it passed.  sanity 857 has no floor although
-its LBUG, LU-21428, is more likely with less memory (on ZFS 2 of 5
-runs at 2560 MiB, none of 5 at 3072, 2 of 2 at 2048): the crash
+its LBUG, LU-21428, is more likely with less memory (on ZFS, with
+kdump's 512 MiB reserved, 2 of 5 runs at 2560 MiB, none of 5 at 3072,
+2 of 2 at 2048): the crash
 depends on what the lu_site cache holds, and on a fresh 3072 MiB VM it
 crashed in all 12 runs after 51f and in none of 9 without it, on both
 backends.  Cluster jobs ignore the table.  Single-VM sanity-compr jobs

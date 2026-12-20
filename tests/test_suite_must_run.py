@@ -472,18 +472,18 @@ class TestPlanCost:
         ]
         req = {"subtests": [{"suite": "sanity", "subtest": "2"}]}
         c = sq.plan_cost(jobs, cfg, rows, req)
-        # 2 GB for an hour and 8 GB for half an hour, plus 90 s on each.
-        assert c["fixed"] == round(over / 3600 * (2 + 8), 3)
-        assert c["total"] == round(2 + 4 + c["fixed"], 3)
-        assert (c["ranked"], c["mandatory"], c["always"]) == (1.0, 1.0, 4.0)
+        # 2 GB for an hour and 6 GB for half an hour, plus 90 s on each.
+        assert c["fixed"] == round(over / 3600 * (2 + 6), 3)
+        assert c["total"] == round(2 + 3 + c["fixed"], 3)
+        assert (c["ranked"], c["mandatory"], c["always"]) == (1.0, 1.0, 3.0)
         assert c["shapes"]["cluster"]["jobs"] == 1
         line = sq.cost_lines(c)[0]
-        assert line.startswith("cost by ltvm's estimate: 6.2 GB-hours")
+        assert line.startswith("cost by ltvm's estimate: 5.2 GB-hours")
         assert "1.0 ranked and kept by the dial, 1.0 mandatory" in line
         assert "0.2 fixed setup (2 jobs)" in line
         bare = sq.plan_cost(jobs, cfg)
-        assert bare["ranked"] is None and bare["always"] == 6.0
-        assert "6.0 subtests" in sq.cost_lines(bare)[0]
+        assert bare["ranked"] is None and bare["always"] == 5.0
+        assert "5.0 subtests" in sq.cost_lines(bare)[0]
 
     def test_dry_run_prints_it(
         self,
