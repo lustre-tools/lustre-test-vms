@@ -514,7 +514,8 @@ class TestLaunch:
     def test_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
         vm, argv = launched
         assert argv[0] == "/mnt/c/qemu/qemu-system-x86_64.exe"
-        assert argv[argv.index("-machine") + 1] == "q35,accel=whpx"
+        assert argv[argv.index("-machine") + 1] == "q35"
+        assert argv[argv.index("-accel") + 1] == "whpx"
         assert argv[argv.index("-kernel") + 1] == "C:/s/kernels/vmlinuz-1"
         assert argv[argv.index("-qmp") + 1] == (
             "tcp:127.0.0.1:44050,server=on,wait=off"

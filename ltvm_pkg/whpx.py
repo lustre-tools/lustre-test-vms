@@ -115,7 +115,7 @@ def store() -> Path:
 
 
 def accel() -> str:
-    """QEMU's accel= value: whpx, plus any ``[whpx] accel_options``
+    """QEMU's -accel argument: whpx, plus any ``[whpx] accel_options``
     (LTVM_WHPX_ACCEL_OPTIONS), such as ``hyperv=off``."""
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
     return f"whpx,{extra}" if extra else "whpx"
