@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -100,30 +102,63 @@ class TestPaths:
 
 
 class TestFastCores:
-    def test_picks_the_highest_class(self) -> None:
-        listing = "0:1\n1:1\n2:0\n3:0\n"
-        assert whpx.parse_fast_cores(listing) == 0b0011
-
-    def test_one_class_means_no_pinning(self) -> None:
-        assert whpx.parse_fast_cores("0:0\n1:0\n2:0\n") == 0
-
-    def test_ignores_what_it_cannot_read(self) -> None:
-        assert whpx.parse_fast_cores("junk\n0:1\n1:0\n70:1\n") == 0b01
+    @pytest.fixture
+    def topology_cache(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[Path]:
+        boot = store / "boot-id"
+        boot.write_text("boot-one\n")
+        monkeypatch.setattr(whpx_placement, "_BOOT_ID", boot)
+        whpx_placement.topology.cache_clear()
+        yield boot
+        whpx_placement.topology.cache_clear()
 
     def test_pin_off(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LTVM_WHPX_PIN", "off")
-        monkeypatch.setattr(whpx, "powershell", _returns("0:1\n1:0\n"))
         assert whpx.fast_core_mask() == 0
 
-    def test_mask_is_cached(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    def test_mask_is_cached_until_reboot(
+        self, topology_cache: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(whpx, "powershell", _returns("0:1\n1:1\n2:0\n"))
+        mixed = "node 0\ncpu 0 0 0 0 0 1\ncpu 0 1 0 0 0 1\ncpu 0 2 2 0 0 0\n"
+        uniform = "node 0\ncpu 0 0 0 0 0 0\ncpu 0 1 0 0 0 0\n"
+        monkeypatch.setattr(whpx, "powershell", _returns(mixed))
         assert whpx.fast_core_mask() == 3
-        monkeypatch.setattr(whpx, "powershell", _returns("0:0\n"))
+        monkeypatch.setattr(whpx, "powershell", _returns(uniform))
+        whpx_placement.topology.cache_clear()
         assert whpx.fast_core_mask() == 3
+        topology_cache.write_text("boot-two\n")
+        whpx_placement.topology.cache_clear()
+        assert whpx.fast_core_mask() == 0
+
+    def test_no_group_zero_mask_on_multi_group_host(
+        self, topology_cache: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mixed = "node 0\ncpu 0 0 0 0 0 1\ncpu 0 1 1 0 0 0\ncpu 1 0 0 0 0 1\n"
+        monkeypatch.setattr(whpx, "powershell", _returns(mixed))
+        assert whpx.fast_core_mask() == 0
+
+
+class TestAccel:
+    def test_keeps_configured_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "hyperv=off")
+        monkeypatch.setattr(whpx, "qemu_features", _returns({"nested-virt"}))
+        assert whpx.accel() == "whpx,hyperv=off"
+        assert (
+            whpx.accel(disable_nesting=True)
+            == "whpx,hyperv=off,nested-virt=off"
+        )
+
+    def test_refuses_disable_nesting_on_older_qemu(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
+        with pytest.raises(whpx.WhpxError, match="--disable-nesting requires"):
+            whpx.accel(disable_nesting=True)
 
 
 class TestQmpEndpoint:
@@ -165,7 +200,7 @@ class TestVmProblem:
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
             (
                 {"nics": [NicSpec.parse("passthrough:0000:04:00.0")]},
-                "has no WinHvPlatform VPCI device backend",
+                "requires a VPCI device backend in QEMU",
             ),
         ],
     )
@@ -234,6 +269,22 @@ class TestPlacement:
             _vm(pin=False, l3_bind=True, vcpus=2)
         ) == (l3_bind.Choice((4, 5), 0))
         assert whpx_placement.plan_for(_vm(pin=False, l3_bind=False)) is None
+
+    def test_no_cpu_placement_on_multi_group_host(
+        self, topology: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cpus = [whpx_placement.Cpu(group, 0, 0, 0, 0) for group in (0, 1)]
+        monkeypatch.setattr(whpx_placement, "topology", _returns((0, cpus)))
+        assert whpx_placement.plan_for(_vm(pin=True)) is None
+
+
+def test_store_lock_accepts_an_existing_read_only_file(store: Path) -> None:
+    lock = store.parent / ".whpx-images.lock"
+    lock.write_text("")
+    lock.chmod(0o444)
+    with whpx._lock("images"), lock.open() as peer:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class TestHostProblem:
@@ -488,9 +539,9 @@ class TestLaunch:
     ) -> tuple[VMInfo, list[str]]:
         seen: list[str] = []
 
-        def start(vm: Any, argv: list[str], log: Any) -> int:
+        def start(vm: Any, argv: list[str], log: Any) -> tuple[int, int]:
             seen.extend(argv)
-            return 4242
+            return 4242, 27608
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
@@ -502,7 +553,7 @@ class TestLaunch:
         )
         monkeypatch.setattr(whpx, "store", _returns(Path("/mnt/c/s")))
         monkeypatch.setattr(whpx, "start", start)
-        monkeypatch.setattr(whpx, "pin_vm", _returns(27608))
+        monkeypatch.setattr(whpx, "pin_vm", _returns(None))
         monkeypatch.setattr(whpx_placement, "plan_for", _returns(None))
         monkeypatch.setattr(Path, "exists", _returns(True))
         vm = _vm(
@@ -518,7 +569,8 @@ class TestLaunch:
     def test_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
         vm, argv = launched
         assert argv[0] == "/mnt/c/qemu/qemu-system-x86_64.exe"
-        assert argv[argv.index("-machine") + 1] == "q35,accel=whpx"
+        assert argv[argv.index("-machine") + 1] == "q35"
+        assert argv[argv.index("-accel") + 1] == "whpx"
         assert argv[argv.index("-kernel") + 1] == "C:/s/kernels/vmlinuz-1"
         assert argv[argv.index("-qmp") + 1] == (
             "tcp:127.0.0.1:44050,server=on,wait=off"
@@ -542,6 +594,24 @@ class TestLaunch:
         nics = [a for a in argv if a.startswith("virtio-net-pci")]
         assert all(f"host_mtu={whpx.GUEST_MTU}" in n for n in nics)
         assert not any(a.startswith("tap,") for a in argv)
+
+    def test_qemu_writes_its_windows_pid(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[Path] = []
+
+        def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+            pidfile = Path(argv[argv.index("-pidfile") + 1])
+            seen.append(pidfile)
+            pidfile.write_text("27608\n")
+            return SimpleNamespace(pid=4242)
+
+        monkeypatch.setattr(whpx, "win_path", str)
+        monkeypatch.setattr(whpx.subprocess, "Popen", popen)
+        monkeypatch.setattr(whpx, "_listening", _returns(True))
+        with (store / "log").open("w") as log:
+            assert whpx.start(_vm(), ["qemu.exe"], log) == (4242, 27608)
+        assert len(seen) == 1 and not seen[0].exists()
 
     def test_records_the_pid(self, launched: tuple[VMInfo, list[str]]) -> None:
         vm, _argv = launched

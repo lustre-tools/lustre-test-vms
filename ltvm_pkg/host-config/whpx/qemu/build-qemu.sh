@@ -15,7 +15,7 @@ QEMU_TAG=v11.2.0
 BUILD=2
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
-FEATURES="ram-discard nmi ivshmem-plain"
+FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)

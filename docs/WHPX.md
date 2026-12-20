@@ -61,8 +61,8 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **QEMU** is started through WSL interop.  A Windows program started
   from WSL has a Linux-side process named like it, with its command
   line in /proc, and killing that process ends the Windows one.  That
-  is the pid ltvm records, so `ltvm list`, `stop` and `destroy` work as
-  for a native VM.
+  PID is used by `ltvm list`, `stop` and `destroy`. A temporary PID
+  file supplies the Windows PID for affinity and working set reporting.
 - **Disks.**  A Windows QEMU opens Windows files, so a whpx VM's root
   overlay and data disks are in the store (`<store>/overlays`), not in
   `/opt/qemu-vms/overlays`.  The first VM on a base image copies the
@@ -113,6 +113,9 @@ mask. The fast cores are preferred by default. `--no-pin` overrides
 `[host] pin` and leaves the automatic fast-core setting in effect.
 `ltvm list` and `PIN_CPUS` report the selected Windows logical CPU
 indices. This works on hosts with a single Windows processor group.
+ltvm caches Windows CPU topology in the store until WSL restarts.
+Windows hosts with multiple processor groups retain their default
+scheduling for WHPX guests.
 
 `--l3-bind` uses Windows last-level cache groups when there are several
 and `--pin` did not get a placement. `ltvm list` and `L3_CPUS` report the
@@ -131,6 +134,19 @@ nodes, ltvm refuses `--host-node` because Windows QEMU lacks guest
 RAM binding. `VirtualAllocExNuma` could express a preferred node in
 QEMU's allocator and Windows can use memory from other nodes when the
 preferred node runs out. [Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
+
+## Nested virtualization
+
+WHPX exposes VMX or SVM when the Windows Hypervisor Platform reports
+nesting support and QEMU uses the in-kernel interrupt controller.
+Check for `vmx` or `svm` in the guest's `/proc/cpuinfo` and
+`/dev/kvm` after loading the matching KVM module. On Windows 11 with
+an Intel i7-14700KF, a Rocky 9 WHPX guest booted an inner Linux guest
+with `-accel kvm`.
+
+`--disable-nesting` keeps the WHP partition from exposing nested
+virtualization. It requires a QEMU build with the `nested-virt`
+feature. The option is fixed at creation.
 
 ## Memory
 
@@ -162,22 +178,29 @@ standalone device supports `near=auto` and `near=none`. DMA through
 shmrdma also needs the BAR and guest RAM to be accessible to the
 shmrdma backend.
 
-`--nic passthrough` requires a QEMU device that can assign a physical
-PCI function to its WHP partition. WinHvPlatform exports a VPCI API
-for this. It allocates a resource, assigns it to a partition's IOMMU
-domain, and exposes MMIO and interrupt mapping. QEMU's WHPX backend
-does not implement that device and Windows has no Linux VFIO interface.
-[WinHvPlatform VPCI API](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform#virtual-pci-vpci-devices)
-
-Whole-function assignment requires a compatible device and a supported
-host path to remove it from Windows and make it assignable. Microsoft's
-documented Hyper-V DDA workflow is for Windows Server. An SR-IOV route
-would need a host NIC driver and platform able to provision a VF with
-an identity that WHP can allocate. Standard ltvm virtio NICs can exercise
-Lustre networking and link failover. Tests of VFIO, device drivers,
-hardware offloads or physical DMA need the corresponding assigned device.
+`--nic passthrough` on WHPX requires a VPCI device backend in QEMU.
+Assigning a NIC virtual function also requires an SR-IOV NIC whose
+Windows driver provisions VFs. Whole-function assignment requires a
+host path that makes the PCI function assignable, such as Hyper-V DDA
+on a supported server.
 [Hyper-V DDA](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/plan/plan-for-deploying-devices-using-discrete-device-assignment)
 [WHP VPCI resource allocation](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvallocatevpciresource)
+
+Run the nested PCI tests with `BACKEND=whpx`. They put an emulated
+`igb` PF and Intel IOMMU in a WHPX outer guest. The outer guest runs
+Linux VFIO and KVM, so the tests can exercise VF creation, assignment
+to an inner guest, and driver rebind using emulated hardware.
+
+```bash
+BACKEND=whpx docs/test-nested-sriov.sh
+BACKEND=whpx docs/test-nested-passthrough-e2e.sh
+```
+
+The SR-IOV smoke test uses a 1 GiB outer guest. The end-to-end test
+uses a 1.5 GiB outer guest to leave room for the inner KVM guest.
+The end-to-end test requires a QEMU build with `nested-mmio`.
+`INNER_QEMU_TARBALL` and `INNER_RPM_DIR` let the end-to-end test
+stage EL9 dependencies from the host when guest package access is slow.
 
 ## Crashes
 
@@ -194,8 +217,9 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`, `ivshmem-plain`). ltvm checks
-these for page reporting, `ltvm vm nmi` and `--p2pmem`. To ship a
+build has (`ram-discard`, `nmi`, `ivshmem-plain`, `nested-virt`
+and `nested-mmio`). ltvm checks features for page reporting,
+`ltvm vm nmi`, `--p2pmem` and `--disable-nesting`. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -208,6 +232,8 @@ The patches are meant for upstream QEMU:
 | `0002` system/physmem | Gives discarded guest RAM back to Windows, which is what page reporting needs. |
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
 | `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
+| `0021` target/i386/whpx | Adds the nested-virt accelerator setting. |
+| `0022` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
 
 ## What a whpx VM cannot do
 

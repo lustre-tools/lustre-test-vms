@@ -1,0 +1,84 @@
+From c245ffdb12cb237e824299b5cd270fbe6e6f083b Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:43:31 -0600
+Subject: [PATCH] target/i386/whpx: use WHP translation for MMIO operands
+
+The x86 software page walker cannot resolve nested mappings.
+Use the translated address already provided by a matching WHP
+memory exit, and ask WHP to translate other emulated operands.
+---
+ target/i386/whpx/whpx-all.c | 60 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 5f0df7c..111d51f 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1395,7 +1395,67 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
+     return 0;
+ }
+
++static MMUTranslateResult whpx_translate_gva(CPUState *cpu, target_ulong gva,
++                                             uint64_t *gpa,
++                                             MMUTranslateFlags flags)
++{
++    AccelCPUState *vcpu = cpu->accel;
++    WHV_RUN_VP_EXIT_CONTEXT *exit_ctx = &vcpu->exit_ctx;
++    WHV_MEMORY_ACCESS_CONTEXT *mem = &exit_ctx->MemoryAccess;
++    WHV_TRANSLATE_GVA_FLAGS whv_flags = WHvTranslateGvaFlagValidateRead;
++    WHV_TRANSLATE_GVA_RESULT result;
++    HRESULT hr;
++
++    /*
++     * The memory exit already describes the translated operand. In a
++     * nested guest, the software page walk cannot translate an L2 GPA.
++     */
++    if (exit_ctx->ExitReason == WHvRunVpExitReasonMemoryAccess &&
++        mem->AccessInfo.GvaValid && gva == mem->Gva &&
++        !(flags & MMU_TRANSLATE_VALIDATE_EXECUTE) &&
++        (mem->AccessInfo.AccessType == WHvMemoryAccessWrite ||
++         (mem->AccessInfo.AccessType == WHvMemoryAccessRead &&
++          !(flags & MMU_TRANSLATE_VALIDATE_WRITE)))) {
++        *gpa = mem->Gpa;
++        return MMU_TRANSLATE_SUCCESS;
++    }
++
++    if (flags & MMU_TRANSLATE_VALIDATE_WRITE) {
++        whv_flags = WHvTranslateGvaFlagValidateWrite;
++    }
++    if (flags & MMU_TRANSLATE_VALIDATE_EXECUTE) {
++        whv_flags |= WHvTranslateGvaFlagValidateExecute;
++    }
++    if (flags & MMU_TRANSLATE_PRIV_CHECKS_EXEMPT) {
++        whv_flags |= WHvTranslateGvaFlagPrivilegeExempt;
++    }
++
++    hr = whp_dispatch.WHvTranslateGva(whpx_global.partition, cpu->cpu_index,
++                                    gva, whv_flags, &result, gpa);
++    if (FAILED(hr)) {
++        return MMU_TRANSLATE_PAGE_NOT_MAPPED;
++    }
++
++    switch (result.ResultCode) {
++    case WHvTranslateGvaResultSuccess:
++        return MMU_TRANSLATE_SUCCESS;
++    case WHvTranslateGvaResultPrivilegeViolation:
++        return MMU_TRANSLATE_PRIV_VIOLATION;
++    case WHvTranslateGvaResultInvalidPageTableFlags:
++        return MMU_TRANSLATE_INVALID_PT_FLAGS;
++    case WHvTranslateGvaResultGpaUnmapped:
++        return MMU_TRANSLATE_GPA_UNMAPPED;
++    case WHvTranslateGvaResultGpaNoReadAccess:
++        return MMU_TRANSLATE_GPA_NO_READ_ACCESS;
++    case WHvTranslateGvaResultGpaNoWriteAccess:
++        return MMU_TRANSLATE_GPA_NO_WRITE_ACCESS;
++    default:
++        return MMU_TRANSLATE_PAGE_NOT_MAPPED;
++    }
++}
++
+ static const struct x86_emul_ops whpx_x86_emul_ops = {
++    .mmu_gva_to_gpa = whpx_translate_gva,
+     .read_segment_descriptor = read_segment_descriptor,
+     .handle_io = handle_io,
+     .is_protected_mode = is_protected_mode,

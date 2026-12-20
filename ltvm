@@ -1894,8 +1894,8 @@ def build_parser() -> argparse.ArgumentParser:
     _nesting_args.add_argument(
         "--disable-nesting",
         action="store_true",
-        help="Keep Arm EL2 unavailable to guests on macOS HVF. "
-        "Fixed at create time.",
+        help="Keep Arm EL2 unavailable on macOS HVF or disable nested "
+        "virtualization on WHPX. Fixed at create time.",
     )
     _vm_create_args = argparse.ArgumentParser(
         add_help=False, parents=[_nesting_args]

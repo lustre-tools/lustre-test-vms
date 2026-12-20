@@ -38,6 +38,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterator
@@ -46,7 +47,7 @@ from typing import IO, Any
 
 from . import site_config, vm_state
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
-from .priv import invoking_user, sudo_run
+from .priv import ensure_lock_file, invoking_user, sudo_run
 
 BACKEND = "whpx"
 
@@ -112,11 +113,20 @@ def store() -> Path:
     return Path(_setting("LTVM_WHPX_STORE", "store", DEFAULT_STORE))
 
 
-def accel() -> str:
+def accel(*, disable_nesting: bool = False) -> str:
     """QEMU's accel= value: whpx, plus any ``[whpx] accel_options``
     (LTVM_WHPX_ACCEL_OPTIONS), such as ``hyperv=off``."""
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
-    return f"whpx,{extra}" if extra else "whpx"
+    options = ["whpx"]
+    if extra:
+        options.append(extra)
+    if disable_nesting:
+        if "nested-virt" not in qemu_features():
+            raise WhpxError(
+                "--disable-nesting requires WHPX QEMU with nested-virt"
+            )
+        options.append("nested-virt=off")
+    return ",".join(options)
 
 
 def bundled_qemu_dir() -> Path:
@@ -361,8 +371,9 @@ def vm_problem(vm: Any) -> str | None:
 
 def pci_assignment_problem() -> str:
     return (
-        "--nic passthrough needs host PCI assignment. QEMU on WHPX "
-        "has no WinHvPlatform VPCI device backend"
+        "--nic passthrough on WHPX requires a VPCI device backend in QEMU. "
+        "Assigning a NIC virtual function also requires an SR-IOV NIC "
+        "whose Windows driver provisions VFs."
     )
 
 
@@ -493,11 +504,8 @@ def _lock(name: str) -> Iterator[None]:
     drive.
     """
     path = vm_state.VM_DIR / f".whpx-{name}.lock"
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-    except PermissionError:
-        sudo_run(["install", "-m", "0666", "/dev/null", str(path)], quiet=True)
-        fd = os.open(path, os.O_RDWR)
+    ensure_lock_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -702,53 +710,10 @@ def powershell(script: str, timeout: float = 60) -> str:
     return r.stdout.replace("\r", "")
 
 
-# Prints "<logical cpu>:<efficiency class>" for each CPU of group 0.
-_CPU_CLASSES = r"""
-$sig = '[DllImport("kernel32.dll")]
-public static extern bool GetSystemCpuSetInformation(
-    IntPtr info, uint len, out uint ret, IntPtr proc, uint flags);'
-$k = Add-Type -MemberDefinition $sig -Name Cpu -Namespace Ltvm -PassThru
-$len = [uint32]0
-[void]$k::GetSystemCpuSetInformation([IntPtr]::Zero, 0, [ref]$len, [IntPtr]::Zero, 0)
-$buf = [Runtime.InteropServices.Marshal]::AllocHGlobal([int]$len)
-[void]$k::GetSystemCpuSetInformation($buf, $len, [ref]$len, [IntPtr]::Zero, 0)
-$off = 0
-while ($off -lt $len) {
-  $size = [Runtime.InteropServices.Marshal]::ReadInt32($buf, $off)
-  $group = [Runtime.InteropServices.Marshal]::ReadInt16($buf, $off + 12)
-  $cpu = [Runtime.InteropServices.Marshal]::ReadByte($buf, $off + 14)
-  $eff = [Runtime.InteropServices.Marshal]::ReadByte($buf, $off + 18)
-  if ($group -eq 0) { "{0}:{1}" -f $cpu, $eff }
-  $off += $size
-}
-"""
-
-
-def parse_fast_cores(listing: str) -> int:
-    """The affinity mask of the fastest CPUs in a _CPU_CLASSES listing.
-
-    0 when every CPU is in the same class: there is nothing to pin to.
-    """
-    classes: dict[int, int] = {}
-    for line in listing.split():
-        cpu, _, eff = line.partition(":")
-        if cpu.isdigit() and eff.isdigit() and int(cpu) < 64:
-            classes[int(cpu)] = int(eff)
-    if len(set(classes.values())) < 2:
-        return 0
-    best = max(classes.values())
-    return sum(1 << cpu for cpu, eff in classes.items() if eff == best)
-
-
 def fast_core_mask() -> int:
-    """Affinity mask of the host's performance cores; 0 for no pinning.
+    """The group 0 performance-core mask for single-group Windows hosts."""
+    from . import whpx_placement
 
-    On a CPU with fast and slow cores Windows runs a windowless QEMU on
-    the slow ones: creating 20,000 files in a guest took 32 s there and
-    12 s pinned to the fast cores.  ``[whpx] pin = off`` (LTVM_WHPX_PIN)
-    disables it.  The answer is kept in the store: the CPU does not
-    change, and asking costs a PowerShell start.
-    """
     if _setting("LTVM_WHPX_PIN", "pin", "auto").strip().lower() in (
         "off",
         "0",
@@ -756,49 +721,49 @@ def fast_core_mask() -> int:
         "false",
     ):
         return 0
-    cache = store() / "fast-cores"
     try:
-        return int(cache.read_text().strip(), 16)
-    except (OSError, ValueError):
-        pass
-    try:
-        mask = parse_fast_cores(powershell(_CPU_CLASSES))
+        _, cpus = whpx_placement.topology()
     except (WhpxError, subprocess.TimeoutExpired, OSError) as e:
         print(f"warning: could not read the CPU classes: {e}", file=sys.stderr)
         return 0
-    with contextlib.suppress(OSError):
-        cache.write_text(f"{mask:x}\n")
-    return mask
+    if {cpu.group for cpu in cpus} != {0}:
+        return 0
+    classes = {cpu.efficiency for cpu in cpus}
+    if len(classes) < 2:
+        return 0
+    best = max(classes)
+    return sum(1 << cpu.index for cpu in cpus if cpu.efficiency == best)
 
 
-def pin_processes(filter_expr: str, *, fast: bool = True) -> list[int]:
-    """Pin the Windows processes matching *filter_expr* to the fast
-    cores, if the host has slow ones, and return their Windows pids."""
-    mask = fast_core_mask() if fast else 0
-    pin = (
-        f"(Get-Process -Id $_.ProcessId).ProcessorAffinity = {mask}; "
-        if mask
-        else ""
-    )
-    script = (
-        f"Get-CimInstance Win32_Process | Where-Object {{ {filter_expr} }} | "
-        f"ForEach-Object {{ {pin}$_.ProcessId }}"
-    )
+def pin_switch() -> None:
+    mask = fast_core_mask()
+    if not mask:
+        return
     try:
-        return [int(x) for x in powershell(script).split() if x.isdigit()]
+        powershell(
+            "Get-Process -Name ltvm-vswitch | ForEach-Object { "
+            f"$_.ProcessorAffinity = [IntPtr][BitConverter]::ToInt64("
+            f"[BitConverter]::GetBytes([uint64]{mask}), 0) }}"
+        )
     except (WhpxError, subprocess.TimeoutExpired, OSError) as e:
-        print(f"warning: could not pin to the fast cores: {e}", file=sys.stderr)
-        return []
+        print(
+            f"warning: could not pin the switch to the fast cores: {e}",
+            file=sys.stderr,
+        )
 
 
-def pin_vm(vm: Any, *, fast: bool = True) -> int:
-    """Pin *vm*'s QEMU and return its Windows pid, 0 if not found."""
-    name = re.escape(vm.name)
-    pids = pin_processes(
-        f"$_.Name -eq '{_QEMU_EXE}' -and $_.CommandLine -match ' -name {name} '",
-        fast=fast,
-    )
-    return pids[0] if pids else 0
+def pin_vm(vm: Any) -> None:
+    from . import whpx_placement
+
+    mask = fast_core_mask()
+    if mask:
+        try:
+            whpx_placement.set_process_affinity(vm.backend_pid, mask)
+        except (WhpxError, subprocess.TimeoutExpired, OSError) as e:
+            print(
+                f"warning: {vm.name}: could not pin to the fast cores: {e}",
+                file=sys.stderr,
+            )
 
 
 # ── the switch and its uplink ────────────────────────────
@@ -914,7 +879,7 @@ def ensure_network() -> None:
                         f"127.0.0.1:{port}; see {logs / 'vswitch.log'}"
                     )
                 time.sleep(0.2)
-            pin_processes("$_.Name -eq 'ltvm-vswitch.exe'")
+            pin_switch()
         if not _uplink_up():
             relay = build_relay()
             owner = invoking_user()
@@ -966,31 +931,40 @@ def windows_args(args: list[str]) -> list[str]:
     ]
 
 
-def start(vm: Any, argv: list[str], log: IO[Any]) -> int:
-    """Start QEMU and return the pid of its Linux-side stub.
-
-    A Windows QEMU cannot daemonize, so it stays a child of this ltvm
-    in its own session and outlives it.  It is up once its QMP port
-    answers.
-    """
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=log,
-        start_new_session=True,
-        cwd=_interop_cwd(),
-    )
-    port = qmp_port(vm)
-    deadline = time.monotonic() + 30
-    while not _listening(port, timeout=0.2):
-        rc = proc.poll()
-        if rc is not None:
-            raise WhpxError(f"QEMU exited at once (rc={rc})")
-        if time.monotonic() > deadline:
+def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
+    """Start QEMU and return its WSL interop PID and its Windows PID."""
+    with tempfile.TemporaryDirectory(
+        prefix=".ltvm-pid-", dir=vm.overlay_path.parent
+    ) as scratch:
+        pid_path = Path(scratch) / "qemu.pid"
+        proc = subprocess.Popen(
+            [*argv, "-pidfile", win_path(pid_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            cwd=_interop_cwd(),
+        )
+        try:
+            port = qmp_port(vm)
+            deadline = time.monotonic() + 30
+            while not (pid_path.exists() and _listening(port, timeout=0.2)):
+                rc = proc.poll()
+                if rc is not None:
+                    raise WhpxError(f"QEMU exited at once (rc={rc})")
+                if time.monotonic() > deadline:
+                    raise WhpxError(
+                        f"QEMU did not become ready on 127.0.0.1:{port} in 30 s"
+                    )
+                time.sleep(0.1)
+            windows_pid = int(pid_path.read_text())
+            if windows_pid <= 0:
+                raise ValueError("expected a positive PID")
+        except (OSError, ValueError) as e:
             proc.kill()
-            raise WhpxError(
-                f"QEMU did not open its QMP port, 127.0.0.1:{port}, in 30 s"
-            )
-        time.sleep(0.1)
-    return proc.pid
+            raise WhpxError(f"could not read Windows QEMU PID: {e}") from e
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+    return proc.pid, windows_pid

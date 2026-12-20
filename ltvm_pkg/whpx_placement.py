@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import l3_bind, vcpu_pin, whpx
 from .vm_state import VMInfo
@@ -42,7 +45,8 @@ try {
         $core = $m::ReadByte($buf, $off + 15)
         $llc = $m::ReadByte($buf, $off + 16)
         $numa = $m::ReadByte($buf, $off + 17)
-        "cpu $group $cpu $core $llc $numa"
+        $eff = $m::ReadByte($buf, $off + 18)
+        "cpu $group $cpu $core $llc $numa $eff"
     }
 } finally {
     [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
@@ -58,11 +62,11 @@ class Cpu:
     core: int
     llc: int
     node: int
+    efficiency: int = 0
 
 
-@functools.cache
-def topology() -> tuple[int, list[Cpu]]:
-    lines = whpx.powershell(_TOPOLOGY, timeout=10).splitlines()
+def _parse_topology(text: str) -> tuple[int, list[Cpu]]:
+    lines = text.splitlines()
     try:
         highest = int(
             next(s.split()[1] for s in lines if s.startswith("node "))
@@ -70,11 +74,42 @@ def topology() -> tuple[int, list[Cpu]]:
         cpus = [
             Cpu(*map(int, s.split()[1:])) for s in lines if s.startswith("cpu ")
         ]
-        if cpus:
+        indices = {(c.group, c.index) for c in cpus if 0 <= c.index < 64}
+        if cpus and len(indices) == len(cpus):
             return highest, cpus
-    except (ValueError, TypeError, StopIteration):
+    except (ValueError, TypeError, IndexError, StopIteration):
         pass
     raise whpx.WhpxError("no Windows CPU topology returned")
+
+
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+@functools.cache
+def topology() -> tuple[int, list[Cpu]]:
+    # The WSL boot ID invalidates the cache across Windows reboots too.
+    cache = whpx.store() / "cpu-topology"
+    boot_id = ""
+    with contextlib.suppress(OSError, UnicodeError, whpx.WhpxError):
+        boot_id = _BOOT_ID.read_text().strip()
+        cached_boot, _, text = cache.read_text().partition("\n")
+        if boot_id and boot_id == cached_boot:
+            return _parse_topology(text)
+
+    text = whpx.powershell(_TOPOLOGY, timeout=10)
+    result = _parse_topology(text)
+    if boot_id:
+        with (
+            contextlib.suppress(OSError),
+            tempfile.TemporaryDirectory(
+                prefix=".cpu-topology-", dir=cache.parent
+            ) as scratch,
+        ):
+            tmp = Path(scratch) / cache.name
+            tmp.write_text(f"{boot_id}\n{text}")
+            tmp.chmod(0o644)
+            tmp.replace(cache)
+    return result
 
 
 def host_node_problem(node: int) -> str | None:
@@ -94,14 +129,50 @@ def host_node_problem(node: int) -> str | None:
     )
 
 
-def _busy() -> dict[int, float]:
+_CPU_LOAD = r"""
+$ErrorActionPreference = 'Stop'
+$sig = '[DllImport("ntdll.dll")]
+public static extern int NtQuerySystemInformation(uint kind, IntPtr buffer,
+                                                  uint length, out uint needed);'
+$k = Add-Type -MemberDefinition $sig -Name CpuLoad -Namespace Ltvm -PassThru
+$m = [Runtime.InteropServices.Marshal]
+$stride = 48 # SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION on x64
+$len = $stride * $cpuCount
+$buf = $m::AllocHGlobal($len)
+function Read-Sample {
+    $needed = [uint32]0
+    # SystemProcessorPerformanceInformation
+    if ($k::NtQuerySystemInformation(8, $buf, $len, [ref]$needed) -ne 0 -or $needed -ne $len) {
+        throw 'Could not read per-CPU time'
+    }
+    for ($off = 0; $off -lt $len; $off += $stride) {
+        $m::ReadInt64($buf, $off)
+        $m::ReadInt64($buf, $off + 8) + $m::ReadInt64($buf, $off + 16)
+    }
+}
+try {
+    $a = @(Read-Sample)
+    Start-Sleep -Milliseconds 100
+    $b = @(Read-Sample)
+    for ($i = 0; $i -lt $cpuCount; $i++) {
+        $off = 2 * $i
+        $idle = $b[$off] - $a[$off]
+        $total = $b[$off + 1] - $a[$off + 1]
+        if ($total -gt 0) { "$i $([int](100 * (1 - $idle / $total)))" }
+    }
+} finally {
+    $m::FreeHGlobal($buf)
+}
+"""
+
+
+def _busy(cpus: list[Cpu]) -> dict[int, float]:
     """Windows' sampled CPU load in processor group 0."""
+    if {c.index for c in cpus} != set(range(len(cpus))):
+        return {}
     try:
         text = whpx.powershell(
-            "Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation "
-            "| Where-Object Name -Match '^0,[0-9]+$' "
-            '| ForEach-Object { "$($_.Name.Substring(2)) $($_.PercentProcessorTime)" }',
-            timeout=10,
+            f"$cpuCount = {len(cpus)}\n" + _CPU_LOAD, timeout=5
         )
         return {
             int(cpu): int(pct) / 100
@@ -132,18 +203,19 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
 
     nodes = {c.index: c.node for c in cpus}
     fast = whpx.fast_core_mask()
+    busy = _busy(cpus) if pin else None
     if pin:
         by_core: dict[int, list[int]] = defaultdict(list)
         for c in cpus:
             by_core[c.core].append(c.index)
         cores = [tuple(sorted(siblings)) for siblings in by_core.values()]
         held = vcpu_pin.held_cpus(vm.name, vm.backend)
-        busy = _busy()
+        rank = dict(busy or {})
         if fast:
             for c in cpus:
                 if not fast & (1 << c.index):
-                    busy[c.index] = busy.get(c.index, 0) + 2
-        plan = vcpu_pin.choose(vm.vcpus, cores, nodes, held, busy, vm.host_node)
+                    rank[c.index] = rank.get(c.index, 0) + 2
+        plan = vcpu_pin.choose(vm.vcpus, cores, nodes, held, rank, vm.host_node)
         if isinstance(plan, vcpu_pin.Plan):
             return plan
         print(
@@ -169,7 +241,7 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
         vm.vcpus,
         groups,
         l3_bind.group_load(vm.name, groups, vm.backend),
-        _busy(),
+        busy if busy is not None else _busy(cpus),
         nodes,
         vm.host_node,
     )
@@ -243,6 +315,17 @@ def _mask(cpus: list[int] | tuple[int, ...]) -> str:
     return f"[Convert]::ToUInt64('{value:X}', 16)"
 
 
+def set_process_affinity(pid: int, mask: int) -> None:
+    whpx.powershell(
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$p = Get-Process -Id {pid}\n"
+        f"$mask = [Convert]::ToUInt64('{mask:X}', 16)\n"
+        "$p.ProcessorAffinity = [IntPtr][BitConverter]::ToInt64("
+        "[BitConverter]::GetBytes($mask), 0)",
+        timeout=10,
+    )
+
+
 def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
     p = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -253,11 +336,7 @@ def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
         if vm.backend_pid <= 0:
             raise whpx.WhpxError("Windows QEMU PID is unknown")
         if isinstance(plan, l3_bind.Choice):
-            whpx.powershell(
-                p + f"$mask = {_mask(plan.cpus)}\n"
-                "$p.ProcessorAffinity = [IntPtr][BitConverter]::ToInt64("
-                "[BitConverter]::GetBytes($mask), 0)"
-            )
+            set_process_affinity(vm.backend_pid, sum(1 << c for c in plan.cpus))
             vm.update_l3_cpus(cpus)
             print(
                 f"{vm.name}: QEMU bound to {l3_bind.describe(plan.cpus, plan.node)}"

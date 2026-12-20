@@ -2630,6 +2630,7 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         die(f"{vm.name}: {problem}")
     try:
         whpx.ensure_qemu()
+        accel = whpx.accel(disable_nesting=vm.disable_nesting)
         if vm.p2pmem and "ivshmem-plain" not in whpx.qemu_features():
             die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
         problem = whpx.memory_problem(vm)
@@ -2646,7 +2647,9 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         "-name",
         vm.name,
         "-machine",
-        f"q35,accel={whpx.accel()}",
+        "q35",
+        "-accel",
+        accel,
         "-cpu",
         "host",
         *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),
@@ -2704,14 +2707,16 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     try:
         # Truncated, as QEMU's file chardev does on the other hosts.
         with open(vm.log_path, "w") as log:
-            pid = whpx.start(vm, qemu_args, log)
-    except whpx.WhpxError as e:
+            pid, windows_pid = whpx.start(vm, qemu_args, log)
+    except (OSError, whpx.WhpxError) as e:
         die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
-    vm.update_backend_pid(whpx.pin_vm(vm, fast=placement is None))
-    if placement is not None:
+    vm.update_backend_pid(windows_pid)
+    if placement is None:
+        whpx.pin_vm(vm)
+    else:
         try:
             if not whpx_placement.apply(vm, placement):
                 whpx.pin_vm(vm)
