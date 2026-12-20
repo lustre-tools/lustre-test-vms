@@ -2502,6 +2502,11 @@ def _destroy_vm_artifacts(name: str) -> None:
     store = whpx.overlays()
     if store.is_dir():
         targets += [store / f"{name}.qcow2", *_disk_dir_files(store, name)]
+        # Windows does not delete a file a running QEMU has open, so a
+        # primary destroyed before its failover partner left its disks.
+        owner = vm.disks_from if vm is not None and vm.backend else ""
+        if owner and not (SOCKETS / f"{owner}.info").exists():
+            targets += _disk_dir_files(store, owner)
     for ext in ("qmp", "watch.qmp", "pid", "info", "log"):
         targets.append(SOCKETS / f"{name}.{ext}")
     # The host's crash dumps go with the VM, as /var/crash in its disk did.

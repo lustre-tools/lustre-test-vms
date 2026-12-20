@@ -514,6 +514,24 @@ class TestDestroy:
         assert other.exists()
         assert not vm.info_path.exists()
 
+    def test_partner_removes_a_gone_primarys_disks(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(vm_commands, "OVERLAYS", store.parent / "overlays")
+        monkeypatch.setattr(vm_commands, "SOCKETS", store.parent / "sockets")
+        left = store / "overlays" / "co1-mds-disk1.img"
+        left.write_text("")
+        partner = _vm(name="co1-mds2", disks_from="co1-mds")
+        partner.save()
+        primary = _vm(name="co1-mds", ip="192.168.100.51", mdt_disks=1)
+        primary.save()
+        vm_commands._destroy_vm_artifacts(partner.name)
+        assert left.exists()
+        partner.save()
+        primary.info_path.unlink()
+        vm_commands._destroy_vm_artifacts(partner.name)
+        assert not left.exists()
+
 
 class TestDoctor:
     def test_names_a_disk_with_no_vm(
