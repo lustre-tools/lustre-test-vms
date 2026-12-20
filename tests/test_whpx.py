@@ -602,15 +602,54 @@ class TestWindowsMemory:
 def test_uplink_requires_relay_for_that_port(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(whpx, "_relay_running", lambda port: port == 44901)
+    monkeypatch.setattr(
+        whpx, "_relay_running", lambda port, rev: (port, rev) == (44901, "new")
+    )
     tap = tmp_path / "ltvm-whpx44901"
     tap.mkdir()
     carrier = tap / "carrier"
     carrier.write_text("1\n")
-    assert whpx._uplink_up(44901, tap)
-    assert not whpx._uplink_up(44900, tap)
+    assert whpx._uplink_up(44901, tap, "new")
+    assert not whpx._uplink_up(44900, tap, "new")
+    assert not whpx._uplink_up(44901, tap, "old")
     carrier.write_text("0\n")
-    assert not whpx._uplink_up(44901, tap)
+    assert not whpx._uplink_up(44901, tap, "new")
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_switch_upgrade_waits_for_guests(
+    store: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    switch = (123, "ltvm-vswitch.exe 44900")
+    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
+    stopped: list[object] = []
+    now = iter((False, True))
+    guest = store / "guest-socket"
+    guest.touch()
+    monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
+    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
+    monkeypatch.setattr(whpx, "_uplink_up", lambda *_: next(now))
+    monkeypatch.setattr(whpx, "_listening", _returns(True))
+    monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
+    monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
+    monkeypatch.setattr(whpx, "_previous_uplink", _returns(True))
+    monkeypatch.setattr(whpx, "network_busy", _returns(busy))
+    monkeypatch.setattr(
+        whpx, "_stop_previous_network", lambda *a: stopped.append(a)
+    )
+    monkeypatch.setattr(whpx, "_relay_key", _returns(store / "key"))
+    monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("key"))
+    monkeypatch.setattr(whpx, "_relay_running", _returns(True))
+    monkeypatch.setattr(whpx, "build_switch", _returns(store / "switch.exe"))
+    monkeypatch.setattr(whpx, "_detached", _returns(None))
+    monkeypatch.setattr(whpx, "pin_switch", _returns(None))
+    monkeypatch.setattr(whpx, "sudo_run", _returns(None))
+    if busy:
+        assert whpx.ensure_network() is None
+        assert not stopped
+    else:
+        assert whpx.ensure_network() == "C:/store/guest/s"
+        assert stopped == [(44900, switch, relay)]
 
 
 class TestPruneStore:
@@ -1074,7 +1113,9 @@ class TestLaunch:
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
-        monkeypatch.setattr(whpx, "ensure_network", _returns(None))
+        monkeypatch.setattr(
+            whpx, "ensure_network", _returns("C:/store/guest/s")
+        )
         monkeypatch.setattr(qemu_run, "_shmrdma_preflight", _returns(None))
         monkeypatch.setattr(
             whpx, "cached_kernel", _returns(Path("/mnt/c/s/kernels/vmlinuz-1"))
@@ -1129,7 +1170,10 @@ class TestLaunch:
         _vm_, argv = launched
         netdevs = [a for a in argv if a.startswith("stream,")]
         assert len(netdevs) == 2
-        assert all("addr.port=44900,reconnect-ms=500" in n for n in netdevs)
+        assert all(
+            "addr.type=unix,addr.path=C:/store/guest/s,reconnect-ms=500" in n
+            for n in netdevs
+        )
         nics = [a for a in argv if a.startswith("virtio-net-pci")]
         assert all(f"host_mtu={whpx.GUEST_MTU}" in n for n in nics)
         assert not any(a.startswith("tap,") for a in argv)

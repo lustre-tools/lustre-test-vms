@@ -48,7 +48,7 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | extra WHPX accelerator options, such as `hyperv=off` |
    | `default` | `LTVM_BACKEND` | (native) | `whpx` makes it the default for new VMs |
    | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` disables automatic preference for fast cores |
-   | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | the switch's port on 127.0.0.1 |
+   | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | loopback port for the switch's authenticated WSL uplink |
    | `qmp_base` | `LTVM_WHPX_QMP_BASE` | 44000 | a VM's QMP port is this plus the last octet of its address |
    | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | additional WHPX accelerator options, for example `snapshot=off` |
 
@@ -105,21 +105,25 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   the WSL filesystem, readable by the ltvm group. The clients read
   the saved port and credentials from the VM's `.info`. Restart VMs
   launched with an older ltvm to enable TLS.
-- **Network.**  Management, TCP and SoftRoCE NICs use TCP connections (QEMU's `-netdev
-  stream`) to `ltvm-vswitch`, a small learning switch that runs on
-  Windows, so traffic between guests does not leave Windows.  One tap
+- **Network.** Management, TCP and SoftRoCE NICs use a Windows Unix socket
+  (QEMU's `-netdev stream`) to `ltvm-vswitch`. The socket ACL grants
+  access to the Windows account that starts ltvm. Traffic between
+  guests stays in Windows. One tap
   on ltvm's bridge, `ltvm-whpx<switch_port>`, is joined to the switch by
   `ltvm-taprelay`, which puts the guests on the bridge with their
   usual addresses: ssh, DNS and the gateway work as for a native VM.
   Both programs are built on first use, the switch by the C# compiler
-  Windows ships and the relay by `cc`, into `<store>/bin`; their
+  Windows ships and the relay by `cc` with OpenSSL development
+  libraries (`libssl-dev` on Ubuntu), into `<store>/bin`; their
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
   the last VM stops. Each switch port has its own relay and TAP. The
-  relay opens the TAP after the switch acknowledges the connection.
+  relay opens the TAP after it and the switch authenticate with a
+  per-switch key kept in WSL.
   If the switch dies, start any whpx VM on that port and it comes back.
-  Running guests and the relay reconnect by themselves. When upgrading
-  a switch that uses `ltvm-whpx0`, drain its guests and stop its old
-  switch and relay before reusing its port.
+  Running guests and the relay reconnect by themselves. When ltvm
+  finds older helpers with running guests, it keeps using them, and
+  doctor reports the pending upgrade. It replaces the old helpers on
+  the next start after the switch's guests have stopped.
   The guest announces its IPv4 address at link-up so SSH can proceed
   before the host's next ARP retry.
 - **MTU.**  The links have no segmentation offload, so the guests'

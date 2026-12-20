@@ -35,6 +35,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -43,7 +44,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import IO, Any
 
 from . import site_config, vm_state, whpx_qmp
@@ -1117,12 +1118,15 @@ def build_relay() -> Path:
     _bin().mkdir(parents=True, exist_ok=True)
     tmp = relay.with_suffix(f".{os.getpid()}")
     r = subprocess.run(
-        [cc, "-O2", "-pthread", "-o", str(tmp), str(source)],
+        [cc, "-O2", "-pthread", "-o", str(tmp), str(source), "-lcrypto"],
         capture_output=True,
         text=True,
     )
     if r.returncode != 0:
-        raise WhpxError(f"building ltvm-taprelay failed: {r.stderr.strip()}")
+        raise WhpxError(
+            f"building ltvm-taprelay failed (it needs OpenSSL development "
+            f"headers and libcrypto): {r.stderr.strip()}"
+        )
     os.replace(tmp, relay)
     return relay
 
@@ -1225,18 +1229,25 @@ def ensure_shmrdmad(external: str = "") -> tuple[str, int]:
     raise WhpxError(f"Windows shmrdmad did not open its pipe; see {log}")
 
 
-def _relay_running(port: int) -> bool:
+def _network_revision() -> str:
+    sha = hashlib.sha256((SOURCES / "ltvm-vswitch.cs").read_bytes())
+    sha.update((SOURCES / "ltvm-taprelay.c").read_bytes())
+    return sha.hexdigest()[:16]
+
+
+def _relay_running(port: int, revision: str = "") -> bool:
+    suffix = f"-{revision}" if revision else ""
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         try:
-            sock.connect(f"\0ltvm-whpx-relay-{port}")
+            sock.connect(f"\0ltvm-whpx-relay-{port}{suffix}")
         except OSError:
             return False
     return True
 
 
-def _uplink_up(port: int, tap: Path) -> bool:
-    """The relay opens this TAP only after its switch answers the hello."""
-    if not _relay_running(port):
+def _uplink_up(port: int, tap: Path, revision: str) -> bool:
+    """The relay publishes readiness only after authenticating its switch."""
+    if not _relay_running(port, revision):
         return False
     try:
         carrier = (tap / "carrier").read_text()
@@ -1245,20 +1256,217 @@ def _uplink_up(port: int, tap: Path) -> bool:
     return carrier.strip() == "1"
 
 
-def ensure_network() -> None:
+def _guest_socket(port: int) -> Path:
+    return _bin() / f"switch-{port}" / "s"
+
+
+def _switch_process(port: int) -> tuple[int, str] | None:
+    """Windows PID and command line for an ltvm switch listening here."""
+    lines = powershell(
+        f"Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort {port} "
+        "-State Listen -ErrorAction SilentlyContinue | ForEach-Object { "
+        '$p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)"; '
+        'if ($p.ExecutablePath) { "$($p.ProcessId)|$($p.ExecutablePath)|$($p.CommandLine)" } }'
+    )
+    directory = PureWindowsPath(win_path(_bin().resolve()))
+    for line in lines.splitlines():
+        pid, executable, command = line.split("|", 2)
+        path = PureWindowsPath(executable)
+        if path.parent == directory and (
+            path.name == "ltvm-vswitch.exe"
+            or re.fullmatch(
+                rf"ltvm-vswitch-{port}-[0-9a-f]{{16}}\.exe", path.name
+            )
+        ):
+            return int(pid), command
+    return None
+
+
+def _relay_process(port: int) -> tuple[int, list[str]] | None:
+    directory = _bin().resolve()
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            args = (
+                os.fsdecode((proc / "cmdline").read_bytes())
+                .rstrip("\0")
+                .split("\0")
+            )
+        except OSError:
+            continue
+        if len(args) < 3 or args[2] != str(port):
+            continue
+        executable = Path(args[0])
+        if (
+            executable.parent.resolve() == directory
+            and (
+                executable.name == "ltvm-taprelay"
+                or re.fullmatch(r"ltvm-taprelay-[0-9a-f]{16}", executable.name)
+            )
+            and args[1] in ("ltvm-whpx0", f"ltvm-whpx{port}")
+        ):
+            return int(proc.name), args
+    return None
+
+
+def network_busy(port: int) -> bool:
+    """An unreadable QEMU command line conservatively keeps the switch live."""
+    from .qemu_run import is_running
+
+    for name in vm_state.VMInfo.all_names():
+        try:
+            vm = vm_state.VMInfo.load(name)
+        except (vm_state.VMNotFound, OSError, ValueError):
+            continue
+        if vm.backend != BACKEND or not is_running(vm):
+            continue
+        try:
+            argv = os.fsdecode(Path(f"/proc/{vm.pid}/cmdline").read_bytes())
+        except OSError:
+            return True
+        ports = re.findall(r"(?:addr\.port=|/switch-)(\d+)(?:,|/)", argv)
+        if not ports or str(port) in ports:
+            return True
+    return False
+
+
+def _previous_uplink(port: int, relay: tuple[int, list[str]] | None) -> bool:
+    if relay is None:
+        return False
+    pid, args = relay
+    try:
+        tap = Path("/sys/class/net") / args[1]
+        if (tap / "carrier").read_text().strip() != "1":
+            return False
+        links = Path(f"/proc/{pid}/fd").iterdir()
+        inodes = set()
+        for fd in links:
+            with contextlib.suppress(FileNotFoundError):
+                link = os.readlink(fd)
+                if link.startswith("socket:["):
+                    inodes.add(link[8:-1])
+        peer = f"0100007F:{port:04X}"
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[2] == peer and fields[3] == "01" and fields[9] in inodes:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _stop_previous_network(
+    port: int,
+    switch: tuple[int, str] | None,
+    relay: tuple[int, list[str]] | None,
+) -> None:
+    if relay is not None:
+        pid, _args = relay
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            sudo_run(["kill", "-TERM", str(pid)], quiet=True)
+    if switch is not None:
+        pid, _command = switch
+        powershell(f"Stop-Process -Id {pid} -Force -ErrorAction Stop")
+    deadline = time.monotonic() + 3
+    while _listening(port, timeout=0.1) or _relay_running(port):
+        if time.monotonic() >= deadline:
+            raise WhpxError(
+                f"the previous switch or relay on port {port} did not stop"
+            )
+        time.sleep(0.05)
+
+
+def _relay_key(port: int) -> Path:
+    path = vm_state.VM_DIR / f".whpx-uplink-{port}.key"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    except FileExistsError:
+        if path.is_symlink() or path.stat().st_mode & 0o037:
+            raise WhpxError(f"{path} must be private to the ltvm group")
+    else:
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(os.urandom(32))
+        except OSError:
+            path.unlink()
+            raise
+    return path
+
+
+def network_upgrade_pending() -> bool:
+    port = switch_port()
+    revision = _network_revision()
+    tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
+    if not network_busy(port) or _uplink_up(port, tap, revision):
+        return False
+    try:
+        existing = _switch_process(port) if _listening(port) else None
+    except (OSError, subprocess.SubprocessError, WhpxError):
+        return False
+    return existing is not None and not existing[1].rstrip('"').endswith(
+        f" {revision}"
+    )
+
+
+def ensure_network() -> str | None:
     """Start the switch and its uplink to ltvm's bridge, if not running."""
     port = switch_port()
+    revision = _network_revision()
     tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
     with _lock(f"net-{port}"):
+        guest = _guest_socket(port)
+        guest_win = win_path(guest)
+        if len(guest_win.encode("utf-8")) >= 108:
+            raise WhpxError(
+                f"Windows guest socket path is too long: {guest_win}"
+            )
+        if guest.exists() and _uplink_up(port, tap, revision):
+            return guest_win
+        listening = _listening(port)
+        existing = _switch_process(port) if listening else None
+        if listening and existing is None:
+            raise WhpxError(
+                f"another service owns switch port 127.0.0.1:{port}"
+            )
+        if existing is None or not existing[1].rstrip('"').endswith(
+            f" {revision}"
+        ):
+            old_relay = _relay_process(port)
+            if existing is not None or old_relay is not None:
+                if network_busy(port) and existing is not None:
+                    if not _previous_uplink(port, old_relay):
+                        raise WhpxError(
+                            f"the running switch on port {port} has no connected relay"
+                        )
+                    return (
+                        guest_win
+                        if guest_win in existing[1].replace("\\", "/")
+                        else None
+                    )
+                if existing is not None or not network_busy(port):
+                    _stop_previous_network(port, existing, old_relay)
+                    listening = False
+        try:
+            key = _relay_key(port)
+            key_win = whpx_qmp.wsl_unc_path(key)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise WhpxError(f"preparing the relay key: {exc}") from exc
         logs = store() / "log"
         logs.mkdir(parents=True, exist_ok=True)
         switch_log = logs / f"vswitch-{port}.log"
         relay_log = logs / f"taprelay-{port}.log"
-        if not _listening(port):
+        if not listening:
             exe = build_switch(port)
-            switch = _detached([str(exe), str(port)], switch_log)
+            switch = _detached(
+                [str(exe), str(port), guest_win, key_win, revision], switch_log
+            )
             deadline = time.monotonic() + 10
-            while not _listening(port):
+            while not (guest.exists() and _listening(port)):
                 if switch.poll() is not None or time.monotonic() > deadline:
                     if switch.poll() is None:
                         switch.terminate()
@@ -1268,14 +1476,15 @@ def ensure_network() -> None:
                     )
                 time.sleep(0.2)
             pin_switch(exe.stem)
-        if _uplink_up(port, tap):
-            return
+        elif not guest.exists():
+            raise WhpxError(
+                f"the listener at 127.0.0.1:{port} has no Windows guest socket"
+            )
         relay_proc = None
         if not _relay_running(port):
             relay = build_relay()
             if not tap.exists():
-                owner = invoking_user()
-                user = owner[0] if owner else "root"
+                group = vm_state.VM_DIR.stat().st_gid
                 sudo_run(
                     [
                         "ip",
@@ -1285,8 +1494,8 @@ def ensure_network() -> None:
                         tap.name,
                         "mode",
                         "tap",
-                        "user",
-                        user,
+                        "group",
+                        str(group),
                     ],
                     quiet=True,
                 )
@@ -1304,9 +1513,11 @@ def ensure_network() -> None:
                 ],
                 quiet=True,
             )
-            relay_proc = _detached([str(relay), tap.name, str(port)], relay_log)
+            relay_proc = _detached(
+                [str(relay), tap.name, str(port), str(key), revision], relay_log
+            )
         deadline = time.monotonic() + 5
-        while not _uplink_up(port, tap):
+        while not _uplink_up(port, tap, revision):
             if (
                 relay_proc is not None and relay_proc.poll() is not None
             ) or time.monotonic() > deadline:
@@ -1317,17 +1528,21 @@ def ensure_network() -> None:
                     f"switch on 127.0.0.1:{port}; see {relay_log} and {switch_log}"
                 )
             time.sleep(0.1)
+        return guest_win
 
 
-def netdev(netdev_id: str) -> str:
+def netdev(netdev_id: str, guest_socket: str | None = None) -> str:
     """The -netdev for one guest NIC: a port on the switch.
 
     QEMU dials the switch and redials if it restarts.
     """
-    return (
-        f"stream,id={netdev_id},server=off,addr.type=inet,"
-        f"addr.host=127.0.0.1,addr.port={switch_port()},reconnect-ms=500"
-    )
+    if guest_socket is None:
+        address = (
+            f"addr.type=inet,addr.host=127.0.0.1,addr.port={switch_port()}"
+        )
+    else:
+        address = "addr.type=unix,addr.path=" + guest_socket.replace(",", ",,")
+    return f"stream,id={netdev_id},server=off,{address},reconnect-ms=500"
 
 
 # ── launch ───────────────────────────────────────────────

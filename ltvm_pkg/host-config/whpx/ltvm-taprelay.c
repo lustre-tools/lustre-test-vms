@@ -1,5 +1,5 @@
 // ltvm-taprelay: join a tap device to ltvm-vswitch as one of its ports.
-// usage: ltvm-taprelay TAP PORT    (dials 127.0.0.1:PORT, redials when it drops)
+// usage: ltvm-taprelay TAP PORT KEY_FILE REVISION (redials on disconnect)
 // Frames on the TCP side are QEMU's: 4-byte big-endian length, then the frame.
 #include <arpa/inet.h>
 #include <errno.h>
@@ -8,6 +8,9 @@
 #include <linux/if_tun.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
@@ -22,8 +25,8 @@
 #include <unistd.h>
 
 #define MAXFRAME 70000
-#define RELAY_HELLO 0x4c545652
-#define RELAY_ACK 0x4c545641
+#define NONCE_SIZE 32
+#define REVISION_SIZE 16
 
 static int tapfd;
 
@@ -66,11 +69,12 @@ static int recv_exact(int fd, void *buffer, size_t size)
 	return 0;
 }
 
-static int relay_lock(unsigned int port)
+static int relay_lock(unsigned int port, const char *revision)
 {
 	struct sockaddr_un local = { .sun_family = AF_UNIX };
 	int len = snprintf(local.sun_path + 1, sizeof(local.sun_path) - 1,
-			   "ltvm-whpx-relay-%u", port);
+			   "ltvm-whpx-relay-%u%s%s", port,
+			   *revision ? "-" : "", revision);
 	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
 
 	if (fd < 0)
@@ -86,38 +90,46 @@ static int relay_lock(unsigned int port)
 	return fd;
 }
 
-static int switch_hello(int fd)
+static int authenticate_switch(int fd, const unsigned char *key,
+			       const char *revision)
 {
 	struct timeval timeout = { .tv_sec = 1 };
-	uint32_t word = htonl(RELAY_HELLO);
-	struct iovec hello = { &word, sizeof(word) };
-	unsigned char discard[MAXFRAME];
-	int rc = -1;
+	unsigned char msg[1 + 2 * NONCE_SIZE + REVISION_SIZE];
+	unsigned char reply[2 * NONCE_SIZE];
+	unsigned char proof[NONCE_SIZE];
+	struct iovec out = { msg + 1, NONCE_SIZE };
+	char ack[4];
+	unsigned int size;
 
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
+	    RAND_bytes(msg + 1, NONCE_SIZE) != 1 ||
+	    socket_writev(fd, &out, 1) < 0 ||
+	    recv_exact(fd, reply, sizeof(reply)) < 0)
+		return -1;
+
+	memcpy(msg + 1 + NONCE_SIZE, reply, NONCE_SIZE);
+	memcpy(msg + 1 + 2 * NONCE_SIZE, revision, REVISION_SIZE);
+	msg[0] = 'S';
+	if (!HMAC(EVP_sha256(), key, NONCE_SIZE, msg, sizeof(msg), proof, &size) ||
+	    size != NONCE_SIZE ||
+	    CRYPTO_memcmp(reply + NONCE_SIZE, proof, NONCE_SIZE) != 0)
+		return -1;
+
+	msg[0] = 'R';
+	if (!HMAC(EVP_sha256(), key, NONCE_SIZE, msg, sizeof(msg), proof, &size) ||
+	    size != NONCE_SIZE)
+		return -1;
+	out.iov_base = proof;
+	out.iov_len = sizeof(proof);
+	if (socket_writev(fd, &out, 1) < 0 || recv_exact(fd, ack, sizeof(ack)) < 0 ||
+	    memcmp(ack, "LTVA", sizeof(ack)) != 0)
+		return -1;
+
+	timeout.tv_sec = 0;
 	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
 		return -1;
-	if (socket_writev(fd, &hello, 1) < 0)
-		return -1;
-
-	/* A broadcast can be queued before the switch answers the hello. */
-	for (int i = 0; i < 256; i++) {
-		uint32_t len;
-
-		if (recv_exact(fd, &word, sizeof(word)) < 0)
-			break;
-		len = ntohl(word);
-
-		if (len == RELAY_ACK) {
-			timeout.tv_sec = 0;
-			rc = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
-					&timeout, sizeof(timeout));
-			break;
-		}
-		if (len < 14 || len > MAXFRAME ||
-		    recv_exact(fd, discard, len) < 0)
-			break;
-	}
-	return rc;
+	return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
 static int open_tap(const char *name)
@@ -210,12 +222,14 @@ int main(int argc, char **argv)
 {
 	struct sockaddr_in sa = { .sin_family = AF_INET };
 	int one = 1;
+	unsigned char key[NONCE_SIZE];
+	FILE *file;
 	unsigned long port;
 	char *end;
 	int lease;
 
-	if (argc != 3) {
-		fprintf(stderr, "usage: %s TAP PORT\n", argv[0]);
+	if (argc != 5 || strlen(argv[4]) != REVISION_SIZE) {
+		fprintf(stderr, "usage: %s TAP PORT KEY_FILE REVISION\n", argv[0]);
 		return 2;
 	}
 	port = strtoul(argv[2], &end, 10);
@@ -223,7 +237,14 @@ int main(int argc, char **argv)
 		fprintf(stderr, "invalid tap name or port\n");
 		return 2;
 	}
-	lease = relay_lock(port);
+	file = fopen(argv[3], "rb");
+	if (!file || fread(key, 1, sizeof(key), file) != sizeof(key) ||
+	    fgetc(file) != EOF) {
+		fprintf(stderr, "cannot read relay key file\n");
+		return 1;
+	}
+	fclose(file);
+	lease = relay_lock(port, "");
 	if (lease < 0) {
 		perror("bind relay lock");
 		return 1;
@@ -234,6 +255,7 @@ int main(int argc, char **argv)
 	for (;;) {
 		pthread_t t;
 		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		int ready;
 		int rc;
 
 		if (fd < 0) {
@@ -242,7 +264,7 @@ int main(int argc, char **argv)
 		}
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-		    switch_hello(fd) < 0) {
+		    authenticate_switch(fd, key, argv[4]) < 0) {
 			close(fd);
 			usleep(200000);
 			continue;
@@ -254,7 +276,13 @@ int main(int argc, char **argv)
 		if (rc != 0) {
 			fprintf(stderr, "pthread_create: %s\n", strerror(rc));
 		} else {
-			sock_to_tap(fd);
+			ready = relay_lock(port, argv[4]);
+			if (ready >= 0) {
+				sock_to_tap(fd);
+				close(ready);
+			} else {
+				perror("bind relay readiness");
+			}
 			shutdown(fd, SHUT_RDWR);
 			pthread_cancel(t);
 			pthread_join(t, NULL);

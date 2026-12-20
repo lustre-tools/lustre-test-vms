@@ -5108,6 +5108,11 @@ def _check_whpx(vms: list[VMInfo]) -> int:
         if vm.backend and not vm.backend_qmp_tls and is_running(vm):
             print(f"warning: {vm.name} uses plaintext QMP; restart it for TLS")
             issues += 1
+    if not problem and whpx.network_upgrade_pending():
+        print(
+            f"note: the WHPX switch and relay upgrade on port "
+            f"{whpx.switch_port()} waits for its guests to stop"
+        )
     return issues
 
 

@@ -2680,7 +2680,7 @@ def _start_qemu_whpx(
                 f"{vm.name}: cache={vm.cache_mode} needs ltvm's Windows QEMU "
                 "with direct-file-io support for the qcow2 root disk"
             )
-        whpx.ensure_network()
+        guest_socket = whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
         standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
         shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
@@ -2756,7 +2756,7 @@ def _start_qemu_whpx(
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
         f"cache={vm.cache_mode}",
         "-netdev",
-        whpx.netdev("net0"),
+        whpx.netdev("net0", guest_socket),
         "-device",
         f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
         + speed_device_opts(vm.eth0_speed),
@@ -2777,7 +2777,7 @@ def _start_qemu_whpx(
             continue
         qemu_args += [
             "-netdev",
-            whpx.netdev(f"net{idx}"),
+            whpx.netdev(f"net{idx}", guest_socket),
             "-device",
             f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
             + speed_device_opts(nic.speed),
