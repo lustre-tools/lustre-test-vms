@@ -301,7 +301,13 @@ class TestOps:
         ]
         calls: list[list[str]] = []
 
-        def fake(name: str, args: list[str], timeout: float) -> bool:
+        def fake(
+            name: str,
+            args: list[str],
+            timeout: float,
+            extra_env: dict[str, str],
+        ) -> bool:
+            assert extra_env == {}
             calls.append(args)
             return "--server-only" not in args
 
