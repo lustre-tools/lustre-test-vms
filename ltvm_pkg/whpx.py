@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from . import site_config, vm_state
+from . import site_config, vm_state, whpx_qmp
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .nic_spec import NicSpec
 from .priv import ensure_lock_file, invoking_user, sudo_run
@@ -81,7 +81,6 @@ GUEST_OVERHEAD_MB = 300
 COMMIT_RESERVE_MB = 2048
 AVAILABLE_RESERVE_MB = 1024
 
-UPLINK_TAP = "ltvm-whpx0"
 # The switch link has no segmentation offload, so a large MTU is what
 # keeps bulk traffic between guests fast: a 300 MB Lustre write took
 # 2.4 s at 1500 and 0.8 s at 64K.
@@ -343,6 +342,8 @@ def host_problem() -> str | None:
         return f"no Windows QEMU at {qemu_binary()} ([whpx] qemu)"
     if not shutil.which("powershell.exe"):
         return "powershell.exe is not on PATH (is WSL interop off?)"
+    if not shutil.which("openssl"):
+        return "the whpx backend needs openssl for QMP authentication"
     mode = networking_mode()
     if mode and mode != "mirrored":
         return (
@@ -598,13 +599,8 @@ def working_set_mb(vm: Any) -> int | None:
 # ── QMP over TCP ─────────────────────────────────────────
 
 
-def qmp_endpoint(path: Path) -> tuple[str, int] | None:
-    """The TCP endpoint behind a VM's ``socket_path``, or None.
-
-    A WHPX VM has no QMP socket at that path.  Every QMP caller passes
-    the path, so the endpoint is found from the .info beside it, which
-    leaves those callers alone.
-    """
+def qmp_address(path: Path) -> whpx_qmp.Address | None:
+    """Resolve a WHPX monitor from the VM's .info beside its socket path."""
     if path.suffix != ".qmp":
         return None
     try:
@@ -614,13 +610,63 @@ def qmp_endpoint(path: Path) -> tuple[str, int] | None:
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if vals.get("BACKEND") != BACKEND or "IP" not in vals:
         return None
-    base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
     try:
         port = int(vals.get("BACKEND_QMP_PORT") or 0)
-        port = port or base + int(vals["IP"].rsplit(".", 1)[1])
-        return ("127.0.0.1", port) if 0 < port <= 65535 else None
+        if not port:
+            base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
+            port = base + int(vals["IP"].rsplit(".", 1)[1])
     except (ValueError, IndexError):
         return None
+    if not 0 < port <= 65535:
+        return None
+    creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
+    return whpx_qmp.Address(port, creds)
+
+
+def qmp_endpoint(path: Path) -> tuple[str, int] | None:
+    addr = qmp_address(path)
+    return ("127.0.0.1", addr.port) if addr else None
+
+
+def monitor_address(
+    vm: vm_state.VMInfo, *, watch: bool = False
+) -> whpx_qmp.Address:
+    port = watch_port(vm) if watch else qmp_port(vm)
+    creds = whpx_qmp.credentials_path(vm.socket_path, vm.backend_qmp_tls)
+    return whpx_qmp.Address(port, creds)
+
+
+def monitor_arg(vm: vm_state.VMInfo, *, watch: bool = False) -> str:
+    addr = monitor_address(vm, watch=watch)
+    secure = ",tls-creds=ltvm-qmp" if addr.credentials is not None else ""
+    return f"tcp:127.0.0.1:{addr.port},server=on,wait=off{secure}"
+
+
+@contextlib.contextmanager
+def qmp_credentials(vm: vm_state.VMInfo) -> Iterator[str]:
+    previous = vm.backend_qmp_tls
+    previous_port = vm.backend_qmp_port
+    try:
+        path = whpx_qmp.create_credentials(vm.socket_path)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise WhpxError(f"creating QMP credentials: {exc}") from exc
+    vm.backend_qmp_tls = path.name
+    vm.backend_qmp_port = qmp_port(vm)
+    try:
+        try:
+            arg = whpx_qmp.object_arg(path)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise WhpxError(
+                f"preparing QMP credentials for Windows: {exc}"
+            ) from exc
+        yield arg
+    except BaseException:
+        whpx_qmp.remove_credentials(vm.socket_path, path.name)
+        vm.backend_qmp_tls = previous
+        vm.backend_qmp_port = previous_port
+        raise
+    else:
+        whpx_qmp.remove_credentials(vm.socket_path, previous)
 
 
 def _listening(port: int, timeout: float = 0.5) -> bool:
@@ -651,9 +697,13 @@ def _lock(name: str) -> Iterator[None]:
         os.close(fd)
 
 
-def _cache_name(src: Path, suffix: str = "") -> str:
+def _cache_name(src: Path, suffix: str = "", *, legacy: bool = False) -> str:
     st = src.stat()
-    return f"{src.name}-{st.st_size}-{st.st_mtime_ns}{suffix}"
+    key = f"{src.name}-{st.st_size}-{st.st_mtime_ns}"
+    if not legacy:
+        identity = hashlib.sha256(os.fsencode(src.resolve())).hexdigest()[:24]
+        key = f"{key}-{identity}"
+    return key + suffix
 
 
 def cached_image(image: str | Path) -> Path:
@@ -763,6 +813,9 @@ def _unused_store_copies(
             if kernels is not None:
                 src = Path(os.path.realpath(vm.kernel))
                 kernels.add(str(root / "kernels" / _cache_name(src)))
+                kernels.add(
+                    str(root / "kernels" / _cache_name(src, legacy=True))
+                )
         except OSError:
             # Its kernel is gone, so its copy cannot be named: keep all.
             kernels = None
@@ -924,13 +977,13 @@ def fast_core_mask() -> int:
     return sum(1 << cpu.index for cpu in cpus if cpu.efficiency == best)
 
 
-def pin_switch() -> None:
+def pin_switch(name: str) -> None:
     mask = fast_core_mask()
     if not mask:
         return
     try:
         powershell(
-            "Get-Process -Name ltvm-vswitch | ForEach-Object { "
+            f"Get-Process -Name '{name}' | ForEach-Object {{ "
             f"$_.ProcessorAffinity = [IntPtr][BitConverter]::ToInt64("
             f"[BitConverter]::GetBytes([uint64]{mask}), 0) }}"
         )
@@ -960,19 +1013,6 @@ def pin_vm(vm: Any) -> None:
 
 def _bin() -> Path:
     return store() / "bin"
-
-
-def _stale(built: Path, source: Path) -> bool:
-    """Whether *built* was made from a different *source* than today's."""
-    stamp = built.with_name(built.name + ".src")
-    try:
-        return not built.exists() or stamp.read_bytes() != source.read_bytes()
-    except OSError:
-        return True
-
-
-def _stamp(built: Path, source: Path) -> None:
-    shutil.copyfile(source, built.with_name(built.name + ".src"))
 
 
 def _host_tool(*args: str, timeout: float | None = None) -> str:
@@ -1020,40 +1060,39 @@ def copy_snapshot_disk(source: Path, destination: Path) -> bool:
     return True
 
 
-def build_switch() -> Path:
+def build_switch(port: int) -> Path:
     """ltvm-vswitch.exe, compiled by the C# compiler Windows ships."""
     source = SOURCES / "ltvm-vswitch.cs"
-    exe = _bin() / "ltvm-vswitch.exe"
-    if not _stale(exe, source):
+    version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    exe = _bin() / f"ltvm-vswitch-{port}-{version}.exe"
+    if exe.exists():
         return exe
     _bin().mkdir(parents=True, exist_ok=True)
-    cs = _bin() / source.name
-    shutil.copyfile(source, cs)
-    tmp = _bin() / f"ltvm-vswitch.{os.getpid()}.exe"
-    powershell(
-        f"Add-Type -Path '{win_path(cs)}' -OutputAssembly '{win_path(tmp)}' "
-        f"-OutputType ConsoleApplication",
-        timeout=120,
-    )
-    if not tmp.exists():
-        raise WhpxError("compiling ltvm-vswitch produced no executable")
+    cs = exe.with_suffix(f".{os.getpid()}.cs")
+    tmp = cs.with_suffix(".exe")
     try:
+        shutil.copyfile(source, cs)
+        input_path = win_path(cs).replace("'", "''")
+        output_path = win_path(tmp).replace("'", "''")
+        powershell(
+            f"Add-Type -Path '{input_path}' -OutputAssembly '{output_path}' "
+            f"-OutputType ConsoleApplication",
+            timeout=120,
+        )
+        if not tmp.exists():
+            raise WhpxError("compiling ltvm-vswitch produced no executable")
         os.replace(tmp, exe)
-    except OSError as e:
-        # Windows will not replace a running executable.
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        if not exe.exists():
-            raise WhpxError(f"could not install {exe}: {e}") from e
-        return exe
-    _stamp(exe, source)
+    finally:
+        cs.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     return exe
 
 
 def build_relay() -> Path:
     source = SOURCES / "ltvm-taprelay.c"
-    relay = _bin() / "ltvm-taprelay"
-    if not _stale(relay, source):
+    version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    relay = _bin() / f"ltvm-taprelay-{version}"
+    if relay.exists():
         return relay
     cc = shutil.which("cc") or shutil.which("gcc")
     if not cc:
@@ -1062,7 +1101,7 @@ def build_relay() -> Path:
             "(apt install gcc)"
         )
     _bin().mkdir(parents=True, exist_ok=True)
-    tmp = _bin() / f"ltvm-taprelay.{os.getpid()}"
+    tmp = relay.with_suffix(f".{os.getpid()}")
     r = subprocess.run(
         [cc, "-O2", "-pthread", "-o", str(tmp), str(source)],
         capture_output=True,
@@ -1071,7 +1110,6 @@ def build_relay() -> Path:
     if r.returncode != 0:
         raise WhpxError(f"building ltvm-taprelay failed: {r.stderr.strip()}")
     os.replace(tmp, relay)
-    _stamp(relay, source)
     return relay
 
 
@@ -1173,10 +1211,21 @@ def ensure_shmrdmad(external: str = "") -> tuple[str, int]:
     raise WhpxError(f"Windows shmrdmad did not open its pipe; see {log}")
 
 
-def _uplink_up() -> bool:
-    """Whether the uplink tap exists with a relay holding it open."""
+def _relay_running(port: int) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(f"\0ltvm-whpx-relay-{port}")
+        except OSError:
+            return False
+    return True
+
+
+def _uplink_up(port: int, tap: Path) -> bool:
+    """The relay opens this TAP only after its switch answers the hello."""
+    if not _relay_running(port):
+        return False
     try:
-        carrier = Path(f"/sys/class/net/{UPLINK_TAP}/carrier").read_text()
+        carrier = (tap / "carrier").read_text()
     except OSError:
         return False
     return carrier.strip() == "1"
@@ -1185,50 +1234,75 @@ def _uplink_up() -> bool:
 def ensure_network() -> None:
     """Start the switch and its uplink to ltvm's bridge, if not running."""
     port = switch_port()
-    with _lock("net"):
-        listening = _listening(port)
-        if listening and _uplink_up():
-            return
+    tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
+    with _lock(f"net-{port}"):
         logs = store() / "log"
         logs.mkdir(parents=True, exist_ok=True)
-        if not listening:
-            exe = build_switch()
-            _detached([str(exe), str(port)], logs / "vswitch.log")
+        switch_log = logs / f"vswitch-{port}.log"
+        relay_log = logs / f"taprelay-{port}.log"
+        if not _listening(port):
+            exe = build_switch(port)
+            switch = _detached([str(exe), str(port)], switch_log)
             deadline = time.monotonic() + 10
             while not _listening(port):
-                if time.monotonic() > deadline:
+                if switch.poll() is not None or time.monotonic() > deadline:
+                    if switch.poll() is None:
+                        switch.terminate()
                     raise WhpxError(
                         f"ltvm-vswitch did not start listening on "
-                        f"127.0.0.1:{port}; see {logs / 'vswitch.log'}"
+                        f"127.0.0.1:{port}; see {switch_log}"
                     )
                 time.sleep(0.2)
-            pin_switch()
-        if not _uplink_up():
+            pin_switch(exe.stem)
+        if _uplink_up(port, tap):
+            return
+        relay_proc = None
+        if not _relay_running(port):
             relay = build_relay()
-            owner = invoking_user()
-            user = owner[0] if owner else "root"
-            sudo_run(["ip", "link", "del", UPLINK_TAP], check=False, quiet=True)
+            if not tap.exists():
+                owner = invoking_user()
+                user = owner[0] if owner else "root"
+                sudo_run(
+                    [
+                        "ip",
+                        "tuntap",
+                        "add",
+                        "dev",
+                        tap.name,
+                        "mode",
+                        "tap",
+                        "user",
+                        user,
+                    ],
+                    quiet=True,
+                )
             sudo_run(
-                ["ip", "tuntap", "add", "dev", UPLINK_TAP, "mode", "tap"]
-                + ["user", user],
+                [
+                    "ip",
+                    "link",
+                    "set",
+                    tap.name,
+                    "mtu",
+                    str(GUEST_MTU),
+                    "master",
+                    vm_state.BRIDGE,
+                    "up",
+                ],
                 quiet=True,
             )
-            sudo_run(
-                ["ip", "link", "set", UPLINK_TAP, "mtu", str(GUEST_MTU)]
-                + ["master", vm_state.BRIDGE, "up"],
-                quiet=True,
-            )
-            _detached(
-                [str(relay), UPLINK_TAP, str(port)], logs / "taprelay.log"
-            )
-            deadline = time.monotonic() + 5
-            while not _uplink_up():
-                if time.monotonic() > deadline:
-                    raise WhpxError(
-                        f"ltvm-taprelay did not attach to {UPLINK_TAP}; "
-                        f"see {logs / 'taprelay.log'}"
-                    )
-                time.sleep(0.1)
+            relay_proc = _detached([str(relay), tap.name, str(port)], relay_log)
+        deadline = time.monotonic() + 5
+        while not _uplink_up(port, tap):
+            if (
+                relay_proc is not None and relay_proc.poll() is not None
+            ) or time.monotonic() > deadline:
+                if relay_proc is not None and relay_proc.poll() is None:
+                    relay_proc.terminate()
+                raise WhpxError(
+                    f"ltvm-taprelay did not connect {tap.name} to the "
+                    f"switch on 127.0.0.1:{port}; see {relay_log} and {switch_log}"
+                )
+            time.sleep(0.1)
 
 
 def netdev(netdev_id: str) -> str:
@@ -1255,12 +1329,16 @@ def windows_args(args: list[str]) -> list[str]:
 
 
 def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
-    """Start QEMU and return its WSL interop PID and its Windows PID."""
-    from .vm_commands import qmp_execute
+    """Authenticate both monitors and return the WSL and Windows PIDs."""
+    from .host_dump import Qmp, QmpClosed, kdump_wanted
 
-    port = qmp_port(vm)
-    if _listening(port, timeout=0.2):
-        raise WhpxError(f"QMP port 127.0.0.1:{port} is already in use")
+    monitors = [monitor_address(vm)]
+    if not kdump_wanted(vm):
+        monitors.append(monitor_address(vm, watch=True))
+    for addr in monitors:
+        if _listening(addr.port, timeout=0.1):
+            raise WhpxError(f"QMP port 127.0.0.1:{addr.port} is already in use")
+
     with tempfile.TemporaryDirectory(
         prefix=".ltvm-pid-", dir=vm.overlay_path.parent
     ) as scratch:
@@ -1273,38 +1351,35 @@ def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
             start_new_session=True,
             cwd=_interop_cwd(),
         )
+        deadline = time.monotonic() + 30
         try:
-            deadline = time.monotonic() + 30
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    raise WhpxError(f"QEMU exited at once (rc={rc})")
-                if pid_path.exists():
+            for addr in monitors:
+                while True:
+                    if (rc := proc.poll()) is not None:
+                        raise WhpxError(f"QEMU exited during startup (rc={rc})")
+                    if time.monotonic() >= deadline:
+                        raise WhpxError(
+                            f"QEMU did not authenticate on 127.0.0.1:{addr.port} in 30 s"
+                        )
                     try:
-                        name = qmp_execute(
-                            vm.socket_path, "query-name", timeout=0.2
-                        ).get("name")
-                    except (OSError, RuntimeError, ValueError):
-                        pass
-                    else:
-                        if name != vm.name:
-                            raise WhpxError(
-                                f"QMP port 127.0.0.1:{port} belongs to {name!r}"
-                            )
-                        break
-                if time.monotonic() > deadline:
-                    raise WhpxError(
-                        f"QEMU did not become ready on 127.0.0.1:{port} in 30 s"
-                    )
-                time.sleep(0.1)
-            windows_pid = int(pid_path.read_text())
-            if windows_pid <= 0:
-                raise ValueError("expected a positive PID")
-        except (OSError, ValueError) as e:
-            proc.kill()
-            raise WhpxError(f"could not read Windows QEMU PID: {e}") from e
+                        with contextlib.closing(Qmp(addr, timeout=0.25)):
+                            break
+                    except (OSError, QmpClosed):
+                        time.sleep(0.05)
+            if (rc := proc.poll()) is not None:
+                raise WhpxError(f"QEMU exited during startup (rc={rc})")
+            try:
+                windows_pid = int(pid_path.read_text())
+                if windows_pid <= 0:
+                    raise ValueError("expected a positive PID")
+            except (OSError, ValueError) as exc:
+                raise WhpxError(
+                    f"could not read Windows QEMU PID: {exc}"
+                ) from exc
+            vm.save_backend_qmp()
         except BaseException:
             if proc.poll() is None:
                 proc.kill()
+            proc.wait()
             raise
     return proc.pid, windows_pid

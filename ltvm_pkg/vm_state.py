@@ -802,6 +802,7 @@ class VMInfo:
     backend_qmp_port: int = 0
     # A whpx VM's Windows process id; ``pid`` is its WSL-side stub.
     backend_pid: int = 0
+    backend_qmp_tls: str = ""
 
     @property
     def info_path(self) -> Path:
@@ -981,6 +982,7 @@ class VMInfo:
             f"BACKEND_STORE={self.backend_store}\n"
             f"BACKEND_QMP_PORT={self.backend_qmp_port or ''}\n"
             f"BACKEND_PID={self.backend_pid}\n"
+            f"BACKEND_QMP_TLS={self.backend_qmp_tls}\n"
         )
         _atomic_write(self.info_path, text)
 
@@ -1073,6 +1075,14 @@ class VMInfo:
     def update_backend_pid(self, pid: int) -> None:
         self.backend_pid = pid
         self._update_field("BACKEND_PID", pid)
+
+    def save_backend_qmp(self) -> None:
+        self._update_fields(
+            {
+                "BACKEND_QMP_PORT": self.backend_qmp_port,
+                "BACKEND_QMP_TLS": self.backend_qmp_tls,
+            }
+        )
 
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
@@ -1223,6 +1233,7 @@ class VMInfo:
             backend_store=vals.get("BACKEND_STORE", ""),
             backend_qmp_port=int(vals.get("BACKEND_QMP_PORT", "") or 0),
             backend_pid=int(vals.get("BACKEND_PID", "") or 0),
+            backend_qmp_tls=vals.get("BACKEND_QMP_TLS", ""),
         )
 
     @staticmethod

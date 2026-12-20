@@ -6,8 +6,8 @@ import argparse
 import fcntl
 import os
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,6 +23,7 @@ from ltvm_pkg import (
     vm_commands,
     whpx,
     whpx_placement,
+    whpx_qmp,
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
@@ -180,6 +181,23 @@ class TestAccel:
 
 
 class TestQmpEndpoint:
+    def test_saved_tls_port_wins_over_later_environment(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(
+            backend_qmp_port=44180,
+            backend_qmp_tls=".co1-single.qmp-test",
+        )
+        vm.save()
+        monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "50200")
+        assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
+            44180, vm.socket_path.parent / ".co1-single.qmp-test"
+        )
+        assert host_dump._watch_address(vm) == whpx_qmp.Address(
+            44480, vm.socket_path.parent / ".co1-single.qmp-test"
+        )
+        assert VMInfo.load(vm.name).backend_qmp_tls == vm.backend_qmp_tls
+
     def test_whpx_vm(self, store: Path) -> None:
         vm = _vm()
         vm.info_path.write_text("IP=192.168.100.50\nBACKEND=whpx\n")
@@ -576,7 +594,38 @@ class TestWindowsMemory:
         whpx._working_sets.cache_clear()
 
 
+def test_uplink_requires_relay_for_that_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whpx, "_relay_running", lambda port: port == 44901)
+    tap = tmp_path / "ltvm-whpx44901"
+    tap.mkdir()
+    carrier = tap / "carrier"
+    carrier.write_text("1\n")
+    assert whpx._uplink_up(44901, tap)
+    assert not whpx._uplink_up(44900, tap)
+    carrier.write_text("0\n")
+    assert not whpx._uplink_up(44901, tap)
+
+
 class TestPruneStore:
+    def test_cache_keys_distinguish_matching_artifact_names_and_stats(
+        self, tmp_path: Path
+    ) -> None:
+        left = tmp_path / "a" / "vmlinuz"
+        right = tmp_path / "b" / "vmlinuz"
+        for path, data in ((left, b"first"), (right, b"other")):
+            path.parent.mkdir()
+            path.write_bytes(data)
+            os.utime(path, ns=(0, 1500000000))
+        assert whpx._cache_name(left, legacy=True) == whpx._cache_name(
+            right, legacy=True
+        )
+        assert whpx._cache_name(left) != whpx._cache_name(right)
+        alias = tmp_path / "alias"
+        alias.symlink_to(left.parent, target_is_directory=True)
+        assert whpx._cache_name(left) == whpx._cache_name(alias / "vmlinuz")
+
     def test_keeps_what_is_named_and_what_is_fresh(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -900,6 +949,60 @@ class TestFeatureGates:
 
 
 class TestLaunch:
+    def test_rejects_occupied_watch_port_before_spawn(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(kdump=False)
+        monkeypatch.setattr(
+            whpx, "_listening", lambda port, **_kw: port == whpx.watch_port(vm)
+        )
+        monkeypatch.setattr(whpx.subprocess, "Popen", _returns(None))
+        with (store / "qemu.log").open("w") as log:
+            with pytest.raises(whpx.WhpxError, match="44350 is already in use"):
+                whpx.start(vm, ["not-spawned"], log)
+
+    def test_authenticates_main_and_watch_before_saving(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(
+            backend_qmp_port=44050,
+            backend_qmp_tls=".co1-single.qmp-test",
+            kdump=False,
+        )
+        vm.save()
+        operations: list[object] = []
+
+        class Process:
+            pid = 442
+            poll = _returns(None)
+
+        class Monitor:
+            def __init__(self, addr: whpx_qmp.Address, timeout: float) -> None:
+                assert addr.credentials is not None
+                assert addr.credentials.name == vm.backend_qmp_tls
+                operations.append(addr.port)
+
+            def close(self) -> None:
+                operations.append("close")
+
+        monkeypatch.setattr(whpx, "_listening", _returns(False))
+        pidfiles: list[Path] = []
+
+        def popen(argv: list[str], **_kwargs: Any) -> Process:
+            path = Path(argv[argv.index("-pidfile") + 1])
+            path.write_text("27608\n")
+            pidfiles.append(path)
+            return Process()
+
+        monkeypatch.setattr(whpx, "win_path", str)
+        monkeypatch.setattr(whpx.subprocess, "Popen", popen)
+        monkeypatch.setattr(host_dump, "Qmp", Monitor)
+        with (store / "qemu.log").open("w") as log:
+            assert whpx.start(vm, ["fake-qemu"], log) == (442, 27608)
+        assert len(pidfiles) == 1 and not pidfiles[0].exists()
+        assert operations == [44050, "close", 44350, "close"]
+        assert VMInfo.load(vm.name).backend_qmp_port == 44050
+
     @pytest.fixture
     def launched(
         self,
@@ -926,6 +1029,11 @@ class TestLaunch:
             seen.extend(argv)
             return 4242, 27608
 
+        @contextmanager
+        def credentials(vm: VMInfo) -> Iterator[str]:
+            vm.backend_qmp_tls = f".{vm.name}.qmp-test"
+            yield "tls-creds-x509,id=ltvm-qmp,endpoint=server,verify-peer=on,dir=fake"
+
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
@@ -935,6 +1043,7 @@ class TestLaunch:
         )
         monkeypatch.setattr(whpx, "store", _returns(Path("/mnt/c/s")))
         monkeypatch.setattr(whpx, "start", start)
+        monkeypatch.setattr(whpx, "qmp_credentials", credentials)
         monkeypatch.setattr(whpx, "pin_vm", _returns(None))
         monkeypatch.setattr(whpx_placement, "plan_for", _returns(None))
         monkeypatch.setattr(Path, "exists", _returns(True))
@@ -958,7 +1067,7 @@ class TestLaunch:
         assert "-incoming" not in argv
         assert argv[argv.index("-kernel") + 1] == "C:/s/kernels/vmlinuz-1"
         assert argv[argv.index("-qmp") + 1] == (
-            "tcp:127.0.0.1:44050,server=on,wait=off"
+            "tcp:127.0.0.1:44050,server=on,wait=off,tls-creds=ltvm-qmp"
         )
         assert "-daemonize" not in argv
         assert "-pidfile" not in argv
@@ -986,38 +1095,6 @@ class TestLaunch:
         nics = [a for a in argv if a.startswith("virtio-net-pci")]
         assert all(f"host_mtu={whpx.GUEST_MTU}" in n for n in nics)
         assert not any(a.startswith("tap,") for a in argv)
-
-    @pytest.mark.parametrize("name", ["co1-single", "different-vm"])
-    def test_qemu_writes_its_windows_pid(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch, name: str
-    ) -> None:
-        seen: list[Path] = []
-        killed: list[bool] = []
-
-        def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
-            pidfile = Path(argv[argv.index("-pidfile") + 1])
-            seen.append(pidfile)
-            pidfile.write_text("27608\n")
-            return SimpleNamespace(
-                pid=4242, poll=_returns(None), kill=lambda: killed.append(True)
-            )
-
-        monkeypatch.setattr(whpx, "win_path", str)
-        monkeypatch.setattr(whpx.subprocess, "Popen", popen)
-        monkeypatch.setattr(whpx, "_listening", _returns(False))
-        monkeypatch.setattr(
-            vm_commands, "qmp_execute", _returns({"name": name})
-        )
-        vm = _vm()
-        with (store / "log").open("w") as log:
-            if name == vm.name:
-                assert whpx.start(vm, ["qemu.exe"], log) == (4242, 27608)
-                assert not killed
-            else:
-                with pytest.raises(whpx.WhpxError, match="belongs to"):
-                    whpx.start(vm, ["qemu.exe"], log)
-                assert killed == [True]
-        assert len(seen) == 1 and not seen[0].exists()
 
     def test_records_the_pid(self, launched: tuple[VMInfo, list[str]]) -> None:
         vm, _argv = launched

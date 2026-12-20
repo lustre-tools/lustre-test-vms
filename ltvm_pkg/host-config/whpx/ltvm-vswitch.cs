@@ -12,6 +12,8 @@ public static class LtvmVswitch
     const int MaxFrame = 70000;
     const int MaxQueuedBytes = 4 << 20;
     const int MaxQueuedFrames = 256;
+    const int RelayHello = 0x4c545652;
+    static readonly byte[] RelayAck = { 0x4c, 0x54, 0x56, 0x41 };
 
     sealed class Port
     {
@@ -40,8 +42,8 @@ public static class LtvmVswitch
     {
         lock (p.Tx)
         {
-            if (!p.Live || p.Tx.Count == MaxQueuedFrames ||
-                p.QueuedBytes + frame.Length > MaxQueuedBytes)
+            if (!p.Live || (frame != RelayAck && (p.Tx.Count >= MaxQueuedFrames ||
+                p.QueuedBytes + frame.Length > MaxQueuedBytes)))
                 return;
             p.Tx.Enqueue(frame);
             p.QueuedBytes += frame.Length;
@@ -107,6 +109,7 @@ public static class LtvmVswitch
         Port me = (Port)arg;
         byte[] buf = new byte[4 * MaxFrame];
         int have = 0;
+        bool first = true;
         try
         {
             for (;;)
@@ -118,6 +121,14 @@ public static class LtvmVswitch
                 while (have - off >= 4)
                 {
                     int len = (buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
+                    if (first && len == RelayHello)
+                    {
+                        Enqueue(me, RelayAck);
+                        first = false;
+                        off += 4;
+                        continue;
+                    }
+                    first = false;
                     if (len > MaxFrame || len < 14) return;
                     if (have - off < 4 + len) break;
                     int f = off + 4;

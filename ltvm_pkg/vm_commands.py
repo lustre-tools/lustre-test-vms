@@ -3419,11 +3419,12 @@ def qmp_execute(
         buf.extend(rest)
         return json.loads(line)  # type: ignore[no-any-return]
 
-    tcp = whpx.qmp_endpoint(qmp_path)
-    family = _socket.AF_INET if tcp else _socket.AF_UNIX
-    with _socket.socket(family, _socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)  # apply to connect() too, not just recv()
-        s.connect(tcp or str(qmp_path))
+    addr = whpx.qmp_address(qmp_path)
+    conn = addr.connect(timeout) if addr else _socket.socket(_socket.AF_UNIX)
+    with conn as s:
+        if addr is None:
+            s.settimeout(timeout)
+            s.connect(str(qmp_path))
         # Drain the greeting (bounded to avoid unbounded growth from
         # a misbehaving QEMU that never sends "QMP").
         data = bytearray()
@@ -5098,6 +5099,15 @@ def _check_whpx(vms: list[VMInfo]) -> int:
             f"guest memory back to Windows or deliver an NMI; ltvm's own "
             f"QEMU for Windows can (leave [whpx] qemu unset)"
         )
+    print(
+        "note: WSL users who share the Windows interop account can control "
+        "each other's WHPX processes and Windows disks. Windows account "
+        "permissions are the isolation boundary."
+    )
+    for vm in vms:
+        if vm.backend and not vm.backend_qmp_tls and is_running(vm):
+            print(f"warning: {vm.name} uses plaintext QMP; restart it for TLS")
+            issues += 1
     return issues
 
 

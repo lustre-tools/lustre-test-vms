@@ -42,6 +42,7 @@ from . import (
     vcpu_pin,
     vm_state,
     whpx,
+    whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
@@ -2760,8 +2761,6 @@ def _start_qemu_whpx(
         "-device",
         f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
         + speed_device_opts(vm.eth0_speed),
-        "-qmp",
-        f"tcp:127.0.0.1:{whpx.qmp_port(vm)},server=on,wait=off",
     ]
     for idx, nic, _tap, mac in vm.extra_nics():
         if nic.on_switch:
@@ -2792,19 +2791,20 @@ def _start_qemu_whpx(
     qemu_args += data_disk_args(vm)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
-    qemu_args += host_dump.qemu_args(vm)
     placement = whpx_placement.plan_for(vm)
     if incoming or placement is not None:
         qemu_args += ["-S"]
     if incoming:
         qemu_args += ["-incoming", "defer"]
-    qemu_args = whpx.windows_args(qemu_args)
-
     _prepare_log(vm)
     try:
-        # Truncated, as QEMU's file chardev does on the other hosts.
-        with open(vm.log_path, "w") as log:
-            pid, windows_pid = whpx.start(vm, qemu_args, log)
+        with whpx.qmp_credentials(vm) as tls:
+            qemu_args += ["-object", tls, "-qmp", whpx.monitor_arg(vm)]
+            qemu_args += host_dump.qemu_args(vm)
+            with open(vm.log_path, "w") as log:
+                pid, windows_pid = whpx.start(
+                    vm, whpx.windows_args(qemu_args), log
+                )
     except (OSError, whpx.WhpxError) as e:
         die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
 
@@ -2932,7 +2932,10 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
-    if is_macos() or vm.backend:
+    if vm.backend:
+        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_qmp_tls)
+        return
+    if is_macos():
         return
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
     if os.geteuid() != 0 and rootless.readiness().ok:

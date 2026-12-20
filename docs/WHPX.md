@@ -31,8 +31,8 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    back to Windows and deliver an NMI (see "ltvm's QEMU" below).  To
    run another QEMU, name its directory in `[whpx] qemu`; 9.2 is the
    oldest with the `reconnect-ms` option the NICs use, and a stock one
-   lacks those two features.  No Windows feature had to be enabled on
-   Windows 11.
+   lacks those two features. A custom build needs GnuTLS for the
+   monitors. WSL needs the `openssl` command to create credentials.
 3. Tell ltvm where things are, in `/etc/ltvm.conf` or the environment
    (`sudo` drops the environment, and cluster nodes are created under
    it, so prefer the file):
@@ -100,21 +100,28 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
-- **QMP** is TCP on 127.0.0.1 instead of a Unix socket.
-  `qmp_execute()` finds the port from the VM's `.info`.
+- **QMP** uses mutual TLS on 127.0.0.1 for both the main monitor and
+  the crash dump watcher. Every launch creates fresh credentials in
+  the WSL filesystem, readable by the ltvm group. The clients read
+  the saved port and credentials from the VM's `.info`. Restart VMs
+  launched with an older ltvm to enable TLS.
 - **Network.**  Management, TCP and SoftRoCE NICs use TCP connections (QEMU's `-netdev
   stream`) to `ltvm-vswitch`, a small learning switch that runs on
   Windows, so traffic between guests does not leave Windows.  One tap
-  on ltvm's bridge, `ltvm-whpx0`, is joined to the switch by
+  on ltvm's bridge, `ltvm-whpx<switch_port>`, is joined to the switch by
   `ltvm-taprelay`, which puts the guests on the bridge with their
   usual addresses: ssh, DNS and the gateway work as for a native VM.
   Both programs are built on first use, the switch by the C# compiler
   Windows ships and the relay by `cc`, into `<store>/bin`; their
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
-  the last VM stops.  If the switch dies, start any whpx VM and it
-  comes back and running guests reconnect by themselves. The guest
-  advertises its IPv4 address when the link comes up so pending SSH
-  probes can proceed before the host's next ARP retry.
+  the last VM stops. Each switch port has its own relay and TAP. The
+  relay opens the TAP after the switch acknowledges the connection.
+  If the switch dies, start any whpx VM on that port and it comes back.
+  Running guests and the relay reconnect by themselves. When upgrading
+  a switch that uses `ltvm-whpx0`, drain its guests and stop its old
+  switch and relay before reusing its port.
+  The guest announces its IPv4 address at link-up so SSH can proceed
+  before the host's next ARP retry.
 - **MTU.**  The links have no segmentation offload, so the guests'
   NICs advertise an MTU of 65521.  At 1500 a 300 MB Lustre write took
   three times as long.
@@ -193,6 +200,22 @@ with `-accel kvm`.
 virtualization. It requires a QEMU build with the `nested-virt`
 feature. The option is fixed at creation.
 
+## Windows account boundary
+
+Users of one WSL distro can run Windows programs as the same Windows
+account through interop. Those users share control of that account's
+WHPX processes and its files on Windows drives. A second WSL user on
+the same Windows account can terminate QEMU with `taskkill.exe` and
+access a writable overlay in that account's store.
+
+A different Windows account can attempt a loopback connection. It
+needs this launch's client credential to issue QMP commands, and the
+client requires the same launch's trusted server certificate.
+Windows account permissions on the WSL distro and its storage
+protect the credentials. Keep mutually untrusted users in separate
+Windows accounts. A local process can still occupy a monitor while
+it waits for a TLS handshake.
+
 ## Memory
 
 A WHPX guest uses Windows memory. The WSL guest budget and packing
@@ -225,14 +248,6 @@ permissions for VM state and access to their Windows store. Windows
 ACLs govern QEMU's file access. New VMs save their store path and QMP
 port in their ltvm state so a caller's overrides do not move an
 existing VM. Older VMs continue to use the configured defaults.
-
-The loopback QMP ports for the VM and its crash watcher accept
-unauthenticated local clients. Use WHPX on a trusted host. Windows
-named pipes would need a broker and ACLs tied to the caller's identity.
-With WSL users that share a Windows identity, the broker also needs
-per-user access control on the Linux side. Authenticated per-VM
-connections or OS-enforced per-user binding rules could provide the
-same isolation. A loopback bind alone limits network reach.
 
 ## PCI devices and peer-to-peer memory
 

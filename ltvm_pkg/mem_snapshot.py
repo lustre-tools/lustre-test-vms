@@ -58,6 +58,7 @@ _VOLATILE = frozenset(
     {
         "pid",
         "backend_pid",
+        "backend_qmp_tls",
         "last_boot",
         "last_deploy",
         "build_path",

@@ -52,13 +52,14 @@ def switch_port():
     )
     with tempfile.TemporaryDirectory(dir=windows_dir) as temp:
         scratch = Path(temp)
+        exe = f"ltvm-test-switch-{scratch.name}.exe"
         shutil.copy(whpx.SOURCES / "ltvm-vswitch.cs", scratch / "switch.cs")
         subprocess.run(
             [
                 str(compiler),
                 "/nologo",
                 "/optimize+",
-                "/out:switch.exe",
+                f"/out:{exe}",
                 "switch.cs",
             ],
             cwd=scratch,
@@ -66,7 +67,7 @@ def switch_port():
             capture_output=True,
         )
         with subprocess.Popen(
-            [str(scratch / "switch.exe"), "0"],
+            [str(scratch / exe), "0"],
             cwd=scratch,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -78,7 +79,13 @@ def switch_port():
                 assert line.startswith("listening on 127.0.0.1:"), line
                 yield int(line.rsplit(":", 1)[1])
             finally:
-                switch.terminate()
+                if switch.poll() is None:
+                    subprocess.run(
+                        ["taskkill.exe", "/F", "/IM", exe],
+                        capture_output=True,
+                        timeout=5,
+                        check=True,
+                    )
                 switch.wait(timeout=5)
 
 
@@ -115,6 +122,12 @@ def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
         expected = _frame(slow, a)
         sender.sendall(expected)
         _receive_frame(healthy, expected)
+
+
+def test_switch_acknowledges_relay(switch_port):
+    with _connect(switch_port) as relay:
+        relay.sendall(b"LTVR")
+        _receive_frame(relay, b"LTVA")
 
 
 def test_relay_completes_frames_and_shuts_down_on_tap_eof(tmp_path):
