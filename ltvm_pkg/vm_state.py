@@ -798,6 +798,8 @@ class VMInfo:
     # "" is the host's native accelerator (KVM, HVF); "whpx" is a
     # Windows QEMU started from WSL2 (whpx.py).
     backend: str = ""
+    # A whpx VM's Windows process id; ``pid`` is its WSL-side stub.
+    backend_pid: int = 0
 
     @property
     def info_path(self) -> Path:
@@ -970,6 +972,7 @@ class VMInfo:
             f"OST_PI={self.ost_pi}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
             f"BACKEND={self.backend}\n"
+            f"BACKEND_PID={self.backend_pid}\n"
         )
         _atomic_write(self.info_path, text)
 
@@ -1058,6 +1061,10 @@ class VMInfo:
     def update_pid(self, pid: int) -> None:
         self.pid = pid
         self._update_field("PID", pid)
+
+    def update_backend_pid(self, pid: int) -> None:
+        self.backend_pid = pid
+        self._update_field("BACKEND_PID", pid)
 
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
@@ -1205,6 +1212,7 @@ class VMInfo:
             ost_pi=vals.get("OST_PI", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
             backend=vals.get("BACKEND", ""),
+            backend_pid=int(vals.get("BACKEND_PID", "") or 0),
         )
 
     @staticmethod

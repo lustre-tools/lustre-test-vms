@@ -2523,6 +2523,11 @@ def _destroy_vm_artifacts(name: str) -> None:
     from . import mem_snapshot
 
     mem_snapshot.remove_scope(mem_snapshot.VM, name)
+    if store.is_dir():
+        try:
+            whpx.prune_store()
+        except (OSError, whpx.WhpxError):
+            pass
 
 
 _DISK_IMAGE_SUFFIX = r"-(?:disk|nvme)\d+"
@@ -2719,8 +2724,9 @@ def _rss_mb(pid: int) -> int | None:
 
 
 def _vm_rss_mb(vm: VMInfo) -> int | None:
-    """_rss_mb for *vm*; unknown for a whpx guest, whose pid is a stub."""
-    return None if vm.backend else _rss_mb(vm.pid)
+    """_rss_mb for *vm*.  A whpx guest's pid is a stub; its memory is
+    its Windows process's working set."""
+    return whpx.working_set_mb(vm) if vm.backend else _rss_mb(vm.pid)
 
 
 def _host_total_mem_mb() -> int:
@@ -3445,12 +3451,12 @@ def cmd_nmi(args: argparse.Namespace) -> int:
         return _handler_error(
             args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
         )
-    if vm.backend:
+    if vm.backend and "nmi" not in whpx.qemu_features():
         return _handler_error(
             args,
-            f"'{args.name}' is a whpx guest, and QEMU's WHPX support "
-            f"delivers no NMI; crash it from inside "
-            f"(ltvm vm crash-collect --trigger)",
+            f"'{args.name}' is a whpx guest on a QEMU that delivers no "
+            f"NMI under WHPX (ltvm's QEMU for Windows does); crash it "
+            f"from inside (ltvm vm crash-collect --trigger)",
             EXIT_ERROR,
         )
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
@@ -4896,14 +4902,37 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
 def _check_whpx(vms: list[VMInfo]) -> int:
     """A host that has whpx VMs, or makes them by default, can run them."""
     users = [vm.name for vm in vms if vm.backend]
+    issues = _whpx_orphans({vm.name for vm in vms})
     if not users and not whpx.site_default():
-        return 0
+        return issues
     problem = whpx.host_problem()
-    if not problem:
+    if problem:
+        who = f" ({', '.join(users[:3])})" if users else ""
+        print(f"whpx backend{who}: {problem}")
+        issues += 1
+    elif "ram-discard" not in whpx.qemu_features():
+        # Not an issue: the site chose this QEMU.
+        print(
+            f"note: whpx guests run {whpx.qemu_binary()}, which cannot give "
+            f"guest memory back to Windows or deliver an NMI; ltvm's own "
+            f"QEMU for Windows can (leave [whpx] qemu unset)"
+        )
+    return issues
+
+
+def _whpx_orphans(names: set[str]) -> int:
+    """Disks in the whpx store that belong to no VM."""
+    try:
+        files = sorted(whpx.overlays().iterdir())
+    except OSError:
         return 0
-    who = f" ({', '.join(users[:3])})" if users else ""
-    print(f"whpx backend{who}: {problem}")
-    return 1
+    issues = 0
+    for f in files:
+        owner = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", f.stem)
+        if f.suffix in (".qcow2", ".img") and owner not in names:
+            print(f"orphan whpx disk: {f} (no VM '{owner}'; remove it)")
+            issues += 1
+    return issues
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:

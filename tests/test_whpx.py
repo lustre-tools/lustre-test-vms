@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -159,7 +160,6 @@ class TestVmProblem:
             ({"host_node": 0}, "NUMA node"),
             ({"disk_dir": "/home/me/disks"}, "not on a Windows drive"),
             ({"disk_prealloc": "falloc"}, "preallocate"),
-            ({"share_disks": True}, "shared data disks"),
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
         ],
     )
@@ -197,6 +197,151 @@ class TestHostProblem:
         assert problem and "no Windows QEMU at /mnt/c/no-such-qemu" in problem
 
 
+def _bundle(store: Path, features: str = "ram-discard nmi") -> Path:
+    """A stand-in for ltvm's unpacked QEMU for Windows."""
+    bundle = store / f"qemu-{whpx.QEMU_VERSION}"
+    bundle.mkdir()
+    (bundle / "qemu-system-x86_64.exe").write_text("")
+    (bundle / "LTVM-QEMU").write_text(f"version=1\nfeatures={features}\n")
+    return bundle
+
+
+class TestQemuChoice:
+    @pytest.fixture(autouse=True)
+    def _no_site_qemu(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LTVM_WHPX_QEMU")
+
+    def test_the_bundle_once_fetched(self, store: Path) -> None:
+        assert whpx.qemu_dir() == Path(whpx.DEFAULT_QEMU)
+        assert whpx.qemu_features() == frozenset()
+        bundle = _bundle(store)
+        assert whpx.qemu_dir() == bundle
+        assert whpx.qemu_features() == {"ram-discard", "nmi"}
+
+    def test_the_sites_qemu_wins(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _bundle(store)
+        monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/d/qemu")
+        assert whpx.qemu_dir() == Path("/mnt/d/qemu")
+        assert whpx.qemu_features() == frozenset()
+
+    def test_fetch_checks_the_sum(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+        import zipfile
+
+        def curl(cmd: list[str], **_k: object) -> object:
+            with zipfile.ZipFile(cmd[-1], "w") as z:
+                z.writestr("qemu-system-x86_64.exe", "not the real one")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(whpx.subprocess, "run", curl)
+        monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(store / "none"))
+        with pytest.raises(whpx.WhpxError, match="checksum mismatch"):
+            whpx.ensure_qemu()
+        assert not whpx.bundled_qemu_dir().exists()
+        assert not list(store.glob(".qemu*"))
+
+    def test_page_reporting_follows_the_qemu(self, store: Path) -> None:
+        assert not page_reporting.wanted(_vm(page_reporting=True))
+        _bundle(store)
+        assert page_reporting.wanted(_vm())
+        assert not guest_reclaim.wanted(_vm(guest_reclaim=True))
+
+
+class TestWindowsMemory:
+    def test_refuses_past_the_commit_limit(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "commit_mb", _returns((4000, 50000)))
+        problem = whpx.memory_problem(_vm(mem=2048))
+        assert problem and "4000 MiB of commit free of 50000" in problem
+        assert whpx.memory_problem(_vm(mem=1024)) is None
+
+    def test_unknown_or_off_admits(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "commit_mb", _returns(None))
+        assert whpx.memory_problem(_vm(mem=2048)) is None
+        monkeypatch.setattr(whpx, "commit_mb", _returns((10, 50000)))
+        monkeypatch.setenv("LTVM_WHPX_COMMIT_CHECK", "off")
+        assert whpx.memory_problem(_vm(mem=2048)) is None
+
+    def test_commit_from_powershell(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "powershell", _returns("2048000 4096000\n"))
+        assert whpx.commit_mb() == (2000, 4000)
+
+    def test_working_set_by_windows_pid(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        out = (
+            '"qemu-system-x86_64.exe","27608","Console","1","1,714,000 K"\n'
+            '"qemu-system-x86_64.exe","5828","Console","1","512.000 K"\n'
+        )
+        monkeypatch.setattr(
+            whpx.subprocess,
+            "run",
+            _returns(subprocess.CompletedProcess([], 0, out, "")),
+        )
+        whpx._working_sets.cache_clear()
+        assert whpx.working_set_mb(_vm(backend_pid=27608)) == 1673
+        assert whpx.working_set_mb(_vm(backend_pid=5828)) == 500
+        assert whpx.working_set_mb(_vm(backend_pid=1)) is None
+        assert whpx.working_set_mb(_vm()) is None
+        whpx._working_sets.cache_clear()
+
+
+class TestPruneStore:
+    def test_keeps_what_is_named_and_what_is_fresh(
+        self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import struct
+        import time
+
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", _returns(False))
+        kernel = tmp_path / "vmlinuz"
+        kernel.write_text("k")
+        vm = _vm(kernel=str(kernel))
+        vm.save()
+        for d in ("images", "kernels"):
+            (store / d).mkdir()
+        used = store / "images" / "used.qcow2"
+        old = store / "images" / "old.qcow2"
+        fresh = store / "images" / "fresh.qcow2"
+        mine = store / "kernels" / whpx._cache_name(kernel)
+        gone = store / "kernels" / "vmlinuz-1-2"
+        for f in (used, old, fresh, mine, gone):
+            f.write_text("")
+        name = b"../images/used.qcow2"
+        header = b"QFI\xfb" + struct.pack(">IQI", 3, 104, len(name))
+        vm.overlay_path.write_bytes(header.ljust(104, b"\0") + name)
+        old_qemu = store / "qemu-0.0.0-1"
+        old_qemu.mkdir()
+        _bundle(store)
+        now = time.time()
+        mtime = used.stat().st_mtime_ns
+        whpx._touch(used)
+        assert used.stat().st_mtime_ns == mtime
+        removed = whpx.prune_store(now + 10)
+        assert removed == [old_qemu]
+        removed = whpx.prune_store(now + 2 * whpx._PRUNE_GRACE_S)
+        assert sorted(removed) == sorted([old, fresh, gone])
+        assert used.exists() and mine.exists()
+        whpx._touch(old)
+        old.write_text("")
+        os.utime(old, (now - 7200, now - 7200))
+        assert whpx.prune_store(now) == []
+        assert whpx.bundled_qemu_dir().exists()
+
+
 class TestBackendChoice:
     def test_default_is_native(self, store: Path) -> None:
         assert vm_commands._backend_for(argparse.Namespace()) == ""
@@ -229,12 +374,44 @@ class TestBackendChoice:
 
 
 class TestFeatureGates:
-    def test_no_page_reporting_or_reclaim(self, store: Path) -> None:
-        assert not page_reporting.wanted(_vm(page_reporting=True))
-        assert not guest_reclaim.wanted(_vm(guest_reclaim=True))
+    def test_dumps_from_the_host_over_tcp(self, store: Path) -> None:
+        vm = _vm(kdump=False)
+        assert not host_dump.kdump_wanted(vm)
+        assert host_dump.kdump_wanted(_vm(kdump=True))
+        args = host_dump.qemu_args(vm)
+        port = whpx.qmp_port(vm) + 300
+        assert f"tcp:127.0.0.1:{port},server=on,wait=off" in args
+        assert "pvpanic" in args
 
-    def test_guest_dumps_itself(self, store: Path) -> None:
-        assert host_dump.kdump_wanted(_vm(kdump=False))
+    def test_dump_is_written_on_windows_and_moved(
+        self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "win_path", lambda p: f"C:/{Path(p).name}")
+        vm = _vm()
+        staging = whpx.dump_staging(vm)
+        seen: list[dict[str, Any]] = []
+
+        class Qmp:
+            def execute(self, command: str, arguments: Any = None) -> Any:
+                if command == "query-dump-guest-memory-capability":
+                    return {"formats": ["elf"]}
+                if command == "dump-guest-memory":
+                    seen.append(arguments)
+                    staging.write_bytes(b"core")
+                    staging.chmod(0o444)
+                    return {}
+                assert command == "query-dump"
+                return {"status": "completed"}
+
+        dest = tmp_path / "dump"
+        dest.mkdir()
+        fmt = host_dump.write_dump(Qmp(), dest, "x86_64", staging)  # type: ignore[arg-type]
+        assert fmt == "elf"
+        assert seen[0]["protocol"] == "file:C:/co1-single.vmcore"
+        core = dest / "vmcore"
+        assert core.read_bytes() == b"core"
+        assert core.stat().st_mode & 0o200
+        assert not staging.exists()
 
     def test_no_memory_snapshot(self, store: Path) -> None:
         assert any("whpx" in why for why in mem_snapshot.unsupported(_vm()))
@@ -252,13 +429,15 @@ class TestLaunch:
             return 4242
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
+        monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
+        monkeypatch.setattr(whpx, "memory_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
         monkeypatch.setattr(
             whpx, "cached_kernel", _returns(Path("/mnt/c/s/kernels/vmlinuz-1"))
         )
         monkeypatch.setattr(whpx, "store", _returns(Path("/mnt/c/s")))
         monkeypatch.setattr(whpx, "start", start)
-        monkeypatch.setattr(whpx, "pin_vm", _returns(None))
+        monkeypatch.setattr(whpx, "pin_vm", _returns(27608))
         monkeypatch.setattr(Path, "exists", _returns(True))
         vm = _vm(mdt_disks=1, nics=[NicSpec(type="tcp")], nic_ips=["10.0.0.5"])
         vm.save()
@@ -295,7 +474,9 @@ class TestLaunch:
 
     def test_records_the_pid(self, launched: tuple[VMInfo, list[str]]) -> None:
         vm, _argv = launched
-        assert VMInfo.load(vm.name).pid == 4242
+        saved = VMInfo.load(vm.name)
+        assert saved.pid == 4242
+        assert saved.backend_pid == 27608
 
 
 class TestMemoryBudget:
@@ -332,3 +513,19 @@ class TestDestroy:
         assert not any(f.exists() for f in mine)
         assert other.exists()
         assert not vm.info_path.exists()
+
+
+class TestDoctor:
+    def test_names_a_disk_with_no_vm(
+        self, store: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ltvm_pkg import vm_commands
+
+        vm = _vm()
+        for name in ("co1-single.qcow2", "co1-single-disk1.img"):
+            (store / "overlays" / name).write_text("")
+        (store / "overlays" / "co9-gone-disk2.img").write_text("")
+        assert vm_commands._whpx_orphans({vm.name}) == 1
+        out = capsys.readouterr().out
+        assert "co9-gone-disk2.img (no VM 'co9-gone'" in out
+        assert "co1-single" not in out

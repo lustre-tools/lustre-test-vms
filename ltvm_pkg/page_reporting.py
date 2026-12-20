@@ -59,9 +59,14 @@ def wanted(vm: VMInfo) -> bool:
     if not on:
         return False
     if vm.backend:
+        from . import whpx
+
+        if "ram-discard" in whpx.qemu_features():
+            return True
         if vm.page_reporting:
             print(
-                "note: --page-reporting does nothing on a whpx guest",
+                "note: --page-reporting needs ltvm's QEMU for Windows; the one in "
+                "use cannot give memory back",
                 file=sys.stderr,
             )
         return False

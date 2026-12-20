@@ -28,7 +28,10 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import csv
 import fcntl
+import functools
+import hashlib
 import os
 import re
 import shutil
@@ -36,6 +39,7 @@ import socket
 import subprocess
 import sys
 import time
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
@@ -50,6 +54,27 @@ DEFAULT_STORE = "/mnt/c/ltvm"
 DEFAULT_QEMU = "/mnt/c/Program Files/qemu"
 DEFAULT_SWITCH_PORT = 44900
 DEFAULT_QMP_BASE = 44000
+
+# ltvm's QEMU for Windows: upstream plus the patches in
+# host-config/whpx/qemu (memory returned to Windows, NMI delivery).
+# Built and packed by build-qemu.sh there and published as the GitHub
+# release qemu-windows-<version>; bump this and the zip's sha256 with a
+# new one.
+QEMU_VERSION = "11.2.0-1"
+_QEMU_SHA256 = (
+    "9fe8f615ad5b89fd7458d7dc5be5054338090c06ae2d06fbc7bee86979655e9d"
+)
+_QEMU_ASSET = f"qemu-{QEMU_VERSION}-windows-x86_64.zip"
+_QEMU_URL = (
+    "https://github.com/lustre-tools/lustre-test-vms/releases/download/"
+    f"qemu-windows-{QEMU_VERSION}/{_QEMU_ASSET}"
+)
+_QEMU_EXE = "qemu-system-x86_64.exe"
+
+# What a guest charges Windows beyond its -m (QEMU itself, firmware,
+# device memory), and what a start leaves free for everything else.
+GUEST_OVERHEAD_MB = 300
+COMMIT_RESERVE_MB = 2048
 
 UPLINK_TAP = "ltvm-whpx0"
 # The switch link has no segmentation offload, so a large MTU is what
@@ -87,12 +112,106 @@ def store() -> Path:
     return Path(_setting("LTVM_WHPX_STORE", "store", DEFAULT_STORE))
 
 
+def bundled_qemu_dir() -> Path:
+    """Where this release of ltvm's QEMU for Windows unpacks."""
+    return store() / f"qemu-{QEMU_VERSION}"
+
+
 def qemu_dir() -> Path:
-    return Path(_setting("LTVM_WHPX_QEMU", "qemu", DEFAULT_QEMU))
+    """The directory of the QEMU to run: the one the site names, else
+    ltvm's own once fetched, else a QEMU installed on Windows."""
+    explicit = _setting("LTVM_WHPX_QEMU", "qemu", "")
+    if explicit:
+        return Path(explicit)
+    bundled = bundled_qemu_dir()
+    if (bundled / _QEMU_EXE).exists():
+        return bundled
+    return Path(DEFAULT_QEMU)
 
 
 def qemu_binary() -> str:
-    return str(qemu_dir() / "qemu-system-x86_64.exe")
+    return str(qemu_dir() / _QEMU_EXE)
+
+
+def qemu_features() -> frozenset[str]:
+    """What the QEMU in use can do beyond upstream, from its LTVM-QEMU
+    file: ``ram-discard`` (guest memory given back to Windows) and
+    ``nmi``.  A stock QEMU has no such file and none of them."""
+    try:
+        text = (qemu_dir() / "LTVM-QEMU").read_text()
+    except OSError:
+        return frozenset()
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "features":
+            return frozenset(value.split())
+    return frozenset()
+
+
+def ensure_qemu() -> None:
+    """Fetch ltvm's QEMU for Windows into the store, once.
+
+    Not when the site names a QEMU.  If the download fails and Windows
+    has a QEMU installed, that one is used, without the features above.
+    """
+    if _setting("LTVM_WHPX_QEMU", "qemu", ""):
+        return
+    dest = bundled_qemu_dir()
+    if (dest / _QEMU_EXE).exists():
+        return
+    with _lock("qemu"):
+        if (dest / _QEMU_EXE).exists():
+            return
+        try:
+            _fetch_qemu(dest)
+        except (WhpxError, OSError, zipfile.BadZipFile) as e:
+            if not (Path(DEFAULT_QEMU) / _QEMU_EXE).exists():
+                raise WhpxError(
+                    f"could not fetch ltvm's QEMU for Windows: {e}"
+                ) from e
+            print(
+                f"warning: could not fetch ltvm's QEMU for Windows ({e}); "
+                f"using {DEFAULT_QEMU}, which cannot give guest memory "
+                f"back to Windows or deliver an NMI",
+                file=sys.stderr,
+            )
+            return
+
+
+def _fetch_qemu(dest: Path) -> None:
+    store().mkdir(parents=True, exist_ok=True)
+    archive = store() / f".{_QEMU_ASSET}.{os.getpid()}"
+    staging = store() / f".qemu-{QEMU_VERSION}.{os.getpid()}"
+    # A mirror, or file:///path for a host without the network; the
+    # checksum is checked all the same.
+    url = _setting("LTVM_WHPX_QEMU_URL", "qemu_url", _QEMU_URL)
+    print(f"Fetching ltvm's QEMU {QEMU_VERSION} for Windows (once)...")
+    try:
+        r = subprocess.run(
+            ["curl", "-fsSL", url, "-o", str(archive)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            raise WhpxError(
+                f"download of {url} failed (curl rc={r.returncode})"
+            )
+        digest = hashlib.sha256()
+        with open(archive, "rb") as f:
+            while chunk := f.read(1 << 20):
+                digest.update(chunk)
+        if digest.hexdigest() != _QEMU_SHA256:
+            raise WhpxError(
+                f"checksum mismatch for {_QEMU_ASSET}: expected "
+                f"{_QEMU_SHA256}, got {digest.hexdigest()}"
+            )
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(staging)
+        os.replace(staging, dest)
+    finally:
+        with contextlib.suppress(OSError):
+            archive.unlink()
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _port(env: str, key: str, default: int) -> int:
@@ -116,6 +235,20 @@ def qmp_port(vm: Any) -> int:
     """
     base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
     return base + int(vm.ip.rsplit(".", 1)[1])
+
+
+# The crash dump watcher's QMP port is the VM's QMP port plus this.
+_WATCH_OFFSET = 300
+
+
+def watch_port(vm: Any) -> int:
+    return qmp_port(vm) + _WATCH_OFFSET
+
+
+def dump_staging(vm: Any) -> Path:
+    """Where QEMU writes *vm*'s crash dump before the watcher takes it:
+    a Windows QEMU writes to a Windows path, not to a descriptor."""
+    return store() / "crash" / f"{vm.name}.vmcore"
 
 
 def overlays() -> Path:
@@ -150,11 +283,9 @@ def host_problem() -> str | None:
             f"the whpx store, {store()}, is not on a Windows drive "
             f"(/mnt/<letter>/...)"
         )
-    if not Path(qemu_binary()).exists():
-        return (
-            f"no Windows QEMU at {qemu_binary()}: install QEMU for Windows "
-            f"or point LTVM_WHPX_QEMU ([whpx] qemu) at its directory"
-        )
+    explicit = _setting("LTVM_WHPX_QEMU", "qemu", "")
+    if explicit and not Path(qemu_binary()).exists():
+        return f"no Windows QEMU at {qemu_binary()} ([whpx] qemu)"
     if not shutil.which("powershell.exe"):
         return "powershell.exe is not on PATH (is WSL interop off?)"
     mode = networking_mode()
@@ -202,9 +333,95 @@ def vm_problem(vm: Any) -> str | None:
         )
     if vm.disk_prealloc:
         return "the whpx backend does not preallocate data disks"
-    if vm.disks_from or vm.share_disks:
-        return "the whpx backend has no shared data disks"
+    if vm.disks_from:
+        try:
+            owner = vm_state.VMInfo.load(vm.disks_from)
+        except (vm_state.VMNotFound, ValueError):
+            return None
+        if not owner.backend:
+            return (
+                f"'{owner.name}', whose disks this VM attaches, is not a "
+                f"whpx VM: a Windows QEMU and a Linux one cannot share them"
+            )
     return None
+
+
+# ── Windows memory ───────────────────────────────────────
+
+
+def commit_mb() -> tuple[int, int] | None:
+    """(free, limit) of Windows' commit charge in MiB, or None.
+
+    Windows charges a guest's whole -m against this when QEMU starts,
+    whatever the guest touches, and refuses the allocation past the
+    limit (RAM plus page files).
+    """
+    try:
+        out = powershell(
+            "$o = Get-CimInstance Win32_OperatingSystem; "
+            "'{0} {1}' -f $o.FreeVirtualMemory, $o.TotalVirtualMemorySize",
+            timeout=20,
+        )
+        free, total = (int(x) // 1024 for x in out.split())
+    except (WhpxError, subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    return free, total
+
+
+def memory_problem(vm: Any) -> str | None:
+    """Why Windows cannot take *vm* now, or None.
+
+    ``[whpx] commit_check = off`` (LTVM_WHPX_COMMIT_CHECK) skips it.
+    """
+    if _setting("LTVM_WHPX_COMMIT_CHECK", "commit_check", "on").lower() in (
+        "off",
+        "0",
+        "no",
+        "false",
+    ):
+        return None
+    commit = commit_mb()
+    if commit is None:
+        return None
+    free, limit = commit
+    need = vm.mem + GUEST_OVERHEAD_MB
+    if free - need >= COMMIT_RESERVE_MB:
+        return None
+    return (
+        f"Windows has {free} MiB of commit free of {limit}, and this "
+        f"guest charges {need} MiB whatever it uses ({COMMIT_RESERVE_MB} "
+        f"MiB are kept free).  Stop a guest, or raise the limit: a larger "
+        f"Windows page file, or a smaller memory= for WSL in .wslconfig"
+    )
+
+
+@functools.cache
+def _working_sets() -> dict[int, int]:
+    """Working set in MiB of every Windows QEMU, by Windows pid."""
+    try:
+        r = subprocess.run(
+            ["tasklist.exe", "/FO", "CSV", "/NH"]
+            + ["/FI", f"IMAGENAME eq {_QEMU_EXE}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=_interop_cwd(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    sets: dict[int, int] = {}
+    for row in csv.reader(r.stdout.splitlines()):
+        if len(row) < 5 or not row[1].isdigit():
+            continue
+        kb = re.sub(r"\D", "", row[4])
+        if kb:
+            sets[int(row[1])] = int(kb) // 1024
+    return sets
+
+
+def working_set_mb(vm: Any) -> int | None:
+    """The memory *vm*'s QEMU holds on Windows, or None if unknown."""
+    return _working_sets().get(vm.backend_pid) if vm.backend_pid else None
 
 
 # ── QMP over TCP ─────────────────────────────────────────
@@ -279,9 +496,11 @@ def cached_image(image: str | Path) -> Path:
     src = Path(os.path.realpath(image))
     dst = store() / "images" / _cache_name(src, ".qcow2")
     if dst.exists():
+        _touch(dst)
         return dst
     with _lock("images"):
         if dst.exists():
+            _touch(dst)
             return dst
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(dst.name + f".tmp{os.getpid()}")
@@ -323,7 +542,97 @@ def cached_kernel(kernel: str | Path) -> Path:
             tmp = dst.with_name(dst.name + f".tmp{os.getpid()}")
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
+    _touch(dst)
     return dst
+
+
+def _used_mark(path: Path) -> Path:
+    return path.with_name(f".used-{path.name}")
+
+
+def _touch(path: Path) -> None:
+    """Mark a store copy as just used (see prune_store).  In a file
+    beside it: a VM's image identity includes the copy's own mtime."""
+    with contextlib.suppress(OSError):
+        _used_mark(path).touch()
+
+
+# A copy used this recently is kept even with nothing naming it: a
+# create touches the image copy, then makes the overlay that names it.
+_PRUNE_GRACE_S = 3600
+
+
+def prune_store(now: float | None = None) -> list[Path]:
+    """Remove the image, kernel and QEMU copies no whpx VM needs.
+
+    An image copy is needed while an overlay in the store names it, a
+    kernel copy while a whpx VM's kernel is that build, and a QEMU
+    other than the current one while any whpx VM runs on it.  Returns
+    what was removed.
+    """
+    from .image_store import overlay_backing_file
+    from .qemu_run import is_running
+
+    root = store()
+    if not root.is_dir():
+        return []
+    now = time.time() if now is None else now
+    images = {
+        os.path.realpath(backing)
+        for overlay in overlays().glob("*.qcow2")
+        if (backing := overlay_backing_file(overlay)) is not None
+    }
+    kernels: set[str] | None = set()
+    running = False
+    for name in vm_state.VMInfo.all_names():
+        try:
+            vm = vm_state.VMInfo.load(name)
+        except (vm_state.VMNotFound, ValueError):
+            continue
+        if not vm.backend:
+            continue
+        running = running or is_running(vm)
+        try:
+            if kernels is not None:
+                src = Path(os.path.realpath(vm.kernel))
+                kernels.add(str(root / "kernels" / _cache_name(src)))
+        except OSError:
+            # Its kernel is gone, so its copy cannot be named: keep all.
+            kernels = None
+
+    def stale(path: Path) -> bool:
+        used = 0.0
+        for f in (path, _used_mark(path)):
+            with contextlib.suppress(OSError):
+                used = max(used, f.stat().st_mtime)
+        return now - used > _PRUNE_GRACE_S
+
+    doomed = [
+        p
+        for p in (root / "images").glob("*.qcow2")
+        if not p.name.startswith(".")
+        and os.path.realpath(p) not in images
+        and stale(p)
+    ]
+    if kernels is not None and (root / "kernels").is_dir():
+        doomed += [
+            p
+            for p in (root / "kernels").iterdir()
+            if not p.name.startswith(".") and str(p) not in kernels and stale(p)
+        ]
+    removed: list[Path] = []
+    for path in doomed:
+        with contextlib.suppress(OSError):
+            path.unlink()
+            removed.append(path)
+        with contextlib.suppress(OSError):
+            _used_mark(path).unlink()
+    if not running:
+        for old in root.glob("qemu-*"):
+            if old.is_dir() and old != bundled_qemu_dir():
+                shutil.rmtree(old, ignore_errors=True)
+                removed.append(old)
+    return removed
 
 
 def backing_ref(vm: Any, image: str) -> str:
@@ -438,28 +747,33 @@ def fast_core_mask() -> int:
     return mask
 
 
-def pin_processes(filter_expr: str) -> None:
-    """Pin the Windows processes matching *filter_expr* to the fast cores."""
+def pin_processes(filter_expr: str) -> list[int]:
+    """Pin the Windows processes matching *filter_expr* to the fast
+    cores, if the host has slow ones, and return their Windows pids."""
     mask = fast_core_mask()
-    if not mask:
-        return
+    pin = (
+        f"(Get-Process -Id $_.ProcessId).ProcessorAffinity = {mask}; "
+        if mask
+        else ""
+    )
     script = (
         f"Get-CimInstance Win32_Process | Where-Object {{ {filter_expr} }} | "
-        f"ForEach-Object {{ (Get-Process -Id $_.ProcessId).ProcessorAffinity"
-        f" = {mask} }}"
+        f"ForEach-Object {{ {pin}$_.ProcessId }}"
     )
     try:
-        powershell(script)
+        return [int(x) for x in powershell(script).split() if x.isdigit()]
     except (WhpxError, subprocess.TimeoutExpired, OSError) as e:
         print(f"warning: could not pin to the fast cores: {e}", file=sys.stderr)
+        return []
 
 
-def pin_vm(vm: Any) -> None:
+def pin_vm(vm: Any) -> int:
+    """Pin *vm*'s QEMU and return its Windows pid, 0 if not found."""
     name = re.escape(vm.name)
-    pin_processes(
-        "$_.Name -eq 'qemu-system-x86_64.exe' -and "
-        f"$_.CommandLine -match ' -name {name} '"
+    pids = pin_processes(
+        f"$_.Name -eq '{_QEMU_EXE}' -and $_.CommandLine -match ' -name {name} '"
     )
+    return pids[0] if pids else 0
 
 
 # ── the switch and its uplink ────────────────────────────

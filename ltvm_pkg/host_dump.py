@@ -95,18 +95,29 @@ def label(value: bool | None) -> str:
 
 
 def kdump_wanted(vm: VMInfo) -> bool:
-    """Whether *vm* boots with in-guest kdump at its next start.
-
-    A whpx guest always does: the host-side dump passes QEMU a file
-    descriptor over a Unix socket, which a Windows QEMU cannot take.
-    """
-    if vm.backend:
-        return True
+    """Whether *vm* boots with in-guest kdump at its next start."""
     return site_kdump() if vm.kdump is None else vm.kdump
 
 
 def watch_socket(name: str) -> Path:
     return vm_state.SOCKETS / f"{name}.watch.qmp"
+
+
+def _watch_address(vm: VMInfo) -> Path | tuple[str, int]:
+    """The watcher's QMP: a Unix socket, or a TCP port of a whpx VM's
+    Windows QEMU."""
+    if vm.backend:
+        from . import whpx
+
+        return ("127.0.0.1", whpx.watch_port(vm))
+    return watch_socket(vm.name)
+
+
+def _watch_arg(vm: VMInfo) -> str:
+    addr = _watch_address(vm)
+    if isinstance(addr, tuple):
+        return f"tcp:{addr[0]}:{addr[1]},server=on,wait=off"
+    return f"unix:{addr},server=on,wait=off"
 
 
 def boot_args(vm: VMInfo) -> str:
@@ -124,7 +135,7 @@ def qemu_args(vm: VMInfo) -> list[str]:
         return []
     args = [
         "-qmp",
-        f"unix:{watch_socket(vm.name)},server=on,wait=off",
+        _watch_arg(vm),
         "-action",
         "panic=none",
     ]
@@ -143,6 +154,8 @@ def booted_with(vm: VMInfo) -> bool:
         argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return not kdump_wanted(vm)
+    if vm.backend:
+        return _watch_arg(vm).encode() in argv
     return any(b".watch.qmp," in a for a in argv)
 
 
@@ -253,10 +266,15 @@ class QmpClosed(RuntimeError):
 class Qmp:
     """One QMP connection that keeps the events it reads."""
 
-    def __init__(self, path: Path, timeout: float = 10) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
-        self.sock.connect(str(path))
+    def __init__(
+        self, addr: Path | tuple[str, int], timeout: float = 10
+    ) -> None:
+        if isinstance(addr, tuple):
+            self.sock = socket.create_connection(addr, timeout=timeout)
+        else:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(timeout)
+            self.sock.connect(str(addr))
         self.buf = bytearray()
         self.events: list[dict[str, Any]] = []
         self._read_frame(timeout)  # the greeting
@@ -365,27 +383,39 @@ def fix_kdump_header(path: Path, machine: str) -> None:
             f.write(value.encode()[: _UTS_LEN - 1].ljust(_UTS_LEN, b"\0"))
 
 
-def write_dump(qmp: Qmp, dest: Path, arch: str) -> str:
+def write_dump(
+    qmp: Qmp, dest: Path, arch: str, staging: Path | None = None
+) -> str:
     """Dump the guest's memory to ``dest/vmcore``; return the format.
 
     QEMU stops the guest while it writes and starts it again only if it
     was running.  The file is opened here and handed to QEMU, so it
-    belongs to this user whoever QEMU runs as.
+    belongs to this user whoever QEMU runs as.  A Windows QEMU takes no
+    descriptor: it writes *staging*, on a Windows drive, and the file
+    is moved from there.
     """
     caps = qmp.execute("query-dump-guest-memory-capability")
     have = caps.get("formats", []) if isinstance(caps, dict) else []
     fmt = next((f for f in DUMP_FORMATS if f in have), "elf")
     part = dest / f"{VMCORE}.part"
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    try:
-        qmp.execute("getfd", {"fdname": "ltvm-dump"}, fds=[fd])
-    finally:
-        os.close(fd)
+    if staging is not None:
+        from . import whpx
+
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        staging.unlink(missing_ok=True)
+        protocol = f"file:{whpx.win_path(staging)}"
+    else:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            qmp.execute("getfd", {"fdname": "ltvm-dump"}, fds=[fd])
+        finally:
+            os.close(fd)
+        protocol = "fd:ltvm-dump"
     qmp.execute(
         "dump-guest-memory",
         {
             "paging": False,
-            "protocol": "fd:ltvm-dump",
+            "protocol": protocol,
             "detach": True,
             "format": fmt,
         },
@@ -396,11 +426,15 @@ def write_dump(qmp: Qmp, dest: Path, arch: str) -> str:
         if status == "completed":
             break
         if status == "failed":
-            part.unlink(missing_ok=True)
+            (staging or part).unlink(missing_ok=True)
             raise RuntimeError("QEMU reports the dump failed")
         if time.monotonic() > deadline:
             raise RuntimeError(f"dump not done after {DUMP_TIMEOUT}s")
         time.sleep(0.25)
+    if staging is not None:
+        shutil.move(staging, part)
+        # QEMU creates the file read-only, and the copy kept that.
+        part.chmod(0o644)
     if fmt.startswith("kdump-raw"):
         fix_kdump_header(part, arch or "x86_64")
     part.rename(dest / VMCORE)
@@ -487,7 +521,7 @@ def _log(msg: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
 
-def _connect(path: Path, wait: float = 30) -> Qmp | None:
+def _connect(path: Path | tuple[str, int], wait: float = 30) -> Qmp | None:
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -507,7 +541,12 @@ def handle_panic(qmp: Qmp, vm: VMInfo, console: Console, how: str) -> None:
         _log(f"{vm.name} panicked ({how}); dumping to {d}")
         t0 = time.monotonic()
         try:
-            fmt = write_dump(qmp, d, vm.arch)
+            staging = None
+            if vm.backend:
+                from . import whpx
+
+                staging = whpx.dump_staging(vm)
+            fmt = write_dump(qmp, d, vm.arch, staging)
         except Exception:
             shutil.rmtree(d, ignore_errors=True)
             raise
@@ -544,9 +583,9 @@ def watch(name: str, log_offset: int) -> int:
     vm = VMInfo.load(name)
     root = writable_root(name)
     (root / "watch.pid").write_text(f"{os.getpid()}\n")
-    qmp = _connect(watch_socket(name))
+    qmp = _connect(_watch_address(vm))
     if qmp is None:
-        _log(f"{name}: no QMP at {watch_socket(name)}; not watching")
+        _log(f"{name}: no QMP at {_watch_address(vm)}; not watching")
         return 1
     console = Console(vm.log_path, log_offset)
     _log(f"{name}: watching QEMU pid {vm.pid}")

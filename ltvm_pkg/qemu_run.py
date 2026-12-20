@@ -2621,12 +2621,16 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
 
     No tap, no vhost, no cgroup scope and no second QMP monitor: the
-    NICs are ports on ltvm-vswitch, and the guest runs its own kdump.
+    NICs are ports on ltvm-vswitch.
     """
     problem = whpx.host_problem() or whpx.vm_problem(vm)
     if problem:
         die(f"{vm.name}: {problem}")
     try:
+        whpx.ensure_qemu()
+        problem = whpx.memory_problem(vm)
+        if problem:
+            die(f"{vm.name}: {problem}")
         whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
     except whpx.WhpxError as e:
@@ -2683,6 +2687,8 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         ]
     qemu_args += data_disk_args(vm)
     qemu_args += nvme_disk_args(vm)
+    qemu_args += page_reporting.qemu_args(vm)
+    qemu_args += host_dump.qemu_args(vm)
     qemu_args = whpx.windows_args(qemu_args)
 
     _prepare_log(vm)
@@ -2695,7 +2701,9 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
-    whpx.pin_vm(vm)
+    vm.update_backend_pid(whpx.pin_vm(vm))
+    if not host_dump.kdump_wanted(vm):
+        host_dump.start_watcher(vm, 0, [])
 
 
 def _pid_alive(pid: int) -> bool:
