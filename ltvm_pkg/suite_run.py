@@ -232,7 +232,7 @@ def short_timeouts_env(env: list[str] | None) -> list[str]:
 # Subtests skipped on clusters until their Lustre fix lands.  The image's
 # ssh connection sharing makes remote commands fast enough to expose
 # them.  replay-single 20b reads the OST's free space before orphan
-# cleanup has freed it (fix under LU-14773, on top of change 69318).
+# cleanup has freed it (fix: change 73091, LU-14773, on top of 69318).
 CLUSTER_RACES = {"replay-single": "20b"}
 
 
