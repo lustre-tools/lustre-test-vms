@@ -50,7 +50,7 @@ from typing import IO, Any
 from . import site_config, vm_state, whpx_qmp
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .nic_spec import NicSpec
-from .priv import ensure_lock_file, invoking_user, sudo_run
+from .priv import SudoUnavailable, ensure_lock_file, invoking_user, sudo_run
 
 BACKEND = "whpx"
 MACHINE = "q35"
@@ -681,7 +681,18 @@ def qmp_credentials(vm: vm_state.VMInfo) -> Iterator[str]:
         vm.backend_qmp_port = previous_port
         raise
     else:
-        whpx_qmp.remove_credentials(vm.socket_path, previous)
+        try:
+            whpx_qmp.remove_credentials(vm.socket_path, previous)
+        except (
+            OSError,
+            SudoUnavailable,
+            subprocess.SubprocessError,
+            ValueError,
+        ) as exc:
+            print(
+                f"warning: could not remove previous QMP credentials for {vm.name}: {exc}",
+                file=sys.stderr,
+            )
 
 
 def _listening(port: int, timeout: float = 0.5) -> bool:
@@ -1557,10 +1568,14 @@ def windows_args(args: list[str]) -> list[str]:
     ]
 
 
-def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
+def start(
+    vm: vm_state.VMInfo, argv: list[str], log: IO[Any]
+) -> tuple[int, int]:
     """Authenticate both monitors and return the WSL and Windows PIDs."""
     from .host_dump import Qmp, QmpClosed, kdump_wanted
 
+    if not vm.backend_qmp_tls:
+        raise WhpxError("WHPX startup requires fresh QMP credentials")
     monitors = [monitor_address(vm)]
     if not kdump_wanted(vm):
         monitors.append(monitor_address(vm, watch=True))

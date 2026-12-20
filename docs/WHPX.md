@@ -212,7 +212,7 @@ WHPX processes and its files on Windows drives. A second WSL user on
 the same Windows account can terminate QEMU with `taskkill.exe` and
 access a writable overlay in that account's store.
 
-A different Windows account can attempt a loopback connection. It
+A different unprivileged Windows account can attempt a loopback connection. It
 needs this launch's client credential to issue QMP commands, and the
 client requires the same launch's trusted server certificate.
 Windows account permissions on the WSL distro and its storage
