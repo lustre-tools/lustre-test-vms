@@ -268,6 +268,27 @@ class TestVmProblem:
         else:
             assert why and message in why
 
+    def test_windows_shared_features(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "qemu_features",
+            _returns(
+                {"shmrdma", "shmrdma-regions", "shmnet-mq", "shmrdma-control"}
+            ),
+        )
+        vm = _vm(
+            shmrdma="auto",
+            numa_nodes=2,
+            nics=[
+                NicSpec.parse("shmnet:socket=//./pipe/test-backend,queues=2")
+            ],
+            p2pmem="64M:near=eth0",
+        )
+        assert whpx.vm_problem(vm) is None
+        assert whpx.shmrdma_pipe(vm.nics[0].socket) == r"\\.\pipe\test-backend"
+
     def test_disk_dir_on_a_windows_drive(self, store: Path) -> None:
         assert whpx.vm_problem(_vm(disk_dir="/mnt/d/disks")) is None
 
@@ -418,11 +439,17 @@ class TestQemuChoice:
         assert not whpx.bundled_qemu_dir().exists()
         assert not list(store.glob(".qemu*"))
 
-    def test_page_reporting_follows_the_qemu(self, store: Path) -> None:
+    def test_page_reporting_follows_the_qemu(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         assert not page_reporting.wanted(_vm(page_reporting=True))
         _bundle(store)
         assert page_reporting.wanted(_vm())
         assert not page_reporting.wanted(_vm(shmrdma="auto"))
+        monkeypatch.setattr(
+            whpx, "qemu_features", _returns({"ram-discard", "shmrdma-reclaim"})
+        )
+        assert page_reporting.wanted(_vm(shmrdma="auto"))
         vm = _vm(guest_reclaim=True)
         assert guest_reclaim.wanted(vm)
         assert (

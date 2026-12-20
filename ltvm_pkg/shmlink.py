@@ -107,12 +107,16 @@ def _own_socket(vm: VMInfo, nic: str) -> str:
     return sock
 
 
-def control_socket(vm: VMInfo, link: Link) -> Path:
+def control_socket(vm: VMInfo, link: Link) -> Path | str:
     """The control socket of the daemon carrying *link*."""
     from . import shmrdma
 
     if vm.backend:
-        raise LinkError("the Windows shmrdmad has no link-fault control socket")
+        from . import whpx
+
+        if "shmrdma-control" not in whpx.qemu_features():
+            raise LinkError("this Windows shmrdmad has no link-fault controls")
+        return whpx.shmrdma_pipe(_own_socket(vm, link.nic))
     d = shmrdma.daemon_for(vm)
     sock = _own_socket(vm, link.nic)
     if sock and sock not in (str(d.rdma_socket), str(d.net_socket)):
@@ -133,8 +137,28 @@ def change_lock(vm: VMInfo) -> Iterator[None]:
         yield
 
 
-def request(ctl: Path, line: str, timeout: float = 5.0) -> list[str]:
-    """Send one request; return the reply's lines before ``ok``."""
+def request(ctl: Path | str, line: str, timeout: float = 5.0) -> list[str]:
+    """Send one request and return the reply's lines before ``ok``."""
+    if isinstance(ctl, str) and ctl.startswith("\\\\.\\pipe\\"):
+        from . import whpx
+
+        try:
+            lines = whpx.shmrdma_request(ctl, line, timeout).splitlines()
+        except whpx.WhpxError as exc:
+            raise LinkError(str(exc)) from exc
+    else:
+        lines = (
+            _unix_request(Path(ctl), line, timeout)
+            .decode(errors="replace")
+            .splitlines()
+        )
+    if not lines or lines[-1] != "ok":
+        why = next((x for x in lines if x.startswith("error:")), None)
+        raise LinkError(f"shmrdmad: {why or 'no reply'}")
+    return lines[:-1]
+
+
+def _unix_request(ctl: Path, line: str, timeout: float) -> bytearray:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -143,6 +167,7 @@ def request(ctl: Path, line: str, timeout: float = 5.0) -> list[str]:
             data = bytearray()
             while chunk := s.recv(65536):
                 data.extend(chunk)
+            return data
     except FileNotFoundError:
         raise LinkError(
             f"shmrdmad has no control socket at {ctl}: it is not running, "
@@ -151,11 +176,6 @@ def request(ctl: Path, line: str, timeout: float = 5.0) -> list[str]:
         ) from None
     except OSError as e:
         raise LinkError(f"shmrdmad control socket {ctl}: {e}") from None
-    lines = data.decode(errors="replace").splitlines()
-    if not lines or lines[-1] != "ok":
-        why = next((x for x in lines if x.startswith("error:")), None)
-        raise LinkError(f"shmrdmad: {why or 'no reply'}")
-    return lines[:-1]
 
 
 def parse_rule(line: str) -> dict[str, str]:
@@ -168,8 +188,6 @@ def set_carrier(vm: VMInfo, link: Link, up: bool) -> None:
     """Raise or drop the carrier of *link*'s NIC in the guest."""
     from .vm_commands import qmp_execute
 
-    if vm.backend and link.on_switch:
-        raise LinkError("WHPX shared-memory NICs have no QMP link control")
     if not link.netdev:
         raise LinkError(
             "eth0 carries ssh: its carrier stays up"
@@ -178,7 +196,26 @@ def set_carrier(vm: VMInfo, link: Link, up: bool) -> None:
             f"carrier for it"
         )
     try:
-        qmp_execute(vm.socket_path, "set_link", {"name": link.netdev, "up": up})
+        if vm.backend and link.on_switch:
+            from . import whpx
+
+            if "shmrdma-control" not in whpx.qemu_features():
+                raise LinkError(
+                    "this WHPX QEMU has no shared NIC carrier control"
+                )
+            qmp_execute(
+                vm.socket_path,
+                "qom-set",
+                {
+                    "path": f"/machine/peripheral/shmnet{int(link.nic[3:])}",
+                    "property": "link-up",
+                    "value": up,
+                },
+            )
+        else:
+            qmp_execute(
+                vm.socket_path, "set_link", {"name": link.netdev, "up": up}
+            )
     except (OSError, RuntimeError) as e:
         raise LinkError(f"{vm.name}: QMP set_link {link.netdev}: {e}") from None
 
@@ -229,26 +266,23 @@ def clear_fault(vm: VMInfo, link: Link) -> bool:
 
 def rules(vm: VMInfo) -> dict[str, dict[str, str]]:
     """The rules on *vm*'s links, by NIC name."""
-    mine = []
-    ctl = None
+    endpoints: dict[Path | str, list[Link]] = {}
     for link in links_of(vm):
         try:
             ctl = control_socket(vm, link)
         except LinkError:
             continue
-        mine.append(link)
+        endpoints.setdefault(ctl, []).append(link)
     out: dict[str, dict[str, str]] = {}
-    if ctl is None:
-        return out
-    for line in request(ctl, "list"):
-        r = parse_rule(line)
-        ip, mac = _addr(r.get("ip", "-")), r.get("mac", "-").lower()
-        for link in mine:
-            # the daemon matches a rule naming any of them
-            if (
-                (link.ip and _addr(link.ip) == ip)
-                or (link.ip6 and _addr(link.ip6) == ip)
-                or (link.mac and link.mac.lower() == mac)
-            ):
-                out.setdefault(link.nic, r)
+    for ctl, mine in endpoints.items():
+        for line in request(ctl, "list"):
+            r = parse_rule(line)
+            ip, mac = _addr(r.get("ip", "-")), r.get("mac", "-").lower()
+            for link in mine:
+                if (
+                    (link.ip and _addr(link.ip) == ip)
+                    or (link.ip6 and _addr(link.ip6) == ip)
+                    or (link.mac and link.mac.lower() == mac)
+                ):
+                    out.setdefault(link.nic, r)
     return out

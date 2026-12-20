@@ -127,13 +127,11 @@ static uint64_t mac_key(const uint8_t *m)
 	return k;
 }
 
-#ifndef _WIN32
 static void mac_bytes(uint64_t k, uint8_t *m)
 {
 	for (int i = 0; i < 6; i++)
 		m[i] = k >> (8 * i);
 }
-#endif
 static uint64_t g_net_stall_ns = 2000000;
 
 struct seg {

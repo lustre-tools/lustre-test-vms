@@ -2,10 +2,21 @@
 /* Included by shmrdmad.c. The pipe carries device state, never guest data. */
 #include <aclapi.h>
 
-#include "../include/win32-shm-protocol.h"
-
 static SRWLOCK win_devices_lock = SRWLOCK_INIT;
 static volatile LONG win_clients;
+
+struct win_section {
+	struct win_section *next;
+	void *view;
+	uint64_t size;
+	uint64_t handle;
+	uint64_t last_trim;
+	uint64_t trim_seq;
+	ULONG pid;
+	unsigned int refs;
+};
+
+static struct win_section *win_sections;
 
 struct win_port {
 	struct vdev dev;
@@ -13,7 +24,10 @@ struct win_port {
 	HANDLE client;
 	HANDLE kick;
 	HANDLE call;
-	void *ram;
+	ULONG pid;
+	struct win_section *sections[WIN_SHM_REGIONS];
+	unsigned int nsections;
+	unsigned int max_queue_pairs;
 	bool listed;
 };
 
@@ -24,6 +38,19 @@ static HANDLE win_duplicate(HANDLE proc, uint64_t handle, DWORD access)
 	DuplicateHandle(proc, (HANDLE)(uintptr_t)handle, GetCurrentProcess(),
 			&copy, access, FALSE, 0);
 	return copy;
+}
+
+static void win_section_put(struct win_section *section)
+{
+	if (--section->refs)
+		return;
+	struct win_section **link = &win_sections;
+
+	while (*link != section)
+		link = &(*link)->next;
+	*link = section->next;
+	UnmapViewOfFile(section->view);
+	free(section);
 }
 
 static void win_port_reset(struct win_port *p)
@@ -51,53 +78,145 @@ static void win_port_reset(struct win_port *p)
 		CloseHandle(p->kick);
 	if (p->call)
 		CloseHandle(p->call);
-	if (p->ram)
-		UnmapViewOfFile(p->ram);
+	for (unsigned int i = 0; i < p->nsections; i++)
+		win_section_put(p->sections[i]);
+	p->nsections = 0;
 	p->kick = p->call = NULL;
-	p->ram = NULL;
 	memset(d->vq, 0, sizeof(d->vq));
 	d->nmap = 0;
 	d->dead = false;
 	d->stopped = false;
 }
 
+/* All ports of a QEMU use the same view of each RAM section. */
+static struct win_section *win_section_get(struct win_port *p,
+					 const WinShmRegion *r)
+{
+	struct win_section *s;
+	uint64_t bytes = r->section_size + sizeof(WinShmTrim);
+	HANDLE handle;
+
+	if (bytes < r->section_size)
+		return NULL;
+	for (s = win_sections; s; s = s->next) {
+		if (s->pid == p->pid && s->handle == r->section) {
+			if (s->size != r->section_size)
+				return NULL;
+			s->refs++;
+			return s;
+		}
+	}
+	handle = win_duplicate(p->client, r->section,
+			       SECTION_MAP_READ | SECTION_MAP_WRITE);
+	if (!handle) {
+		LOG("cannot duplicate the RAM section (%lu)", GetLastError());
+		return NULL;
+	}
+	s = calloc(1, sizeof(*s));
+	if (s)
+		s->view = MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE,
+					0, 0, bytes);
+	CloseHandle(handle);
+	if (!s || !s->view) {
+		LOG("cannot map guest RAM (%lu)", GetLastError());
+		free(s);
+		return NULL;
+	}
+	s->size = r->section_size;
+	WinShmTrim *trim = (void *)((uint8_t *)s->view + s->size);
+
+	s->trim_seq = ACQ(&trim->sequence);
+	s->pid = p->pid;
+	s->handle = r->section;
+	s->refs = 1;
+	s->next = win_sections;
+	win_sections = s;
+	return s;
+}
+
 static bool win_map_ram(struct win_port *p, const WinShmRequest *req)
 {
 	struct vdev *d = &p->dev;
-	HANDLE section;
 
-	if (!req->ram_size || !req->nregions || req->nregions > WIN_SHM_REGIONS)
+	if (!req->nregions || req->nregions > WIN_SHM_REGIONS)
 		return false;
-	section = win_duplicate(p->client, req->section,
-				SECTION_MAP_READ | SECTION_MAP_WRITE);
-	if (!section) {
-		LOG("cannot duplicate the RAM section (%lu)", GetLastError());
-		return false;
-	}
-	p->ram = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE,
-			      0, 0, req->ram_size);
-	CloseHandle(section);
-	if (!p->ram) {
-		LOG("cannot map guest RAM (%lu)", GetLastError());
-		return false;
-	}
-
 	for (uint32_t i = 0; i < req->nregions; i++) {
 		const WinShmRegion *r = &req->regions[i];
+		struct win_section *s;
 
-		if (!r->size || r->offset >= req->ram_size ||
-		    r->size > req->ram_size - r->offset ||
+		if (!r->size || r->section_size % WIN_SHM_PAGE_SIZE ||
+		    r->offset >= r->section_size ||
+		    r->size > r->section_size - r->offset ||
 		    r->size > UINT64_MAX - r->gpa)
 			return false;
+		s = win_section_get(p, r);
+		if (!s)
+			return false;
+		p->sections[p->nsections++] = s;
 		d->map[i] = (struct mapping) {
 			.gpa = r->gpa,
 			.uaddr = r->gpa,
 			.size = r->size,
-			.hva = (uint8_t *)p->ram + r->offset,
+			.hva = (uint8_t *)s->view + r->offset,
 		};
 	}
 	d->nmap = req->nregions;
 	return true;
+}
+
+static void win_unlock_pages(struct win_section *s, uint64_t first, uint64_t last)
+{
+	if (last > first)
+		VirtualUnlock((uint8_t *)s->view + first * WIN_SHM_PAGE_SIZE,
+			      (last - first) * WIN_SHM_PAGE_SIZE);
+}
+
+static void win_trim_sections(void)
+{
+	uint64_t now = now_ns();
+
+	for (struct win_section *s = win_sections; s; s = s->next) {
+		WinShmTrim *trim = (void *)((uint8_t *)s->view + s->size);
+		uint64_t first = 0, end = 0, head, start;
+		uint64_t pages = s->size / WIN_SHM_PAGE_SIZE;
+
+		if (now - s->last_trim < 200000000)
+			continue;
+		s->last_trim = now;
+		head = ACQ(&trim->sequence);
+		start = s->trim_seq;
+		if (head - start >= WIN_SHM_TRIM_RECORDS) {
+			win_unlock_pages(s, 0, pages);
+		} else {
+			for (uint64_t seq = start; seq != head; seq++) {
+				uint64_t record = RLX(&trim->records[
+						 seq % WIN_SHM_TRIM_RECORDS]);
+				uint64_t from = record >> 32;
+				uint64_t count = (uint32_t)record;
+
+				if (!count || from > pages || count > pages - from) {
+					first = 0;
+					end = pages;
+					break;
+				}
+				if (from == end) {
+					end += count;
+				} else if (from + count == first) {
+					first = from;
+				} else {
+					win_unlock_pages(s, first, end);
+					first = from;
+					end = from + count;
+				}
+			}
+			if (ACQ(&trim->sequence) - start >= WIN_SHM_TRIM_RECORDS) {
+				first = 0;
+				end = pages;
+			}
+			win_unlock_pages(s, first, end);
+		}
+		s->trim_seq = head;
+	}
 }
 
 static bool win_start(struct win_port *p, const WinShmRequest *req)
@@ -119,7 +238,11 @@ static bool win_start(struct win_port *p, const WinShmRequest *req)
 	if (!win_map_ram(p, req))
 		goto error;
 
-	queues = d->kind == KIND_NET ? 2 : SHMRDMA_NUM_VQS;
+	if (d->kind == KIND_NET && (!req->queue_pairs ||
+				   req->queue_pairs > NET_MAX_QP))
+		goto error;
+	p->max_queue_pairs = req->queue_pairs;
+	queues = d->kind == KIND_NET ? 2 * p->max_queue_pairs : SHMRDMA_NUM_VQS;
 	for (unsigned int i = 0; i < queues; i++) {
 		const WinShmQueue *source = &req->queues[i];
 		struct vq *q = &d->vq[i];
@@ -140,7 +263,8 @@ static bool win_start(struct win_port *p, const WinShmRequest *req)
 			LOG("queue %u rings do not map into guest RAM", i);
 			goto error;
 		}
-		q->enabled = q->started = true;
+		q->started = true;
+		q->enabled = d->kind != KIND_NET || i < 2;
 	}
 	if (d->kind == KIND_NET && net_port_new(d))
 		goto error;
@@ -181,6 +305,28 @@ static void win_kick(struct win_port *p)
 	wake_workers_for(d);
 }
 
+static bool win_set_queue_pairs(struct win_port *p, unsigned int pairs)
+{
+	struct vdev *d = &p->dev;
+
+	if (!p->listed || !d->port || !pairs || pairs > p->max_queue_pairs)
+		return false;
+	wlock();
+	for (unsigned int i = 0; i < p->max_queue_pairs; i++) {
+		bool enabled = i < pairs;
+
+		d->vq[NET_RXQ(i)].enabled = enabled;
+		d->vq[NET_TXQ(i)].enabled = enabled;
+		if (enabled)
+			netq_serve(&d->port->q[i]);
+		else
+			netq_unserve(&d->port->q[i]);
+	}
+	wunlock();
+	wake_workers();
+	return true;
+}
+
 static bool win_dispatch(struct win_port *port, const WinShmRequest *req)
 {
 	if (req->version != WIN_SHM_VERSION)
@@ -188,6 +334,8 @@ static bool win_dispatch(struct win_port *port, const WinShmRequest *req)
 	switch (req->command) {
 	case WIN_SHM_START:
 		return win_start(port, req);
+	case WIN_SHM_SET_QUEUE_PAIRS:
+		return win_set_queue_pairs(port, req->queue_pairs);
 	case WIN_SHM_RESET:
 		win_port_reset(port);
 		return true;
@@ -206,16 +354,16 @@ static bool win_dispatch(struct win_port *port, const WinShmRequest *req)
 	}
 }
 
-static bool win_reply(HANDLE pipe, HANDLE event, uint32_t reply)
+static bool win_reply(HANDLE pipe, HANDLE event, const void *buf, DWORD len)
 {
 	OVERLAPPED op = { .hEvent = event };
 	DWORD done;
 
-	if (!WriteFile(pipe, &reply, sizeof(reply), &done, &op) &&
+	if (!WriteFile(pipe, buf, len, &done, &op) &&
 	    (GetLastError() != ERROR_IO_PENDING ||
 	     !GetOverlappedResult(pipe, &op, &done, TRUE)))
 		return false;
-	return done == sizeof(reply);
+	return done == len;
 }
 
 static bool win_read(struct win_port *p, HANDLE event, WinShmRequest *req)
@@ -230,17 +378,19 @@ static bool win_read(struct win_port *p, HANDLE event, WinShmRequest *req)
 		return false;
 	for (;;) {
 		DWORD ready = WaitForMultipleObjects(p->kick ? 2 : 1, events,
-						     FALSE, INFINITE);
+						     FALSE, p->kick ? 200 : INFINITE);
 
 		if (ready == WAIT_OBJECT_0)
 			break;
-		if (ready != WAIT_OBJECT_0 + 1) {
+		if (ready != WAIT_OBJECT_0 + 1 && ready != WAIT_TIMEOUT) {
 			CancelIoEx(p->pipe, &op);
 			GetOverlappedResult(p->pipe, &op, &done, TRUE);
 			return false;
 		}
 		AcquireSRWLockExclusive(&win_devices_lock);
-		win_kick(p);
+		if (ready != WAIT_TIMEOUT)
+			win_kick(p);
+		win_trim_sections();
 		ReleaseSRWLockExclusive(&win_devices_lock);
 	}
 	return GetOverlappedResult(p->pipe, &op, &done, FALSE) &&
@@ -251,14 +401,13 @@ static void *win_serve(void *arg)
 {
 	struct win_port p = { .pipe = arg };
 	HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
-	ULONG pid;
 	WinShmRequest req;
 
-	if (!event || !GetNamedPipeClientProcessId(p.pipe, &pid))
+	if (!event || !GetNamedPipeClientProcessId(p.pipe, &p.pid))
 		goto out;
-	p.client = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+	p.client = OpenProcess(PROCESS_DUP_HANDLE, FALSE, p.pid);
 	if (!p.client) {
-		LOG("cannot open pipe client process %lu (%lu)", pid, GetLastError());
+		LOG("cannot open pipe client process %lu (%lu)", p.pid, GetLastError());
 		goto out;
 	}
 
@@ -270,12 +419,22 @@ static void *win_serve(void *arg)
 	p.dev.log_tokens = GLOG_BURST;
 
 	while (win_read(&p, event, &req)) {
-		bool ok;
+		uint32_t reply;
 
 		AcquireSRWLockExclusive(&win_devices_lock);
-		ok = win_dispatch(&p, &req);
+		if (req.version == WIN_SHM_VERSION &&
+		    req.command == WIN_SHM_CONTROL && !p.listed) {
+			struct ctl_out out = {0};
+
+			req.command_text[sizeof(req.command_text) - 1] = 0;
+			ctl_request(req.command_text, &out);
+			ReleaseSRWLockExclusive(&win_devices_lock);
+			win_reply(p.pipe, event, out.buf, out.len);
+			break;
+		}
+		reply = win_dispatch(&p, &req) ? 0 : 1;
 		ReleaseSRWLockExclusive(&win_devices_lock);
-		if (!win_reply(p.pipe, event, ok ? 0 : 1))
+		if (!win_reply(p.pipe, event, &reply, sizeof(reply)))
 			break;
 	}
 	AcquireSRWLockExclusive(&win_devices_lock);
@@ -320,21 +479,22 @@ static PACL win_user_acl(void)
 	return acl;
 }
 
-static int win_probe(const char *path)
+static HANDLE win_open_client(const char *path, ULONG *pid)
 {
 	char expected[MAX_PATH], actual[MAX_PATH];
 	DWORD len = sizeof(actual);
-	ULONG pid;
 	HANDLE pipe, server;
 	bool match = false;
 
+	if (strncmp(path, "\\\\.\\pipe\\", 9))
+		return INVALID_HANDLE_VALUE;
 	pipe = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
 			   OPEN_EXISTING,
 			   SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
 	if (pipe == INVALID_HANDLE_VALUE)
-		return 1;
-	if (GetNamedPipeServerProcessId(pipe, &pid)) {
-		server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+		return pipe;
+	if (GetNamedPipeServerProcessId(pipe, pid)) {
+		server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid);
 		if (server) {
 			match = GetModuleFileNameA(NULL, expected, sizeof(expected)) &&
 				QueryFullProcessImageNameA(server, 0, actual, &len) &&
@@ -342,11 +502,50 @@ static int win_probe(const char *path)
 			CloseHandle(server);
 		}
 	}
-	CloseHandle(pipe);
-	if (!match)
+	if (!match) {
+		CloseHandle(pipe);
+		return INVALID_HANDLE_VALUE;
+	}
+	return pipe;
+}
+
+static int win_probe(const char *path)
+{
+	ULONG pid;
+	HANDLE pipe = win_open_client(path, &pid);
+
+	if (pipe == INVALID_HANDLE_VALUE)
 		return 1;
+	CloseHandle(pipe);
 	printf("%lu\n", pid);
 	return 0;
+}
+
+static int win_control(const char *path, const char *line)
+{
+	WinShmRequest req = {
+		.version = WIN_SHM_VERSION,
+		.command = WIN_SHM_CONTROL,
+	};
+	struct ctl_out out;
+	DWORD size;
+	ULONG pid;
+	HANDLE pipe;
+	bool ok;
+
+	if (strlen(line) >= sizeof(req.command_text))
+		return 2;
+	strcpy(req.command_text, line);
+	pipe = win_open_client(path, &pid);
+	if (pipe == INVALID_HANDLE_VALUE)
+		return 1;
+	ok = WriteFile(pipe, &req, sizeof(req), &size, NULL) &&
+	     size == sizeof(req) &&
+	     ReadFile(pipe, out.buf, sizeof(out.buf), &size, NULL);
+	CloseHandle(pipe);
+	if (!ok)
+		return 1;
+	return fwrite(out.buf, 1, size, stdout) == size ? 0 : 1;
 }
 
 static bool win_accept(HANDLE pipe, HANDLE event, bool *idle)
@@ -383,6 +582,8 @@ int main(int argc, char **argv)
 	DWORD mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
 		     FILE_FLAG_FIRST_PIPE_INSTANCE;
 
+	if (argc == 4 && !strcmp(argv[1], "--control"))
+		return win_control(argv[2], argv[3]);
 	if (argc == 3 && !strcmp(argv[1], "--probe"))
 		return win_probe(argv[2]);
 	if (argc != 2 || strncmp(argv[1], "\\\\.\\pipe\\", 9) || !argv[1][9]) {
