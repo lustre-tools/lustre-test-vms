@@ -51,6 +51,7 @@ from .priv import invoking_user, sudo_run
 
 BACKEND = "whpx"
 MACHINE = "q35"
+SNAPSHOT_QUEUE_ENV = "LTVM_WHPX_SNAPSHOT_QUEUE"
 
 DEFAULT_STORE = "/mnt/c/ltvm"
 DEFAULT_QEMU = "/mnt/c/Program Files/qemu"
@@ -118,10 +119,19 @@ def accel() -> str:
     """QEMU's -accel value, including any site or environment options."""
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
     options = extra.split(",") if extra else []
-    if "snapshot" in qemu_features() and not any(
+    features = qemu_features()
+    if "snapshot" in features and not any(
         option.startswith("snapshot=") for option in options
     ):
         options.append("snapshot=auto")
+    if (
+        "snapshot-pmu" in features
+        and os.environ.get(SNAPSHOT_QUEUE_ENV) == "1"
+        and not any(
+            option.startswith("snapshot-disable-pmu=") for option in options
+        )
+    ):
+        options.append("snapshot-disable-pmu=on")
     return ",".join([BACKEND, *options])
 
 

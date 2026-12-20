@@ -485,7 +485,22 @@ def _version_problems(
                     {"path": "/machine", "property": "whpx-snapshot"},
                 )
                 if not enabled:
-                    out.append(f"{vm.name}: WHPX snapshot mode is unavailable")
+                    if (
+                        "snapshot-pmu" in whpx.qemu_features()
+                        and qmp.default_qmp(
+                            vm,
+                            "qom-get",
+                            {"path": "/machine", "property": "whpx-guest-pmu"},
+                        )
+                    ):
+                        out.append(
+                            f"{vm.name}: WHPX cannot save the guest performance monitor; "
+                            "restart with snapshot=on in accel_options"
+                        )
+                    else:
+                        out.append(
+                            f"{vm.name}: WHPX snapshot mode is unavailable"
+                        )
                 expected = effective[vm.name]
                 if whpx.running_accel(vm) != expected["accel"]:
                     out.append(

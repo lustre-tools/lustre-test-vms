@@ -422,7 +422,7 @@ class Ops:
             name,
             self.create_argv(name, shape),
             self.create_timeout(shape),
-            {launch_waits.ENV: str(waits)},
+            {launch_waits.ENV: str(waits), **self._snapshot_env(shape)},
         )
 
     def waits_path(self, name: str) -> Path:
@@ -442,7 +442,7 @@ class Ops:
 
     def deploy(self, name: str, shape: str = "single") -> bool:
         return all(
-            self._ltvm(name, argv, 3600)
+            self._ltvm(name, argv, 3600, self._snapshot_env(shape))
             for argv in self.deploy_argvs(name, shape)
         )
 
@@ -675,6 +675,15 @@ class Ops:
         return ok
 
     # Memory snapshots (--snapshots; mem_snapshot).
+    def _snapshot_env(self, shape: str) -> dict[str, str]:
+        if self.cfg.get("snapshots") and not snapshot_shape_refusal(
+            self.cfg, self.spec(shape)
+        ):
+            from .whpx import SNAPSHOT_QUEUE_ENV
+
+            return {SNAPSHOT_QUEUE_ENV: "1"}
+        return {}
+
     def snapshot_refusal(self, name: str, shape: str) -> str | None:
         """Why machine *name* cannot run from a memory snapshot of its
         mount, or None."""
@@ -715,9 +724,13 @@ class Ops:
             return ["cluster", what, name, SNAPSHOT_TAG, "--json"]
         return ["vm", what, name, SNAPSHOT_TAG, "--memory", "--json"]
 
-    def _json_of(self, name: str, argv: list[str], timeout: float) -> Any:
+    def _json_of(
+        self, name: str, shape: str, argv: list[str], timeout: float
+    ) -> Any:
         out: list[str] = []
-        if not self._ltvm(name, argv, timeout, out=out):
+        if not self._ltvm(
+            name, argv, timeout, self._snapshot_env(shape), out=out
+        ):
             return None
         try:
             return json.loads("".join(out) or "{}")
@@ -730,7 +743,7 @@ class Ops:
         with the machine (DiskWatch), so the command checks no floor of
         its own."""
         argv = self._snapshot_argv(name, shape, "snapshot")
-        got = self._json_of(name, [*argv, "--disk-floor", "0"], 1800)
+        got = self._json_of(name, shape, [*argv, "--disk-floor", "0"], 1800)
         return got if isinstance(got, dict) else None
 
     def restore(self, name: str, shape: str) -> dict[str, Any] | None:
@@ -738,7 +751,9 @@ class Ops:
         prints, or None when it failed."""
         wait = int(self.cfg.get("create_wait", 1800))
         argv = self._snapshot_argv(name, shape, "restore")
-        got = self._json_of(name, [*argv, "--wait", str(wait)], wait + 1800)
+        got = self._json_of(
+            name, shape, [*argv, "--wait", str(wait)], wait + 1800
+        )
         return got if isinstance(got, dict) else None
 
     # The disk watch's view (disk_floor).

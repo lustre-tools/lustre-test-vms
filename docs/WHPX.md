@@ -135,10 +135,13 @@ state APIs with the in-kernel interrupt controller enabled.
 QEMU saves the stopped guest's x2APIC, CPU registers, MTRRs, XSAVE
 state, and VP state used by nested KVM. It preserves Hyper-V partition
 reference time, VP run time, hypercall configuration, and per-vCPU
-SynIC pages and timers. Snapshot mode disables the guest performance
-monitor and last branch recording because WHP does not provide their
-state to QEMU. Reuse the same Windows QEMU build and
-accelerator options when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
+SynIC pages and timers. When WHP offers the guest a performance monitor,
+ordinary VMs keep it and memory snapshots are refused. For a VM that
+needs snapshots, use `snapshot=on` in `accel_options` to disable the
+guest performance monitor and last branch recording. `suite queue
+--snapshots` also allows QEMU to disable them on machines that use
+snapshots. Reuse the same Windows QEMU build and accelerator options
+when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
 covers disk and cluster consistency, restore, and cleanup.
 
 WHPX uses QEMU's sequential file migration. Snapshots default to

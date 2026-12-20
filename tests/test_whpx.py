@@ -463,6 +463,24 @@ class TestFeatureGates:
         assert whpx.accel() == "whpx,snapshot=off,hyperv=off"
         assert "snapshots disabled" in mem_snapshot.unsupported(_vm())[0]
 
+    def test_only_a_snapshot_queue_opts_out_of_pmu_automatically(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "qemu_features",
+            _returns(frozenset({"snapshot", "snapshot-pmu"})),
+        )
+        monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
+        monkeypatch.delenv(whpx.SNAPSHOT_QUEUE_ENV, raising=False)
+        assert whpx.accel() == "whpx,snapshot=auto"
+        monkeypatch.setenv(whpx.SNAPSHOT_QUEUE_ENV, "1")
+        assert whpx.accel() == "whpx,snapshot=auto,snapshot-disable-pmu=on"
+        monkeypatch.setenv(
+            "LTVM_WHPX_ACCEL_OPTIONS", "snapshot-disable-pmu=off"
+        )
+        assert whpx.accel() == "whpx,snapshot-disable-pmu=off,snapshot=auto"
+
     def test_run_state_over_tcp_without_unix_socket(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -533,6 +551,21 @@ class TestFeatureGates:
         monkeypatch.setattr(whpx, "running_machine", _returns("q35"))
         responses["qom-list"] = []
         assert mem_snapshot._version_problems([vm], {vm.name: effective}) == []
+
+        monkeypatch.setattr(
+            whpx, "qemu_features", _returns(frozenset({"snapshot-pmu"}))
+        )
+        responses["qom-get"] = False
+        responses["whpx-guest-pmu"] = True
+
+        def with_pmu(vm: VMInfo, cmd: str, args: Any = None) -> Any:
+            if cmd == "qom-get" and args["property"] == "whpx-guest-pmu":
+                return responses["whpx-guest-pmu"]
+            return responses[cmd]
+
+        monkeypatch.setattr(mem_snapshot.qmp, "default_qmp", with_pmu)
+        (reason,) = mem_snapshot._version_problems([vm], {vm.name: effective})
+        assert "cannot save the guest performance monitor" in reason
 
     def test_find_snapshots_in_both_default_stores(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
