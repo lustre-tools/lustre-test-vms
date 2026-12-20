@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from typing import Any
 from unittest.mock import patch
 
@@ -190,24 +191,73 @@ def test_whpx_freeze_restores_the_link_only_if_stop_fails(
     assert calls[2:] == (expected if stop_fails else [])
 
 
-def test_whpx_failback_restarts_a_held_guest() -> None:
+def test_whpx_failback_resets_a_held_guest_without_a_new_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     vm = _pair_with_primary().primary
     vm.backend = "whpx"
-    with (
-        patch.object(cluster_failover, "is_running", return_value=True),
-        patch.object(cluster_failover, "_wait_ssh") as wait,
-        patch.object(cluster_failover, "kill_qemu") as kill,
-        patch.object(cluster_failover.subprocess, "run") as start,
-        patch.object(
-            cluster_failover, "_qmp", return_value={"status": "paused"}
-        ) as qmp,
-    ):
-        start.return_value.returncode = 0
-        cluster_failover._unfault(vm, 60)
-    qmp.assert_called_once_with(vm, "query-status")
-    kill.assert_called_once_with(vm)
-    assert start.call_args.args[0][-2:] == ["start", vm.name]
-    wait.assert_called_once_with(vm, 60)
+    states = iter(("paused", "paused", "prelaunch"))
+    calls = []
+
+    def qmp(_vm: object, command: str, **kwargs: Any) -> dict[str, str]:
+        calls.append(command)
+        if command == "query-status":
+            return {"status": next(states)}
+        return {}
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("reset should not require a new QEMU process")
+
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(cluster_failover, "_qmp", qmp)
+    monkeypatch.setattr(cluster_failover, "kill_qemu", unexpected)
+    monkeypatch.setattr(cluster_failover.subprocess, "run", unexpected)
+    monkeypatch.setattr(cluster_failover.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        cluster_failover, "_wait_ssh", lambda *_: calls.append("ssh")
+    )
+    cluster_failover._unfault(vm, 60)
+
+    assert calls == [
+        "query-status",
+        "system_reset",
+        "query-status",
+        "query-status",
+        "cont",
+        "set_link",
+        "ssh",
+    ]
+
+
+def test_whpx_failback_waits_for_admission_when_reset_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    calls = []
+
+    def qmp(_vm: object, command: str, **_kwargs: Any) -> dict[str, str]:
+        if command == "query-status":
+            return {"status": "paused"}
+        assert command == "system_reset"
+        raise TimeoutError("reset timed out")
+
+    def start(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append(argv[-4:])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(cluster_failover, "_qmp", qmp)
+    monkeypatch.setattr(
+        cluster_failover, "kill_qemu", lambda _: calls.append("kill")
+    )
+    monkeypatch.setattr(cluster_failover.subprocess, "run", start)
+    monkeypatch.setattr(
+        cluster_failover, "_wait_ssh", lambda *_: calls.append("ssh")
+    )
+    cluster_failover._unfault(vm, 60, frozen=True)
+
+    assert calls == ["kill", ["start", vm.name, "--wait", "60"], "ssh"]
 
 
 @pytest.mark.parametrize(

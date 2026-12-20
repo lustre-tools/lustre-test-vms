@@ -381,8 +381,7 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     resumed = False
     if args.how in ("freeze", "split-brain") and not args.hold:
         if args.how == "freeze" and pair.primary.backend:
-            kill_qemu(pair.primary)
-            _unfault(pair.primary, args.timeout)
+            _unfault(pair.primary, args.timeout, frozen=True)
             extra["primary_restarted"] = True
         else:
             _resume(pair.primary, args.how)
@@ -409,22 +408,46 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
-def _unfault(vm: VMInfo, timeout: int) -> None:
+def _reset_paused(vm: VMInfo, timeout: int) -> None:
+    _qmp(vm, "system_reset")
+    deadline = time.monotonic() + min(timeout, 10)
+    while (left := deadline - time.monotonic()) > 0:
+        state = _qmp(vm, "query-status", timeout=min(5, left))["status"]
+        # QEMU enters prelaunch after the asynchronous cold reset completes.
+        if state == "prelaunch":
+            _qmp(vm, "cont")
+            return
+        if state != "paused":
+            raise RuntimeError(f"unexpected QMP state after reset: {state}")
+        time.sleep(min(0.1, left))
+    raise RuntimeError("QEMU did not confirm the reset")
+
+
+def _unfault(vm: VMInfo, timeout: int, *, frozen: bool = False) -> None:
     """Bring the primary back from any fault that failover left on it."""
     from .vm_cluster import _ltvm, _sudo_prefix
 
     running = is_running(vm)
-    if (
-        running
-        and vm.backend
-        and _qmp(vm, "query-status")["status"] == "paused"
-    ):
-        # An in-place thaw can let the stale guest update the shared targets.
-        kill_qemu(vm)
-        running = False
+    if running and vm.backend:
+        state = _qmp(vm, "query-status")["status"]
+        if frozen or state == "paused":
+            try:
+                if state != "paused":
+                    raise RuntimeError(f"expected paused QEMU, found {state}")
+                _reset_paused(vm, timeout)
+            except (OSError, RuntimeError) as exc:
+                print(
+                    f"{vm.name}: reset failed, restarting QEMU: {exc}",
+                    file=sys.stderr,
+                )
+                kill_qemu(vm)
+                running = False
     if not running:
+        cmd = [*_sudo_prefix(), *_ltvm(), "start", vm.name]
+        if vm.backend:
+            cmd += ["--wait", str(timeout)]
         r = subprocess.run(
-            [*_sudo_prefix(), *_ltvm(), "start", vm.name],
+            cmd,
             capture_output=True,
             text=True,
         )
