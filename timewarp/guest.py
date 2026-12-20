@@ -199,6 +199,108 @@ def external_tcp() -> bool:
     return False
 
 
+DEFAULT_BUDGET_S = 1800
+
+# Test-framework progress in auster's output, anchored at line start.
+PROGRESS = (
+    (re.compile(r"Started at "), lambda m: "setup"),
+    (re.compile(r"== (\S+) test (\S+?): "), lambda m: f"{m[1]} test {m[2]}"),
+    (
+        re.compile(r"(PASS|FAIL|SKIP) (\S+) \(\d+s\)"),
+        lambda m: f"after test {m[2]}",
+    ),
+    (
+        re.compile(r"== (\S+) test complete, duration "),
+        lambda m: f"{m[1]} cleanup",
+    ),
+    (
+        re.compile(r"=== (\S+): (start|finish) cleanup "),
+        lambda m: f"{m[1]} cleanup",
+    ),
+    (re.compile(r"(\S+) returned -?\d+$"), lambda m: f"after {m[1]}"),
+)
+
+
+class Guard:
+    """Limit the guest time skipped between test-framework progress lines.
+
+    The module holds the ceiling, so a late check cannot overshoot it.
+    Only new lines of the suite's output that the framework writes at a
+    phase change reset it; other output does not.
+    """
+
+    def __init__(self, directory: Path, budget_s: int) -> None:
+        self.out = directory / "out"
+        self.budget_ns = budget_s * 1_000_000_000
+        self.offset = 0
+        self.partial = b""
+        self.phase = "setup"
+        self.longest_ns = 0
+        self.longest_phase = ""
+        self.tripped: dict[str, Any] | None = None
+        with suppress(OSError):
+            self.offset = self.out.stat().st_size
+
+    def arm(self) -> None:
+        if self.budget_ns:
+            (PARAMS / "budget").write_text(str(self.budget_ns))
+
+    def used_ns(self) -> int:
+        limit = int((PARAMS / "skip_limit_ns").read_text())
+        skipped = int((PARAMS / "skipped_ns").read_text())
+        return min(skipped - (limit - self.budget_ns), self.budget_ns)
+
+    def note(self, used: int) -> None:
+        if used > self.longest_ns:
+            self.longest_ns = used
+            self.longest_phase = self.phase
+
+    def lines(self) -> list[str]:
+        try:
+            with self.out.open("rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return []
+        self.offset += len(data)
+        *whole, self.partial = (self.partial + data).split(b"\n")
+        return [line.decode("utf-8", "replace") for line in whole]
+
+    def check(self) -> bool:
+        """True once the current phase has used its whole budget."""
+        if not self.budget_ns or self.tripped:
+            return bool(self.tripped)
+        progress = None
+        for line in self.lines():
+            for pattern, name in PROGRESS:
+                match = pattern.match(line.rstrip())
+                if match:
+                    progress = name(match)
+                    break
+        if progress:
+            self.note(self.used_ns())
+            self.phase = progress
+            self.arm()
+            return False
+        used = self.used_ns()
+        self.note(used)
+        if used < self.budget_ns:
+            return False
+        self.tripped = {"phase": self.phase, "skipped_ns": used}
+        return True
+
+    def record(self) -> dict[str, Any]:
+        if self.budget_ns and not self.tripped:
+            with suppress(OSError, ValueError):
+                self.note(self.used_ns())
+        return {
+            "budget_ns": self.budget_ns,
+            "longest_phase": self.longest_phase,
+            "longest_phase_ns": self.longest_ns,
+            "tripped": self.tripped,
+        }
+
+
 def renew() -> None:
     seq = (PARAMS / "packets").read_text()
     if external_tcp() or (PARAMS / "packets").read_text() != seq:
@@ -243,6 +345,7 @@ def cleanup(
     *,
     defer_wall: bool = False,
     keep_active: bool = False,
+    guard: dict[str, Any] | None = None,
 ) -> None:
     state = initial_state()
     if PARAMS.is_dir():
@@ -296,6 +399,8 @@ def cleanup(
             enabled=True,
             wall_ahead_ns=state["wall_ahead_ns"],
         )
+        if guard is not None:
+            stats["guard"] = guard
         save(directory / "timewarp.json", stats)
 
 
@@ -379,7 +484,9 @@ def reap_orphans(child: subprocess.Popen[bytes] | None) -> None:
                 os.waitpid(exited.si_pid, os.WNOHANG)
 
 
-def supervise(directory: Path, argv: list[str]) -> int:
+def supervise(
+    directory: Path, argv: list[str], budget_s: int = DEFAULT_BUDGET_S
+) -> int:
     interrupted = 0
     stop_clock = False
 
@@ -397,10 +504,12 @@ def supervise(directory: Path, argv: list[str]) -> int:
     child = None
     finished = False
     deferred = False
+    guard = Guard(directory, budget_s)
     try:
         try:
             if not (directory / "clock-stop").exists() and not interrupted:
                 enable(directory)
+                guard.arm()
             (directory / "ltvm_timewarp.ko").unlink()
             if interrupted:
                 return 128 + interrupted
@@ -410,13 +519,26 @@ def supervise(directory: Path, argv: list[str]) -> int:
             while child.poll() is None and not interrupted and not stop_clock:
                 if (directory / "clock-stop").exists():
                     break
+                if guard.check():
+                    print(
+                        f"ltvm timewarp: {guard.phase} skipped its budget of "
+                        f"{budget_s}s of guest time without progress; "
+                        "continuing on ordinary time",
+                        flush=True,
+                    )
+                    (directory / "clock-stop").touch()
+                    break
                 renew()
                 reap_orphans(child)
                 time.sleep(0.5)
         finally:
             if STATE.exists():
                 deferred = child is not None and child.poll() is None
-                cleanup(directory, defer_wall=deferred)
+                cleanup(
+                    directory,
+                    defer_wall=deferred,
+                    guard=guard.record() if PARAMS.is_dir() else None,
+                )
             (directory / "clock-stopped").touch()
         while child.poll() is None and not interrupted:
             reap_orphans(child)
@@ -436,13 +558,17 @@ if __name__ == "__main__":
     if sys.argv[1] == "--reset":
         reset_clock(keep_active="--keep-active" in sys.argv[2:])
         sys.exit(0)
+    budget = DEFAULT_BUDGET_S
+    if sys.argv[1] == "--budget":
+        budget = int(sys.argv[2])
+        del sys.argv[1:3]
     root = Path(sys.argv[1]).parent
     rc = 125
     try:
         # PR_SET_CHILD_SUBREAPER lets terminate reap orphaned group members.
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
             raise OSError(ctypes.get_errno(), "prctl")
-        rc = supervise(root, sys.argv[2:])
+        rc = supervise(root, sys.argv[2:], budget)
     except Exception:
         traceback.print_exc()
     clear_active_if_safe()

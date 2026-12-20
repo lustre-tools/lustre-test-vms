@@ -281,6 +281,14 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(suite_run, "start", start)
     ops.start("vm", {"suite": "sanity", "tests": None}, "sanity.1")
     assert start.call_args.kwargs["timewarp"]
+    assert start.call_args.kwargs["timewarp_budget"] is None
+    cfg = suite_queue.config_from_args(
+        parser.parse_args([*enabled, "--timewarp-budget", "600", "sanity"])
+    )
+    suite_queue.Ops(cfg, tmp_path).start(
+        "vm", {"suite": "sanity", "tests": None}, "sanity.1"
+    )
+    assert start.call_args.kwargs["timewarp_budget"] == 600
     sleep = Mock()
     monkeypatch.setattr(suite_queue.time, "sleep", sleep)
     ops.wait("vm", "run-timewarp", 4)
@@ -790,6 +798,18 @@ def test_queue_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(suite_queue, "_run", run)
     assert suite_queue.cmd_suite_queue(args) == 0
     assert run.call_args.args[0].cfg["timewarp"]
+    state.write_text(
+        json.dumps(
+            {"config": {"timewarp": True, "timewarp_budget": 60}, "jobs": []}
+        )
+    )
+    args.timewarp_budget = 60
+    assert suite_queue.cmd_suite_queue(args) == 0
+    assert run.call_args.args[0].cfg["timewarp_budget"] == 60
+    args.timewarp_budget = 1800
+    with pytest.raises(SystemExit):
+        suite_queue.cmd_suite_queue(args)
+    args.timewarp_budget = None
     state.write_text(json.dumps({"config": {}, "jobs": []}))
     args.timewarp = True
     with pytest.raises(SystemExit):
@@ -2371,3 +2391,246 @@ def test_queue_ops_choose_the_mode_by_run_id(
     ops.status("vm", plain)
     assert query.call_args_list[0].kwargs.get("timewarp") is True
     assert "timewarp" not in query.call_args_list[1].kwargs
+
+
+class FakeModule:
+    """The module's skip ceiling: a budget write sets the limit to the
+    current skipped count plus the budget, as ltvm_timewarp.c does."""
+
+    def __init__(self, params: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.params = params
+        params.mkdir(exist_ok=True)
+        self.skip(0)
+        (params / "skip_limit_ns").write_text(str(2**64 - 1))
+        arm = guest.Guard.arm
+
+        def armed(guard: guest.Guard) -> None:
+            arm(guard)
+            if guard.budget_ns:
+                (params / "skip_limit_ns").write_text(
+                    str(self.skipped() + guard.budget_ns)
+                )
+
+        monkeypatch.setattr(guest.Guard, "arm", armed)
+
+    def skipped(self) -> int:
+        return int((self.params / "skipped_ns").read_text())
+
+    def skip(self, ns: int) -> None:
+        """Jump by *ns*, capped at the ceiling as advance() caps it."""
+        path = self.params / "skipped_ns"
+        now = int(path.read_text()) if path.exists() else 0
+        limit = self.params / "skip_limit_ns"
+        if limit.exists():
+            ns = min(ns, max(int(limit.read_text()) - now, 0))
+        path.write_text(str(now + ns))
+
+
+S = 1_000_000_000
+
+
+@pytest.fixture
+def module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeModule:
+    monkeypatch.setattr(guest, "PARAMS", tmp_path / "params")
+    return FakeModule(tmp_path / "params", monkeypatch)
+
+
+def _write(out: Path, text: str) -> None:
+    with out.open("a") as f:
+        f.write(text)
+
+
+def test_guard_trips_on_a_silent_stall(
+    tmp_path: Path, module: FakeModule
+) -> None:
+    out = tmp_path / "out"
+    _write(out, "layout output before the suite\n")
+    g = guest.Guard(tmp_path, 100)
+    g.arm()
+    _write(out, "Started at now\n== sanity test 1: one ==== 1\n")
+    module.skip(60 * S)
+    assert not g.check()
+    assert g.phase == "sanity test 1"
+    module.skip(99 * S)
+    assert not g.check()
+    module.skip(500 * S)
+    assert module.skipped() == 160 * S
+    assert g.check()
+    assert g.record() == {
+        "budget_ns": 100 * S,
+        "longest_phase": "sanity test 1",
+        "longest_phase_ns": 100 * S,
+        "tripped": {"phase": "sanity test 1", "skipped_ns": 100 * S},
+    }
+
+
+def test_guard_ignores_test_output(tmp_path: Path, module: FakeModule) -> None:
+    out = tmp_path / "out"
+    g = guest.Guard(tmp_path, 100)
+    g.arm()
+    _write(out, "== conf-sanity test 109a: clear_conf ==== 1\n")
+    assert not g.check()
+    for _ in range(5):
+        _write(
+            out,
+            "Starting client: co1: -o flock /mnt/lustre\n"
+            " PASS 1 (2s)\nmount returned 1 because\n"
+            "== conf-sanity test complete, duration\n",
+        )
+        module.skip(30 * S)
+        g.check()
+    assert g.tripped == {
+        "phase": "conf-sanity test 109a",
+        "skipped_ns": 100 * S,
+    }
+
+
+def test_guard_resets_on_progress(tmp_path: Path, module: FakeModule) -> None:
+    out = tmp_path / "out"
+    g = guest.Guard(tmp_path, 100)
+    g.arm()
+    markers = [
+        "== recovery-small test 10a: a ==== 1\n",
+        "PASS 10a (90s)\n",
+        "== recovery-small test 10b: b ==== 1\n",
+        "SKIP 10b (0s)\n",
+        "== recovery-small test complete, duration 4061 sec ==== 1\n",
+        "=== recovery-small: start cleanup 23:45:48 (1797723948) ===\n",
+        "=== recovery-small: finish cleanup 23:47:05 (1797724025) ===\n",
+        "recovery-small returned 0\n",
+    ]
+    for line in markers:
+        module.skip(60 * S)
+        # A marker split across two reads counts once it is whole.
+        _write(out, line[:5])
+        assert not g.check()
+        module.skip(39 * S)
+        _write(out, line[5:])
+        assert not g.check()
+    assert g.phase == "after recovery-small"
+    assert g.record()["longest_phase_ns"] == 99 * S
+    assert g.record()["longest_phase"] == "setup"
+    assert g.tripped is None
+
+
+def test_guard_without_budget(tmp_path: Path, module: FakeModule) -> None:
+    g = guest.Guard(tmp_path, 0)
+    g.arm()
+    assert not (module.params / "budget").exists()
+    module.skip(10**6 * S)
+    assert not g.check()
+    assert g.record()["tripped"] is None
+
+
+@guest_side
+def test_supervise_stops_clock_at_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    machine: Mock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "ltvm_timewarp.ko").touch()
+    out = tmp_path / "out"
+    out.write_text("")
+    fake: list[FakeModule] = []
+    command = guest.command
+
+    def insmod(op: str, *args: str) -> str:
+        result = command(op, *args)
+        if op == "insmod":
+            fake.append(FakeModule(guest.PARAMS, monkeypatch))
+        return result
+
+    monkeypatch.setattr(guest, "command", insmod)
+    child = Mock(pid=4242)
+    child.poll.return_value = None
+    child.wait.return_value = 0
+    monkeypatch.setattr(guest.subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(guest, "reap_orphans", Mock())
+    ticks = []
+
+    def sleep(_: float) -> None:
+        ticks.append(1)
+        if (tmp_path / "clock-stopped").exists():
+            # Ordinary time from here: the queue's deadline or the test ends it.
+            assert not guest.PARAMS.exists()
+            child.poll.return_value = 0
+            return
+        if len(ticks) == 1:
+            _write(out, "== conf-sanity test 109a: clear_conf ==== 1\n")
+        _write(out, "Starting client: co1: -o flock /mnt/lustre\n")
+        fake[0].skip(400 * S)
+
+    wall = [1000]
+    monkeypatch.setattr(guest.time, "time_ns", lambda: wall[0])
+    monkeypatch.setattr(
+        guest.time, "clock_settime_ns", lambda _, ns: wall.__setitem__(0, ns)
+    )
+    monkeypatch.setattr(guest.time, "sleep", sleep)
+    assert guest.supervise(tmp_path, ["auster"], 1000) == 0
+    assert (tmp_path / "clock-stop").exists()
+    assert (tmp_path / "clock-stopped").exists()
+    stats = json.loads((tmp_path / "timewarp.json").read_text())
+    assert stats["guard"]["tripped"] == {
+        "phase": "conf-sanity test 109a",
+        "skipped_ns": 1000 * S,
+    }
+    assert stats["guard"]["budget_ns"] == 1000 * S
+    assert "conf-sanity test 109a skipped its budget" in capsys.readouterr().out
+    # The insmod fake starts at 20 ns; the guard allowed 400 s of setup
+    # and then 1000 s in 109a, and the deferred cleanup kept the record.
+    assert stats["skipped_ns"] == 1400 * S + 20
+    assert stats["wall_ahead_ns"] == 0
+    assert wall[0] == 1000 - stats["skipped_ns"]
+
+
+def test_run_script_passes_the_budget() -> None:
+    script = suite_run.run_script(
+        "r-timewarp", "/usr/lib64/lustre", "sanity", timewarp=True
+    )
+    assert "guest.py --budget 1800 " in script
+    script = suite_run.run_script(
+        "r-timewarp",
+        "/usr/lib64/lustre",
+        "sanity",
+        timewarp=True,
+        timewarp_budget=0,
+    )
+    assert "guest.py --budget 0 " in script
+
+
+def test_budget_option() -> None:
+    parser = ltvm.build_parser()
+    for command in (
+        ["suite", "run", "vm", "sanity"],
+        ["suite", "queue", "sanity"],
+    ):
+        assert parser.parse_args(command).timewarp_budget is None
+        assert (
+            parser.parse_args(
+                [*command, "--timewarp", "--timewarp-budget", "60"]
+            ).timewarp_budget
+            == 60
+        )
+        with pytest.raises(SystemExit):
+            parser.parse_args([*command, "--timewarp-budget", "-1"])
+
+
+def test_guard_summary() -> None:
+    assert suite_run.guard_tripped({"skipped_ns": 1}) is None
+    assert (
+        suite_run.guard_tripped({"guard": {"budget_ns": S, "tripped": None}})
+        is None
+    )
+    text = suite_run.guard_tripped(
+        {
+            "guard": {
+                "budget_ns": 1800 * S,
+                "tripped": {
+                    "phase": "conf-sanity test 109a",
+                    "skipped_ns": 1800 * S,
+                },
+            }
+        }
+    )
+    assert text and "conf-sanity test 109a" in text and "1800s" in text

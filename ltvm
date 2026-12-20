@@ -778,6 +778,19 @@ class _LtvmParser(argparse.ArgumentParser):
         return ns, extras
 
 
+def _budget_seconds(value: str) -> int:
+    """argparse type for --timewarp-budget: whole seconds, 0 for none."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a whole number of seconds: {value!r}"
+        ) from None
+    if seconds < 0:
+        raise argparse.ArgumentTypeError(f"negative budget {seconds}s")
+    return seconds
+
+
 def _random_seed(text: str) -> int:
     from ltvm_pkg.random_order import parse_seed
 
@@ -3974,6 +3987,15 @@ def build_parser() -> argparse.ArgumentParser:
         "VMs only, requires the kernel build tree and build container)",
     )
     srp.add_argument(
+        "--timewarp-budget",
+        dest="timewarp_budget",
+        type=_budget_seconds,
+        metavar="SECONDS",
+        help="With --timewarp: guest seconds one setup, subtest or cleanup "
+        "may skip before the clock returns to ordinary time (default 1800, "
+        "0 for no limit)",
+    )
+    srp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",
@@ -4387,6 +4409,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
         "VMs only, requires the kernel build tree and build container)",
+    )
+    sqp.add_argument(
+        "--timewarp-budget",
+        dest="timewarp_budget",
+        type=_budget_seconds,
+        metavar="SECONDS",
+        help="With --timewarp: guest seconds one setup, subtest or cleanup "
+        "may skip before the clock returns to ordinary time (default 1800, "
+        "0 for no limit)",
     )
     sqp.add_argument(
         "--short-timeouts",
