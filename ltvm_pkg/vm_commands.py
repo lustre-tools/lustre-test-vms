@@ -3744,26 +3744,24 @@ def _triage_vmcore(
     --mod-dir."""
     local_vmcore = local_dir / "vmcore"
 
-    # Resolve vmlinux: prefer the freshly-built vmlinux from artifacts/, then
-    # look next to vm.kernel (which usually points to vmlinuz).  We always
-    # prefer vmlinux over vmlinuz because drgn needs full debug symbols.
     if not vm.os_id:
         raise RuntimeError(f"VM '{vm.name}' has no os_id; recreate it")
     vmlinux: Path | None = None
-    try:
-        arts = resolve_os_artifacts(vm.os_id, arch=vm.arch)
-        candidate = arts.kernel.parent / "vmlinux"
-        if candidate.exists():
-            vmlinux = candidate
-    except FileNotFoundError as e:
-        print(
-            f"warning: kernel artifacts not found for os_id={vm.os_id}: {e}",
-            file=sys.stderr,
-        )
-    if vmlinux is None and vm.kernel:
+    if vm.kernel:
         neighbor = Path(vm.kernel).parent / "vmlinux"
         if neighbor.exists():
             vmlinux = neighbor
+    if vmlinux is None:
+        try:
+            arts = resolve_os_artifacts(vm.os_id, arch=vm.arch)
+            candidate = arts.kernel.parent / "vmlinux"
+            if candidate.exists():
+                vmlinux = candidate
+        except FileNotFoundError as e:
+            print(
+                f"warning: kernel artifacts not found for os_id={vm.os_id}: {e}",
+                file=sys.stderr,
+            )
 
     if vmlinux is None:
         # Without vmlinux the dump is unusable for symbol-aware triage,

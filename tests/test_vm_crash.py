@@ -5,7 +5,7 @@ The crash-collect flow is:
   1. If --trigger: echo c > /proc/sysrq-trigger, wait for kdump+reboot.
   2. Locate vmcore via `find /var/crash ...`.
   3. scp vmcore to local dir under --outdir (default ~/ltvm-crashes).
-  4. Resolve vmlinux (prefer fresh build artifacts, then next-to kernel).
+  4. Resolve vmlinux beside the booted kernel, then try the target default.
   5. If --mod-dir: run lustre_triage.py under the right user.
 
 Each branch has an error/timeout sub-path that returns a specific
@@ -22,6 +22,7 @@ import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -483,6 +484,38 @@ class TestCrashTriageScript:
         (kdir / "vmlinux").write_bytes(b"ELF")
         _seed_vm(tmp_vmdir, "triage-vm", kernel=str(kdir / "vmlinuz"))
         return kdir, kdir / "vmlinux"
+
+    def test_prefers_the_booted_kernel_to_the_target_default(
+        self, tmp_vmdir: Path, tmp_path: Path
+    ) -> None:
+        _, vmlinux = self._setup_vm(tmp_vmdir, tmp_path)
+        default = tmp_path / "default"
+        default.mkdir()
+        (default / "vmlinux").write_bytes(b"ELF")
+        arts = SimpleNamespace(kernel=default / "vmlinuz")
+        vm = VMInfo.load("triage-vm")
+        with (
+            patch.object(
+                vm_commands, "resolve_os_artifacts", return_value=arts
+            ),
+            patch.object(
+                vm_commands,
+                "_elf_build_id",
+                side_effect=lambda path: (
+                    "booted" if path == vmlinux else "default"
+                ),
+            ),
+        ):
+            assert (
+                vm_commands._triage_vmcore(
+                    _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+                )
+                == EXIT_OK
+            )
+        assert (
+            f"vmlinux={vmlinux}\n"
+            in (tmp_path / "kernel-build-id.txt").read_text()
+        )
 
     def _ssh_side_effect(self):
         def _ssh(ip, cmd, **kw):
