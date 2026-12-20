@@ -480,6 +480,22 @@ reads autoconf.h, since kbuild leaves CONFIG_* unset for M= builds on
 EL10 and 6.13+) and baked beside it; meta.json's `p2pmem_kmod` says
 whether the image has it.
 
+**What an ssh command into a guest costs.**  On a cluster the
+framework sends every remote command as a new pdsh ssh, so the image
+keeps that path short (`setup-ssh.sh`): the EL profile.d scripts that
+`bash -c` would source for nothing (environment-modules' tclsh,
+scl-init, debuginfod, which2, the colour aliases) are gone, sshd's PAM
+session stack has no pam_systemd, and `/usr/local/bin/ssh` shares one
+connection per node (ControlMaster), started from `/` because a master
+keeps its working directory and would hold a Lustre mount busy.  It
+leaves interactive use and callers with their own `Control*` options
+alone.  After boot `_seed_kdump_boot` also keeps journald's info
+messages off the serial console with a drop-in under /run, so the next
+boot still shows its progress; `ltvm-power on` puts it back after a
+power cycle, and `ltvm-power off` closes the node's shared connection.
+On a two-node replay-single slice the four cut host CPU from 184 to 62
+CPU-s and wall time from 264 to 150 s.
+
 ### Image files are never replaced
 
 A VM's root disk is a qcow2 overlay backed by an image file
