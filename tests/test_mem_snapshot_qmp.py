@@ -209,6 +209,43 @@ def test_mapped_ram_supported(nodes: list[VMInfo], supported: bool) -> None:
     qmp.drained()
 
 
+def test_whpx_file_migration(nodes: list[VMInfo]) -> None:
+    vm = nodes[0]
+    vm.backend = "whpx"
+    qmp = ScriptedQmp(
+        mds=[
+            ("migrate-set-capabilities", {}),
+            ("migrate-incoming", {}),
+            ("query-status", {"status": "paused"}),
+        ]
+    )
+    assert not snapshot.mapped_ram_supported(vm, qmp=qmp)
+    snapshot.load_ram(
+        vm,
+        Path("/mnt/c/guest RAM,mounted.ram"),
+        mapped_ram=False,
+        timeout=20,
+        alive=lambda: True,
+        qmp=qmp,
+    )
+    assert qmp.calls[0][2] == {
+        "capabilities": [{"capability": "multifd", "state": False}]
+    }
+    assert qmp.calls[1][2] == {
+        "channels": [
+            {
+                "channel-type": "main",
+                "addr": {
+                    "transport": "file",
+                    "filename": "C:/guest RAM,mounted.ram",
+                    "offset": 0,
+                },
+            }
+        ]
+    }
+    qmp.drained()
+
+
 @pytest.mark.parametrize(
     ("mapped", "available"), [(True, True), (False, True), (False, False)]
 )

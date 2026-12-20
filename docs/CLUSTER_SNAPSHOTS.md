@@ -55,8 +55,11 @@ data disks' allocated blocks.
 | ltvm's own records | `.info` and `.cluster` fields, in `manifest.json` | deploy fields written back; configuration compared |
 
 Snapshots live in `OVERLAYS/snapshots/<scope>/<tag>/` (`cluster-<name>`
-or `vm-<name>`), on the same filesystem as the overlays, so the copies
-go as fast as the disks they came from.  `LTVM_SNAPSHOT_DIR` moves it.
+or `vm-<name>`). On native VMs the default is on the overlay filesystem.
+`LTVM_SNAPSHOT_DIR` changes the snapshot directory.
+For WHPX, placing this directory on a Windows drive lets QEMU open the
+RAM file directly. Otherwise ltvm stages the stream under the WHPX
+store. See [WHPX memory snapshots](WHPX.md#memory-snapshots).
 
 The internal root snapshot's name carries a random suffix, so a VM's
 own snapshot and its cluster's can share a tag.  The disk-only `ltvm vm

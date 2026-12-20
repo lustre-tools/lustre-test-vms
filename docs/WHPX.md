@@ -47,6 +47,7 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` disables automatic preference for fast cores |
    | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | the switch's port on 127.0.0.1 |
    | `qmp_base` | `LTVM_WHPX_QMP_BASE` | 44000 | a VM's QMP port is this plus the last octet of its address |
+   | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | additional WHPX accelerator options, for example `snapshot=off` |
 
 4. `ltvm create co1-single --backend whpx`, or `ltvm cluster create
    ... --backend whpx`.  `--backend native` overrides a site default.
@@ -202,6 +203,31 @@ The end-to-end test requires a QEMU build with `nested-mmio`.
 `INNER_QEMU_TARBALL` and `INNER_RPM_DIR` let the end-to-end test
 stage EL9 dependencies from the host when guest package access is slow.
 
+## Memory snapshots
+
+`ltvm vm snapshot --memory`, `ltvm cluster snapshot`, and suite queue
+`--snapshots` work with a Windows QEMU whose `LTVM-QEMU` file lists
+`snapshot`. Start the VMs with that build before taking a snapshot.
+ltvm enables `snapshot=auto` with this build. The Windows hypervisor
+must provide dirty page tracking, partition time control, and VP
+state APIs with the in-kernel interrupt controller enabled.
+`snapshot=off` in `accel_options` disables the mode.
+
+QEMU saves the stopped guest's x2APIC, CPU registers, and XSAVE state.
+Hyper-V enlightenments can stay enabled. The stream includes partition
+reference time, hypercall configuration, and per-vCPU SynIC pages and
+timers. Reuse the same Windows QEMU build and accelerator options when
+restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md) covers disk and
+cluster consistency, restore, and cleanup.
+
+WHPX uses QEMU's sequential file migration. A snapshot directory on
+a Windows drive lets QEMU read and write the RAM file directly. For
+example, set `LTVM_SNAPSHOT_DIR=/mnt/c/ltvm/snapshots` for save and restore.
+When the snapshot directory is on WSL storage, ltvm stages the RAM
+file under the Windows store. It copies the RAM file out after resuming
+a saved guest and copies it back before stopping a guest for restore.
+The root and data disks follow the usual memory snapshot procedure.
+
 ## Crashes
 
 By default a whpx guest is dumped from the host, as a native one is:
@@ -217,9 +243,8 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`, `ivshmem-plain`, `nested-virt`
-and `nested-mmio`). ltvm checks features for page reporting,
-`ltvm vm nmi`, `--p2pmem` and `--disable-nesting`. To ship a
+build names the features it provides. ltvm checks them before enabling
+features that need changes to QEMU. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -234,20 +259,15 @@ The patches are meant for upstream QEMU:
 | `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
 | `0021` target/i386/whpx | Adds the nested-virt accelerator setting. |
 | `0022` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
+| `0004` target/i386/whpx | Suspends partition time while the guest is stopped. |
+| `0005` io | Allows binary file migration on Windows. |
+| `0006` to `0009` WHPX | Track dirty RAM, preserve vCPU and Hyper-V state, and report whether snapshot mode is available. |
 
 ## What a whpx VM cannot do
 
-- Memory snapshots (`ltvm vm snapshot --memory`, suite `--snapshots`):
-  QEMU cannot save a WHPX guest's memory.
-  Saving works with two small QEMU changes, but loading fails
-  restoring the interrupt controller of a guest in x2APIC mode; the
-  experiment is in `plans/ltvm-whpx/experiments/` of the design docs.
-- Passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma` and
+- Host PCI passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma` and
   `--disk-prealloc`.
 - Guest reclaim (`--guest-reclaim`), and KSM: Windows has no page
   sharing between processes' private memory.
 - Sharing data disks with a native VM.
 - Only x86_64 guests.
-
-A guest paused through QMP keeps its clock running, so after a long
-`stop` it logs soft lockups on `cont`.

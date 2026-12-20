@@ -1,0 +1,46 @@
+From e4d19a24a04d9d6c74139c75ecf629944c24f936 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:08:30 -0600
+Subject: [PATCH 4/9] target/i386/whpx: suspend partition time when stopped
+
+Suspend the partition after the virtual CPUs have stopped. WHPX resumes partition time when the first virtual CPU runs again.
+---
+ target/i386/whpx/whpx-all.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 1c868a0..dfbd47d 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2812,6 +2812,23 @@ int whpx_vcpu_run(CPUState *cpu)
+ 
+ static Error *whpx_migration_blocker;
+ 
++static void whpx_partition_update_state(void *opaque, bool running,
++                                        RunState state)
++{
++    struct whpx_state *whpx = opaque;
++    HRESULT hr;
++
++    if (running || !whp_dispatch.WHvSuspendPartitionTime) {
++        return;
++    }
++
++    /* All vCPUs have stopped. The next VP run resumes partition time. */
++    hr = whp_dispatch.WHvSuspendPartitionTime(whpx->partition);
++    if (FAILED(hr)) {
++        warn_report("WHPX: Failed to suspend partition time, hr=%08lx", hr);
++    }
++}
++
+ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
+ {
+     CPUX86State *env = opaque;
+@@ -3445,6 +3462,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+ 
+     whpx_memory_init();
+     whpx_init_emu();
++    qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);
+ 
+     as->gdbstub.sstep_flags = SSTEP_ENABLE;
+ 

@@ -1,0 +1,93 @@
+From 901cdaac50caae1937c7350e5fdd46438ded72e3 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:03:43 -0600
+Subject: [PATCH 6/9] whpx: query hypervisor dirty RAM for snapshots
+
+Working message for human revision. Track writes to writable mappings in snapshot mode and sync them into the QEMU dirty bitmap.
+---
+ accel/whpx/whpx-common.c       | 35 +++++++++++++++++++++++++++++++++-
+ include/system/whpx-internal.h |  4 ++++
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
+index 20c6846..7f595ed 100644
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -11,6 +11,7 @@
+ #include "system/ioport.h"
+ #include "gdbstub/helpers.h"
+ #include "qemu/accel.h"
++#include "qemu/bitmap.h"
+ #include "accel/accel-ops.h"
+ #include "system/memory.h"
+ #include "system/whpx.h"
+@@ -324,6 +325,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+ 
+     flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute
+      | (writable ? WHvMapGpaRangeFlagWrite : 0);
++    if (whpx->snapshot && writable) {
++        flags |= WHvMapGpaRangeFlagTrackDirtyPages;
++    }
+     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
+ 
+     hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
+@@ -363,7 +367,36 @@ static void whpx_log_sync(MemoryListener *listener,
+         return;
+     }
+ 
+-    memory_region_set_dirty(mr, 0, int128_get64(section->size));
++    uint64_t size = int128_get64(section->size);
++    uint64_t offset = section->offset_within_region;
++    uint64_t gpa = section->offset_within_address_space;
++    size_t page_size = qemu_real_host_page_size();
++
++    if (whpx_global.snapshot && !mr->readonly && !mr->rom_device &&
++        QEMU_IS_ALIGNED(gpa, page_size) && QEMU_IS_ALIGNED(size, page_size)) {
++        size_t pages = size / page_size;
++        size_t words = DIV_ROUND_UP(pages, 64);
++        g_autofree uint64_t *dirty = g_new0(uint64_t, words);
++        unsigned long *bitmap = (unsigned long *)dirty;
++        size_t start, end;
++        HRESULT hr;
++
++        hr = whp_dispatch.WHvQueryGpaRangeDirtyBitmap(
++            whpx_global.partition, gpa, size, dirty, words * sizeof(*dirty));
++        if (SUCCEEDED(hr)) {
++            for (start = find_next_bit(bitmap, pages, 0); start < pages;
++                 start = find_next_bit(bitmap, pages, end)) {
++                end = find_next_zero_bit(bitmap, pages, start);
++                memory_region_set_dirty(mr, offset + start * page_size,
++                                        (end - start) * page_size);
++            }
++            return;
++        }
++        warn_report_once("WHPX: failed to query dirty pages, hr=%08lx", hr);
++    }
++    if (!whpx_global.snapshot || (!mr->readonly && !mr->rom_device)) {
++        memory_region_set_dirty(mr, offset, size);
++    }
+ }
+ 
+ static MemoryListener whpx_memory_listener = {
+diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
+index b15f3d8..0ed7b15 100644
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -47,6 +47,7 @@ struct whpx_state {
+     bool hyperv_enlightenments_required;
+     bool hyperv_enlightenments_enabled;
+ 
++    bool snapshot;
+     bool separate_security_domain;
+ 
+     bool ignore_unknown_msr;
+@@ -92,6 +93,9 @@ void whpx_apic_get(APICCommonState *s);
+  * on all versions and are not critical for basic functionality.
+  */
+ #define LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(X) \
++  X(HRESULT, WHvQueryGpaRangeDirtyBitmap, \
++        (WHV_PARTITION_HANDLE Partition, WHV_GUEST_PHYSICAL_ADDRESS GuestAddress, \
++         UINT64 RangeSizeInBytes, UINT64 *Bitmap, UINT32 BitmapSizeInBytes)) \
+   X(HRESULT, WHvSuspendPartitionTime, (WHV_PARTITION_HANDLE Partition)) \
+   X(HRESULT, WHvRequestInterrupt, (WHV_PARTITION_HANDLE Partition, \
+         WHV_INTERRUPT_CONTROL* Interrupt, UINT32 InterruptControlSize)) \

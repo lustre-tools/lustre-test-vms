@@ -21,13 +21,14 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor
+from . import disk_floor, whpx
 from . import mem_snapshot_qmp as qmp
 from .vm_state import (
     OVERLAYS,
@@ -56,6 +57,7 @@ _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _VOLATILE = frozenset(
     {
         "pid",
+        "backend_pid",
         "last_boot",
         "last_deploy",
         "build_path",
@@ -126,17 +128,20 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     from . import page_reporting
     from .vm_state import qemu_machine_for_arch
 
-    return {
+    result = {
         "machine": qemu_machine_for_arch(vm.arch or "x86_64"),
         "page_reporting": page_reporting.wanted(vm),
     }
+    if vm.backend == whpx.BACKEND:
+        result["accel"] = whpx.accel()
+    return result
 
 
 def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
     """What differs between the snapshot's record of a node and *vm* now."""
     now = config_of(vm)
     changes = []
-    for key in sorted(set(saved) | set(now)):
+    for key in sorted((set(saved) | set(now)) - _VOLATILE):
         if key not in saved:
             # A field newer than the snapshot: fine at its default.
             default = _field_default(key)
@@ -165,8 +170,13 @@ def _field_default(name: str) -> Any:
 def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
     why = []
-    if vm.backend:
-        why.append("a whpx guest (QEMU cannot save a WHPX guest's memory)")
+    if vm.backend == whpx.BACKEND:
+        if "snapshot" not in whpx.qemu_features():
+            why.append(
+                "a whpx guest whose Windows QEMU lacks the snapshot feature"
+            )
+        elif "snapshot=off" in whpx.accel().split(","):
+            why.append("a whpx guest with snapshots disabled in accel_options")
     if vm.shmrdma:
         why.append("a shmrdma device (vhost-user, state in shmrdmad)")
     on_switch = [str(n) for n in vm.nics if n.on_switch]
@@ -392,11 +402,13 @@ def _space_problem(
     )
 
 
-def qemu_build(arch: str) -> str:
-    """The first line of ``qemu-system-ARCH --version``: a restore needs
-    the QEMU that saved the snapshot, whose machine type is unversioned
-    on ltvm's command line."""
-    binary = qemu_binary_for_arch(arch or "x86_64")
+def qemu_build(platform: str) -> str:
+    """The version line of the QEMU selected for an architecture or WHPX."""
+    binary = (
+        whpx.qemu_binary()
+        if platform == whpx.BACKEND
+        else qemu_binary_for_arch(platform or "x86_64")
+    )
     try:
         r = subprocess.run(
             [binary, "--version"],
@@ -412,7 +424,10 @@ def qemu_build(arch: str) -> str:
 
 
 def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
-    return {arch: qemu_build(arch) for arch in sorted({vm.arch for vm in vms})}
+    return {
+        platform: qemu_build(platform)
+        for platform in sorted({vm.backend or vm.arch for vm in vms})
+    }
 
 
 _VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
@@ -423,20 +438,47 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
     restored by the installed one: refuse it now rather than then."""
     out = []
     for vm in vms:
-        m = _VERSION_RE.search(qemu_build(vm.arch))
-        if not m:
+        version = qemu_build(vm.backend or vm.arch)
+        match = _VERSION_RE.search(version)
+        if not match:
             continue
         try:
-            v = qmp.default_qmp(vm, "query-version")["qemu"]
+            info = qmp.default_qmp(vm, "query-version")
+            v = info["qemu"]
+            if vm.backend == whpx.BACKEND:
+                enabled = qmp.default_qmp(
+                    vm,
+                    "qom-get",
+                    {"path": "/machine", "property": "whpx-snapshot"},
+                )
+                if not enabled:
+                    out.append(f"{vm.name}: WHPX snapshot mode is unavailable")
+                if whpx.running_accel(vm) != whpx.accel():
+                    out.append(
+                        f"{vm.name}: WHPX accelerator settings changed; "
+                        "stop and start it first"
+                    )
         except (RuntimeError, OSError, KeyError, TypeError) as e:
-            out.append(f"{vm.name}: cannot ask its QEMU's version: {e}")
+            out.append(f"{vm.name}: cannot verify its running QEMU: {e}")
             continue
         running = (v.get("major"), v.get("minor"), v.get("micro"))
-        if running != tuple(int(x) for x in m.groups()):
+        if running != tuple(int(x) for x in match.groups()):
             out.append(
                 f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, but "
-                f"{m.group(0)} is installed; stop and start it first"
+                f"{match.group(0)} is installed; stop and start it first"
             )
+        elif vm.backend == whpx.BACKEND:
+            package = (
+                version[match.end() :]
+                .strip()
+                .removeprefix("(")
+                .removesuffix(")")
+            )
+            if info.get("package", "") != package:
+                out.append(
+                    f"{vm.name}: Windows QEMU build changed; "
+                    "stop and start it first"
+                )
     return out
 
 
@@ -522,6 +564,46 @@ def create(
         return _create(kind, name, vms, tag, final, cluster, log)
 
 
+@contextlib.contextmanager
+def _ram_paths(
+    vms: list[VMInfo], paths: dict[str, Path], *, saving: bool
+) -> Iterator[dict[str, Path]]:
+    """Stage a WHPX stream when the snapshot directory is on WSL storage."""
+    with contextlib.ExitStack() as stack:
+        staged = paths.copy()
+        directory = None
+        for vm in vms:
+            path = paths[vm.name]
+            if vm.backend != whpx.BACKEND:
+                continue
+            try:
+                whpx.win_path(path.resolve())
+                continue
+            except whpx.WhpxError:
+                pass
+            if directory is None:
+                directory = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix=".snapshot-", dir=whpx.store()
+                        )
+                    )
+                )
+            staged[vm.name] = directory / path.name
+        transfers = [
+            (path, paths[name]) if saving else (paths[name], path)
+            for name, path in staged.items()
+            if path != paths[name]
+        ]
+        if saving:
+            yield staged
+        errors = _parallel(transfers, lambda pair: shutil.copyfile(*pair))
+        if errors:
+            raise SnapshotError("cannot stage WHPX RAM: " + "; ".join(errors))
+        if not saving:
+            yield staged
+
+
 def _create(
     kind: str,
     name: str,
@@ -551,30 +633,51 @@ def _create(
     timings: dict[str, float] = {}
 
     t0 = time.monotonic()
+    needs_resume = False
+    stuck: qmp.SnapshotQmpError | None = None
     try:
-        qmp.pause_all(vms)
-    except qmp.SnapshotQmpError as e:
-        shutil.rmtree(work, ignore_errors=True)
-        raise SnapshotError(f"could not pause every node:\n{e}") from e
-    paused = time.monotonic()
-    try:
-        errors = _parallel(vms, lambda vm: _root_create(vm, root_id, rooted))
-        if errors:
-            raise SnapshotError("; ".join(errors))
-        t_disk = time.monotonic()
-        errors = _parallel(
-            disks,
-            lambda d: _copy(d[1], copies[d[1]], sparse=sparse[d[1]]),
-        )
-        if errors:
-            raise SnapshotError("; ".join(errors))
-        timings["disks_s"] = round(time.monotonic() - t_disk, 2)
-        t_ram = time.monotonic()
-        sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
-        timings["ram_s"] = round(time.monotonic() - t_ram, 2)
+        with _ram_paths(vms, ram, saving=True) as paths:
+            needs_resume = True
+            try:
+                qmp.pause_all(vms)
+            except qmp.SnapshotQmpError as e:
+                needs_resume = False
+                raise SnapshotError(f"could not pause every node:\n{e}") from e
+            paused = time.monotonic()
+
+            errors = _parallel(
+                vms, lambda vm: _root_create(vm, root_id, rooted)
+            )
+            if errors:
+                raise SnapshotError("; ".join(errors))
+            t_disk = time.monotonic()
+            errors = _parallel(
+                disks,
+                lambda d: _copy(d[1], copies[d[1]], sparse=sparse[d[1]]),
+            )
+            if errors:
+                raise SnapshotError("; ".join(errors))
+            timings["disks_s"] = round(time.monotonic() - t_disk, 2)
+            t_ram = time.monotonic()
+            sizes = qmp.save_all(
+                vms, paths, mapped_ram=mapped, timeout=SAVE_TIMEOUT
+            )
+            timings["ram_s"] = round(time.monotonic() - t_ram, 2)
+            timings["paused_s"] = round(time.monotonic() - paused, 2)
+
+            # Publish a complete snapshot even if a node will not resume.
+            try:
+                qmp.resume_all(vms)
+            except qmp.SnapshotQmpError as e:
+                stuck = e
+            else:
+                needs_resume = False
+            t_copy = time.monotonic()
+        if paths != ram:
+            timings["ram_copy_s"] = round(time.monotonic() - t_copy, 2)
     except BaseException as e:
-        # Interrupted too: never leave the guests paused.
-        _resume_after_failure(vms)
+        if needs_resume:
+            _resume_after_failure(vms)
         for vm in rooted:
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
@@ -582,14 +685,6 @@ def _create(
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
             raise SnapshotError(f"snapshot failed: {e}") from e
         raise
-    timings["paused_s"] = round(time.monotonic() - paused, 2)
-    # A node that will not resume does not spoil a complete snapshot:
-    # publish it, then report the node.
-    stuck: qmp.SnapshotQmpError | None = None
-    try:
-        qmp.resume_all(vms)
-    except qmp.SnapshotQmpError as e:
-        stuck = e
     timings["total_s"] = round(time.monotonic() - t0, 2)
 
     manifest: dict[str, Any] = {
@@ -802,7 +897,22 @@ def restore(
             raise SnapshotError(
                 "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
             )
-        timings = _restore(manifest, vms, wait_seconds)
+        where = snapshot_dir(
+            manifest["kind"], manifest["name"], manifest["tag"]
+        )
+        paths = {
+            vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms
+        }
+        t0 = time.monotonic()
+        try:
+            with _ram_paths(vms, paths, saving=False) as ram:
+                copied = time.monotonic() - t0
+                timings = _restore(manifest, vms, wait_seconds, ram)
+        except OSError as e:
+            raise SnapshotError(f"restore failed: {e}") from e
+        if ram != paths:
+            timings["ram_copy_s"] = round(copied, 2)
+            timings["total_s"] = round(time.monotonic() - t0, 2)
         _record_deploy(manifest, vms, cluster)
     log(
         f"restored {manifest['name']} to '{manifest['tag']}' in "
@@ -812,7 +922,10 @@ def restore(
 
 
 def _restore(
-    manifest: dict[str, Any], vms: list[VMInfo], wait_seconds: int
+    manifest: dict[str, Any],
+    vms: list[VMInfo],
+    wait_seconds: int,
+    ram: dict[str, Path],
 ) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
 
@@ -859,7 +972,7 @@ def _restore(
         t = time.monotonic()
         qmp.load_all(
             vms,
-            {vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms},
+            ram,
             mapped_ram=bool(manifest.get("mapped_ram")),
             timeout=LOAD_TIMEOUT,
             alive=is_running,

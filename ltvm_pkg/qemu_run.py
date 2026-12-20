@@ -1838,10 +1838,8 @@ def launch_qemu(
     if vm.backend:
         # Its memory is Windows', which this WSL VM's budget does not
         # describe, so nothing here is admitted or waited for.
-        if incoming:
-            die(f"{vm.name}: a whpx guest cannot load a memory snapshot")
         with _launch_lock():
-            _start_qemu(vm)
+            _start_qemu(vm, incoming=incoming)
         return
 
     # Outside the launch lock, which every user's starts share: the
@@ -2126,7 +2124,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     kernel = Path(vm.kernel)
 
     if vm.backend:
-        _start_qemu_whpx(vm, boot_args, kernel)
+        _start_qemu_whpx(vm, boot_args, kernel, incoming=incoming)
         return
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
@@ -2617,7 +2615,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
 
 
-def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
+def _start_qemu_whpx(
+    vm: VMInfo, boot_args: str, kernel: Path, *, incoming: bool = False
+) -> None:
     """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
 
     The NICs are ports on ltvm-vswitch and the QMP monitors use TCP.
@@ -2633,6 +2633,8 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         accel = whpx.accel(disable_nesting=vm.disable_nesting)
         if vm.p2pmem and "ivshmem-plain" not in whpx.qemu_features():
             die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
+        if incoming and "snapshot" not in whpx.qemu_features():
+            die(f"{vm.name}: its Windows QEMU lacks the snapshot feature")
         problem = whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
@@ -2699,8 +2701,10 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     if p2p := p2pmem.qemu_plan(vm, "memory-backend-ram", shared=False):
         qemu_args += p2p.args
     placement = whpx_placement.plan_for(vm)
-    if placement is not None:
+    if incoming or placement is not None:
         qemu_args += ["-S"]
+    if incoming:
+        qemu_args += ["-incoming", "defer"]
     qemu_args = whpx.windows_args(qemu_args)
 
     _prepare_log(vm)
@@ -2721,13 +2725,14 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
             if not whpx_placement.apply(vm, placement):
                 whpx.pin_vm(vm)
         finally:
-            try:
-                qmp_execute(vm.socket_path, "cont")
-            except (OSError, RuntimeError, ValueError) as e:
-                kill_qemu(vm)
-                die(
-                    f"{vm.name}: could not resume QEMU after CPU placement: {e}"
-                )
+            if not incoming:
+                try:
+                    qmp_execute(vm.socket_path, "cont")
+                except (OSError, RuntimeError, ValueError) as e:
+                    kill_qemu(vm)
+                    die(
+                        f"{vm.name}: could not resume QEMU after CPU placement: {e}"
+                    )
     if not host_dump.kdump_wanted(vm):
         host_dump.start_watcher(vm, 0, [])
 

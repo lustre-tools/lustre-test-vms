@@ -528,16 +528,88 @@ class TestFeatureGates:
         assert core.stat().st_mode & 0o200
         assert not staging.exists()
 
-    def test_no_memory_snapshot(self, store: Path) -> None:
-        assert any("whpx" in why for why in mem_snapshot.unsupported(_vm()))
+    @pytest.mark.parametrize("snapshot", [False, True])
+    def test_memory_snapshot_feature(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch, snapshot: bool
+    ) -> None:
+        features = frozenset({"snapshot"} if snapshot else set())
+        monkeypatch.setattr(whpx, "qemu_features", _returns(features))
+        monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
+
+        assert bool(mem_snapshot.unsupported(_vm())) is not snapshot
+        assert ("snapshot=auto" in whpx.accel()) is snapshot
+
+    def test_snapshot_opt_out(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx, "qemu_features", _returns(frozenset({"snapshot"}))
+        )
+        monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "snapshot=off,hyperv=off")
+
+        assert whpx.accel() == "whpx,snapshot=off,hyperv=off"
+        assert "snapshots disabled" in mem_snapshot.unsupported(_vm())[0]
+
+    def test_run_state_over_tcp_without_unix_socket(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm()
+        assert not vm.socket_path.exists()
+        monkeypatch.setattr(
+            vm_commands, "qmp_execute", _returns({"status": "running"})
+        )
+        assert vm_commands.run_state(vm) == "running"
+
+    def test_restore_ignores_old_windows_process_id(self) -> None:
+        vm = _vm(backend_pid=101)
+        saved = mem_snapshot.config_of(vm)
+        assert "backend_pid" not in saved
+        saved["backend_pid"] = 99
+        assert mem_snapshot.config_changes(saved, vm) == []
+
+    def test_stage_memory_file(self, store: Path, tmp_path: Path) -> None:
+        vm = _vm()
+        path = tmp_path / "guest.ram"
+        with mem_snapshot._ram_paths(
+            [vm], {vm.name: path}, saving=True
+        ) as staged:
+            temp = staged[vm.name]
+            assert temp.parent.parent == store
+            temp.write_bytes(b"memory")
+        assert path.read_bytes() == b"memory"
+        assert not temp.exists()
+
+        with mem_snapshot._ram_paths(
+            [vm], {vm.name: path}, saving=False
+        ) as staged:
+            temp = staged[vm.name]
+            assert temp.read_bytes() == b"memory"
+        assert not temp.exists()
+        assert path.read_bytes() == b"memory"
 
 
 class TestLaunch:
     @pytest.fixture
     def launched(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        request: pytest.FixtureRequest,
     ) -> tuple[VMInfo, list[str]]:
         seen: list[str] = []
+        incoming = getattr(request, "param", False)
+        monkeypatch.setattr(
+            whpx,
+            "qemu_features",
+            _returns(
+                frozenset(
+                    {"ivshmem-plain", "snapshot"}
+                    if incoming
+                    else {"ivshmem-plain"}
+                )
+            ),
+        )
+        monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
 
         def start(vm: Any, argv: list[str], log: Any) -> tuple[int, int]:
             seen.extend(argv)
@@ -545,7 +617,6 @@ class TestLaunch:
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
-        monkeypatch.setattr(whpx, "qemu_features", _returns({"ivshmem-plain"}))
         monkeypatch.setattr(whpx, "memory_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
         monkeypatch.setattr(
@@ -563,7 +634,9 @@ class TestLaunch:
             p2pmem="64M",
         )
         vm.save()
-        qemu_run._start_qemu_whpx(vm, "console=ttyS0", Path("/k/vmlinuz"))
+        qemu_run._start_qemu_whpx(
+            vm, "console=ttyS0", Path("/k/vmlinuz"), incoming=incoming
+        )
         return vm, seen
 
     def test_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
@@ -571,6 +644,7 @@ class TestLaunch:
         assert argv[0] == "/mnt/c/qemu/qemu-system-x86_64.exe"
         assert argv[argv.index("-machine") + 1] == "q35"
         assert argv[argv.index("-accel") + 1] == "whpx"
+        assert "-incoming" not in argv
         assert argv[argv.index("-kernel") + 1] == "C:/s/kernels/vmlinuz-1"
         assert argv[argv.index("-qmp") + 1] == (
             "tcp:127.0.0.1:44050,server=on,wait=off"
@@ -583,6 +657,13 @@ class TestLaunch:
             "id=rootfs,file=C:/s/overlays/co1-single.qcow2,format=qcow2"
         )
         assert "file=C:/s/overlays/co1-single-disk1.img" in drives[1]
+
+    @pytest.mark.parametrize("launched", [True], indirect=True)
+    def test_incoming_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
+        _, argv = launched
+        assert argv[argv.index("-accel") + 1] == "whpx,snapshot=auto"
+        assert "-S" in argv
+        assert argv[argv.index("-incoming") + 1] == "defer"
 
     def test_every_nic_is_a_switch_port(
         self, launched: tuple[VMInfo, list[str]]

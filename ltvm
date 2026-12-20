@@ -2060,10 +2060,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "How the VM run.  whpx (WSL2 only): as Windows QEMU on the "
             "Windows Hypervisor Platform rather than nested KVM in WSL, "
-            "which is much faster at metadata and small I/O.  No memory "
-            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
-            "default is /etc/ltvm.conf's [whpx] default, else native.  "
-            "See docs/whpx.md."
+            "which is much faster at metadata and small I/O.  Memory snapshots "
+            "and NMI depend on the Windows QEMU build.  The default is "
+            "/etc/ltvm.conf's [whpx] default, else native.  See docs/WHPX.md."
         ),
     )
     _vm_create_args.add_argument(
@@ -3376,10 +3375,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "How the nodes run.  whpx (WSL2 only): as Windows QEMU on the "
             "Windows Hypervisor Platform rather than nested KVM in WSL, "
-            "which is much faster at metadata and small I/O.  No memory "
-            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
-            "default is /etc/ltvm.conf's [whpx] default, else native.  "
-            "See docs/whpx.md."
+            "which is much faster at metadata and small I/O.  Memory snapshots "
+            "and NMI depend on the Windows QEMU build.  The default is "
+            "/etc/ltvm.conf's [whpx] default, else native.  See docs/WHPX.md."
         ),
     )
     ccp.add_argument(
