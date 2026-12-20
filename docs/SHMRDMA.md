@@ -340,7 +340,9 @@ The Windows bundle supports `shmnet:queues=N` up to eight pairs,
 `tso=off`, guest NUMA, and P2P BAR memory next to an RDMA device.
 These require the matching `shmnet-mq` or `shmrdma-regions` QEMU
 feature. The daemon maps each section once per QEMU and knows where
-its guest physical ranges, including the P2P BAR, appear.
+its guest physical ranges, including the P2P BAR, appear. Windows
+supports up to 24 guest NUMA nodes with shared RAM. The remaining
+mapping slots cover the Q35 address splits and the P2P BAR.
 
 With `shmrdma-control`, `ltvm vm link` controls faults and shared
 Ethernet carrier. A custom daemon listens on a local named pipe, for

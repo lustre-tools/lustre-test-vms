@@ -229,7 +229,8 @@ class TestVmProblem:
         )
         vm = _vm(
             shmrdma="auto",
-            numa_nodes=2,
+            numa_nodes=8,
+            vcpus=8,
             nics=[
                 NicSpec.parse("shmnet:socket=//./pipe/test-backend,queues=2")
             ],
@@ -237,6 +238,8 @@ class TestVmProblem:
         )
         assert whpx.vm_problem(vm) is None
         assert whpx.shmrdma_pipe(vm.nics[0].socket) == r"\\.\pipe\test-backend"
+        vm.numa_nodes = 25
+        assert "at most 24" in (whpx.vm_problem(vm) or "")
 
     def test_windows_link_rules_follow_each_nics_pipe(
         self, store: Path, monkeypatch: pytest.MonkeyPatch

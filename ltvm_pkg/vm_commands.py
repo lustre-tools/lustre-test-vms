@@ -1199,7 +1199,11 @@ def _allocate_and_persist_vm(
             backend=backend,
         )
         problem = numa_problem(
-            vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
+            vm.vcpus,
+            vm.mem,
+            vm.numa_nodes,
+            vm.shared_ram and not backend,
+            vm.arch,
         )
         if not problem and backend:
             problem = whpx.host_problem() or whpx.vm_problem(vm)
@@ -4339,7 +4343,11 @@ def cmd_set(args: argparse.Namespace) -> None:
                 vm.kernel = str(cur)
                 vm.kernel_id = ident
         problem = numa_problem(
-            vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
+            vm.vcpus,
+            vm.mem,
+            vm.numa_nodes,
+            vm.shared_ram and not vm.backend,
+            vm.arch,
         ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
         if vm.backend and not problem and (shm is not None or numa is not None):
             from . import whpx
