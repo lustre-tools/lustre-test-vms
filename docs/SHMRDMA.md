@@ -336,13 +336,35 @@ its own process and uses the same ring, Ethernet switch and RDMA code
 as the native daemon. RDMA copies go directly between registered guest
 buffers.
 
-WHPX shared-memory devices currently use a single guest RAM backend and
-one queue pair per Ethernet port. `tso=off` remains available for shmnet.
-Custom Unix sockets, guest NUMA with shared memory, and native daemon
-controls such as `ltvm vm link` and `ltvm vm shmrdmad` do not apply on
-WHPX. WHPX VMs using these devices cannot use page reporting or memory
-snapshots. RDMA to a `--p2pmem` BAR needs separate support to share the BAR in the
-daemon's address table.
+The Windows bundle supports `shmnet:queues=N` up to eight pairs,
+`tso=off`, guest NUMA, and P2P BAR memory next to an RDMA device.
+These require the matching `shmnet-mq` or `shmrdma-regions` QEMU
+feature. The daemon maps each section once per QEMU and knows where
+its guest physical ranges, including the P2P BAR, appear.
+
+With `shmrdma-control`, `ltvm vm link` controls faults and shared
+Ethernet carrier. A custom daemon listens on a local named pipe, for
+example `shmrdmad.exe \\.\pipe\vm-lab` from the QEMU bundle.
+Use `--nic shmnet:socket=//./pipe/vm-lab` or
+`--shmrdma=//./pipe/vm-lab` to connect to it. The process must come
+from the same Windows QEMU bundle. ltvm starts its default daemon
+automatically and looks up a custom daemon when the VM starts.
+
+The `shmrdma-reclaim` feature discards pages in QEMU's view and tells
+each daemon which ranges to trim from its working set. Reclaim reduces
+resident memory. Windows keeps the section's commit reservation until
+all handles and views close.
+
+The daemon keeps the live RDMA queue, registration and switch state.
+Restart the attached VMs if it exits unexpectedly. Memory snapshots
+have the same restriction as the native daemon.
+
+The named pipe grants access to the Windows user who ran the daemon.
+The default name includes the ltvm user and bundle, so distinct WSL
+users normally get separate switches. WSL users who launch Windows
+processes under the same account share the Windows permission
+boundary. Different Windows accounts have separate pipe permissions.
+
 
 ## SMC sockets over shmrdma
 

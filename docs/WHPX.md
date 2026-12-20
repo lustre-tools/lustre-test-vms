@@ -140,7 +140,7 @@ ltvm cluster create co1 rocky9 mgs+mds+oss:co1-s:1:1 client:co1-c \
     --backend whpx --nic shmrdma --image-lustre --mount
 ```
 
-Substitute `--nic shmnet` to mount over TCP on the shared-memory switch,
+Substitute `--nic shmnet:net=tcp0` to mount over TCP on the shared-memory switch,
 or `--shmrdma` to use RDMA on eth0. The RDMA options require an image
 with `shmrdma.ko`. The switch and the Windows daemon's RDMA ports are
 local to the ltvm user and QEMU bundle that started the VMs.
@@ -211,7 +211,7 @@ starts recheck under the host launch lock.
 The virtio balloon reports free pages to ltvm's QEMU, which returns
 resident memory to Windows while keeping its commit charge. With the
 `shmrdma-reclaim` feature the balloon can also return resident pages
-from Windows shared RAM.
+from the QEMU and daemon views of shared guest RAM.
 
 `--guest-reclaim` lets compatible guest kernels report blocks as small
 as 32 KiB. Every WHPX guest runs without page sharing. The KSM part of
@@ -240,9 +240,9 @@ same isolation. A loopback bind alone limits network reach.
 private QEMU RAM. It requires a QEMU build with the `ivshmem-plain`
 feature and a guest image with `ltvm_p2pmem.ko`. The driver publishes
 `/sys/bus/pci/devices/<bdf>/p2pmem/allocate` for userspace to map. The
-standalone device supports `near=auto` and `near=none`. DMA through
-shmrdma also needs the BAR and guest RAM to be accessible to the
-shmrdma backend.
+standalone device supports `near=auto` and `near=none`. For RDMA,
+`shmrdma-regions` gives the daemon a shared mapping of the BAR and
+supports placing it next to a selected `shmrdma` device with `near=ethN`.
 
 `--nic passthrough` on WHPX requires a VPCI device backend in QEMU.
 Assigning a NIC virtual function also requires an SR-IOV NIC whose
