@@ -652,6 +652,23 @@ def test_switch_upgrade_waits_for_guests(
         assert stopped == [(44900, switch, relay)]
 
 
+def test_busy_legacy_switch_can_recover_without_changing_guest_transport(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
+    restored: list[object] = []
+    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
+    monkeypatch.setattr(whpx, "_uplink_up", _returns(False))
+    monkeypatch.setattr(whpx, "_listening", _returns(False))
+    monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
+    monkeypatch.setattr(whpx, "network_busy", _returns(True))
+    monkeypatch.setattr(
+        whpx, "_restore_legacy_switch", lambda *a: restored.append(a)
+    )
+    assert whpx.ensure_network() is None
+    assert restored == [(44900, relay)]
+
+
 class TestPruneStore:
     def test_cache_keys_distinguish_matching_artifact_names_and_stats(
         self, tmp_path: Path
