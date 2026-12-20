@@ -391,7 +391,7 @@ def _probe_file_id() -> tuple[Any, list[tuple[Any, ...]], list[int]]:
 
     fake_os = SimpleNamespace(
         posix_fadvise=lambda *a: advised.append(a),
-        POSIX_FADV_DONTNEED=os.POSIX_FADV_DONTNEED,
+        POSIX_FADV_DONTNEED=4,  # Linux value; macOS has no constant
     )
     ns: dict[str, Any] = {
         "gzip": gzip,
