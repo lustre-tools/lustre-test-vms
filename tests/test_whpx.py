@@ -514,9 +514,7 @@ class TestQemuChoice:
         monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(store / "none"))
         with pytest.raises(whpx.WhpxError, match="download.*timed out"):
             whpx.ensure_qemu()
-        assert not list(store.iterdir()) or list(store.iterdir()) == [
-            store / "overlays"
-        ]
+        assert list(store.iterdir()) == [store / "overlays"]
 
     def test_page_reporting_follows_the_qemu(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -778,7 +776,76 @@ def test_failed_legacy_recovery_reaps_only_new_helpers(
     assert reaped == [444]
 
 
+def test_failed_switch_upgrade_cleans_up_partial_replacement(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    switch = (123, "ltvm-vswitch.exe 44900")
+    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
+    guest = store / "guest"
+    operations = []
+    listening = iter((True, True))
+
+    class Process:
+        poll = _returns(None)
+
+        def kill(self) -> None:
+            operations.append("kill new switch")
+
+        def wait(self) -> None:
+            operations.append("reap new switch")
+
+    def stop(port: int, existing: object, old_relay: object) -> None:
+        assert (port, existing, old_relay) == (44900, switch, relay)
+        operations.append("stop old helpers")
+
+    def detach(args: list[str], _log: Path) -> Process:
+        if args[0].endswith(".exe"):
+            operations.append("start new switch")
+            guest.touch()
+            return Process()
+        raise OSError("could not start replacement relay")
+
+    monkeypatch.setattr(whpx, "_listening", lambda *_a, **_kw: next(listening))
+    monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
+    monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
+    monkeypatch.setattr(whpx, "_network_guests", _returns(([], [], [])))
+    monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
+    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest"))
+    monkeypatch.setattr(whpx, "_relay_key", _returns(store / "key"))
+    monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("key"))
+    monkeypatch.setattr(whpx, "build_switch", _returns(store / "switch.exe"))
+    monkeypatch.setattr(whpx, "build_relay", _returns(store / "relay"))
+    monkeypatch.setattr(whpx, "_stop_previous_network", stop)
+    monkeypatch.setattr(whpx, "_detached", detach)
+    monkeypatch.setattr(whpx, "pin_switch", _returns())
+    monkeypatch.setattr(whpx, "_set_uplink_tap", _returns())
+
+    with pytest.raises(OSError, match="could not start replacement relay"):
+        whpx.ensure_network()
+    assert operations == [
+        "stop old helpers",
+        "start new switch",
+        "kill new switch",
+        "reap new switch",
+    ]
+
+
 class TestPruneStore:
+    def test_interrupted_kernel_copy_is_removed(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = store / "vmlinuz"
+        src.touch()
+
+        def interrupt(_source: Path, destination: Path) -> None:
+            destination.write_bytes(b"partial")
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(whpx.shutil, "copyfile", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            whpx.cached_kernel(src)
+        assert list((store / "kernels").iterdir()) == []
+
     def test_cache_keys_distinguish_matching_artifact_names_and_stats(
         self, tmp_path: Path
     ) -> None:
@@ -1168,7 +1235,7 @@ class TestFeatureGates:
 
 
 class TestLaunch:
-    @pytest.mark.parametrize("port", [-1, 65236, 65536])
+    @pytest.mark.parametrize("port", [0, -1, 65236, 65536])
     def test_invalid_saved_port_precedes_credentials(
         self, monkeypatch: pytest.MonkeyPatch, port: int
     ) -> None:
@@ -1176,7 +1243,8 @@ class TestLaunch:
             pytest.fail("credentials created for an invalid port")
 
         monkeypatch.setattr(whpx_qmp, "create_credentials", create)
-        vm = _vm(backend_qmp_port=port)
+        monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "65000")
+        vm = _vm(backend_qmp_port=port, ip="192.168.100.250")
         with pytest.raises(whpx.WhpxError, match="port out of range"):
             with whpx.qmp_credentials(vm):
                 pytest.fail("invalid QMP port")
