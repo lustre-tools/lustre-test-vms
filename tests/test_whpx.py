@@ -233,6 +233,34 @@ class TestVmProblem:
         assert whpx.vm_problem(vm) is None
         assert whpx.shmrdma_pipe(vm.nics[0].socket) == r"\\.\pipe\test-backend"
 
+    def test_windows_link_rules_follow_each_nics_pipe(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import shmlink
+
+        monkeypatch.setattr(
+            whpx, "qemu_features", _returns({"shmrdma-control"})
+        )
+        vm = _vm(
+            shmrdma="//./pipe/rdma",
+            nics=[NicSpec.parse("shmnet:socket=//./pipe/net")],
+        )
+        eth1 = shmlink.link_of(vm, "eth1")
+        replies = {
+            r"\\.\pipe\rdma": f"link ip={vm.ip} down=1\nok\n",
+            r"\\.\pipe\net": f"link mac={eth1.mac} delay_ms=3\nok\n",
+        }
+
+        def request(pipe: str, line: str, timeout: float) -> str:
+            assert line == "list"
+            return replies[pipe]
+
+        monkeypatch.setattr(whpx, "shmrdma_request", request)
+        rules = shmlink.rules(vm)
+        assert set(rules) == {"eth0", "eth1"}
+        assert rules["eth0"]["down"] == "1"
+        assert rules["eth1"]["delay_ms"] == "3"
+
     def test_disk_dir_on_a_windows_drive(self, store: Path) -> None:
         assert whpx.vm_problem(_vm(disk_dir="/mnt/d/disks")) is None
 

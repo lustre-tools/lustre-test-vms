@@ -119,7 +119,7 @@ ltvm cluster create co1 rocky9 mgs+mds+oss:co1-s:1:1 client:co1-c \
     --backend whpx --nic shmrdma --image-lustre --mount
 ```
 
-Substitute `--nic shmnet` to mount over TCP on the shared-memory switch,
+Substitute `--nic shmnet:net=tcp0` to mount over TCP on the shared-memory switch,
 or `--shmrdma` to use RDMA on eth0. The RDMA options require an image
 with `shmrdma.ko`. The switch and the Windows daemon's RDMA ports are
 local to the ltvm user and QEMU bundle that started the VMs.
@@ -182,9 +182,9 @@ admission and packing leave whpx guests out.  Two things stand in.
 private QEMU RAM. It requires a QEMU build with the `ivshmem-plain`
 feature and a guest image with `ltvm_p2pmem.ko`. The driver publishes
 `/sys/bus/pci/devices/<bdf>/p2pmem/allocate` for userspace to map. The
-standalone device supports `near=auto` and `near=none`. DMA through
-shmrdma also needs the BAR and guest RAM to be accessible to the
-shmrdma backend.
+standalone device supports `near=auto` and `near=none`. For RDMA,
+`shmrdma-regions` gives the daemon a shared mapping of the BAR and
+supports placing it next to a selected `shmrdma` device with `near=ethN`.
 
 `--nic passthrough` requires a QEMU device that can assign a physical
 PCI function to its WHP partition. WinHvPlatform exports a VPCI API
@@ -203,6 +203,11 @@ hardware offloads or physical DMA need the corresponding assigned device.
 [Hyper-V DDA](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/plan/plan-for-deploying-devices-using-discrete-device-assignment)
 [WHP VPCI resource allocation](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvallocatevpciresource)
 
+With the `shmrdma-reclaim` feature, page reporting trims the QEMU and
+daemon views of shared guest RAM. Windows still charges commit for the
+section until its last mapping and handle close. The working-set
+savings therefore leave the Windows commit admission check unchanged.
+
 ## Crashes
 
 By default a whpx guest is dumped from the host, as a native one is:
@@ -218,9 +223,8 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`, `shmrdma`, `ivshmem-plain`). ltvm checks
-these for page reporting, `ltvm vm nmi`, shared-memory devices and
-`--p2pmem`. To ship a
+build has. ltvm checks these for page reporting, `ltvm vm nmi`,
+shared-memory devices, link controls and `--p2pmem`. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -244,9 +248,8 @@ The patches are meant for upstream QEMU:
   restoring the interrupt controller of a guest in x2APIC mode; the
   experiment is in `plans/ltvm-whpx/experiments/` of the design docs.
 - Physical RDMA passthrough and `--disk-prealloc`.
-- Page reporting with `--nic shmnet`, `--nic shmrdma` or `--shmrdma`.
-  Windows RAM discard uses private allocations and these devices need
-  a shared section.
+- Memory snapshots of guests with shmnet, shmrdma or P2P memory. These
+  devices use state outside the guest's memory image.
 - Guest reclaim (`--guest-reclaim`), and KSM: Windows has no page
   sharing between processes' private memory.
 - Sharing data disks with a native VM.

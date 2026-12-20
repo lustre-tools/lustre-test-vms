@@ -167,14 +167,16 @@ def unsupported(vm: VMInfo) -> list[str]:
     why = []
     if vm.backend:
         why.append("a whpx guest (QEMU cannot save a WHPX guest's memory)")
+    shm_state = (
+        "state in Windows shmrdmad"
+        if vm.backend
+        else "vhost-user, state in shmrdmad"
+    )
     if vm.shmrdma:
-        why.append("a shmrdma device (vhost-user, state in shmrdmad)")
+        why.append(f"a shmrdma device ({shm_state})")
     on_switch = [str(n) for n in vm.nics if n.on_switch]
     if on_switch:
-        why.append(
-            f"shmrdmad NICs {', '.join(on_switch)} (vhost-user, state in "
-            f"shmrdmad)"
-        )
+        why.append(f"shmrdmad NICs {', '.join(on_switch)} ({shm_state})")
     if vm.p2pmem:
         why.append("--p2pmem (ivshmem on shared memory)")
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
