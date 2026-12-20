@@ -32,6 +32,8 @@ from pathlib import Path
 
 import pytest
 
+from ltvm_pkg.target_config import ARTIFACTS_DIR
+
 # ---------------------------------------------------------------------------
 # Paths / constants
 # ---------------------------------------------------------------------------
@@ -105,7 +107,7 @@ def _rocky9_image_built() -> bool:
     artifacts/rocky9/<arch>/images/ containing a 'base' variant with a
     populated meta.json indicates a built base image.
     """
-    images = REPO_ROOT / "artifacts" / "rocky9"
+    images = ARTIFACTS_DIR / "rocky9"
     if not images.exists():
         return False
     # Look for any .../images/*/base/meta.json OR

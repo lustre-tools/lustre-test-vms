@@ -675,7 +675,9 @@ class TestOutputDirEnvOverride:
         monkeypatch.delenv("LTVM_ARTIFACTS_DIR", raising=False)
         importlib.reload(cfg)
         try:
-            assert cfg.ARTIFACTS_DIR == cfg.REPO_ROOT / "artifacts"
+            assert cfg.ARTIFACTS_DIR == (
+                cfg.main_checkout(cfg.REPO_ROOT) / "artifacts"
+            )
         finally:
             importlib.reload(cfg)
 
