@@ -2624,11 +2624,16 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     Ordinary Ethernet NICs are ports on ltvm-vswitch. Shared-memory
     devices send their queue and RAM handles to the Windows shmrdmad.
     """
+    from . import p2pmem, whpx_placement
+    from .vm_commands import qmp_execute
+
     problem = whpx.host_problem()
     if problem:
         die(f"{vm.name}: {problem}")
     try:
         whpx.ensure_qemu()
+        if vm.p2pmem and "ivshmem-plain" not in whpx.qemu_features():
+            die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
         problem = whpx.vm_problem(vm) or whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
@@ -2714,6 +2719,11 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
     qemu_args += host_dump.qemu_args(vm)
+    if p2p := p2pmem.qemu_plan(vm, "memory-backend-ram", shared=False):
+        qemu_args += p2p.args
+    placement = whpx_placement.plan_for(vm)
+    if placement is not None:
+        qemu_args += ["-S"]
     qemu_args = whpx.windows_args(qemu_args)
 
     _prepare_log(vm)
@@ -2726,7 +2736,19 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
-    vm.update_backend_pid(whpx.pin_vm(vm))
+    vm.update_backend_pid(whpx.pin_vm(vm, fast=placement is None))
+    if placement is not None:
+        try:
+            if not whpx_placement.apply(vm, placement):
+                whpx.pin_vm(vm)
+        finally:
+            try:
+                qmp_execute(vm.socket_path, "cont")
+            except (OSError, RuntimeError, ValueError) as e:
+                kill_qemu(vm)
+                die(
+                    f"{vm.name}: could not resume QEMU after CPU placement: {e}"
+                )
     if not host_dump.kdump_wanted(vm):
         host_dump.start_watcher(vm, 0, [])
 

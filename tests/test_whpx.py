@@ -13,11 +13,14 @@ import pytest
 from ltvm_pkg import (
     guest_reclaim,
     host_dump,
+    l3_bind,
     mem_snapshot,
     page_reporting,
     qemu_run,
+    vcpu_pin,
     vm_commands,
     whpx,
+    whpx_placement,
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
@@ -157,10 +160,13 @@ class TestVmProblem:
         [
             ({"arch": "aarch64"}, "x86_64 guests only"),
             ({"shmrdma": "x"}, "no shmrdma"),
-            ({"host_node": 0}, "NUMA node"),
             ({"disk_dir": "/home/me/disks"}, "not on a Windows drive"),
             ({"disk_prealloc": "falloc"}, "preallocate"),
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
+            (
+                {"nics": [NicSpec.parse("passthrough:0000:04:00.0")]},
+                "has no WinHvPlatform VPCI device backend",
+            ),
         ],
     )
     def test_refusals(
@@ -208,6 +214,63 @@ class TestVmProblem:
 
     def test_disk_dir_on_a_windows_drive(self, store: Path) -> None:
         assert whpx.vm_problem(_vm(disk_dir="/mnt/d/disks")) is None
+
+
+class TestPlacement:
+    @pytest.fixture
+    def topology(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            whpx_placement,
+            "topology",
+            _returns(
+                (
+                    0,
+                    [
+                        whpx_placement.Cpu(0, 0, 0, 0, 0),
+                        whpx_placement.Cpu(0, 1, 0, 0, 0),
+                        whpx_placement.Cpu(0, 2, 2, 0, 0),
+                        whpx_placement.Cpu(0, 3, 2, 0, 0),
+                        whpx_placement.Cpu(0, 4, 4, 1, 0),
+                        whpx_placement.Cpu(0, 5, 5, 1, 0),
+                    ],
+                )
+            ),
+        )
+        monkeypatch.setattr(whpx_placement, "_busy", _returns({}))
+        monkeypatch.setattr(whpx, "fast_core_mask", _returns(0xF))
+
+    def test_single_host_node(self, topology: None) -> None:
+        assert whpx.vm_problem(_vm(host_node=0)) is None
+        why = whpx.vm_problem(_vm(host_node=1))
+        assert why and "Windows has only NUMA node 0" in why
+
+    def test_multi_node_memory_binding_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx_placement, "topology", _returns((2, [])))
+        why = whpx.vm_problem(_vm(host_node=0))
+        assert why and "cannot bind guest RAM" in why
+
+    def test_smt_placement_and_efficiency_cores(
+        self, topology: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(vcpu_pin, "held_cpus", _returns(set()))
+        assert whpx_placement.plan_for(_vm(pin=True, vcpus=2)) == (
+            vcpu_pin.Plan((0, 2), (1, 3), 0)
+        )
+        monkeypatch.setattr(vcpu_pin, "held_cpus", _returns({1}))
+        assert whpx_placement.plan_for(_vm(pin=True, vcpus=2)) == (
+            vcpu_pin.Plan((2, 4), (3,), 0)
+        )
+
+    def test_l3_placement(
+        self, topology: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(l3_bind, "group_load", _returns([4, 0]))
+        assert whpx_placement.plan_for(
+            _vm(pin=False, l3_bind=True, vcpus=2)
+        ) == (l3_bind.Choice((4, 5), 0))
+        assert whpx_placement.plan_for(_vm(pin=False, l3_bind=False)) is None
 
 
 class TestHostProblem:
@@ -299,6 +362,7 @@ class TestWindowsMemory:
         problem = whpx.memory_problem(_vm(mem=2048))
         assert problem and "4000 MiB of commit free of 50000" in problem
         assert whpx.memory_problem(_vm(mem=1024)) is None
+        assert whpx.memory_problem(_vm(mem=1024, p2pmem="1G"))
 
     def test_unknown_or_off_admits(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -468,6 +532,7 @@ class TestLaunch:
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
+        monkeypatch.setattr(whpx, "qemu_features", _returns({"ivshmem-plain"}))
         monkeypatch.setattr(whpx, "memory_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
         monkeypatch.setattr(
@@ -476,8 +541,14 @@ class TestLaunch:
         monkeypatch.setattr(whpx, "store", _returns(Path("/mnt/c/s")))
         monkeypatch.setattr(whpx, "start", start)
         monkeypatch.setattr(whpx, "pin_vm", _returns(27608))
+        monkeypatch.setattr(whpx_placement, "plan_for", _returns(None))
         monkeypatch.setattr(Path, "exists", _returns(True))
-        vm = _vm(mdt_disks=1, nics=[NicSpec(type="tcp")], nic_ips=["10.0.0.5"])
+        vm = _vm(
+            mdt_disks=1,
+            nics=[NicSpec(type="tcp")],
+            nic_ips=["10.0.0.5"],
+            p2pmem="64M",
+        )
         vm.save()
         qemu_run._start_qemu_whpx(vm, "console=ttyS0", Path("/k/vmlinuz"))
         return vm, seen
@@ -515,6 +586,28 @@ class TestLaunch:
         saved = VMInfo.load(vm.name)
         assert saved.pid == 4242
         assert saved.backend_pid == 27608
+
+    def test_p2pmem_is_a_private_pci_bar(
+        self, launched: tuple[VMInfo, list[str]]
+    ) -> None:
+        _vm_, argv = launched
+        assert "memory-backend-ram,id=p2pmem0,size=64M" in argv
+        assert "ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0,master=on" in argv
+
+    def test_p2pmem_requires_build_feature(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(whpx, "host_problem", _returns(None))
+        monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
+        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
+        with pytest.raises(SystemExit):
+            qemu_run._start_qemu_whpx(_vm(p2pmem="64M"), "", Path("/k/vmlinuz"))
+        assert (
+            "--p2pmem requires WHPX QEMU with ivshmem-plain"
+            in capsys.readouterr().err
+        )
 
 
 class TestMemoryBudget:

@@ -17,9 +17,9 @@ least busy over the last half second are chosen, all on one NUMA node
 when one node has enough.
 
 ``[host] pin = on`` in /etc/ltvm.conf pins every VM that does not say
-otherwise (``--no-pin``).  Linux only: macOS has no thread affinity,
-and WSL2's CPUs are Hyper-V virtual processors whose SMT pairs and load
-say nothing about the physical cores beneath.
+otherwise (``--no-pin``). Native pinning uses Linux CPU topology and
+affinity. The WHPX backend reuses the placement logic with Windows
+topology and thread affinity (whpx_placement.py).
 """
 
 from __future__ import annotations
@@ -198,7 +198,7 @@ def cpu_busy(interval: float = LOAD_INTERVAL) -> dict[int, float]:
     return busy
 
 
-def held_cpus(name: str) -> set[int]:
+def held_cpus(name: str, backend: str = "") -> set[int]:
     """CPUs that running pinned VMs other than *name* hold."""
     from .qemu_run import is_running
 
@@ -210,7 +210,7 @@ def held_cpus(name: str) -> set[int]:
             vm = VMInfo.load(peer)
         except (VMNotFound, OSError, ValueError):
             continue
-        if not vm.pin_cpus or not is_running(vm):
+        if vm.backend != backend or not vm.pin_cpus or not is_running(vm):
             continue
         try:
             held.update(parse_cpulist(vm.pin_cpus))
@@ -308,7 +308,7 @@ def launch_prefix(plan: Plan | None) -> list[str]:
     return ["taskset", "-c", format_cpulist(plan.cpus)]
 
 
-def _vcpu_threads(vm: VMInfo) -> list[int]:
+def vcpu_threads(vm: VMInfo) -> list[int]:
     """The vCPU thread ids, in vCPU order, from QMP."""
     from .vm_commands import qmp_execute
 
@@ -362,7 +362,7 @@ def apply(vm: VMInfo, plan: Plan) -> bool:
     affinity of the thread that starts them, which is never a vCPU.
     """
     try:
-        vcpu_tids = _vcpu_threads(vm)
+        vcpu_tids = vcpu_threads(vm)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
         print(
             f"warning: {vm.name} left unpinned: QMP query-cpus-fast "

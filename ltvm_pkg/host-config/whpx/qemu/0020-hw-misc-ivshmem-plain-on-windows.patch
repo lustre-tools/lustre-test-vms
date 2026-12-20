@@ -1,0 +1,150 @@
+From 00876011501936a01f8ca6d365722b4fcb8f64b8 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:11:04 -0600
+Subject: [PATCH] hw/misc: build ivshmem-plain on Windows
+
+The plain PCI device maps a memory backend directly into BAR 2.
+Windows can supply that memory without eventfd, POSIX fd passing
+or a shared memory server. Keep the doorbell device unavailable
+on Windows.
+
+Reuse the non-Linux ivshmem build changes from the ltvm macOS
+QEMU patch where the platforms share a constraint.
+---
+ hw/misc/Kconfig       |  2 +-
+ hw/misc/ivshmem-pci.c | 23 +++++++++++++++++++++++
+ meson.build           |  5 +++--
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 685b7ff..978a81a 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -79,7 +79,7 @@ config MACIO
+ config IVSHMEM_DEVICE
+     bool
+     default y if PCI_DEVICES
+-    depends on PCI && LINUX && IVSHMEM && MSI_NONBROKEN
++    depends on PCI && IVSHMEM && MSI_NONBROKEN
+
+ config IVSHMEM_FLAT_DEVICE
+     bool
+diff --git a/hw/misc/ivshmem-pci.c b/hw/misc/ivshmem-pci.c
+index 372e9dc..39596cd 100644
+--- a/hw/misc/ivshmem-pci.c
++++ b/hw/misc/ivshmem-pci.c
+@@ -250,6 +250,7 @@ static const MemoryRegionOps ivshmem_mmio_ops = {
+     },
+ };
+
++#ifndef _WIN32
+ static void ivshmem_vector_notify(void *opaque)
+ {
+     MSIVector *entry = opaque;
+@@ -272,6 +273,8 @@ static void ivshmem_vector_notify(void *opaque)
+     }
+ }
+
++#endif
++
+ static int ivshmem_vector_unmask(PCIDevice *dev, unsigned vector,
+                                  MSIMessage msg)
+ {
+@@ -351,6 +354,7 @@ static void ivshmem_vector_poll(PCIDevice *dev,
+ static void watch_vector_notifier(IVShmemState *s, EventNotifier *n,
+                                  int vector)
+ {
++#ifndef _WIN32
+     int eventfd = event_notifier_get_fd(n);
+
+     assert(!s->msi_vectors[vector].pdev);
+@@ -358,6 +362,7 @@ static void watch_vector_notifier(IVShmemState *s, EventNotifier *n,
+
+     qemu_set_fd_handler(eventfd, ivshmem_vector_notify,
+                         NULL, &s->msi_vectors[vector]);
++#endif
+ }
+
+ static void ivshmem_add_eventfd(IVShmemState *s, int posn, int i)
+@@ -544,7 +549,18 @@ static void process_msg_connect(IVShmemState *s, uint16_t posn, int fd,
+     vector = peer->nb_eventfds++;
+
+     IVSHMEM_DPRINTF("eventfds[%d][%d] = %d\n", posn, vector, fd);
++#ifdef CONFIG_EVENTFD
+     event_notifier_init_fd(&peer->eventfds[vector], fd);
++#else
++    /*
++     * A peer's vector has to be an eventfd (see event_notifier.h); only
++     * ivshmem-plain, which has no peers, works without them.
++     */
++    peer->nb_eventfds--;
++    error_setg(errp, "ivshmem doorbells need eventfd, which this host lacks");
++    close(fd);
++    return;
++#endif
+
+     /* msix/irqfd poll non block */
+     if (!qemu_set_blocking(fd, false, errp)) {
+@@ -944,6 +960,7 @@ static void ivshmem_exit(PCIDevice *dev)
+     migrate_del_blocker(&s->migration_blocker);
+
+     if (memory_region_is_mapped(s->ivshmem_bar2)) {
++#ifndef _WIN32
+         if (!s->hostmem) {
+             void *addr = memory_region_get_ram_ptr(s->ivshmem_bar2);
+             int fd;
+@@ -956,6 +973,7 @@ static void ivshmem_exit(PCIDevice *dev)
+             fd = memory_region_get_fd(s->ivshmem_bar2);
+             close(fd);
+         }
++#endif
+
+         vmstate_unregister_ram(s->ivshmem_bar2, DEVICE(dev));
+     }
+@@ -1085,6 +1103,7 @@ static const TypeInfo ivshmem_plain_info = {
+     .class_init    = ivshmem_plain_class_init,
+ };
+
++#ifndef _WIN32
+ static const VMStateDescription ivshmem_doorbell_vmsd = {
+     .name = TYPE_IVSHMEM_DOORBELL,
+     .version_id = 0,
+@@ -1145,11 +1164,15 @@ static const TypeInfo ivshmem_doorbell_info = {
+     .class_init    = ivshmem_doorbell_class_init,
+ };
+
++#endif
++
+ static void ivshmem_register_types(void)
+ {
+     type_register_static(&ivshmem_common_info);
+     type_register_static(&ivshmem_plain_info);
++#ifndef _WIN32
+     type_register_static(&ivshmem_doorbell_info);
++#endif
+ }
+
+ type_init(ivshmem_register_types)
+diff --git a/meson.build b/meson.build
+index 35e10d8..3a3c6f5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -3275,7 +3275,8 @@ disassemblers = {
+   'loongarch' : ['CONFIG_LOONGARCH_DIS'],
+ }
+
+-have_ivshmem = config_host_data.get('CONFIG_EVENTFD')
++# ivshmem-plain needs neither eventfd nor fd passing.
++have_ivshmem = config_host_data.get('CONFIG_EVENTFD') or host_os == 'windows'
+ host_kconfig = \
+   (get_option('fuzzing') ? ['CONFIG_FUZZ=y'] : []) + \
+   (have_tpm ? ['CONFIG_TPM=y'] : []) + \
+@@ -4640,7 +4641,7 @@ if have_tools
+     endif
+   endif
+
+-  if have_ivshmem
++  if config_host_data.get('CONFIG_EVENTFD')
+     subdir('contrib/ivshmem-client')
+     subdir('contrib/ivshmem-server')
+   endif
