@@ -1838,10 +1838,8 @@ def launch_qemu(
     if vm.backend:
         # Its memory is Windows', which this WSL VM's budget does not
         # describe, so nothing here is admitted or waited for.
-        if incoming:
-            die(f"{vm.name}: a whpx guest cannot load a memory snapshot")
         with _launch_lock():
-            _start_qemu(vm)
+            _start_qemu(vm, incoming=incoming)
         return
 
     # Outside the launch lock, which every user's starts share: the
@@ -2126,7 +2124,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     kernel = Path(vm.kernel)
 
     if vm.backend:
-        _start_qemu_whpx(vm, boot_args, kernel)
+        _start_qemu_whpx(vm, boot_args, kernel, incoming=incoming)
         return
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
@@ -2617,7 +2615,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
 
 
-def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
+def _start_qemu_whpx(
+    vm: VMInfo, boot_args: str, kernel: Path, *, incoming: bool = False
+) -> None:
     """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
 
     No tap, no vhost, no cgroup scope and no second QMP monitor: the
@@ -2628,6 +2628,8 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         die(f"{vm.name}: {problem}")
     try:
         whpx.ensure_qemu()
+        if incoming and "snapshot" not in whpx.qemu_features():
+            die(f"{vm.name}: its Windows QEMU lacks the snapshot feature")
         problem = whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
@@ -2642,7 +2644,9 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         "-name",
         vm.name,
         "-machine",
-        f"q35,accel={whpx.accel()}",
+        "q35",
+        "-accel",
+        whpx.accel(),
         "-cpu",
         "host",
         *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),
@@ -2689,6 +2693,8 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
     qemu_args += host_dump.qemu_args(vm)
+    if incoming:
+        qemu_args += ["-S", "-incoming", "defer"]
     qemu_args = whpx.windows_args(qemu_args)
 
     _prepare_log(vm)

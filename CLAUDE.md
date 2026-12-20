@@ -1825,8 +1825,8 @@ Verified 2026-09-11 by running the whole lifecycle as a non-root user.
 guest as a Windows QEMU on the Windows Hypervisor Platform rather than
 as a KVM guest nested in WSL: about twice as fast on sanity, 2.6 times
 on metadata.  `ltvm_pkg/whpx.py` holds everything specific to it and
-[docs/WHPX.md](docs/WHPX.md) the setup, the design and what it cannot
-do (memory snapshots, passthrough, shmrdma, pinning).  It runs ltvm's
+[docs/WHPX.md](docs/WHPX.md) the setup, design, snapshot support and
+limits.  It runs ltvm's
 own QEMU for Windows, fetched into the store on first use: upstream
 plus the patches in `ltvm_pkg/host-config/whpx/qemu/` (memory given
 back to Windows, NMI), built by `build-qemu.sh` there and pinned by

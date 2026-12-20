@@ -113,10 +113,23 @@ def store() -> Path:
 
 
 def accel() -> str:
-    """QEMU's accel= value: whpx, plus any ``[whpx] accel_options``
-    (LTVM_WHPX_ACCEL_OPTIONS), such as ``hyperv=off``."""
+    """QEMU's -accel value, including any site or environment options."""
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
-    return f"whpx,{extra}" if extra else "whpx"
+    options = extra.split(",") if extra else []
+    if "snapshot" in qemu_features() and not any(
+        option.startswith("snapshot=") for option in options
+    ):
+        options.append("snapshot=auto")
+    return ",".join([BACKEND, *options])
+
+
+def running_accel(vm: vm_state.VMInfo) -> str:
+    """The WHPX options of the Windows QEMU launched through WSL."""
+    argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
+    try:
+        return os.fsdecode(argv[argv.index(b"-accel") + 1])
+    except (ValueError, IndexError) as e:
+        raise WhpxError("cannot find the running QEMU's -accel option") from e
 
 
 def bundled_qemu_dir() -> Path:
@@ -143,7 +156,7 @@ def qemu_binary() -> str:
 def qemu_features() -> frozenset[str]:
     """What the QEMU in use can do beyond upstream, from its LTVM-QEMU
     file: ``ram-discard`` (guest memory given back to Windows) and
-    ``nmi``.  A stock QEMU has no such file and none of them."""
+    ``nmi`` and ``snapshot``. A stock QEMU has no such file and none of them."""
     try:
         text = (qemu_dir() / "LTVM-QEMU").read_text()
     except OSError:

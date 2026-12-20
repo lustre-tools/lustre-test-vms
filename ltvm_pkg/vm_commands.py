@@ -3325,7 +3325,7 @@ def run_state(vm: VMInfo) -> str | None:
     to is_running(), which only looks at the process.
     """
     path = vm.socket_path
-    if not os.access(path, os.R_OK | os.W_OK):
+    if vm.backend != whpx.BACKEND and not os.access(path, os.R_OK | os.W_OK):
         return None
     try:
         status = qmp_execute(path, "query-status", timeout=2)
