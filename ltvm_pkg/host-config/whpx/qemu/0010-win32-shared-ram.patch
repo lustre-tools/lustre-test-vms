@@ -1,0 +1,153 @@
+From 3ac8bf6879825edc28c62a4c6bc63865c2149027 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:05:41 -0600
+Subject: [PATCH] backends: allocate shared guest RAM sections on Windows
+
+---
+ backends/hostmem-win32-shared.c       | 80 +++++++++++++++++++++++++++
+ backends/meson.build                  |  4 +-
+ include/system/hostmem-win32-shared.h | 11 ++++
+ qapi/qom.json                         |  3 +
+ 4 files changed, 97 insertions(+), 1 deletion(-)
+ create mode 100644 backends/hostmem-win32-shared.c
+ create mode 100644 include/system/hostmem-win32-shared.h
+
+diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
+new file mode 100644
+index 0000000..090681e
+--- /dev/null
++++ b/backends/hostmem-win32-shared.c
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "system/hostmem-win32-shared.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(Win32SharedMemory, MEMORY_BACKEND_WIN32_SHARED)
++
++struct Win32SharedMemory {
++    HostMemoryBackend parent;
++    HANDLE section;
++    void *view;
++};
++
++HANDLE win32_shared_memory_handle(HostMemoryBackend *backend)
++{
++    return MEMORY_BACKEND_WIN32_SHARED(backend)->section;
++}
++
++static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
++{
++    Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(backend);
++    g_autofree char *name = host_memory_backend_get_name(backend);
++    uint64_t size = backend->size;
++
++    if (!size || size % qemu_real_host_page_size()) {
++        error_setg(errp, "memory size must be a multiple of host page size");
++        return false;
++    }
++
++    s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
++                                    size >> 32, (DWORD)size, NULL);
++    if (!s->section) {
++        error_setg_win32(errp, GetLastError(),
++                         "cannot create guest RAM section");
++        return false;
++    }
++    s->view = MapViewOfFile(s->section, FILE_MAP_ALL_ACCESS, 0, 0, size);
++    if (!s->view) {
++        error_setg_win32(errp, GetLastError(), "cannot map guest RAM section");
++        return false;
++    }
++
++    memory_region_init_ram_ptr(&backend->mr, OBJECT(backend), name, size,
++                               s->view);
++    return true;
++}
++
++static void win32_shared_finalize(Object *obj)
++{
++    Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(obj);
++
++    if (s->view) {
++        UnmapViewOfFile(s->view);
++    }
++    if (s->section) {
++        CloseHandle(s->section);
++    }
++}
++
++static void win32_shared_class_init(ObjectClass *oc, const void *data)
++{
++    MEMORY_BACKEND_CLASS(oc)->alloc = win32_shared_alloc;
++}
++
++static const TypeInfo win32_shared_info = {
++    .name = TYPE_MEMORY_BACKEND_WIN32_SHARED,
++    .parent = TYPE_MEMORY_BACKEND,
++    .instance_size = sizeof(Win32SharedMemory),
++    .instance_finalize = win32_shared_finalize,
++    .class_init = win32_shared_class_init,
++};
++
++static void win32_shared_register_types(void)
++{
++    type_register_static(&win32_shared_info);
++}
++
++type_init(win32_shared_register_types)
+diff --git a/backends/meson.build b/backends/meson.build
+index 224e967..d737a83 100644
+--- a/backends/meson.build
++++ b/backends/meson.build
+@@ -13,7 +13,9 @@ if have_hmp
+   system_ss.add(files('cryptodev-hmp-cmds.c'))
+ endif
+ 
+-if host_os != 'windows'
++if host_os == 'windows'
++  system_ss.add(files('hostmem-win32-shared.c'))
++else
+   system_ss.add(files('rng-random.c'))
+   if host_os != 'emscripten'
+     system_ss.add(files('hostmem-file.c'))
+diff --git a/include/system/hostmem-win32-shared.h b/include/system/hostmem-win32-shared.h
+new file mode 100644
+index 0000000..54c87d5
+--- /dev/null
++++ b/include/system/hostmem-win32-shared.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HOSTMEM_WIN32_SHARED_H
++#define HOSTMEM_WIN32_SHARED_H
++
++#include "system/hostmem.h"
++
++#define TYPE_MEMORY_BACKEND_WIN32_SHARED "memory-backend-win32-shared"
++
++HANDLE win32_shared_memory_handle(HostMemoryBackend *backend);
++
++#endif
+diff --git a/qapi/qom.json b/qapi/qom.json
+index b8237a9..bb9e45a 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -1289,6 +1289,7 @@
+     { 'name': 'memory-backend-memfd',
+       'if': 'CONFIG_LINUX' },
+     'memory-backend-ram',
++    { 'name': 'memory-backend-win32-shared', 'if': 'CONFIG_WIN32' },
+     { 'name': 'memory-backend-shm',
+       'if': 'CONFIG_POSIX' },
+     'monitor-hmp',
+@@ -1368,6 +1369,8 @@
+       'memory-backend-memfd':       { 'type': 'MemoryBackendMemfdProperties',
+                                       'if': 'CONFIG_LINUX' },
+       'memory-backend-ram':         'MemoryBackendProperties',
++      'memory-backend-win32-shared': { 'type': 'MemoryBackendProperties',
++                                      'if': 'CONFIG_WIN32' },
+       'memory-backend-shm':         { 'type': 'MemoryBackendShmProperties',
+                                       'if': 'CONFIG_POSIX' },
+       'monitor-hmp':                'MonitorHMPProperties',

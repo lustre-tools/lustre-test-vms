@@ -1927,7 +1927,7 @@ def _launch_wait(
 def _shmrdma_preflight(vm: VMInfo) -> None:
     """Refuse *vm* if the host or its image lacks what its shmrdma
     device, shmnet NICs or --host-node need, and start ltvm's shmrdmad
-    for it if it uses that one."""
+    on native hosts."""
     from . import shmrdma_req
 
     feats = shmrdma_req.features_of(
@@ -1949,10 +1949,11 @@ def _shmrdma_preflight(vm: VMInfo) -> None:
         feats,
         target if rdma and vm.image else None,
         arch=vm.arch or None,
+        backend=vm.backend,
     )
     if why:
         die(f"{vm.name}: {why}")
-    if vm.shared_ram:
+    if vm.shared_ram and not vm.backend:
         shmrdma.start_for(vm)
 
 
@@ -2620,12 +2621,13 @@ def _start_qemu_whpx(
 ) -> None:
     """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
 
-    The NICs are ports on ltvm-vswitch and the QMP monitors use TCP.
+    Ordinary Ethernet NICs are ports on ltvm-vswitch. Shared-memory
+    devices send their queue and RAM handles to the Windows shmrdmad.
     """
     from . import p2pmem, whpx_placement
     from .vm_commands import qmp_execute
 
-    problem = whpx.host_problem() or whpx.vm_problem(vm)
+    problem = whpx.host_problem()
     if problem:
         die(f"{vm.name}: {problem}")
     try:
@@ -2635,23 +2637,39 @@ def _start_qemu_whpx(
             die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
         if incoming and "snapshot" not in whpx.qemu_features():
             die(f"{vm.name}: its Windows QEMU lacks the snapshot feature")
-        problem = whpx.memory_problem(vm)
+        problem = whpx.vm_problem(vm) or whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
+        _shmrdma_preflight(vm)
         whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
+        shm_endpoint = whpx.ensure_shmrdmad() if vm.shared_ram else None
     except whpx.WhpxError as e:
         die(f"{vm.name}: {e}")
 
     mtu = f",host_mtu={whpx.GUEST_MTU}"
+    machine = "q35"
+    memory_args = []
+    shm_device = ""
+    if shm_endpoint:
+        pipe, pid = shm_endpoint
+        machine += ",memory-backend=ram0"
+        memory_args = [
+            "-object",
+            f"memory-backend-win32-shared,id=ram0,size={vm.mem}M",
+        ]
+        shm_device = (
+            f"virtio-win32-shm-pci,memdev=ram0,pipe={pipe},daemon-pid={pid}"
+        )
     qemu_args = [
         whpx.qemu_binary(),
         "-name",
         vm.name,
         "-machine",
-        "q35",
+        machine,
         "-accel",
         accel,
+        *memory_args,
         "-cpu",
         "host",
         *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),
@@ -2687,6 +2705,12 @@ def _start_qemu_whpx(
         f"tcp:127.0.0.1:{whpx.qmp_port(vm)},server=on,wait=off",
     ]
     for idx, nic, _tap, mac in vm.extra_nics():
+        if nic.on_switch:
+            tso = "on" if nic.tso else "off"
+            qemu_args += ["-device", f"{shm_device},net=on,mac={mac},tso={tso}"]
+            if nic.type == "shmrdma":
+                qemu_args += ["-device", f"{shm_device},tag=shmrdma@eth{idx}"]
+            continue
         qemu_args += [
             "-netdev",
             whpx.netdev(f"net{idx}"),
@@ -2694,6 +2718,8 @@ def _start_qemu_whpx(
             f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
             + speed_device_opts(nic.speed),
         ]
+    if vm.shmrdma:
+        qemu_args += ["-device", f"{shm_device},tag=shmrdma"]
     qemu_args += data_disk_args(vm)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)

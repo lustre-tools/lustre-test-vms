@@ -1,0 +1,512 @@
+From 75768e12f8eca6e93ea27765afb19a5ead742408 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:29:27 -0600
+Subject: [PATCH] virtio: share RDMA and Ethernet queues with a Windows backend
+
+---
+ hw/virtio/meson.build                  |   5 +
+ hw/virtio/virtio-win32-shm.c           | 418 +++++++++++++++++++++++++
+ include/hw/virtio/win32-shm-protocol.h |  53 ++++
+ 3 files changed, 476 insertions(+)
+ create mode 100644 hw/virtio/virtio-win32-shm.c
+ create mode 100644 include/hw/virtio/win32-shm-protocol.h
+
+diff --git a/hw/virtio/meson.build b/hw/virtio/meson.build
+index b59f455..a0a8108 100644
+--- a/hw/virtio/meson.build
++++ b/hw/virtio/meson.build
+@@ -66,6 +66,11 @@ system_virtio_ss.add(when: 'CONFIG_VIRTIO_NSM', if_true: [files('cbor-helpers.c'
+ system_virtio_ss.add(when: 'CONFIG_VHOST_USER_SCMI', if_true: files('vhost-user-scmi.c'))
+ 
+ virtio_pci_ss = ss.source_set()
++
++if host_os == 'windows'
++  virtio_pci_ss.add(files('virtio-win32-shm.c'))
++endif
++
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_VSOCK', if_true: files('vhost-vsock-pci.c'))
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_VSOCK', if_true: files('vhost-user-vsock-pci.c'))
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk-pci.c'))
+diff --git a/hw/virtio/virtio-win32-shm.c b/hw/virtio/virtio-win32-shm.c
+new file mode 100644
+index 0000000..d4824f5
+--- /dev/null
++++ b/hw/virtio/virtio-win32-shm.c
+@@ -0,0 +1,418 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/virtio/virtio.h"
++#include "hw/virtio/virtio-pci.h"
++#include "hw/virtio/win32-shm-protocol.h"
++#include "migration/vmstate.h"
++#include "net/net.h"
++#include "standard-headers/linux/virtio_fs.h"
++#include "standard-headers/linux/virtio_net.h"
++#include "system/hostmem-win32-shared.h"
++#include "system/physmem.h"
++#include "system/system.h"
++
++#define TYPE_VIRTIO_WIN32_SHM "virtio-win32-shm-device"
++#define TYPE_VIRTIO_WIN32_SHM_PCI "virtio-win32-shm-pci-base"
++
++OBJECT_DECLARE_SIMPLE_TYPE(VirtIOWinShm, VIRTIO_WIN32_SHM)
++OBJECT_DECLARE_SIMPLE_TYPE(VirtIOWinShmPCI, VIRTIO_WIN32_SHM_PCI)
++
++struct VirtIOWinShm {
++    VirtIODevice parent;
++    HostMemoryBackend *memdev;
++    char *pipe_path;
++    char *tag;
++    uint32_t daemon_pid;
++    MACAddr mac;
++    uint16_t mtu;
++    bool net;
++    bool tso;
++    bool active;
++    bool paused;
++    HANDLE pipe;
++    HANDLE kick;
++    HANDLE call;
++    unsigned queues;
++    hwaddr used_addr[WIN_SHM_QUEUES];
++    uint16_t last_used[WIN_SHM_QUEUES];
++};
++
++struct VirtIOWinShmPCI {
++    VirtIOPCIProxy parent;
++    VirtIOWinShm dev;
++};
++
++typedef struct WinShmRegions {
++    MemoryListener listener;
++    MemoryRegion *ram;
++    WinShmRequest *request;
++    bool overflow;
++} WinShmRegions;
++
++static void win_shm_region_add(MemoryListener *listener,
++                               MemoryRegionSection *section)
++{
++    WinShmRegions *regions = container_of(listener, WinShmRegions, listener);
++    WinShmRequest *req = regions->request;
++    WinShmRegion *r;
++
++    if (section->mr != regions->ram) {
++        return;
++    }
++    if (req->nregions == WIN_SHM_REGIONS) {
++        regions->overflow = true;
++        return;
++    }
++    r = &req->regions[req->nregions++];
++    r->gpa = section->offset_within_address_space;
++    r->offset = section->offset_within_region;
++    r->size = int128_get64(section->size);
++}
++
++static bool win_shm_io(HANDLE pipe, bool write, void *buf, DWORD len)
++{
++    OVERLAPPED op = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
++    DWORD done = 0;
++    bool ok;
++
++    if (!op.hEvent) {
++        return false;
++    }
++    ok = write ? WriteFile(pipe, buf, len, &done, &op)
++               : ReadFile(pipe, buf, len, &done, &op);
++    if (!ok && GetLastError() == ERROR_IO_PENDING) {
++        if (WaitForSingleObject(op.hEvent, 5000) == WAIT_OBJECT_0) {
++            ok = GetOverlappedResult(pipe, &op, &done, FALSE);
++        } else {
++            CancelIoEx(pipe, &op);
++            GetOverlappedResult(pipe, &op, &done, TRUE);
++        }
++    }
++    CloseHandle(op.hEvent);
++    return ok && done == len;
++}
++
++static bool win_shm_command(VirtIOWinShm *s, enum WinShmCommand cmd)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++    WinShmRequest req = {
++        .version = WIN_SHM_VERSION,
++        .command = cmd,
++    };
++    uint32_t reply;
++
++    if (cmd == WIN_SHM_START) {
++        MemoryRegion *ram = host_memory_backend_get_memory(s->memdev);
++        WinShmRegions regions = {
++            .listener = {
++                .name = "win32-shm",
++                .region_add = win_shm_region_add,
++            },
++            .ram = ram,
++            .request = &req,
++        };
++
++        req.kind = s->net ? WIN_SHM_NET : WIN_SHM_RDMA;
++        req.features = vdev->guest_features;
++        req.section = (uintptr_t)win32_shared_memory_handle(s->memdev);
++        req.ram_size = memory_region_size(ram);
++        req.kick_event = (uintptr_t)s->kick;
++        req.call_event = (uintptr_t)s->call;
++        memory_listener_register(&regions.listener, &address_space_memory);
++        memory_listener_unregister(&regions.listener);
++        if (!req.nregions || regions.overflow) {
++            error_report("win32-shm: unsupported guest RAM layout");
++            return false;
++        }
++
++        for (unsigned i = 0; i < s->queues; i++) {
++            req.queues[i] = (WinShmQueue) {
++                .desc = virtio_queue_get_desc_addr(vdev, i),
++                .avail = virtio_queue_get_avail_addr(vdev, i),
++                .used = virtio_queue_get_used_addr(vdev, i),
++                .size = virtio_queue_get_num(vdev, i),
++            };
++            s->used_addr[i] = req.queues[i].used + 2;
++            s->last_used[i] = lduw_le_phys(&address_space_memory,
++                                          s->used_addr[i]);
++        }
++    }
++
++    if (!win_shm_io(s->pipe, true, &req, sizeof(req)) ||
++        !win_shm_io(s->pipe, false, &reply, sizeof(reply)) || reply) {
++        error_report("win32-shm: daemon failed command %u", cmd);
++        return false;
++    }
++    return true;
++}
++
++static void win_shm_kick(VirtIODevice *vdev, VirtQueue *vq)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(vdev);
++
++    if (s->active && !s->paused) {
++        SetEvent(s->kick);
++    }
++}
++
++static void win_shm_call(void *opaque)
++{
++    VirtIOWinShm *s = opaque;
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++
++    if (s->active && !s->paused) {
++        for (unsigned i = 0; i < s->queues; i++) {
++            uint16_t used = lduw_le_phys(&address_space_memory,
++                                         s->used_addr[i]);
++
++            if (used != s->last_used[i]) {
++                s->last_used[i] = used;
++                virtio_notify(vdev, virtio_get_queue(vdev, i));
++            }
++        }
++    }
++}
++
++static uint64_t win_shm_features(VirtIODevice *vdev, uint64_t f, Error **errp)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(vdev);
++    uint64_t features = 1ULL << VIRTIO_F_VERSION_1;
++
++    if (s->net) {
++        features |= (1ULL << VIRTIO_NET_F_MAC) |
++                    (1ULL << VIRTIO_NET_F_MTU) |
++                    (1ULL << VIRTIO_NET_F_MRG_RXBUF) |
++                    (1ULL << VIRTIO_NET_F_CSUM) |
++                    (1ULL << VIRTIO_NET_F_GUEST_CSUM) |
++                    (1ULL << VIRTIO_NET_F_HOST_TSO4) |
++                    (1ULL << VIRTIO_NET_F_HOST_TSO6);
++        if (s->tso) {
++            features |= (1ULL << VIRTIO_NET_F_GUEST_TSO4) |
++                        (1ULL << VIRTIO_NET_F_GUEST_TSO6);
++        }
++    }
++    return features;
++}
++
++static void win_shm_get_config(VirtIODevice *vdev, uint8_t *config)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(vdev);
++
++    if (s->net) {
++        struct virtio_net_config netcfg = { .mtu = cpu_to_le16(s->mtu) };
++
++        memcpy(netcfg.mac, s->mac.a, sizeof(netcfg.mac));
++        memcpy(config, &netcfg, sizeof(netcfg));
++    } else {
++        struct virtio_fs_config fscfg = {
++            .num_request_queues = cpu_to_le32(WIN_SHM_QUEUES - 1),
++        };
++
++        memcpy(fscfg.tag, s->tag, strlen(s->tag));
++        memcpy(config, &fscfg, sizeof(fscfg));
++    }
++}
++
++static int win_shm_set_status(VirtIODevice *vdev, uint8_t status)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(vdev);
++    bool ok = true;
++
++    if (virtio_device_should_start(vdev, status)) {
++        if (!s->active) {
++            ok = win_shm_command(s, WIN_SHM_START);
++            s->active = ok;
++        } else if (s->paused) {
++            ok = win_shm_command(s, WIN_SHM_RESUME);
++            s->paused = !ok;
++            if (ok) {
++                win_shm_call(s);
++            }
++        }
++    } else if (s->active && !(status & VIRTIO_CONFIG_S_DRIVER_OK)) {
++        ok = win_shm_command(s, WIN_SHM_RESET);
++        ResetEvent(s->call);
++        s->active = s->paused = false;
++    } else if (s->active && !s->paused) {
++        ok = win_shm_command(s, WIN_SHM_PAUSE);
++        s->paused = ok;
++    }
++
++    return ok ? 0 : -EIO;
++}
++
++static void win_shm_unrealize(DeviceState *dev)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(dev);
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++
++    qemu_del_wait_object(s->call, win_shm_call, s);
++    CloseHandle(s->pipe);
++    CloseHandle(s->kick);
++    CloseHandle(s->call);
++    for (unsigned i = 0; i < s->queues; i++) {
++        virtio_del_queue(vdev, i);
++    }
++    virtio_cleanup(vdev);
++}
++
++static void win_shm_realize(DeviceState *dev, Error **errp)
++{
++    VirtIOWinShm *s = VIRTIO_WIN32_SHM(dev);
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++    ULONG pid;
++    DWORD flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
++                  SECURITY_IDENTIFICATION;
++
++    if (!s->memdev || !object_dynamic_cast(OBJECT(s->memdev),
++                                          TYPE_MEMORY_BACKEND_WIN32_SHARED)) {
++        error_setg(errp, "win32-shm needs memory-backend-win32-shared");
++        return;
++    }
++    size_t max_tag_len = sizeof_field(struct virtio_fs_config, tag) - 1;
++
++    if (!s->net && (!s->tag || strlen(s->tag) > max_tag_len)) {
++        error_setg(errp, "win32-shm RDMA requires a virtio-fs tag");
++        return;
++    }
++    if (!s->pipe_path || !s->daemon_pid ||
++        !g_str_has_prefix(s->pipe_path, "\\\\.\\pipe\\")) {
++        error_setg(errp, "win32-shm needs a local named pipe and daemon PID");
++        return;
++    }
++
++    s->pipe = CreateFileA(s->pipe_path, GENERIC_READ | GENERIC_WRITE, 0,
++                          NULL, OPEN_EXISTING, flags, NULL);
++    if (s->pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY &&
++        WaitNamedPipeA(s->pipe_path, 5000)) {
++        s->pipe = CreateFileA(s->pipe_path, GENERIC_READ | GENERIC_WRITE, 0,
++                             NULL, OPEN_EXISTING, flags, NULL);
++    }
++    if (s->pipe == INVALID_HANDLE_VALUE) {
++        error_setg_win32(errp, GetLastError(), "win32-shm: open %s",
++                         s->pipe_path);
++        return;
++    }
++    if (!GetNamedPipeServerProcessId(s->pipe, &pid) || pid != s->daemon_pid) {
++        error_setg(errp, "win32-shm: pipe belongs to an unexpected process");
++        CloseHandle(s->pipe);
++        return;
++    }
++
++    s->kick = CreateEventW(NULL, FALSE, FALSE, NULL);
++    s->call = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (!s->kick || !s->call ||
++        qemu_add_wait_object(s->call, win_shm_call, s)) {
++        error_setg(errp, "win32-shm: cannot allocate virtqueue events");
++        if (s->kick) {
++            CloseHandle(s->kick);
++        }
++        if (s->call) {
++            CloseHandle(s->call);
++        }
++        CloseHandle(s->pipe);
++        return;
++    }
++
++    if (s->net) {
++        s->queues = 2;
++        qemu_macaddr_default_if_unset(&s->mac);
++        virtio_init(vdev, VIRTIO_ID_NET, sizeof(struct virtio_net_config));
++    } else {
++        s->queues = WIN_SHM_QUEUES;
++        virtio_init(vdev, VIRTIO_ID_FS, sizeof(struct virtio_fs_config));
++    }
++    for (unsigned i = 0; i < s->queues; i++) {
++        virtio_add_queue(vdev, 256, win_shm_kick);
++    }
++}
++
++static const Property win_shm_props[] = {
++    DEFINE_PROP_LINK("memdev", VirtIOWinShm, memdev,
++                     TYPE_MEMORY_BACKEND, HostMemoryBackend *),
++    DEFINE_PROP_STRING("pipe", VirtIOWinShm, pipe_path),
++    DEFINE_PROP_UINT32("daemon-pid", VirtIOWinShm, daemon_pid, 0),
++    DEFINE_PROP_STRING("tag", VirtIOWinShm, tag),
++    DEFINE_PROP_BOOL("net", VirtIOWinShm, net, false),
++    DEFINE_PROP_MACADDR("mac", VirtIOWinShm, mac),
++    DEFINE_PROP_UINT16("mtu", VirtIOWinShm, mtu, 1500),
++    DEFINE_PROP_BOOL("tso", VirtIOWinShm, tso, true),
++};
++
++static const VMStateDescription win_shm_vmstate = {
++    .name = "virtio-win32-shm",
++    .unmigratable = true,
++};
++
++static void win_shm_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    VirtioDeviceClass *vc = VIRTIO_DEVICE_CLASS(oc);
++
++    dc->vmsd = &win_shm_vmstate;
++    vc->realize = win_shm_realize;
++    vc->unrealize = win_shm_unrealize;
++    vc->get_features = win_shm_features;
++    vc->get_config = win_shm_get_config;
++    vc->set_status = win_shm_set_status;
++    device_class_set_props(dc, win_shm_props);
++}
++
++static const TypeInfo win_shm_info = {
++    .name = TYPE_VIRTIO_WIN32_SHM,
++    .parent = TYPE_VIRTIO_DEVICE,
++    .instance_size = sizeof(VirtIOWinShm),
++    .class_init = win_shm_class_init,
++};
++
++static void win_shm_pci_realize(VirtIOPCIProxy *vpci, Error **errp)
++{
++    VirtIOWinShmPCI *s = VIRTIO_WIN32_SHM_PCI(vpci);
++
++    uint16_t pci_class = s->dev.net ? PCI_CLASS_NETWORK_ETHERNET
++                                    : PCI_CLASS_STORAGE_OTHER;
++
++    pci_config_set_class(PCI_DEVICE(vpci)->config, pci_class);
++    vpci->nvectors = WIN_SHM_QUEUES + 1;
++    qdev_realize(DEVICE(&s->dev), BUS(&vpci->bus), errp);
++}
++
++static void win_shm_pci_class_init(ObjectClass *oc, const void *data)
++{
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
++
++    VIRTIO_PCI_CLASS(oc)->realize = win_shm_pci_realize;
++    pc->vendor_id = PCI_VENDOR_ID_REDHAT_QUMRANET;
++    pc->class_id = PCI_CLASS_OTHERS;
++}
++
++static void win_shm_pci_init(Object *obj)
++{
++    VirtIOWinShmPCI *s = VIRTIO_WIN32_SHM_PCI(obj);
++
++    virtio_instance_init_common(obj, &s->dev, sizeof(s->dev),
++                                TYPE_VIRTIO_WIN32_SHM);
++}
++
++static const VirtioPCIDeviceTypeInfo win_shm_pci_info = {
++    .base_name = TYPE_VIRTIO_WIN32_SHM_PCI,
++    .non_transitional_name = "virtio-win32-shm-pci",
++    .instance_size = sizeof(VirtIOWinShmPCI),
++    .instance_init = win_shm_pci_init,
++    .class_init = win_shm_pci_class_init,
++};
++
++static void win_shm_register_types(void)
++{
++    type_register_static(&win_shm_info);
++    virtio_pci_types_register(&win_shm_pci_info);
++}
++
++type_init(win_shm_register_types)
+diff --git a/include/hw/virtio/win32-shm-protocol.h b/include/hw/virtio/win32-shm-protocol.h
+new file mode 100644
+index 0000000..fae5fa0
+--- /dev/null
++++ b/include/hw/virtio/win32-shm-protocol.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef WIN32_SHM_PROTOCOL_H
++#define WIN32_SHM_PROTOCOL_H
++
++#include <stdint.h>
++
++#define WIN_SHM_VERSION 1
++#define WIN_SHM_REGIONS 8
++#define WIN_SHM_QUEUES 3
++
++enum WinShmCommand {
++    WIN_SHM_START = 1,
++    WIN_SHM_RESET,
++    WIN_SHM_PAUSE,
++    WIN_SHM_RESUME,
++};
++
++enum WinShmKind {
++    WIN_SHM_RDMA,
++    WIN_SHM_NET,
++};
++
++typedef struct WinShmRegion {
++    uint64_t gpa;
++    uint64_t size;
++    uint64_t offset;
++} WinShmRegion;
++
++typedef struct WinShmQueue {
++    uint64_t desc;
++    uint64_t avail;
++    uint64_t used;
++    uint32_t size;
++    uint32_t reserved;
++} WinShmQueue;
++
++typedef struct WinShmRequest {
++    uint32_t version;
++    uint32_t command;
++    uint32_t kind;
++    uint32_t nregions;
++    uint64_t features;
++    uint64_t section;
++    uint64_t ram_size;
++    uint64_t kick_event;
++    uint64_t call_event;
++    WinShmRegion regions[WIN_SHM_REGIONS];
++    WinShmQueue queues[WIN_SHM_QUEUES];
++} WinShmRequest;
++
++_Static_assert(sizeof(WinShmRequest) == 344, "WinShmRequest wire size");
++
++#endif

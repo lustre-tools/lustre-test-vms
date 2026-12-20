@@ -84,7 +84,7 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   boot watcher are unchanged.
 - **QMP** is TCP on 127.0.0.1 instead of a Unix socket.
   `qmp_execute()` finds the port from the VM's `.info`.
-- **Network.**  Every guest NIC is a TCP connection (QEMU's `-netdev
+- **Network.**  Management, TCP and SoftRoCE NICs use TCP connections (QEMU's `-netdev
   stream`) to `ltvm-vswitch`, a small learning switch that runs on
   Windows, so traffic between guests does not leave Windows.  One tap
   on ltvm's bridge, `ltvm-whpx0`, is joined to the switch by
@@ -95,13 +95,37 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
   the last VM stops.  If the switch dies, start any whpx VM and it
   comes back; running guests reconnect by themselves.
-- **MTU.**  The links have no segmentation offload, so the guests'
-  NICs advertise an MTU of 65521.  At 1500 a 300 MB Lustre write took
+- **MTU.**  The switch links have no segmentation offload, so their
+  guest NICs advertise an MTU of 65521.  At 1500 a 300 MB Lustre write took
   three times as long.
 - **Fast cores.**  On a CPU with performance and efficiency cores
   Windows puts a windowless QEMU on the efficiency cores, which cost a
   factor of 2.6 on metadata tests.  ltvm pins each QEMU and the switch
   to the cores of the highest efficiency class.
+
+## RDMA and shared-memory NICs
+
+`--nic softroce` adds a virtio-net NIC on `ltvm-vswitch`. The guest
+configures RXE at boot and selects LNet `o2ib` on that NIC. A Rocky 9
+pair passed `ibv_rc_pingpong` and Lustre sanity tests 1 through 5.
+See [SoftRoCE setup](SOFTROCE_SETUP.md) for the verbs test.
+
+The `shmrdma` QEMU feature and its bundled `shmrdmad.exe` enable
+`--nic shmnet`, `--nic shmrdma` and `--shmrdma`. For a bundle built
+locally, set `[whpx] qemu` to its directory or use `LTVM_WHPX_QEMU`
+for a single VM. The standard 11.2.0-1 bundle predates this feature.
+
+```sh
+ltvm cluster create co1 rocky9 mgs+mds+oss:co1-s:1:1 client:co1-c \
+    --backend whpx --nic shmrdma --image-lustre --mount
+```
+
+Substitute `--nic shmnet` to mount over TCP on the shared-memory switch,
+or `--shmrdma` to use RDMA on eth0. The RDMA options require an image
+with `shmrdma.ko`. The switch and the Windows daemon's RDMA ports are
+local to the ltvm user and QEMU bundle that started the VMs.
+See [shmrdma on WHPX](SHMRDMA.md#windows-whpx) for the supported options
+and how the data moves.
 
 ## CPU placement and NUMA
 
@@ -243,8 +267,8 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build names the features it provides. ltvm checks them before enabling
-features that need changes to QEMU. To ship a
+bundle provides. ltvm checks them before enabling features that need
+changes to QEMU. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -256,17 +280,20 @@ The patches are meant for upstream QEMU:
 | `0001` net/socket | Disables Nagle on a connection QEMU accepts.  ltvm's guests all dial the switch, and QEMU already does this on a connection it makes, so it changes nothing here; it matters to two QEMUs joined directly. |
 | `0002` system/physmem | Gives discarded guest RAM back to Windows, which is what page reporting needs. |
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
-| `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
-| `0021` target/i386/whpx | Adds the nested-virt accelerator setting. |
-| `0022` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
 | `0004` target/i386/whpx | Suspends partition time while the guest is stopped. |
 | `0005` io | Allows binary file migration on Windows. |
 | `0006` to `0009` WHPX | Track dirty RAM, preserve vCPU and Hyper-V state, and report whether snapshot mode is available. |
+| `0010` backends | Backs guest RAM with a shareable Windows section. |
+| `0011` hw/virtio | Exposes the shmrdma and shmnet virtio devices over Windows shared RAM. |
+| `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
+| `0021` target/i386/whpx | Adds the nested-virt accelerator setting. |
+| `0022` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
 
 ## What a whpx VM cannot do
 
-- Host PCI passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma` and
-  `--disk-prealloc`.
+- Host PCI passthrough and `--disk-prealloc`.
+- Page reporting with `--nic shmnet`, `--nic shmrdma` or `--shmrdma`.
+- Memory snapshots with Windows shared-memory NICs or shmrdma.
 - Guest reclaim (`--guest-reclaim`), and KSM: Windows has no page
   sharing between processes' private memory.
 - Sharing data disks with a native VM.

@@ -1506,7 +1506,7 @@ def _resolve_os_and_kernel(
             kernel_dir=Path(kernel).parent,
             arch=arch,
         )
-        why = shmrdma_req.refusal(feats, target)
+        why = shmrdma_req.refusal(feats, target, backend=_backend_for(args))
         if why:
             die(why)
     if getattr(args, "p2pmem", "") and shmrdma.image_has_p2pmem(image) is False:
@@ -1553,7 +1553,9 @@ def _check_shmrdma_image(vm: VMInfo, shm: str) -> None:
         arch=vm.arch or None,
         has_kmod=shmrdma.vm_has_kmod(vm),
     )
-    why = shmrdma_req.refusal(shmrdma_req.features_of(shm, [], -1), t)
+    why = shmrdma_req.refusal(
+        shmrdma_req.features_of(shm, [], -1), t, backend=vm.backend
+    )
     if why:
         die(why)
 
@@ -2150,6 +2152,20 @@ def cmd_create(args: argparse.Namespace) -> None:
         return
 
     extra_nic_types, passthrough_bdfs = _validate_create_bounds(args)
+    shmrdma_flag = getattr(args, "shmrdma", "") or ""
+    if _backend_for(args) and (
+        shmrdma_flag or any(nic.on_switch for nic in extra_nic_types)
+    ):
+        from . import whpx
+
+        why = whpx.shared_create_problem(
+            shmrdma_flag,
+            extra_nic_types,
+            getattr(args, "numa_nodes", 0),
+            dry_run,
+        )
+        if why:
+            die(why)
     shared_owner = _validate_failover_disks(args)
     _validate_disk_options(args)
 
@@ -4325,6 +4341,10 @@ def cmd_set(args: argparse.Namespace) -> None:
         problem = numa_problem(
             vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
         ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
+        if vm.backend and not problem and (shm is not None or numa is not None):
+            from . import whpx
+
+            problem = whpx.shm_problem(vm.shmrdma, vm.nics, vm.numa_nodes)
         if problem:
             die(problem)
         if not changes:

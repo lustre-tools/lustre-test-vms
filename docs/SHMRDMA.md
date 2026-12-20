@@ -273,6 +273,9 @@ O_DIRECT I/O through it and checks the data.
 
 ## Requirements
 
+These requirements cover native Linux and macOS VMs. For Windows
+QEMU, see [Windows (WHPX)](#windows-whpx).
+
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these
 features need and `--fix` sets up what it can.  `create` and `start`
 refuse a VM whose features lack one, naming what is missing and that
@@ -309,6 +312,37 @@ it loads, so it runs without them.  Guest RAM is POSIX shared memory
 kqueue and pipes (`shmrdma/daemon/plat_macos.h`).  `--host-node` does
 not apply: macOS has no NUMA nodes.  Intel Macs keep Homebrew's QEMU
 and cannot use these features.
+
+### Windows (WHPX)
+
+Use a Windows QEMU bundle with `shmrdma` in `LTVM-QEMU` and its
+matching `shmrdmad.exe`. The WHPX launch path starts a daemon for the
+user and bundle automatically. It logs under the WHPX store's `log/`
+and exits on its next 30-second idle check after the VMs disconnect. Management NICs still connect to
+`ltvm-vswitch`. Shared-memory switch ports and RDMA peers must use the
+same Windows daemon. A native VM on the WSL side can reach a WHPX VM's
+ordinary NICs but cannot join these shared-memory fabrics.
+
+`--nic shmnet` exposes a virtio-net NIC on the daemon's switch.
+`--nic shmrdma` adds the same NIC plus a `shmrdma@ethN` device.
+`--shmrdma` adds an RDMA device bound to the ordinary eth0. Both RDMA
+forms use the same guest module and verbs provider as native VMs.
+
+WHPX shares guest RAM through a Windows pagefile-backed section.
+QEMU gives the Windows daemon the section handle, the address ranges
+within that section, and handles for kick and call events. The control
+pipe accepts the current Windows user. The daemon maps the section in
+its own process and uses the same ring, Ethernet switch and RDMA code
+as the native daemon. RDMA copies go directly between registered guest
+buffers.
+
+WHPX shared-memory devices currently use a single guest RAM backend and
+one queue pair per Ethernet port. `tso=off` remains available for shmnet.
+Custom Unix sockets, guest NUMA with shared memory, and native daemon
+controls such as `ltvm vm link` and `ltvm vm shmrdmad` do not apply on
+WHPX. WHPX VMs using these devices cannot use page reporting or memory
+snapshots. RDMA to a `--p2pmem` BAR needs separate support to share the BAR in the
+daemon's address table.
 
 ## SMC sockets over shmrdma
 

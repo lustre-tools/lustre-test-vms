@@ -57,8 +57,11 @@ struct fault {
 
 static struct fault g_faults[FAULT_MAX];
 static int g_nfaults;		/* rules in use, under wlock */
+#ifndef _WIN32
 static const char *g_ctl_path;
 static int g_lsock_ctl = -1;
+
+#endif
 
 static uint64_t dev_port_mac(struct vdev *d);
 
@@ -410,6 +413,7 @@ static bool fault_net_drop_copy(struct netport *o, uint64_t flen)
 /* ---------------------------------------------------------------- */
 /* control socket                                                   */
 
+#ifndef _WIN32
 static bool parse_ip(const char *s, uint8_t *gid)
 {
 	struct in_addr a4;
@@ -697,3 +701,5 @@ static void ctl_accept(void)
 	}
 	close(s);
 }
+
+#endif /* !_WIN32 */

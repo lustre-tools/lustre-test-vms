@@ -1425,6 +1425,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     shmrdma_flag = getattr(args, "shmrdma", "") or ""
     host_node = getattr(args, "host_node", -1)
     shared_ram = bool(shmrdma_flag) or any(n.on_switch for n in nic_specs)
+    from . import whpx
+    from .vm_commands import _backend_for
+
+    backend = _backend_for(args)
+    if backend and shared_ram:
+        problem = whpx.shared_create_problem(
+            shmrdma_flag, nic_specs, numa_nodes, getattr(args, "dry_run", False)
+        )
+        if problem:
+            die(problem)
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
@@ -1442,6 +1452,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 getattr(args, "p2pmem", "") or "",
             ),
             arch=_node_arch(os_target, arch),
+            backend=backend,
         )
     )
     if problem:

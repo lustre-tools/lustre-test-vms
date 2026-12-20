@@ -111,6 +111,8 @@ def control_socket(vm: VMInfo, link: Link) -> Path:
     """The control socket of the daemon carrying *link*."""
     from . import shmrdma
 
+    if vm.backend:
+        raise LinkError("the Windows shmrdmad has no link-fault control socket")
     d = shmrdma.daemon_for(vm)
     sock = _own_socket(vm, link.nic)
     if sock and sock not in (str(d.rdma_socket), str(d.net_socket)):
@@ -166,6 +168,8 @@ def set_carrier(vm: VMInfo, link: Link, up: bool) -> None:
     """Raise or drop the carrier of *link*'s NIC in the guest."""
     from .vm_commands import qmp_execute
 
+    if vm.backend and link.on_switch:
+        raise LinkError("WHPX shared-memory NICs have no QMP link control")
     if not link.netdev:
         raise LinkError(
             "eth0 carries ssh: its carrier stays up"

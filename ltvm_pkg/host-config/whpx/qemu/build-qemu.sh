@@ -15,17 +15,23 @@ QEMU_TAG=v11.2.0
 BUILD=2
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
-FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot"
+FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot shmrdma"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
+repo=$(cd "$here/../../../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/ltvm-qemu-win.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 git clone -q --depth 1 --branch "$QEMU_TAG" \
 	https://gitlab.com/qemu-project/qemu.git "$work/qemu"
+mkdir -p "$work/shmrdma/"{daemon,include}
+cp "$repo/shmrdma/daemon/"*.{c,h} "$work/shmrdma/daemon/"
+cp "$repo/shmrdma/include/"*.h "$work/shmrdma/include/"
 cd "$work/qemu"
 git -c user.name=ltvm -c user.email=ltvm@localhost am -q "$here"/*.patch
+
+cmp include/hw/virtio/win32-shm-protocol.h "$work/shmrdma/include/win32-shm-protocol.h"
 
 image=ltvm-qemu-win64-cross
 podman build -q -t "$image" \
@@ -47,6 +53,10 @@ podman run --rm -v "$work:/work:z" -w /work/qemu "$image" bash -euc '
 	bundle=/work/bundle
 	mkdir -p $bundle
 	cp /work/stage/qemu/qemu-system-x86_64.exe $bundle/
+	x86_64-w64-mingw32-gcc -O2 -std=gnu11 -static -pthread \
+		-o "$bundle/shmrdmad.exe" /work/shmrdma/daemon/shmrdmad.c \
+		-lws2_32 -ladvapi32
+	cp -r /work/shmrdma "$bundle/shmrdma-source"
 	cp -r /work/stage/qemu/share $bundle/share
 	# Built with QEMU rather than taken from the sysroot (libslirp).
 	find /work/stage /work/qemu/build/subprojects -name "*.dll" -exec cp -n {} $bundle/ \;

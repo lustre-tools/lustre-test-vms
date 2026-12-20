@@ -13,7 +13,6 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,14 +21,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <arpa/inet.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 
 #include "../include/shmrdma_abi.h"
@@ -214,7 +221,7 @@ struct vq {
 	uint16_t last_avail;
 	uint16_t used_idx;
 	int kickfd;
-	int callfd;
+	plat_notifier_t callfd;
 	bool enabled;
 	bool started;
 	bool event_idx;		/* VIRTIO_RING_F_EVENT_IDX negotiated */
@@ -376,9 +383,11 @@ struct worker {
 	int idx;
 	pthread_t thr;
 	pthread_mutex_t mtx;
-	int evfd;		/* wake notifier, read end */
-	int evfd_w;		/* and its write end (the same fd on Linux) */
-	int epfd;		/* poller: evfd and the doorbells of its devices */
+	plat_notifier_t evfd;
+	plat_notifier_t evfd_w;
+#ifndef _WIN32
+	int epfd;		/* poller: wake fd and the doorbells of its devices */
+#endif
 	int sleeping;
 	struct qp **qps;
 	int nqps, cap;
@@ -394,19 +403,23 @@ static int g_next_dev_id;
 static uint64_t g_gen = 1;		/* bumped when any QP/dev goes away */
 static int g_nworkers = 2;
 static struct worker *g_workers;
+#ifndef _WIN32
 static int g_epfd;
+#endif
 static uint64_t g_spin_ns = 200000;	/* spin before sleeping */
 static uint64_t g_rnr_timeout_ns = 2000000000ull;
+#ifndef _WIN32
 static const char *g_sock_path = "/tmp/shmrdma.sock";
 static const char *g_net_sock_path = "/tmp/shmnet.sock";
 static int g_lsock_net = -1;
+static int g_lsock;
+#endif
 static int g_ncopiers = 0;		/* helper threads for large copies */
 static uint64_t g_split_min = 256 << 10;	/* split copies at least this big */
 static uint64_t g_part_min = 128 << 10;	/* into parts at least this big */
 static uint64_t g_nt_min = 64 << 10;	/* non-temporal stores from here */
 static uint64_t g_net_nt_min = 16 << 10;	/* the same for shmnet frames */
 static uint64_t g_net_part_min = 30 << 10;	/* split frames into these */
-static int g_lsock;
 /* bumped when a fault rule, a GID or a port's MAC changes (fault.c) */
 static uint64_t g_fault_gen = 1;
 #define FAULT_GEN_BUMP() __atomic_add_fetch(&g_fault_gen, 1, __ATOMIC_SEQ_CST)
@@ -485,28 +498,35 @@ static void wake_workers(void)
  */
 static void worker_watch(struct worker *w, int fd)
 {
+#ifndef _WIN32
 	if (fd < 0 || PLAT_NOTIFIER_DRAIN)
 		return;
 	if (plat_poller_add(w->epfd, fd, (void *)(intptr_t)fd, true))
 		LOG("worker%d: watch fd %d: %s", w->idx, fd, strerror(errno));
+#endif
 }
 
 static void worker_unwatch(struct worker *w, int fd)
 {
+#ifndef _WIN32
 	if (fd < 0 || PLAT_NOTIFIER_DRAIN)
 		return;
 	plat_poller_del(w->epfd, fd);
+#endif
 }
 
 /*
  * Before closing a kick fd: a watch lives as long as the file, which
  * QEMU still holds, not as long as our fd.
  */
+#ifndef _WIN32
 static void worker_unwatch_all(int fd)
 {
 	for (int i = 0; i < g_nworkers; i++)
 		worker_unwatch(&g_workers[i], fd);
 }
+
+#endif
 
 #define GLOG_BURST	20
 
@@ -549,7 +569,11 @@ static void unmap_all(struct mapping *m, int n)
 {
 	for (int i = 0; i < n; i++)
 		if (m[i].map_base)
+#ifdef _WIN32
+			UnmapViewOfFile(m[i].map_base);
+#else
 			munmap(m[i].map_base, m[i].map_len);
+#endif
 }
 
 /* hva of gpa, and how many bytes are contiguous from there */
@@ -599,9 +623,9 @@ static void *uaddr_hva(struct vdev *d, uint64_t ua, uint64_t len)
  * signalled_used must move with the used index, or two publishers can
  * each decide the other signals.  Signalling the fd may come after.
  */
-static int vq_need_signal(struct vq *q)
+static plat_notifier_t vq_need_signal(struct vq *q)
 {
-	int fd = RLX(&q->callfd);
+	plat_notifier_t fd = RLX(&q->callfd);
 
 	if (fd < 0)
 		return -1;
@@ -624,7 +648,7 @@ static int vq_need_signal(struct vq *q)
 
 static void vq_signal(struct vq *q)
 {
-	int fd = vq_need_signal(q);
+	plat_notifier_t fd = vq_need_signal(q);
 
 	if (fd >= 0)
 		plat_notifier_signal(fd);
@@ -2130,6 +2154,9 @@ static void *worker_main(void *arg)
 		worker_yield();
 
 		if (!work) {
+#ifdef _WIN32
+			WaitForSingleObject((HANDLE)w->evfd, stalled ? 1 : 1000);
+#else
 			struct plat_event evs[16];
 			int ne = plat_poller_wait(w->epfd, evs, 16,
 						  stalled ? 1 : 1000);
@@ -2138,6 +2165,7 @@ static void *worker_main(void *arg)
 			for (int i = 0; i < ne; i++)
 				if ((int)(intptr_t)evs[i].tag == w->evfd)
 					plat_notifier_drain(w->evfd);
+#endif
 		}
 		__atomic_store_n(&w->sleeping, 0, __ATOMIC_SEQ_CST);
 		pthread_mutex_lock(&w->mtx);
@@ -2684,6 +2712,72 @@ static void ctrl_process(struct vdev *d)
 		vq_signal(q);
 }
 
+static int vq_map(struct vdev *d, struct vq *q)
+{
+	bool ok = q->num && !(q->desc_ua & 15) && !(q->avail_ua & 1) &&
+		  !(q->used_ua & 3);
+
+	q->desc = ok ? uaddr_hva(d, q->desc_ua, 16ull * q->num) : NULL;
+	q->avail = ok ? uaddr_hva(d, q->avail_ua, 6 + 2ull * q->num) : NULL;
+	q->used = ok ? uaddr_hva(d, q->used_ua, 6 + 8ull * q->num) : NULL;
+	if (q->desc && q->avail && q->used)
+		return 0;
+	q->desc = NULL;
+	q->avail = NULL;
+	q->used = NULL;
+	return -1;
+}
+
+static int start_workers(void)
+{
+	g_workers = calloc(g_nworkers, sizeof(*g_workers));
+	if (!g_workers) {
+		LOG("out of memory");
+		return 1;
+	}
+	for (int i = 0; i < g_nworkers; i++) {
+		struct worker *w = &g_workers[i];
+
+		w->idx = i;
+		pthread_mutex_init(&w->mtx, NULL);
+		w->evfd = plat_notifier_new(&w->evfd_w);
+#ifdef _WIN32
+		if (w->evfd < 0) {
+#else
+		w->epfd = plat_poller_new();
+		if (w->evfd < 0 || w->epfd < 0 ||
+		    plat_poller_add(w->epfd, w->evfd,
+				    (void *)(intptr_t)w->evfd, false)) {
+#endif
+			LOG("worker %d: %s", i, strerror(errno));
+			return 1;
+		}
+	}
+	/* before the sockets exist: ltvm takes them as the daemon ready */
+	for (int i = 0; i < g_nworkers; i++) {
+		int rc = pthread_create(&g_workers[i].thr, NULL, worker_main,
+					&g_workers[i]);
+
+		if (rc) {
+			LOG("worker %d: %s", i, strerror(rc));
+			return 1;
+		}
+	}
+	for (int i = 0; i < g_ncopiers; i++) {
+		pthread_t t;
+		int rc = pthread_create(&t, NULL, copier_main, NULL);
+
+		if (rc) {
+			LOG("copier %d: %s", i, strerror(rc));
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+#ifndef _WIN32
+
 /* ---------------------------------------------------------------- */
 /* vhost-user message handling                                      */
 
@@ -2840,8 +2934,6 @@ static void dev_resume(struct vdev *d)
 	ctrl_process(d);
 }
 
-static int vq_map(struct vdev *d, struct vq *q);
-
 /* closes every fd it is given */
 static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfds)
 {
@@ -2936,21 +3028,6 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 }
 
 /* a vring that cannot be mapped whole is left with no pointers at all */
-static int vq_map(struct vdev *d, struct vq *q)
-{
-	bool ok = q->num && !(q->desc_ua & 15) && !(q->avail_ua & 1) &&
-		  !(q->used_ua & 3);
-
-	q->desc = ok ? uaddr_hva(d, q->desc_ua, 16ull * q->num) : NULL;
-	q->avail = ok ? uaddr_hva(d, q->avail_ua, 6 + 2ull * q->num) : NULL;
-	q->used = ok ? uaddr_hva(d, q->used_ua, 6 + 8ull * q->num) : NULL;
-	if (q->desc && q->avail && q->used)
-		return 0;
-	q->desc = NULL;
-	q->avail = NULL;
-	q->used = NULL;
-	return -1;
-}
 
 static int handle_msg(struct vdev *d)
 {
@@ -3492,44 +3569,8 @@ int main(int argc, char **argv)
 	signal(SIGUSR1, on_usr1);
 	setvbuf(stderr, NULL, _IOLBF, 0);
 
-	g_workers = calloc(g_nworkers, sizeof(*g_workers));
-	if (!g_workers) {
-		LOG("out of memory");
+	if (start_workers())
 		return 1;
-	}
-	for (int i = 0; i < g_nworkers; i++) {
-		struct worker *w = &g_workers[i];
-
-		w->idx = i;
-		pthread_mutex_init(&w->mtx, NULL);
-		w->evfd = plat_notifier_new(&w->evfd_w);
-		w->epfd = plat_poller_new();
-		if (w->evfd < 0 || w->epfd < 0 ||
-		    plat_poller_add(w->epfd, w->evfd,
-				    (void *)(intptr_t)w->evfd, false)) {
-			LOG("worker %d: %s", i, strerror(errno));
-			return 1;
-		}
-	}
-	/* before the sockets exist: ltvm takes them as the daemon ready */
-	for (int i = 0; i < g_nworkers; i++) {
-		int rc = pthread_create(&g_workers[i].thr, NULL, worker_main,
-					&g_workers[i]);
-
-		if (rc) {
-			LOG("worker %d: %s", i, strerror(rc));
-			return 1;
-		}
-	}
-	for (int i = 0; i < g_ncopiers; i++) {
-		pthread_t t;
-		int rc = pthread_create(&t, NULL, copier_main, NULL);
-
-		if (rc) {
-			LOG("copier %d: %s", i, strerror(rc));
-			return 1;
-		}
-	}
 
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	static struct ep_tag listen_tag, listen_net_tag, listen_ctl_tag;
@@ -3640,3 +3681,7 @@ int main(int argc, char **argv)
 		}
 	}
 }
+
+#else
+#include "win32-transport.c"
+#endif
