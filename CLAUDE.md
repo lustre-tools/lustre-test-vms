@@ -2266,8 +2266,13 @@ guest change afterwards.  Without the option the ordinary paths are as
 before, apart from two file tests in `/run` before a launch and one
 refusing an ordinary collection into a directory of timewarp
 results.  Recovery-small ran about 5 times faster and replay-single
-and sanityn about 3.5 times, with the same results.  Design, the
-meaning of idle, blind spots and limits:
+and sanityn about 3.5 times, with the same results.  A hung test
+cannot run the clock away: each setup, subtest and cleanup may skip
+at most `--timewarp-budget` guest seconds (1800 by default) between
+test-framework progress lines, enforced as a ceiling in the module's
+idle decision; at the cap the supervisor records the phase under
+`guard` in timewarp.json and returns the run to ordinary time.
+Design, the meaning of idle, blind spots and limits:
 [docs/TIMEWARP.md](docs/TIMEWARP.md).
 
 **Random order: `--random-order`, `--random-seed N`** on `suite run`

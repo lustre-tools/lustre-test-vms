@@ -214,8 +214,10 @@ PROGRESS = (
         lambda m: f"{m[1]} cleanup",
     ),
     (
-        re.compile(r"=== (\S+): (start|finish) cleanup "),
-        lambda m: f"{m[1]} cleanup",
+        re.compile(r"=== (\S+): (start|finish) (setup|cleanup) "),
+        lambda m: (
+            f"{m[1]} {m[3]}" if m[2] == "start" else f"after {m[1]} {m[3]}"
+        ),
     ),
     (re.compile(r"(\S+) returned -?\d+$"), lambda m: f"after {m[1]}"),
 )

@@ -2490,6 +2490,8 @@ def test_guard_resets_on_progress(tmp_path: Path, module: FakeModule) -> None:
     g = guest.Guard(tmp_path, 100)
     g.arm()
     markers = [
+        "=== recovery-small: start setup 01:31:12 (1797730272) ===\n",
+        "=== recovery-small: finish setup 01:31:14 (1797730274) ===\n",
         "== recovery-small test 10a: a ==== 1\n",
         "PASS 10a (90s)\n",
         "== recovery-small test 10b: b ==== 1\n",

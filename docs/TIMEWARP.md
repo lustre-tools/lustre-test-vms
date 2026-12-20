@@ -109,6 +109,60 @@ state or an active clock lock. File timestamps can be
 in the future after the step. Avoid other clock setters, including
 custom daemons, host agents and tests that set time.
 
+## Runaway guard
+
+A hung test keeps the suite alive, so the supervisor keeps renewing
+the grant and the guest clock keeps skipping. Before the guard,
+conf-sanity 109a hung in a client mount and skipped about five guest
+hours in nine host minutes. Earlier runs skipped 25 days and 2.5 days.
+Every Lustre timeout in the guest then expires many times over.
+
+The guard gives each test-framework phase a budget of skipped guest
+time: 1800 seconds by default. A phase is auster's setup, each
+subtest, the time between subtests, and the suite's cleanup. Set the
+budget with `--timewarp-budget SECONDS` on `suite run` and
+`suite queue`; 0 removes the limit. The queue saves the value for
+resume.
+
+```bash
+ltvm suite run co1-clock conf-sanity --timewarp --timewarp-budget 900 --wait
+```
+
+The module keeps a ceiling on its cumulative `skipped_ns` counter.
+Writing the `budget` parameter sets the ceiling to the current count
+plus the budget. The idle decision refuses to jump at the ceiling and
+caps the last jump at the remaining allowance. A slow supervisor can
+therefore not overshoot it.
+
+Only test-framework progress rearms the budget. Every half second the
+supervisor reads new complete lines of the run's `out` file and looks
+for these lines at the start of a line:
+
+* `Started at`, written by auster before setup.
+* `== SUITE test N: `, the banner that starts a subtest.
+* `PASS N (Ts)`, `FAIL N (Ts)` or `SKIP N (Ts)`, a subtest's result.
+* `=== SUITE: start setup` and `finish setup`.
+* `== SUITE test complete, duration` and `=== SUITE: start cleanup` or
+  `finish cleanup`.
+* `SUITE returned RC`, written by auster after a suite.
+
+Other output does not count. A hung test that keeps writing its log,
+and status probes from the host, still use up the budget.
+
+When a phase reaches its budget, the supervisor prints a line to the
+run's output, creates `clock-stop` and takes the ordinary stop path.
+The suite continues on ordinary time, so a hang now ends by the
+queue's job deadline or by `suite run --wait --timeout`. A heavy
+test that was only slow can still finish. The summary prints a
+warning naming the phase, and the queue logs it.
+
+`timewarp.json` records the guard under `guard`: `budget_ns`,
+`longest_phase` and `longest_phase_ns` (the phase that skipped most
+and its skips), and `tripped`, which is null or holds the `phase` and
+its `skipped_ns`. Use `longest_phase_ns` from passing runs to judge a
+budget. The longest passing subtest seen so far skipped 949 guest
+seconds.
+
 ## Stopping a run
 
 The guest owns cleanup even for a detached run or a failed test.
@@ -171,7 +225,7 @@ following conditions under a raw spinlock.
   The lease runs on unmodified kvm-clock time.
 
 The offset advances to the earliest programmed event, with a maximum
-step of one second. Intervals shorter than 100 microseconds run normally.
+step of one second and never past the runaway guard's ceiling. Intervals shorter than 100 microseconds run normally.
 A required tick, disk timeout or kernel housekeeping timer can still
 be the first event. Each jump clears all idle indications and raises
 the local timer vector on every CPU, including the caller. A pending
@@ -252,7 +306,8 @@ execution or replay.
 `ltvm suite collect` and `suite run --wait` print the time skipped and
 jump count. The run directory contains `timewarp.json` with
 `run_id`, `enabled`, `jumps`, `skipped_ns`, `longest_ns`, `vetoes`,
-`nudges`, `overflow` and `wall_ahead_ns`. Vetoes count rejected idle
+`nudges`, `overflow`, `wall_ahead_ns` and `guard` (see Runaway
+guard). Vetoes count rejected idle
 decisions due to stale deadlines. Nudges count CPUs asked to refresh
 them. Only the wall time still owed accumulates across jobs.
 

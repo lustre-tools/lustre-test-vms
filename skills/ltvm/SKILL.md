@@ -987,7 +987,11 @@ skips guest time while the VM is idle: recovery-small ran about 5
 times faster and replay-single about 3.5 times, with the same results.
 Off by default; single x86_64 Rocky 9 or 10 VMs only, no clusters.
 Results record the skipped time, and its runs stay out of the timing
-store.  Read `docs/TIMEWARP.md` before relying on it.
+store.  A phase (setup, a subtest, cleanup) that skips more than
+`--timewarp-budget` guest seconds (1800 by default) without
+test-framework progress returns the run to ordinary time, so a hung
+test ends by the queue's deadline; `guard` in timewarp.json names it.
+Read `docs/TIMEWARP.md` before relying on it.
 
 `--dial PCT` (try it with `--dry-run` first) runs only the subtests
 with the most bugs caught per GB-hour of VM RAM (by Autotest's last
