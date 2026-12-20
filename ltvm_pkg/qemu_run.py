@@ -2705,8 +2705,7 @@ def _start_qemu_whpx(
             device += ",memdev=ram0"
         return device
 
-    rdma = vm.shmrdma or any(nic.type == "shmrdma" for nic in vm.nics)
-    shared_bar = bool(vm.p2pmem and rdma)
+    shared_bar = bool(vm.p2pmem and p2pmem.rdma_nics(vm.shmrdma, vm.nics))
     p2p = p2pmem.qemu_plan(
         vm, backend if shared_bar else "memory-backend-ram", shared=shared_bar
     )

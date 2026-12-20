@@ -460,7 +460,11 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     problem = shm_problem(vm.shmrdma, vm.nics, vm.numa_nodes)
     if problem:
         return problem
-    if vm.p2pmem and vm.shared_ram and "shmrdma-regions" not in qemu_features():
+    if (
+        vm.p2pmem
+        and p2pmem.rdma_nics(vm.shmrdma, vm.nics)
+        and "shmrdma-regions" not in qemu_features()
+    ):
         return (
             "--p2pmem with shmrdma needs QEMU support for shared BAR mappings"
         )

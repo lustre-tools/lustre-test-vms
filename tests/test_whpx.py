@@ -270,6 +270,11 @@ class TestVmProblem:
             ({"nics": [NicSpec.parse("shmnet:/tmp/net.sock")]}, "Unix socket"),
             ({"nics": [NicSpec.parse("shmnet:queues=2")]}, "one queue pair"),
             ({"shmrdma": "auto", "numa_nodes": 2}, "single guest RAM section"),
+            (
+                {"shmrdma": "auto", "p2pmem": "64M:near=eth0"},
+                "shared BAR mappings",
+            ),
+            ({"nics": [NicSpec.parse("shmnet")], "p2pmem": "64M"}, None),
         ],
     )
     def test_windows_daemon_limits(
