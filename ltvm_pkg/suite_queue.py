@@ -1126,6 +1126,18 @@ _SNAPSHOT_OPTS = {
 }
 
 
+def _snapshot_backend(opts: list[str]) -> str:
+    from . import whpx
+
+    backend = whpx.BACKEND if whpx.site_default() else ""
+    for i, opt in enumerate(opts):
+        if opt == "--backend" and i + 1 < len(opts):
+            backend = opts[i + 1]
+        elif opt.startswith("--backend="):
+            backend = opt.partition("=")[2]
+    return backend
+
+
 def snapshot_shape_refusal(
     cfg: dict[str, Any], spec: dict[str, Any]
 ) -> str | None:
@@ -1144,8 +1156,16 @@ def snapshot_shape_refusal(
     ) or []
     for opt in opts:
         for word, what in _SNAPSHOT_OPTS.items():
-            if word in str(opt):
-                return what
+            if word not in str(opt):
+                continue
+            if word == "--p2pmem":
+                from . import whpx
+
+                if _snapshot_backend(opts) == whpx.BACKEND and (
+                    "ivshmem-plain" in whpx.qemu_features()
+                ):
+                    continue
+            return what
     return None
 
 
@@ -3649,7 +3669,12 @@ class DiskWatch:
         if q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
-            watch.append(snapshot_root())
+            for key in ("create_opts", "cluster_create_opts"):
+                watch.append(
+                    snapshot_root(
+                        backend=_snapshot_backend(q.cfg.get(key) or [])
+                    )
+                )
         return disk_floor.room(
             self.floor,
             new,
@@ -3674,9 +3699,18 @@ class DiskWatch:
             if spec["kind"] == suite_shape.CLUSTER
             else mem_snapshot.VM
         )
+        opts = (
+            q.cfg.get(
+                "cluster_create_opts"
+                if kind == mem_snapshot.CLUSTER
+                else "create_opts"
+            )
+            or []
+        )
+        backend = _snapshot_backend(opts)
         grow = disk_floor.Growth.of(spec)
         return mem_snapshot.scope_dir(
-            kind, name
+            kind, name, backend=backend
         ), mb * disk_floor.MIB + grow.data
 
     def _nodes(self, name: str, shape: str) -> list[str]:

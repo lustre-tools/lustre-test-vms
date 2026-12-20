@@ -81,17 +81,36 @@ class SnapshotError(Exception):
     """A refusal or failure, with the message to print."""
 
 
-def root() -> Path:
-    env = os.environ.get("LTVM_SNAPSHOT_DIR")
-    return Path(env) if env else OVERLAYS / "snapshots"
+def root(*, backend: str = "") -> Path:
+    override = os.environ.get("LTVM_SNAPSHOT_DIR")
+    if override:
+        return Path(override)
+    base = whpx.store() if backend == whpx.BACKEND else OVERLAYS
+    return base / "snapshots"
 
 
-def scope_dir(kind: str, name: str) -> Path:
-    return root() / f"{kind}-{name}"
+def scope_dir(kind: str, name: str, *, backend: str = "") -> Path:
+    return root(backend=backend) / f"{kind}-{name}"
+
+
+def _scope_dirs(kind: str, name: str) -> tuple[Path, ...]:
+    return tuple(
+        dict.fromkeys(
+            scope_dir(kind, name, backend=backend)
+            for backend in ("", whpx.BACKEND)
+        )
+    )
 
 
 def snapshot_dir(kind: str, name: str, tag: str) -> Path:
-    return scope_dir(kind, name) / tag
+    dirs = [d / tag for d in _scope_dirs(kind, name)]
+    existing = [d for d in dirs if d.exists()]
+    if len(existing) > 1:
+        raise SnapshotError(
+            f"snapshot {tag!r} is in both stores. "
+            "Set LTVM_SNAPSHOT_DIR to the store you want to use."
+        )
+    return existing[0] if existing else dirs[0]
 
 
 def check_tag(tag: str) -> None:
@@ -170,23 +189,28 @@ def _field_default(name: str) -> Any:
 def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
     why = []
-    if vm.backend == whpx.BACKEND:
-        if "snapshot" not in whpx.qemu_features():
+    windows = vm.backend == whpx.BACKEND
+    features = whpx.qemu_features() if windows else frozenset()
+    if windows:
+        if "snapshot" not in features:
             why.append(
                 "a whpx guest whose Windows QEMU lacks the snapshot feature"
             )
         elif "snapshot=off" in whpx.accel().split(","):
             why.append("a whpx guest with snapshots disabled in accel_options")
+    transport = "Windows shared section" if windows else "vhost-user"
     if vm.shmrdma:
-        why.append("a shmrdma device (vhost-user, state in shmrdmad)")
+        why.append(f"a shmrdma device ({transport}, state in shmrdmad)")
     on_switch = [str(n) for n in vm.nics if n.on_switch]
     if on_switch:
         why.append(
-            f"shmrdmad NICs {', '.join(on_switch)} (vhost-user, state in "
-            f"shmrdmad)"
+            f"shmrdmad NICs {', '.join(on_switch)} ({transport}, state in shmrdmad)"
         )
     if vm.p2pmem:
-        why.append("--p2pmem (ivshmem on shared memory)")
+        if not windows or vm.shared_ram:
+            why.append("--p2pmem (ivshmem on shared memory)")
+        elif "ivshmem-plain" not in features:
+            why.append("--p2pmem (Windows QEMU lacks ivshmem-plain)")
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
     if passthrough:
         why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
@@ -285,6 +309,8 @@ def data_disks(vms: list[VMInfo]) -> list[tuple[str, Path]]:
 def _copy(src: Path, dst: Path, *, sparse: bool) -> None:
     """Copy *src* to *dst*, keeping holes (or not), reflinked where the
     filesystem can."""
+    if sparse and whpx.copy_snapshot_disk(src, dst):
+        return
     r = subprocess.run(
         [
             "cp",
@@ -370,7 +396,7 @@ def snapshot_bytes(vms: list[VMInfo]) -> int:
 
 
 def _space_problem(
-    kind: str, name: str, vms: list[VMInfo], floor: int
+    kind: str, name: str, vms: list[VMInfo], floor: int, scope: Path
 ) -> str | None:
     """Reserve the snapshot's room host wide (disk_reserve), or say why
     the snapshot directory's filesystem would keep less than *floor*.
@@ -380,7 +406,7 @@ def _space_problem(
     from . import disk_reserve
 
     need = snapshot_bytes(vms)
-    where = root()
+    where = scope.parent
     r = disk_reserve.admit(
         floor,
         disk_reserve.Machine(
@@ -390,7 +416,7 @@ def _space_problem(
             0,
             where,
             0,
-            scope_dir(kind, name),
+            scope,
             need,
         ),
     )
@@ -543,8 +569,7 @@ def create(
     the manifest.  The nodes are running again when it returns, or
     raises."""
     check_tag(tag)
-    final = snapshot_dir(kind, name, tag)
-    if final.exists():
+    if snapshot_dir(kind, name, tag).exists():
         raise SnapshotError(
             f"snapshot {tag!r} of {name} exists; delete it first "
             f"(--delete {tag})"
@@ -554,13 +579,20 @@ def create(
         raise SnapshotError(
             "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
         )
-    space = _space_problem(kind, name, vms, floor)
+    backend = (
+        whpx.BACKEND if any(vm.backend == whpx.BACKEND for vm in vms) else ""
+    )
+    scope = scope_dir(kind, name, backend=backend)
+    final = scope / tag
+    space = _space_problem(kind, name, vms, floor, scope)
     if space:
         raise SnapshotError(space)
     versions = _version_problems(vms)
     if versions:
         raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
     with _locked(vms):
+        if snapshot_dir(kind, name, tag).exists():
+            raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
         return _create(kind, name, vms, tag, final, cluster, log)
 
 
@@ -1043,10 +1075,13 @@ def _record_deploy(
 
 def list_snapshots(kind: str, name: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    base = scope_dir(kind, name)
-    if not base.is_dir():
-        return out
-    for d in sorted(base.iterdir()):
+    dirs = [
+        d
+        for base in _scope_dirs(kind, name)
+        if base.is_dir()
+        for d in base.iterdir()
+    ]
+    for d in sorted(dirs, key=lambda d: d.name):
         if not d.is_dir() or d.name.startswith("."):
             continue
         try:
@@ -1142,13 +1177,13 @@ def delete(kind: str, name: str, tag: str) -> None:
 
 def remove_scope(kind: str, name: str) -> None:
     """Delete every snapshot of a scope whose VMs are going away."""
-    d = scope_dir(kind, name)
-    if not d.is_dir():
-        return
-    try:
-        shutil.rmtree(d)
-    except OSError as e:
-        print(
-            f"warning: could not remove the memory snapshots in {d}: {e}",
-            file=sys.stderr,
-        )
+    for d in _scope_dirs(kind, name):
+        if not d.is_dir():
+            continue
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            print(
+                f"warning: could not remove the memory snapshots in {d}: {e}",
+                file=sys.stderr,
+            )
