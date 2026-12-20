@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import vm_claim, whpx
-from .qemu_run import _signal_qemu, die, is_running
+from .qemu_run import _signal_qemu, die, is_running, kill_qemu
 from .vm_net import run_ssh, sshpass_ssh_argv
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
 
@@ -38,8 +38,8 @@ HOWS = {
     "umount": "unmount the targets (a planned move)",
     "kill": "SIGKILL the QEMU process (power loss)",
     "panic": "crash the kernel; a vmcore is saved, then the node reboots",
-    "freeze": "stop the guest while its clock runs (a hung node); resumed "
-    "after takeover. WHPX requires the freeze-failover QEMU feature",
+    "freeze": "stop the guest while its clock runs (a hung node). WHPX "
+    "restarts the primary and requires the freeze-failover QEMU feature",
     "split-brain": "take the link down while the node runs, then try the "
     "takeover: MMP must refuse it.  Exit 0 when it did",
 }
@@ -287,7 +287,8 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
             try:
                 _qmp(vm, "x-stop-keep-clock-running", timeout=timeout)
             except (OSError, RuntimeError) as exc:
-                _resume(vm, "freeze")
+                _qmp(vm, "cont")
+                _qmp(vm, "set_link", name=_NETDEV, up=True)
                 die(f"cannot freeze {vm.name}; nothing moved: {exc}")
         elif not _signal_qemu(vm, signal.SIGSTOP):
             _qmp(vm, "set_link", name=_NETDEV, up=True)
@@ -298,10 +299,7 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
 
 def _resume(vm: VMInfo, how: str) -> None:
     if how == "freeze":
-        if vm.backend:
-            _qmp(vm, "cont")
-        else:
-            _signal(vm, signal.SIGCONT, "it stays stopped")
+        _signal(vm, signal.SIGCONT, "it stays stopped")
     _qmp(vm, "set_link", name=_NETDEV, up=True)
 
 
@@ -326,6 +324,8 @@ def _report(result: dict[str, Any], use_json: bool) -> None:
         f"{result['action']} {result['from']} -> {result['to']}: "
         f"{', '.join(result['facets'])} {state} in {result['mount_secs']}s"
     )
+    if result.get("primary_restarted"):
+        print(f"Restarted the frozen primary {result['from']}")
 
 
 def _require(cluster: ClusterInfo) -> None:
@@ -380,8 +380,13 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
         rc = 1 if split else 0
     resumed = False
     if args.how in ("freeze", "split-brain") and not args.hold:
-        _resume(pair.primary, args.how)
-        resumed = True
+        if args.how == "freeze" and pair.primary.backend:
+            kill_qemu(pair.primary)
+            _unfault(pair.primary, args.timeout)
+            extra["primary_restarted"] = True
+        else:
+            _resume(pair.primary, args.how)
+            resumed = True
 
     _report(
         {
@@ -408,7 +413,16 @@ def _unfault(vm: VMInfo, timeout: int) -> None:
     """Bring the primary back from any fault that failover left on it."""
     from .vm_cluster import _ltvm, _sudo_prefix
 
-    if not is_running(vm):
+    running = is_running(vm)
+    if (
+        running
+        and vm.backend
+        and _qmp(vm, "query-status")["status"] == "paused"
+    ):
+        # An in-place thaw can let the stale guest update the shared targets.
+        kill_qemu(vm)
+        running = False
+    if not running:
         r = subprocess.run(
             [*_sudo_prefix(), *_ltvm(), "start", vm.name],
             capture_output=True,
@@ -417,9 +431,6 @@ def _unfault(vm: VMInfo, timeout: int) -> None:
         if r.returncode != 0:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
     elif vm.backend:
-        status = _qmp(vm, "query-status")
-        if status["status"] == "paused":
-            _qmp(vm, "cont")
         _qmp(vm, "set_link", name=_NETDEV, up=True)
     else:
         _resume(vm, "freeze")
