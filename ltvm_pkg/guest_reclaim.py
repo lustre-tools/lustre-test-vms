@@ -72,6 +72,13 @@ def wanted(vm: VMInfo) -> bool:
     on = site_default() if vm.guest_reclaim is None else vm.guest_reclaim
     if not on:
         return False
+    if vm.backend:
+        if vm.guest_reclaim:
+            print(
+                "note: --guest-reclaim does nothing on a whpx guest",
+                file=sys.stderr,
+            )
+        return False
     if is_macos():
         if vm.guest_reclaim:
             print(

@@ -165,6 +165,8 @@ def _field_default(name: str) -> Any:
 def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
     why = []
+    if vm.backend:
+        why.append("a whpx guest (QEMU cannot save a WHPX guest's memory)")
     if vm.shmrdma:
         why.append("a shmrdma device (vhost-user, state in shmrdmad)")
     on_switch = [str(n) for n in vm.nics if n.on_switch]

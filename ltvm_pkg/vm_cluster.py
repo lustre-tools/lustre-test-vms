@@ -656,6 +656,7 @@ def _create_one_node(
     disk_prealloc: str = "",
     disk_floor: str | None = None,
     eth0_speed: int | None = None,
+    backend: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
@@ -750,6 +751,8 @@ def _create_one_node(
         cmd.append("--disable-nesting")
     if no_ksm:
         cmd.append("--no-ksm")
+    if backend:
+        cmd += ["--backend", backend]
     if numa_nodes:
         cmd += ["--numa-nodes", str(numa_nodes)]
     if numa_dist:
@@ -1564,6 +1567,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
+                    backend=getattr(args, "backend", None),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],

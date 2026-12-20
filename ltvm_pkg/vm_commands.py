@@ -30,6 +30,7 @@ from . import (
     shmrdma,
     shmrdma_req,
     vm_claim,
+    whpx,
 )
 from .deploy import (
     configure_single_lnet,
@@ -1080,6 +1081,18 @@ def _create_addresses(
             yield ips, [nic_ip6(address) for address in ips[1:]]
 
 
+def _backend_for(args: argparse.Namespace) -> str:
+    """The backend a new VM gets: --backend, else the site's default."""
+    from . import whpx
+
+    asked = getattr(args, "backend", None)
+    if asked == "native":
+        return ""
+    if asked == whpx.BACKEND or (asked is None and whpx.site_default()):
+        return whpx.BACKEND
+    return ""
+
+
 def _allocate_and_persist_vm(
     args: argparse.Namespace,
     info_path: Path,
@@ -1102,6 +1115,7 @@ def _allocate_and_persist_vm(
     file.  Returns the saved VMInfo.  The lock is released on exit.
     """
     name = args.name
+    backend = _backend_for(args)
     # Allocate IPs for the mgmt NIC + every extra --nic under a file
     # lock so that concurrent creates cannot race and claim the same
     # addresses.  The lock is held until vm.save() commits the .info
@@ -1118,6 +1132,13 @@ def _allocate_and_persist_vm(
         # `ltvm create <same name>` could both pass it.
         if info_path.exists():
             die(f"VM '{name}' already exists")
+        # A whpx VM's overlay sits on a copy of the image in the store.
+        backing = image
+        if backend:
+            try:
+                backing = str(whpx.cached_image(image))
+            except whpx.WhpxError as e:
+                die(str(e))
         vm = VMInfo(
             name=name,
             ip=ip,
@@ -1133,7 +1154,7 @@ def _allocate_and_persist_vm(
             kernel=kernel,
             created=int(time.time()),
             base_image=base_name,
-            image_id=_image_id(image),
+            image_id=_image_id(backing),
             kernel_id=_image_id(kernel),
             shmrdma_kmod=shmrdma.image_has_kmod(image),
             os_id=os_id,
@@ -1175,14 +1196,17 @@ def _allocate_and_persist_vm(
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
             eth0_speed=getattr(args, "eth0_speed", None),
+            backend=backend,
         )
         problem = numa_problem(
             vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
         )
+        if not problem and backend:
+            problem = whpx.host_problem() or whpx.vm_problem(vm)
         if problem:
             die(problem)
 
-        if _create_disks(vm, image):
+        if _create_disks(vm, backing):
             _chown_disks_to_sudo_user(vm)
 
         vm.save()
@@ -1840,9 +1864,9 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
                 "-f",
                 "qcow2",
                 "-b",
-                image,
+                whpx.backing_ref(vm, image) if vm.backend else image,
                 "-F",
-                "raw",
+                "qcow2" if vm.backend else "raw",
                 str(vm.overlay_path),
             ],
         )
@@ -1856,6 +1880,10 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
             if vm.disk_prealloc:
                 _create_preallocated_disk(vm, disk, size, make_disk)
             else:
+                if vm.backend:
+                    # NTFS allocates a plain file in full.
+                    make_disk(["truncate", "-s", "0", str(disk)])
+                    whpx.make_sparse(disk)
                 make_disk(["truncate", "-s", str(size), str(disk)])
     except BaseException:
         leftovers = [vm.overlay_path, *disks]
@@ -2469,6 +2497,11 @@ def _destroy_vm_artifacts(name: str) -> None:
         vm = None
     if vm is not None and vm.disk_dir and vm.disk_dir_path != OVERLAYS:
         targets += _disk_dir_files(vm.disk_dir_path, name)
+    # A whpx VM's are in the store.  By name, not through the .info: a
+    # create that is rolled back has not written one yet.
+    store = whpx.overlays()
+    if store.is_dir():
+        targets += [store / f"{name}.qcow2", *_disk_dir_files(store, name)]
     for ext in ("qmp", "watch.qmp", "pid", "info", "log"):
         targets.append(SOCKETS / f"{name}.{ext}")
     # The host's crash dumps go with the VM, as /var/crash in its disk did.
@@ -2685,6 +2718,11 @@ def _rss_mb(pid: int) -> int | None:
     return resident_mb(pid)
 
 
+def _vm_rss_mb(vm: VMInfo) -> int | None:
+    """_rss_mb for *vm*; unknown for a whpx guest, whose pid is a stub."""
+    return None if vm.backend else _rss_mb(vm.pid)
+
+
 def _host_total_mem_mb() -> int:
     if is_macos():
         try:
@@ -2792,7 +2830,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         if paused:
             paused_vms.append((vm, paused))
 
-        rss = _rss_mb(vm.pid) if status == "running" else None
+        rss = _vm_rss_mb(vm) if status == "running" else None
         if status == "running":
             running_count += 1
             total_vcpus += vm.vcpus
@@ -3185,7 +3223,10 @@ def qmp_execute(
     arguments: dict[str, Any] | None = None,
     timeout: float = 5,
 ) -> Any:
-    """Run one QMP command over the VM's Unix socket; return its result."""
+    """Run one QMP command over the VM's Unix socket; return its result.
+
+    A whpx VM's QMP is a TCP port instead (whpx.qmp_endpoint).
+    """
     import socket as _socket
 
     def _recv_json_line(sock: _socket.socket, buf: bytearray) -> dict[str, Any]:
@@ -3208,9 +3249,11 @@ def qmp_execute(
         buf.extend(rest)
         return json.loads(line)  # type: ignore[no-any-return]
 
-    with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
+    tcp = whpx.qmp_endpoint(qmp_path)
+    family = _socket.AF_INET if tcp else _socket.AF_UNIX
+    with _socket.socket(family, _socket.SOCK_STREAM) as s:
         s.settimeout(timeout)  # apply to connect() too, not just recv()
-        s.connect(str(qmp_path))
+        s.connect(tcp or str(qmp_path))
         # Drain the greeting (bounded to avoid unbounded growth from
         # a misbehaving QEMU that never sends "QMP").
         data = bytearray()
@@ -3401,6 +3444,14 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     if not is_running(vm):
         return _handler_error(
             args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
+        )
+    if vm.backend:
+        return _handler_error(
+            args,
+            f"'{args.name}' is a whpx guest, and QEMU's WHPX support "
+            f"delivers no NMI; crash it from inside "
+            f"(ltvm vm crash-collect --trigger)",
+            EXIT_ERROR,
         )
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
     # the aarch64 'virt' machine has no NMI device (QMP inject-nmi replies
@@ -4842,6 +4893,19 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
+def _check_whpx(vms: list[VMInfo]) -> int:
+    """A host that has whpx VMs, or makes them by default, can run them."""
+    users = [vm.name for vm in vms if vm.backend]
+    if not users and not whpx.site_default():
+        return 0
+    problem = whpx.host_problem()
+    if not problem:
+        return 0
+    who = f" ({', '.join(users[:3])})" if users else ""
+    print(f"whpx backend{who}: {problem}")
+    return 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     issues = 0
     # Counts repairs that were attempted and did not work, so --fix
@@ -4901,6 +4965,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # and left alone, as `ltvm list` does.  Doctor stopping at the first
     # one checked nothing else on the host.
     unreadable: list[str] = []
+    readable: list[VMInfo] = []
     for name in VMInfo.all_names():
         try:
             vm = VMInfo.load(name)
@@ -4911,12 +4976,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             issues += 1
             unreadable.append(name)
             continue
+        readable.append(vm)
         if vm.pid > 0 and not is_running(vm):
             print(f"stale PID: {name} (pid {vm.pid} dead)")
             issues += 1
             if args.fix:
                 vm.update_pid(0)
                 print("  fixed: reset PID to 0")
+    issues += _check_whpx(readable)
 
     for overlay in sorted(OVERLAYS.glob("*.qcow2")):
         oname = overlay.stem

@@ -244,6 +244,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             client_nvme=getattr(args, "client_nvme", None),
             node_nvme=getattr(args, "node_nvme", None),
             eth0_speed=args.eth0_speed,
+            backend=getattr(args, "backend", None),
             nic=list(args.nic or []),
             kernel_args=args.kernel_args,
             disable_nesting=getattr(args, "disable_nesting", False),

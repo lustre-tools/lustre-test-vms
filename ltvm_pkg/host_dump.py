@@ -95,7 +95,13 @@ def label(value: bool | None) -> str:
 
 
 def kdump_wanted(vm: VMInfo) -> bool:
-    """Whether *vm* boots with in-guest kdump at its next start."""
+    """Whether *vm* boots with in-guest kdump at its next start.
+
+    A whpx guest always does: the host-side dump passes QEMU a file
+    descriptor over a Unix socket, which a Windows QEMU cannot take.
+    """
+    if vm.backend:
+        return True
     return site_kdump() if vm.kdump is None else vm.kdump
 
 

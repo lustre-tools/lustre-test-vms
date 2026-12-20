@@ -2054,6 +2054,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_numa_dist_args(_vm_create_args, "for --numa-nodes")
     _vm_create_args.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the VM run.  whpx (WSL2 only): as Windows QEMU on the "
+            "Windows Hypervisor Platform rather than nested KVM in WSL, "
+            "which is much faster at metadata and small I/O.  No memory "
+            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
+            "default is /etc/ltvm.conf's [whpx] default, else native.  "
+            "See docs/whpx.md."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--no-ksm",
         dest="no_ksm",
         action="store_true",
@@ -3355,6 +3368,19 @@ def build_parser() -> argparse.ArgumentParser:
         "`ltvm create --numa-nodes`",
     )
     _add_numa_dist_args(ccp, "for every node")
+    ccp.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the nodes run.  whpx (WSL2 only): as Windows QEMU on the "
+            "Windows Hypervisor Platform rather than nested KVM in WSL, "
+            "which is much faster at metadata and small I/O.  No memory "
+            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
+            "default is /etc/ltvm.conf's [whpx] default, else native.  "
+            "See docs/whpx.md."
+        ),
+    )
     ccp.add_argument(
         "--no-ksm",
         dest="no_ksm",

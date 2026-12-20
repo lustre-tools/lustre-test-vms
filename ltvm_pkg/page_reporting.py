@@ -58,6 +58,13 @@ def wanted(vm: VMInfo) -> bool:
     on = site_default() if vm.page_reporting is None else vm.page_reporting
     if not on:
         return False
+    if vm.backend:
+        if vm.page_reporting:
+            print(
+                "note: --page-reporting does nothing on a whpx guest",
+                file=sys.stderr,
+            )
+        return False
     if is_macos():
         if vm.page_reporting:
             print(

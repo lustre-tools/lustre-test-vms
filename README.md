@@ -105,6 +105,9 @@ install` included. WSL2 needs a few settings first:
   (see [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#wsl2-windows)).
   Windows 10's WSL2 has no nested virtualization, so VMs there would run
   without KVM and are too slow to use.
+- **Faster guests, optionally.** `--backend whpx` runs a guest as a
+  Windows QEMU instead of nesting it in WSL, about twice as fast on
+  sanity; see [docs/WHPX.md](docs/WHPX.md) for the setup and its limits.
 - **Enough memory.** WSL2 gets half of Windows' RAM by default, and every
   VM's memory comes out of that. Raise it with `memory=` under `[wsl2]`
   in `.wslconfig`.

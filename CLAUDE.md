@@ -1819,6 +1819,22 @@ the remaining `cluster` actions need nothing.
 
 Verified 2026-09-11 by running the whole lifecycle as a non-root user.
 
+### WSL2: the whpx backend
+
+`--backend whpx` on `ltvm create` and `ltvm cluster create` runs the
+guest as a Windows QEMU on the Windows Hypervisor Platform rather than
+as a KVM guest nested in WSL: about twice as fast on sanity, 2.6 times
+on metadata.  `ltvm_pkg/whpx.py` holds everything specific to it and
+[docs/WHPX.md](docs/WHPX.md) the setup, the design and what it cannot
+do (memory snapshots, NMI, passthrough, shmrdma, pinning, the memory
+budget).  A VM's `.info` carries `BACKEND=whpx`; code that must differ
+branches on `vm.backend`, never on the host, since native and whpx VMs
+share a host.  Its disks are in the store on a Windows drive
+(`VMInfo.overlay_path` and `disk_dir_path` answer for it), its QMP is
+TCP (`qmp_execute` resolves that from the path it is given), and its
+NICs are ports on `ltvm-vswitch` with one uplink tap on the bridge.
+Tests: `tests/test_whpx.py`.
+
 ### Host network (Linux)
 
 `install --network` makes `fcbr0` (`qemu-bridge.service`, which also adds

@@ -41,6 +41,7 @@ from . import (
     site_config,
     vcpu_pin,
     vm_state,
+    whpx,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
@@ -500,6 +501,15 @@ def _inspect_podman_machines() -> list[tuple[str, int]]:
     return found
 
 
+def _memory_vms(skip: str = "") -> list[VMInfo]:
+    """The running VMs but ``skip`` whose memory is this host's.
+
+    A whpx guest's memory is Windows', outside the WSL virtual machine
+    whose numbers the budget reads.
+    """
+    return [vm for vm in _running_vms(skip) if not vm.backend]
+
+
 def _running_vms(skip: str = "") -> list[VMInfo]:
     """Every running ltvm VM but ``skip``."""
     running: list[VMInfo] = []
@@ -538,7 +548,7 @@ def running_vm_memory(
     the podman machine on macOS."""
     return [
         (vm.name, charged_mb(vm.mem, vm.unmerged_ram, overcommit))
-        for vm in _running_vms(skip)
+        for vm in _memory_vms(skip)
     ] + podman_machine_memory()
 
 
@@ -627,7 +637,7 @@ def _reserved_room(live: LiveMemory, skip: str) -> int:
     """live_headroom's room under the reserved count."""
     untouched = 0.0
     overcommit = _memory_overcommit()
-    for other in _running_vms(skip=skip):
+    for other in _memory_vms(skip=skip):
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
@@ -691,7 +701,7 @@ def _measured_headroom(
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
     growth = sum(
         mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
-        for o in _running_vms(skip=skip)
+        for o in _memory_vms(skip=skip)
     )
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
     return live.available_mb - growth - reserve, live
@@ -742,7 +752,7 @@ def pooled_inputs(
     pids = {os.getpid()}
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
-    for o in _running_vms(skip=skip):
+    for o in _memory_vms(skip=skip):
         pids.add(o.pid)
         guests.append(
             mem_pool.Guest(
@@ -1825,6 +1835,15 @@ def launch_qemu(
         except RuntimeError as e:
             die(str(e))
 
+    if vm.backend:
+        # Its memory is Windows', which this WSL VM's budget does not
+        # describe, so nothing here is admitted or waited for.
+        if incoming:
+            die(f"{vm.name}: a whpx guest cannot load a memory snapshot")
+        with _launch_lock():
+            _start_qemu(vm)
+        return
+
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
     _shmrdma_preflight(vm)
@@ -2063,7 +2082,11 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if "accel=kvm" in qemu_machine_for_arch("x86_64") and periodic_tick():
+        if (
+            not vm.backend
+            and "accel=kvm" in qemu_machine_for_arch("x86_64")
+            and periodic_tick()
+        ):
             boot_args += KVM_TICK_ARGS
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
@@ -2101,6 +2124,10 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     if not vm.kernel:
         die(f"VM '{vm.name}' has no kernel path set — recreate with --target")
     kernel = Path(vm.kernel)
+
+    if vm.backend:
+        _start_qemu_whpx(vm, boot_args, kernel)
+        return
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
     shm_daemon = shmrdma.daemon_identity(vm, shm_socks)
@@ -2590,6 +2617,87 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
 
 
+def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
+    """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
+
+    No tap, no vhost, no cgroup scope and no second QMP monitor: the
+    NICs are ports on ltvm-vswitch, and the guest runs its own kdump.
+    """
+    problem = whpx.host_problem() or whpx.vm_problem(vm)
+    if problem:
+        die(f"{vm.name}: {problem}")
+    try:
+        whpx.ensure_network()
+        kernel_copy = whpx.cached_kernel(kernel)
+    except whpx.WhpxError as e:
+        die(f"{vm.name}: {e}")
+
+    mtu = f",host_mtu={whpx.GUEST_MTU}"
+    qemu_args = [
+        whpx.qemu_binary(),
+        "-name",
+        vm.name,
+        "-machine",
+        "q35,accel=whpx",
+        "-cpu",
+        "host",
+        *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),
+        "-kernel",
+        whpx.win_path(kernel_copy),
+        "-append",
+        boot_args,
+        "-nodefaults",
+        "-no-user-config",
+        "-nographic",
+        "-object",
+        "rng-builtin,id=rng0",
+        "-device",
+        "virtio-rng-pci,rng=rng0",
+        "-device",
+        "vmcoreinfo",
+        # The console is QEMU's standard output, which is the VM's log.
+        "-serial",
+        "chardev:serial0",
+        "-chardev",
+        "stdio,id=serial0,signal=off",
+        "-device",
+        "virtio-blk-pci,drive=rootfs",
+        "-drive",
+        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
+        f"cache={vm.cache_mode}",
+        "-netdev",
+        whpx.netdev("net0"),
+        "-device",
+        f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
+        + speed_device_opts(vm.eth0_speed),
+        "-qmp",
+        f"tcp:127.0.0.1:{whpx.qmp_port(vm)},server=on,wait=off",
+    ]
+    for idx, nic, _tap, mac in vm.extra_nics():
+        qemu_args += [
+            "-netdev",
+            whpx.netdev(f"net{idx}"),
+            "-device",
+            f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
+            + speed_device_opts(nic.speed),
+        ]
+    qemu_args += data_disk_args(vm)
+    qemu_args += nvme_disk_args(vm)
+    qemu_args = whpx.windows_args(qemu_args)
+
+    _prepare_log(vm)
+    try:
+        # Truncated, as QEMU's file chardev does on the other hosts.
+        with open(vm.log_path, "w") as log:
+            pid = whpx.start(vm, qemu_args, log)
+    except whpx.WhpxError as e:
+        die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
+
+    vm.update_pid(pid)
+    vm.update_last_boot(int(time.time()))
+    whpx.pin_vm(vm)
+
+
 def _pid_alive(pid: int) -> bool:
     """Is *pid* still around?
 
@@ -2692,7 +2800,7 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
-    if is_macos():
+    if is_macos() or vm.backend:
         return
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
     if os.geteuid() != 0 and rootless.readiness().ok:
