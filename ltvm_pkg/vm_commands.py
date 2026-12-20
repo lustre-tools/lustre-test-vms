@@ -4969,7 +4969,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # races with a crash, or when the user removes a .info by hand.
     for ext in ("pid", "log", "qmp"):
         for f in sorted(SOCKETS.glob(f"*.{ext}")):
-            if not (SOCKETS / f"{f.stem}.info").exists():
+            # <vm>.watch.qmp is the same VM's second monitor (host_dump).
+            owner = f.stem.removesuffix(".watch") if ext == "qmp" else f.stem
+            if not (SOCKETS / f"{owner}.info").exists():
                 print(f"orphan {ext}: {f.name}")
                 issues += 1
                 if args.fix:

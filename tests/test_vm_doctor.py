@@ -260,6 +260,30 @@ class TestDoctorOrphanSocketFiles:
         assert f"orphan {ext}: deadvm.{ext}" in out
         assert rc != 0
 
+    def test_watch_socket_of_a_live_vm_is_not_an_orphan(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        sockets = tmp_vmdir / "sockets"
+        (sockets / "livevm.info").write_text("NAME=livevm\nIP=192.168.100.9\n")
+        watch = sockets / "livevm.watch.qmp"
+        watch.write_text("")
+        vm_commands.cmd_doctor(_make_args(fix=True))
+        assert "livevm.watch.qmp" not in capsys.readouterr().out
+        assert watch.exists()
+
+    def test_watch_socket_of_a_gone_vm_is_an_orphan(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        (tmp_vmdir / "sockets" / "deadvm.watch.qmp").write_text("")
+        vm_commands.cmd_doctor(_make_args(fix=False))
+        assert "orphan qmp: deadvm.watch.qmp" in capsys.readouterr().out
+
     def test_orphan_info_lock_reported(
         self,
         tmp_vmdir: Path,
