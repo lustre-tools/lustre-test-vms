@@ -2636,6 +2636,10 @@ def cmd_llmount(args: argparse.Namespace) -> None:
             print(nvme_pi.verify_mount(vm.ip, libdir))
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             die(str(e))
+    if not cleanup and r.returncode == 0:
+        from .deploy import drop_page_cache
+
+        drop_page_cache({name: vm.ip})
     sys.exit(r.returncode)
 
 

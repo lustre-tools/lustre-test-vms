@@ -1349,9 +1349,42 @@ class TestCmdClusterLlmountBehavior:
             run.return_value = MagicMock(returncode=0)
             self.run = run
             self.kept = kept
-            with patch.object(vm_cluster, "_check_mounted") as checked:
+            self.drops: list[dict[str, str]] = []
+            with (
+                patch.object(vm_cluster, "_check_mounted") as checked,
+                patch(
+                    "ltvm_pkg.deploy.drop_page_cache",
+                    side_effect=lambda nodes, out=None: self.drops.append(
+                        nodes
+                    ),
+                ),
+            ):
                 self.checked = checked
                 yield
+
+    @pytest.mark.parametrize(
+        ("kw", "nodes"),
+        [
+            (
+                {},
+                {
+                    "co1-mds": "10.0.0.10",
+                    "co1-cli": "10.0.0.12",
+                    "co1-cli2": "x",
+                },
+            ),
+            ({"server_only": True}, {"co1-mds": "10.0.0.10"}),
+            ({"cleanup": True}, None),
+        ],
+    )
+    def test_a_mount_drops_the_page_cache(
+        self, kw: dict[str, Any], nodes: dict[str, str] | None
+    ) -> None:
+        """Every node once mounted; a servers-only mount leaves the
+        clients alone, and an unmount drops nothing."""
+        with patch.object(vm_cluster, "_node_state", return_value="up"):
+            vm_cluster.cmd_cluster_llmount(self._ns(**kw))
+        assert self.drops == ([nodes] if nodes else [])
 
     def test_refuses_without_the_cluster_block(self) -> None:
         """Regression: with no cluster block in the first client's

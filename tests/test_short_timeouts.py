@@ -93,7 +93,7 @@ class TestRun:
         stdin = guest.calls[-1][2]
         assert stdin is not None
         assert suite_run.SHORT_TIMEOUTS_MARK in stdin.splitlines()
-        assert _auster_line(stdin).startswith("A=1 RECOVERY_TIMEOUT=5 ./auster")
+        assert _auster_line(stdin).startswith("A=1 RECOVERY_TIMEOUT=5 bash ")
 
     def test_a_default_run_removes_the_options(
         self,

@@ -106,18 +106,27 @@ def note_id(raw):
             return raw[desc:desc + d].hex()
         pos = desc + (d + 3) // 4 * 4
     return ""
+BUILD_ID = re.compile(rb"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00"
+                      rb"GNU\x00(.{20})", re.S)
 def file_id(path):
-    if path.endswith(".xz"):
-        data = lzma.open(path).read()
-    elif path.endswith(".gz"):
-        data = gzip.open(path).read()
-    elif path.endswith(".zst"):
+    if path.endswith(".zst"):
         return "unknown (zstd)"
-    else:
-        data = open(path, "rb").read()
-    m = re.search(rb"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
-                  rb"(.{20})", data, re.S)
-    return m.group(1).hex() if m else ""
+    with open(path, "rb") as f:
+        try:
+            if path.endswith(".xz"):
+                data = lzma.open(f).read()
+            elif path.endswith(".gz"):
+                data = gzip.open(f).read()
+            else:
+                # The note is section 1, at offset 0x40, in a module.
+                data = f.read(65536)
+                if not BUILD_ID.search(data):
+                    data += f.read()
+            m = BUILD_ID.search(data)
+            return m.group(1).hex() if m else ""
+        finally:
+            # Nothing reads a loaded module's file again.
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 try:
     out["kernel"] = os.uname().release
 except Exception as e:

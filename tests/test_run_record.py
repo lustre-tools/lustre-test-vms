@@ -4,7 +4,12 @@ Lustre test directory."""
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
+import lzma
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -365,6 +370,78 @@ class TestGuestProbe:
             check=True,
         )
         assert json.loads(r.stdout)["deployed"] is True
+
+
+def _probe_file_id() -> tuple[Any, list[tuple[Any, ...]], list[int]]:
+    """The probe's file_id, with posix_fadvise recorded and the bytes
+    each read returned counted."""
+    text = rr.GUEST_PROBE
+    body = text[text.index("BUILD_ID =") : text.index("try:\n    out[")]
+    advised: list[tuple[Any, ...]] = []
+    read: list[int] = []
+
+    class Counted(io.BufferedReader):
+        def read(self, n: int | None = -1) -> bytes:
+            got = super().read(n)
+            read.append(len(got))
+            return got
+
+    def counted_open(path: str, mode: str = "r") -> Any:
+        return Counted(io.FileIO(path, mode))
+
+    fake_os = SimpleNamespace(
+        posix_fadvise=lambda *a: advised.append(a),
+        POSIX_FADV_DONTNEED=os.POSIX_FADV_DONTNEED,
+    )
+    ns: dict[str, Any] = {
+        "gzip": gzip,
+        "lzma": lzma,
+        "re": re,
+        "os": fake_os,
+        "open": counted_open,
+    }
+    exec(body, ns)
+    return ns["file_id"], advised, read
+
+
+_NOTE = (
+    (4).to_bytes(4, "little")
+    + (20).to_bytes(4, "little")
+    + (3).to_bytes(4, "little")
+    + b"GNU\0"
+    + bytes(range(20))
+)
+
+
+class TestProbeFileId:
+    """The probe reads a module's build id from the head of the file,
+    and evicts the file from the page cache once read."""
+
+    def test_reads_the_head_only(self, tmp_path: Path) -> None:
+        ko = tmp_path / "ptlrpc.ko"
+        ko.write_bytes(b"\0" * 0x40 + _NOTE + b"\1" * (1 << 20))
+        file_id, advised, read = _probe_file_id()
+        assert file_id(str(ko)) == bytes(range(20)).hex()
+        assert sum(read) <= 65536
+        assert [a[1:] for a in advised] == [(0, 0, os.POSIX_FADV_DONTNEED)]
+
+    def test_note_past_the_head_reads_the_rest(self, tmp_path: Path) -> None:
+        ko = tmp_path / "late.ko"
+        ko.write_bytes(b"\0" * 100_000 + _NOTE + b"\0" * 10)
+        file_id, advised, _ = _probe_file_id()
+        assert file_id(str(ko)) == bytes(range(20)).hex()
+        assert len(advised) == 1
+
+    def test_no_note_and_compressed(self, tmp_path: Path) -> None:
+        bare = tmp_path / "bare.ko"
+        bare.write_bytes(b"\0" * 70_000)
+        gz = tmp_path / "mod.ko.gz"
+        gz.write_bytes(gzip.compress(b"\0" * 0x40 + _NOTE))
+        file_id, advised, _ = _probe_file_id()
+        assert file_id(str(bare)) == ""
+        assert file_id(str(gz)) == bytes(range(20)).hex()
+        assert file_id(str(tmp_path / "x.ko.zst")) == "unknown (zstd)"
+        assert len(advised) == 2
 
 
 def test_commit_from_the_build_tree_when_the_version_has_none(

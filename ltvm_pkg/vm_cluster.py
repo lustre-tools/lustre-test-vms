@@ -3192,6 +3192,16 @@ def _run_llmount(
                 )
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 die(str(e))
+        from .deploy import drop_page_cache
+
+        # A servers-only mount leaves the clients to whatever they hold.
+        drop_page_cache(
+            {
+                n.name: VMInfo.load(n.name).ip
+                for n in cluster.get_nodes()
+                if not server_only or n.is_mgs or n.is_mds or n.is_oss
+            }
+        )
 
 
 def cmd_cluster_llmount(args: argparse.Namespace) -> None:

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -1174,6 +1175,39 @@ _CLEANUP_CMD = f"cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmountcleanup.sh && 
 
 class TestCmdLlmount:
     """cmd_llmount runs the correct remote commands and forwards exit codes."""
+
+    @pytest.fixture(autouse=True)
+    def drops(self) -> Iterator[list[dict[str, str]]]:
+        got: list[dict[str, str]] = []
+        with patch(
+            "ltvm_pkg.deploy.drop_page_cache",
+            side_effect=lambda nodes, out=None: got.append(nodes),
+        ):
+            yield got
+
+    @pytest.mark.parametrize(
+        ("cleanup", "rc", "dropped"),
+        [(False, 0, True), (False, 1, False), (True, 0, False)],
+    )
+    def test_a_mount_that_worked_drops_the_page_cache(
+        self,
+        tmp_vmdir: Path,
+        drops: list[dict[str, str]],
+        cleanup: bool,
+        rc: int,
+        dropped: bool,
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        r = MagicMock(returncode=rc, stdout="", stderr="")
+        args = argparse.Namespace(name="live", timeout=300, cleanup=cleanup)
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
+            pytest.raises(SystemExit),
+        ):
+            vm_commands.cmd_llmount(args)
+        assert [list(d) for d in drops] == ([["live"]] if dropped else [])
 
     def test_missing_vm_dies(self, tmp_vmdir: Path) -> None:
         args = argparse.Namespace(name="ghost", timeout=300, cleanup=False)

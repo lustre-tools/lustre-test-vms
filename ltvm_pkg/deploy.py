@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import IO
 
 from . import nvme_pi, staging_sources, vm_claim
 from .paths import read_modinfo_field
@@ -1781,6 +1782,52 @@ def premount_cleanup_script(libdir: str) -> str:
     )
 
 
+# Run once the modules are loaded and Lustre is mounted: nothing reads
+# the deployed files again, and guest reclaim returns them to the host
+# only once they are dropped.  Root's filesystem alone is synced, since
+# a whole sync on a Lustre client can hang.
+DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+
+
+def drop_page_cache(nodes: dict[str, str], out: IO[str] | None = None) -> None:
+    """Drop the page cache of every node (name to ip), in parallel.
+
+    A node that fails gets a warning; the mount stands either way.
+    """
+    failed: dict[str, str] = {}
+
+    def one(name: str, ip: str) -> None:
+        try:
+            r = run_ssh(ip, DROP_PAGE_CACHE, timeout=60)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            failed[name] = str(e)
+            return
+        if r.returncode != 0:
+            failed[name] = (r.stderr or "").strip() or f"rc={r.returncode}"
+
+    t0 = time.monotonic()
+    threads = [
+        threading.Thread(target=one, args=(n, ip), daemon=True)
+        for n, ip in nodes.items()
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for name, why in failed.items():
+        print(
+            f"  warning: could not drop the page cache on {name}: {why}",
+            file=sys.stderr,
+        )
+    done = [n for n in nodes if n not in failed]
+    if done:
+        print(
+            f"  Dropped the page cache on {', '.join(done)} "
+            f"({time.monotonic() - t0:.1f}s)",
+            file=out or sys.stdout,
+        )
+
+
 def lustre_mount_vm(
     name: str,
     os_family: str,
@@ -1821,6 +1868,8 @@ def lustre_mount_vm(
         )
         if r.returncode == 0 and vm.ost_pi:
             print(nvme_pi.verify_mount(vm.ip, libdir), file=out)
+        if r.returncode == 0:
+            drop_page_cache({name: vm.ip}, out)
         return r.returncode
     except subprocess.TimeoutExpired as e:
         print(

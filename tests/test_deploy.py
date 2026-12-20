@@ -682,6 +682,36 @@ class TestUnloadLustre:
 # ── lustre_mount_vm ──────────────────────────────────────
 
 
+class TestDropPageCache:
+    """drop_page_cache: every node at once; a failure is a warning."""
+
+    def test_drops_on_every_node_and_warns_for_a_failure(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        seen = []
+
+        def fake_ssh(ip, cmd, timeout=0):
+            seen.append((ip, cmd))
+            if ip == "10.0.0.2":
+                return _fail(stderr="Permission denied")
+            if ip == "10.0.0.3":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return _ok()
+
+        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
+            deploy.drop_page_cache(
+                {"n1": "10.0.0.1", "n2": "10.0.0.2", "n3": "10.0.0.3"}
+            )
+        assert sorted(seen) == [
+            (ip, deploy.DROP_PAGE_CACHE)
+            for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+        ]
+        out, err = capsys.readouterr()
+        assert "Dropped the page cache on n1 (" in out
+        assert "n2: Permission denied" in err
+        assert "page cache on n3" in err
+
+
 class TestLustreMountVm:
     """lustre_mount_vm cleans up state then runs llmount.sh."""
 
@@ -715,11 +745,26 @@ class TestLustreMountVm:
 
         with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
             deploy.lustre_mount_vm("mount-order", os_family="rhel")
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert "llmountcleanup.sh" in calls[0]
         assert "dmsetup remove_all" in calls[0]
         assert "llmount.sh" in calls[1]
         assert "llmountcleanup.sh" not in calls[1]
+        assert calls[2] == deploy.DROP_PAGE_CACHE
+
+    def test_failed_mount_keeps_the_page_cache(self, tmp_sockets: Path) -> None:
+        vm = _make_vm(name="mount-fail", ip="10.0.0.7")
+        vm.save()
+        calls = []
+
+        def fake_ssh(ip, cmd, timeout=0, stream=None):
+            calls.append(cmd)
+            return _ok() if "llmount.sh" not in cmd else _fail()
+
+        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
+            rc = deploy.lustre_mount_vm("mount-fail", os_family="rhel")
+        assert rc != 0
+        assert deploy.DROP_PAGE_CACHE not in calls
 
     @pytest.mark.parametrize(
         ("loaded", "mounted", "runs"),
@@ -780,9 +825,10 @@ class TestLustreMountVm:
                 "mount-stream", os_family="rhel", quiet=quiet
             )
         assert rc == 0
-        cleanup, mount = ssh.call_args_list
+        cleanup, mount, drop = ssh.call_args_list
         # The cleanup's output is noise; only llmount.sh streams.
         assert "stream" not in cleanup.kwargs
+        assert "stream" not in drop.kwargs
         assert mount.kwargs["stream"] is (sys.stderr if quiet else sys.stdout)
 
     def test_llmount_limit_scales_with_targets(self, tmp_sockets: Path) -> None:
@@ -836,6 +882,7 @@ class TestLustreMountVm:
 
         with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
             deploy.lustre_mount_vm("mount-deb", os_family="debian")
+        calls.remove(deploy.DROP_PAGE_CACHE)
         assert all("/usr/lib/lustre" in c for c in calls)
         assert all("/usr/lib64/lustre" not in c for c in calls)
 

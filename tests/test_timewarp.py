@@ -9,6 +9,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -258,7 +259,7 @@ def test_launch_and_interrupt(
         assert text.index("flock -n") < text.index(
             suite_run.SHORT_TIMEOUTS_CONF
         )
-        assert "run.sh env X='a b' ./auster" in text
+        assert re.search(r"run\.sh env X='a b' bash \S+/auster -k", text)
 
 
 def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

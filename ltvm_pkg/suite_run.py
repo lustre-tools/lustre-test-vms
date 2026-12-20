@@ -278,6 +278,19 @@ DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
 (( n > 0 )) && export DEBUG_SIZE=$((5 * n))"""
 
 
+# Sourced by the run's copy of auster after setup_if_needed, before the
+# suite: the modules are loaded and Lustre mounted, so the deployed
+# files in the page cache are not read again (deploy.DROP_PAGE_CACHE).
+# $1 is the file to write.  It never fails auster, which runs set -e.
+DROP_CACHE_HOOK = r"""(
+	t0=$(date +%s%N)
+	do_nodes $(comma_list $(all_nodes)) \
+		"sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
+) > $1 2>&1 || true
+"""
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -324,8 +337,7 @@ def run_script(
     if census and timewarp:
         raise ValueError("the wait census cannot time a timewarp run")
     d = run_dir(run_id)
-    copy_auster = keep_mounted or check_pi
-    auster = [f"{d}/auster" if copy_auster else "./auster", "-k", "-v"]
+    auster = [f"{d}/auster", "-k", "-v"]
     if slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
@@ -413,31 +425,31 @@ def run_script(
             " -e 's|^([[:space:]]*)cleanup_if_needed[[:space:]]*$|"
             f"\\1. {d}/state.sh {end}|'"
         )
+    lines += [
+        f"cat > {d}/drop-cache.sh <<'LTVM_DROP'",
+        DROP_CACHE_HOOK.rstrip("\n"),
+        "LTVM_DROP",
+    ]
+    setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
     if mount_only:
         setup_hooks.append("exit 0")
-    if copy_auster:
+    lines.append(
+        "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
+        + "; ".join(setup_hooks)
+        + f"|'{cleanup_hook} auster > {d}/auster"
+    )
+    if check_pi:
         lines.append(
-            "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
-            + "; ".join(setup_hooks)
-            + f"|'{cleanup_hook} auster > {d}/auster"
+            f"grep -qF '. {d}/check-pi.sh' {d}/auster || "
+            f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
+            f"echo rc=1 > {d}/done; exit 1; }}"
         )
-        if check_pi:
-            lines.append(
-                f"grep -qF '. {d}/check-pi.sh' {d}/auster || "
-                f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
-                f"echo rc=1 > {d}/done; exit 1; }}"
-            )
     ordered = (
         random_order.env(random_seed, suite, d)
         if random_seed is not None
         else []
     )
-    run = [
-        *assigns,
-        *ordered,
-        *(["bash"] if copy_auster else []),
-        shlex.join(auster),
-    ]
+    run = [*assigns, *ordered, "bash", shlex.join(auster)]
     if timewarp:
         lines.append(
             f"exec python3 {d}/guest.py --budget {int(timewarp_budget)} "

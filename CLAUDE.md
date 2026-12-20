@@ -1429,6 +1429,32 @@ time and QEMU CPU. Order 3 alone gave 0.35 and `init_on_free` alone
 30 s) made the hold worse alone and in every combination, so it is not
 used.
 
+**Page cache drop after the mount:** once the modules are loaded and
+Lustre is mounted, the guest runs `sync -f /; echo 1 >
+/proc/sys/vm/drop_caches` (`deploy.DROP_PAGE_CACHE`): after
+`deploy-lustre --mount`, `ltvm llmount` and `cluster llmount` (every
+node; the servers alone for `--server-only`), and in every suite run,
+from the run's copy of auster between `setup_if_needed` and the suite
+(`suite_run.DROP_CACHE_HOOK`, on every node through `do_nodes`; it
+writes `drop-cache` in the run dir and never fails auster).  Every suite
+run therefore runs a copy of auster, not only the queue's.  Deploy and
+module load leave the module files (mostly DWARF) and the rest of the
+build in the page cache, nothing reads them again, and guest reclaim
+returns only free memory, so they stayed for the VM's life on suites
+that never drop caches themselves (recovery-small, replay-single,
+conf-sanity).  Measured on Sookie (rocky9, 2 GiB, 2 MDT + 4 OST, KSM
+on): after deploy and mount a guest held 690 MB of page cache and its
+QEMU 1.2 GB of host RSS; the drop took 0.6 s in the guest (0.8 s with
+the ssh) and 30 s later RSS was 0.6 GB.  A job that reloads the modules
+refilled 340 MB; with the hook, recovery-small held 0.6 GB of RSS a
+minute in against 0.9 GB.  Page cache only: dropping slab as well
+(`echo 3`) freed another 8 MB.  A drop before the mount does not hold,
+since loading the modules reads them back, and a test that reloads
+modules mid-suite (conf-sanity) fills the cache again until the next
+job.  The run record's probe reads only the head of each module for its
+build id and evicts the file (`posix_fadvise`); it used to read every
+module in full at each job's end.
+
 **Telemetry site ID:** `[telemetry] install_id` in `/etc/ltvm.conf`, a
 uuid4 the admin generates once, is the install ID for every user on the
 host, ahead of the per-user one minted into `config.json`, and is never
@@ -2657,10 +2683,9 @@ with the run's llmountcleanup and auster, from the client.
 **The next job of a suite runs on the Lustre its last one left
 mounted**, as Autotest runs a whole suite on one setup.  Cleanup,
 format and mount were most of the time outside subtests on Sookie
-(about 35 s of a single VM job's 53, 75 s of a cluster job's 105).  A
-queue run's run.sh (`keep_mounted`) runs a copy of auster whose last
-`cleanup_if_needed` is a no-op, so a suite that passes leaves Lustre
-mounted.  When a machine's last job was the same suite and environment
+(about 35 s of a single VM job's 53, 75 s of a cluster job's 105).  In
+a queue run (`keep_mounted`) the run's copy of auster has a no-op last
+`cleanup_if_needed`, so a suite that passes leaves Lustre mounted.  When a machine's last job was the same suite and environment
 and ended with rc 0 and no failure (`run_key`, kept as the machine
 record's `mounted`), the next job of it runs with `reuse`: run.sh skips
 llmountcleanup.sh when `REUSE_CHECK` finds the client mounted and

@@ -5,6 +5,7 @@ is run here only against a scratch directory standing in for the guest."""
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ RID = "sanity-20261008-120000"
 
 
 def _auster_line(script: str) -> str:
-    return next(x for x in script.splitlines() if "./auster" in x)
+    return next(x for x in script.splitlines() if "/auster -k" in x)
 
 
 # -- run.sh ---------------------------------------------------------------
@@ -39,7 +40,9 @@ class TestRunScript:
         assert lines[1] == f"echo $$ > {d}/pid"
         assert lines[2].startswith("cd /usr/lib64/lustre/tests ||")
         assert "export LUSTRE=/usr/lib64/lustre" in lines
-        assert _auster_line(s) == (f"./auster -k -v -r -H -d {d}/logs sanity")
+        assert _auster_line(s) == (
+            f"bash {d}/auster -k -v -r -H -d {d}/logs sanity"
+        )
         assert lines[-1] == f"echo rc=$? > {d}/done"
 
     def test_unmounts_and_clears_cleanup_dm_dev_before_auster(self) -> None:
@@ -49,7 +52,7 @@ class TestRunScript:
         cleanup = next(
             i for i, x in enumerate(lines_l) if "llmountcleanup.sh" in x
         )
-        auster = next(i for i, x in enumerate(lines_l) if "./auster" in x)
+        auster = next(i for i, x in enumerate(lines_l) if "auster -k" in x)
         assert sed < cleanup < auster
         assert "CLEANUP_DM_DEV=false" in lines_l[sed]
         assert "cfg/local.sh" in lines_l[sed]
@@ -106,10 +109,63 @@ class TestRunScript:
         )
         first = (tmp_path / "out").read_text().splitlines()[0]
         assert first == (
-            f"setup_if_needed; . {d}/state.sh {d}/state.start; exit 0"
+            f"setup_if_needed; . {d}/state.sh {d}/state.start; "
+            f". {d}/drop-cache.sh {d}/drop-cache; exit 0"
         )
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+
+    def test_every_run_drops_the_page_cache_after_its_setup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
+        d = f"/root/ltvm-suite/{RID}"
+        assert suite_run.DROP_CACHE_HOOK.rstrip("\n") in s
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        out = (tmp_path / "out").read_text().splitlines()
+        assert out[0] == (
+            f"setup_if_needed; . {d}/drop-cache.sh {d}/drop-cache"
+        )
+        assert "    cleanup_if_needed" in out
+
+    @pytest.mark.parametrize("rc", [0, 1])
+    def test_drop_cache_hook_never_fails_auster(
+        self, tmp_path: Path, rc: int
+    ) -> None:
+        """Sourced under set -e, it reaches every node through do_nodes,
+        records how that went, and auster carries on either way."""
+        hook = tmp_path / "drop-cache.sh"
+        hook.write_text(suite_run.DROP_CACHE_HOOK)
+        script = (
+            "set -e\n"
+            "all_nodes() { echo n1,n2; }\n"
+            'comma_list() { echo "$*"; }\n'
+            f"do_nodes() {{ printf '%s\\n' \"$@\" > {tmp_path}/args; "
+            f"return {rc}; }}\n"
+            f". {hook} {tmp_path}/result\n"
+            "echo after\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=30
+        )
+        assert r.returncode == 0 and r.stdout == "after\n"
+        assert (tmp_path / "args").read_text().splitlines() == [
+            "n1,n2",
+            "sync -f /; echo 1 > /proc/sys/vm/drop_caches",
+        ]
+        assert re.fullmatch(
+            rf"rc={rc} ms=\d+\n", (tmp_path / "result").read_text()
+        )
 
     def test_reuse_checks_then_falls_back_to_the_cleanup(self) -> None:
         s = suite_run.run_script(
@@ -238,7 +294,15 @@ class TestRunScript:
     def test_slow_is_a_flag_and_the_suite_stays_positional(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", slow=True)
         argv = shlex.split(_auster_line(s))
-        assert argv[:6] == ["./auster", "-k", "-v", "-s", "-r", "-H"]
+        assert argv[:7] == [
+            "bash",
+            f"/root/ltvm-suite/{RID}/auster",
+            "-k",
+            "-v",
+            "-s",
+            "-r",
+            "-H",
+        ]
         assert argv[argv.index("-s") + 1] != "sanity"
         assert argv[-1] == "sanity"
 
@@ -319,7 +383,9 @@ class TestRunScript:
             env=["SHARED_KEY=true", "ODD=a b;c"],
         )
         line = _auster_line(s)
-        assert line.startswith("SHARED_KEY=true ODD='a b;c' ./auster ")
+        assert line.startswith(
+            f"SHARED_KEY=true ODD='a b;c' bash /root/ltvm-suite/{RID}/auster "
+        )
 
     def test_debian_libdir(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib/lustre", "sanity")
@@ -932,7 +998,10 @@ class TestCmdRun:
         assert "keyctl session -" in cmd
         assert stdin is not None
         line = _auster_line(stdin)
-        assert line.startswith("SHARED_KEY=true ./auster -k -v -r -H -d ")
+        assert re.match(
+            r"SHARED_KEY=true bash /root/ltvm-suite/\S+/auster -k -v -r -H -d ",
+            line,
+        )
         assert line.endswith(" sanity --only '42a 39r'")
         run_id = capsys.readouterr().out.strip()
         assert run_id.startswith("sanity-") and run_id in cmd

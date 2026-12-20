@@ -129,7 +129,7 @@ class TestRunScript:
         )
         lines = s.splitlines()
         src = lines.index(f". {wait_census.ROOT}/census.sh")
-        auster = next(i for i, x in enumerate(lines) if "./auster" in x)
+        auster = next(i for i, x in enumerate(lines) if "auster -k" in x)
         cleanup = next(i for i, x in enumerate(lines) if "llmountcleanup" in x)
         assert cleanup < src < auster
         assert f"export LTVM_WAITS_DIR={wait_census.ROOT}/{RID}" in lines
