@@ -1531,3 +1531,25 @@ class TestWaitFor:
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
         assert f"> /root/ltvm-suite/{RID}/fstype" in s
+
+
+class TestClusterRaceEnv:
+    def test_adds_the_suites_except(self) -> None:
+        env = suite_run.cluster_race_env("replay-single", ["A=1"], None)
+        assert env == ["A=1", "REPLAY_SINGLE_EXCEPT=20b"]
+
+    def test_other_suites_unchanged(self) -> None:
+        assert suite_run.cluster_race_env("sanity", ["A=1"], None) == ["A=1"]
+
+    def test_callers_own_except_wins(self) -> None:
+        env = ["REPLAY_SINGLE_EXCEPT="]
+        assert suite_run.cluster_race_env("replay-single", env, None) == env
+
+    def test_only_naming_the_subtest_runs_it(self) -> None:
+        assert (
+            suite_run.cluster_race_env("replay-single", None, "20a 20b") == []
+        )
+
+    def test_only_naming_others_still_skips(self) -> None:
+        env = suite_run.cluster_race_env("replay-single", None, "0a,1")
+        assert env == ["REPLAY_SINGLE_EXCEPT=20b"]
