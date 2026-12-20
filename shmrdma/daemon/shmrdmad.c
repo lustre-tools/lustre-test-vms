@@ -2109,6 +2109,11 @@ static void *worker_main(void *arg)
 {
 	struct worker *w = arg;
 	uint64_t idle_since = now_ns();
+#ifdef _WIN32
+	HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+					     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					     TIMER_MODIFY_STATE | SYNCHRONIZE);
+#endif
 
 	for (;;) {
 		bool stalled = false;
@@ -2160,7 +2165,14 @@ static void *worker_main(void *arg)
 
 		if (!work) {
 #ifdef _WIN32
-			WaitForSingleObject((HANDLE)w->evfd, stalled ? 1 : 1000);
+			LARGE_INTEGER tick = { .QuadPart = -10000 };
+			HANDLE events[] = { (HANDLE)w->evfd, timer };
+
+			if (stalled && timer &&
+			    SetWaitableTimer(timer, &tick, 0, NULL, NULL, FALSE))
+				WaitForMultipleObjects(2, events, FALSE, INFINITE);
+			else
+				WaitForSingleObject(events[0], stalled ? 1 : 1000);
 #else
 			struct plat_event evs[16];
 			int ne = plat_poller_wait(w->epfd, evs, 16,
