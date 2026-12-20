@@ -50,8 +50,21 @@ def main() -> None:
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    platform_arch = {"x86_64": "amd64", "aarch64": "arm64"}[args.arch]
+    platforms = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}
+    if args.arch not in platforms or args.jobs < 1:
+        parser.error("choose a supported --arch and a positive --jobs count")
     name = linux_asset(args.distro, args.arch)
+    image_id = subprocess.check_output(
+        [
+            "podman",
+            "pull",
+            "--quiet",
+            "--platform",
+            platforms[args.arch],
+            LINUX_BUILD_IMAGES[args.distro],
+        ],
+        text=True,
+    ).strip()
 
     with tempfile.TemporaryDirectory(prefix=".qemu-build-", dir=output) as temp:
         work = Path(temp)
@@ -81,7 +94,7 @@ def main() -> None:
                 "run",
                 "--rm",
                 "--platform",
-                f"linux/{platform_arch}",
+                platforms[args.arch],
                 "--entrypoint",
                 "bash",
                 "-v",
@@ -90,10 +103,11 @@ def main() -> None:
                 f"{inner}:/input/build.sh:ro,z",
                 "-v",
                 f"{work}:/output:Z",
-                LINUX_BUILD_IMAGES[args.distro],
+                image_id,
                 "/input/build.sh",
                 QEMU_VERSION,
                 str(args.jobs),
+                args.arch,
             ],
             check=True,
         )
