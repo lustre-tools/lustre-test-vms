@@ -333,6 +333,23 @@ def test_uplink_requires_relay_for_that_port(
 
 
 class TestPruneStore:
+    def test_cache_keys_distinguish_matching_artifact_names_and_stats(
+        self, tmp_path: Path
+    ) -> None:
+        left = tmp_path / "a" / "vmlinuz"
+        right = tmp_path / "b" / "vmlinuz"
+        for path, data in ((left, b"first"), (right, b"other")):
+            path.parent.mkdir()
+            path.write_bytes(data)
+            os.utime(path, ns=(0, 1500000000))
+        assert whpx._cache_name(left, legacy=True) == whpx._cache_name(
+            right, legacy=True
+        )
+        assert whpx._cache_name(left) != whpx._cache_name(right)
+        alias = tmp_path / "alias"
+        alias.symlink_to(left.parent, target_is_directory=True)
+        assert whpx._cache_name(left) == whpx._cache_name(alias / "vmlinuz")
+
     def test_keeps_what_is_named_and_what_is_fresh(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

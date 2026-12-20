@@ -539,9 +539,13 @@ def _lock(name: str) -> Iterator[None]:
         os.close(fd)
 
 
-def _cache_name(src: Path, suffix: str = "") -> str:
+def _cache_name(src: Path, suffix: str = "", *, legacy: bool = False) -> str:
     st = src.stat()
-    return f"{src.name}-{st.st_size}-{st.st_mtime_ns}{suffix}"
+    key = f"{src.name}-{st.st_size}-{st.st_mtime_ns}"
+    if not legacy:
+        identity = hashlib.sha256(os.fsencode(src.resolve())).hexdigest()[:24]
+        key = f"{key}-{identity}"
+    return key + suffix
 
 
 def cached_image(image: str | Path) -> Path:
@@ -654,6 +658,9 @@ def prune_store(now: float | None = None) -> list[Path]:
             if kernels is not None:
                 src = Path(os.path.realpath(vm.kernel))
                 kernels.add(str(root / "kernels" / _cache_name(src)))
+                kernels.add(
+                    str(root / "kernels" / _cache_name(src, legacy=True))
+                )
         except OSError:
             # Its kernel is gone, so its copy cannot be named: keep all.
             kernels = None
