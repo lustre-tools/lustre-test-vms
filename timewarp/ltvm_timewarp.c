@@ -494,8 +494,8 @@ static int __init clock_init(void)
 	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
 	iowait = (void *)lookup("nr_iowait");
 	running = (void *)lookup("nr_running");
-	call_queue = (void *)lookup("call_single_queue");
-	irq_work_queue = (void *)lookup("raised_list");
+	call_queue = (typeof(call_queue))lookup("call_single_queue");
+	irq_work_queue = (typeof(irq_work_queue))lookup("raised_list");
 	if (!base || strcmp(base->name, base_clock) || !next_event ||
 	    !iowait || !running || !call_queue || !irq_work_queue)
 		return -ENODEV;

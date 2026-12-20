@@ -9,8 +9,9 @@ This can shorten a recovery test that spends most of its time waiting
 for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
-Use a disposable x86_64 Rocky 9, Rocky 10 or Debian 13 guest under Linux
-KVM or WHPX.
+Use a disposable x86_64 Rocky 9, Rocky 10, Debian 13 or mainline guest
+under Linux KVM or WHPX. Mainline 7.0 is verified on WHPX with the
+Hyper-V clock and timer drivers in the rebuilt kernel.
 For example, to run a recovery suite on one VM, use the following
 commands.
 

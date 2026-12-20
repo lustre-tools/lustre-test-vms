@@ -1058,8 +1058,8 @@ to rerun.
 ### Timewarp for single VM tests
 
 `ltvm suite run co1-clock recovery-small --timewarp --wait` skips
-idle time while auster runs on an x86_64 Rocky 9, Rocky 10 or Debian 13
-guest under KVM or WHPX.
+idle time while auster runs on an x86_64 Rocky 9, Rocky 10, Debian 13
+or mainline guest under KVM or WHPX.
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.

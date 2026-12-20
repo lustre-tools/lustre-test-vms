@@ -43,13 +43,13 @@ def tickless_args(args: str) -> str:
 
 def check_platform(target: str, arch: str) -> None:
     if (
-        target not in ("rocky9", "rocky10", "debian13")
+        target not in ("rocky9", "rocky10", "debian13", "mainline")
         or arch != "x86_64"
         or platform.machine() != "x86_64"
         or platform.system() != "Linux"
     ):
         raise RuntimeError(
-            "--timewarp requires an x86_64 Rocky 9, Rocky 10 or Debian 13 guest"
+            "--timewarp requires an x86_64 Rocky 9, Rocky 10, Debian 13 or mainline guest"
         )
 
 

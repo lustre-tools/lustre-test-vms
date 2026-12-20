@@ -228,12 +228,13 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert loads == [(archive, "builder")]
 
 
-def test_debian_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("target", ["debian13", "mainline"])
+def test_platform(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
-    timewarp.check_platform("debian13", "x86_64")
+    timewarp.check_platform(target, "x86_64")
     with pytest.raises(RuntimeError, match="x86_64"):
-        timewarp.check_platform("debian13", "aarch64")
+        timewarp.check_platform(target, "aarch64")
 
 
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:

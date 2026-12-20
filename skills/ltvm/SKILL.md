@@ -985,7 +985,7 @@ docs/FLAKE_FARM.md has the details.
 `--timewarp` on a single VM queue (or `create` plus `suite run`)
 skips guest time while the VM is idle: recovery-small ran about 5
 times faster and replay-single about 3.5 times, with the same results.
-Off by default. Use one x86_64 Rocky 9, Rocky 10 or Debian 13 VM.
+Off by default. Use one x86_64 Rocky 9, Rocky 10, Debian 13 or mainline VM.
 Results record the skipped time, and its runs stay out of the timing
 store.  A phase (setup, a subtest, cleanup) that skips more than
 `--timewarp-budget` guest seconds (1800 by default) without
