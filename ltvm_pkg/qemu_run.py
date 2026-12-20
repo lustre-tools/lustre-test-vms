@@ -2642,7 +2642,7 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         "-name",
         vm.name,
         "-machine",
-        "q35,accel=whpx",
+        f"q35,accel={whpx.accel()}",
         "-cpu",
         "host",
         *smp_args(vm.vcpus, vm.mem, vm.numa_nodes, vm.numa_dist),

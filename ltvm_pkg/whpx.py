@@ -112,6 +112,13 @@ def store() -> Path:
     return Path(_setting("LTVM_WHPX_STORE", "store", DEFAULT_STORE))
 
 
+def accel() -> str:
+    """QEMU's accel= value: whpx, plus any ``[whpx] accel_options``
+    (LTVM_WHPX_ACCEL_OPTIONS), such as ``hyperv=off``."""
+    extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
+    return f"whpx,{extra}" if extra else "whpx"
+
+
 def bundled_qemu_dir() -> Path:
     """Where this release of ltvm's QEMU for Windows unpacks."""
     return store() / f"qemu-{QEMU_VERSION}"
