@@ -93,6 +93,9 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
+  `cluster failover --how freeze` requires a real process suspend that
+  leaves guest time running. The WSL stub does not suspend Windows
+  QEMU, and an ordinary QMP pause freezes the guest clock used by MMP.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
@@ -108,7 +111,9 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   Windows ships and the relay by `cc`, into `<store>/bin`; their
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
   the last VM stops.  If the switch dies, start any whpx VM and it
-  comes back; running guests reconnect by themselves.
+  comes back and running guests reconnect by themselves. The guest
+  advertises its IPv4 address when the link comes up so pending SSH
+  probes can proceed before the host's next ARP retry.
 - **MTU.**  The links have no segmentation offload, so the guests'
   NICs advertise an MTU of 65521.  At 1500 a 300 MB Lustre write took
   three times as long.

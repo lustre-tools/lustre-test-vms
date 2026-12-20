@@ -226,7 +226,7 @@ following conditions under a raw spinlock.
   run and sets the overflow flag.
 * A current grant from the guest runner covers the latest network
   packet. External TCP sockets still connecting also block jumps.
-  The lease runs on unmodified kvm-clock time.
+  The lease runs on the unmodified base clock.
 
 The offset advances to the earliest programmed event, with a maximum
 step of one second and never past the runaway guard's ceiling. Intervals shorter than 100 microseconds run normally.
@@ -240,7 +240,7 @@ busy doing this.
 The other CPUs' quiescent states are sampled at the decision point.
 An interrupt may change one immediately after that sample.
 
-The clocksource reads kvm-clock plus the shared offset, retrying if
+The clocksource reads the base clock plus the shared offset, retrying if
 a jump crossed the read. Its rating of one leaves higher rated sources
 ahead of it. Linux picks the highest rated eligible watchdog. The ltvm
 clock has no vDSO fast mode. On the tested guests `CLOCK_MONOTONIC`

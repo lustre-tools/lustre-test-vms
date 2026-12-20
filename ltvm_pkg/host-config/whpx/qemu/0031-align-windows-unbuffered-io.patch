@@ -45,7 +45,7 @@ index b63ce1c..cb98462 100644
 @@ -102,15 +107,60 @@ static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
      return offset;
  }
- 
+
 +static ssize_t handle_aiocb_aligned(RawWin32AIOData *aiocb)
 +{
 +    BlockDriverState *bs = aiocb->bs;
@@ -93,7 +93,7 @@ index b63ce1c..cb98462 100644
      ssize_t ret = 0;
 -    size_t count;
 +    ssize_t count;
- 
+
      switch (aiocb->aio_type & QEMU_AIO_TYPE_MASK) {
      case QEMU_AIO_READ:
 -        count = handle_aiocb_rw(aiocb);
@@ -127,9 +127,9 @@ index 6e1b34f..1605cbd 100644
 --- a/block/win32-aio.c
 +++ b/block/win32-aio.c
 @@ -142,7 +142,10 @@ BlockAIOCB *win32_aio_submit(BlockDriverState *bs,
- 
+
      aio_context_ref(waiocb->req_ctx);
- 
+
 -    if (qiov->niov > 1) {
 +    if (qiov->niov > 1 ||
 +        ((bs->open_flags & BDRV_O_NOCACHE) &&
@@ -138,6 +138,3 @@ index 6e1b34f..1605cbd 100644
          waiocb->buf = qemu_try_blockalign(bs, qiov->size);
          if (waiocb->buf == NULL) {
              goto out;
--- 
-2.43.0
-

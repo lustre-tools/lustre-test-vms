@@ -261,6 +261,32 @@ class TestNoDoubleCount:
 
 
 class TestCluster:
+    def test_admission_checks_only_filesystems_the_new_vm_uses(
+        self, tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        native = tmp_path / "native"
+        windows = tmp_path / "windows"
+        native.mkdir()
+        windows.mkdir()
+        monkeypatch.setattr(
+            qd, "device_of", lambda path: 1 if path == native else 2
+        )
+        other = dr.Reservation(rdir, "other")
+        try:
+            other.set([_machine("native", native, 30 * G)])
+            short = qd.create_shortfall(
+                15 * G,
+                windows,
+                3 * G,
+                0,
+                _statvfs(20 * G),
+                nodes=["whpx"],
+                root_dir=windows,
+            )
+            assert short is None
+        finally:
+            other.release()
+
     def test_admitted_as_a_unit(self, tmp_path: Path, rdir: Path) -> None:
         nodes = ["cl-mds", "cl-oss", "cl-client"]
         root, data = 3 * 3 * G, 2 * G

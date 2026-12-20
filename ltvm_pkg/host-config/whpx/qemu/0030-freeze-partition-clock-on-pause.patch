@@ -13,9 +13,9 @@ index 1c868a0..dfbd47d 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -2812,6 +2812,23 @@ int whpx_vcpu_run(CPUState *cpu)
- 
+
  static Error *whpx_migration_blocker;
- 
+
 +static void whpx_partition_update_state(void *opaque, bool running,
 +                                        RunState state)
 +{
@@ -37,13 +37,10 @@ index 1c868a0..dfbd47d 100644
  {
      CPUX86State *env = opaque;
 @@ -3445,6 +3462,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
- 
+
      whpx_memory_init();
      whpx_init_emu();
 +    qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);
- 
+
      as->gdbstub.sstep_flags = SSTEP_ENABLE;
- 
--- 
-2.43.0
 
