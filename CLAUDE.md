@@ -2434,10 +2434,20 @@ crashed in all 12 runs after 51f and in none of 9 without it, on both
 backends.  Cluster jobs ignore the table.  Single-VM sanity-compr jobs
 get 3072 MiB (`SUITE_MEM`) because that suite invokes sanity.
 
-Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays about a
-minute of setup and teardown, so 40-minute jobs halve what 20-minute
-ones paid, at the price of coarser packing at the end of a queue, which
-longest-first dealing mostly absorbs.
+Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays setup
+and teardown outside its subtests, which the plan carries as the job's
+`setup` and adds to its `est`: `MOUNT_JOB_SECONDS` (46 s) for the first
+job of each suite, environment and shape, which formats and mounts, and
+`KEPT_MOUNT_JOB_SECONDS` (7 s) for its later jobs, which run on the
+mount the one before left (every job mounts where the shape does not
+keep mounts).  Measured on Sookie, December 2026: 22 to 24 s for a VM's
+first job, 46 s for one that formats after another suite, 6 to 7 s on a
+kept mount.  The planner cannot tell which job a VM runs first, so a
+suite split across more VMs than one pays more mounts than it counts.
+A remainder requeued after a failure runs on a remade machine, so it
+gets `MOUNT_JOB_SECONDS`.  Longer jobs pay setup less often, at the
+price of coarser packing at the end of a queue, which longest-first
+dealing mostly absorbs.
 
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
@@ -2957,7 +2967,7 @@ the `--json` dry run carries as `plan_cost`, the whole queue's estimate
 in GB-hours of guest RAM (each job's `est` times its shape's memory
 over all nodes), split into the subtests the dial ranked and kept, the
 mandatory ones, those that always run (all the rest without a dial),
-and the jobs' fixed setup (`JOB_OVERHEAD_SECONDS` each); each shape's
+and the jobs' fixed setup (each job's `setup`); each shape's
 line gives its own total.  The dial's own line counts only the ranked
 share: at `--dial 25` the ldiskfs split review plan ranks and keeps
 9.3 of the 25.2 GB-hours the queue costs (54.9 at `--dial 100`).

@@ -2770,9 +2770,11 @@ class Queue:
                 job["state"] = "pending"
                 job["only"] = rest
                 if rest is not None and job.get("weights"):
+                    # It runs on a remade machine, so it mounts afresh.
+                    job["setup"] = suite_plan.MOUNT_JOB_SECONDS
                     job["est"] = round(
                         sum(job["weights"].get(t, 0) for t in rest)
-                        + suite_plan.JOB_OVERHEAD_SECONDS
+                        + suite_plan.MOUNT_JOB_SECONDS
                     )
                 again = (
                     "whole" if rest is None else f"{len(rest)} subtests left"
@@ -5738,16 +5740,16 @@ def plan_cost(
     estimate times its shape's memory over all nodes), split into the
     subtests the dial ranked and kept, the mandatory ones, the ones
     that always run (no catch data, whole suites; all the rest without
-    a dial), and each job's fixed setup (JOB_OVERHEAD_SECONDS); in all
-    and per shape."""
+    a dial), and each job's fixed setup (its "setup": MOUNT_JOB_SECONDS
+    for a plan made before jobs carried it); in all and per shape."""
     shapes = cfg.get("shapes") or {}
     need = {
         (x["suite"], x["subtest"]) for x in (must_run or {}).get("subtests", [])
     }
-    over = suite_plan.JOB_OVERHEAD_SECONDS
     per: dict[str, dict[str, Any]] = {}
     mandatory = 0.0
     for j in jobs:
+        over = float(j.get("setup", suite_plan.MOUNT_JOB_SECONDS))
         shape = job_shape(j)
         spec = shapes.get(shape) or suite_shape.single_default(cfg)
         gb = suite_shape.size(spec)[2] / 1024
@@ -5775,7 +5777,6 @@ def plan_cost(
     )
     return {
         "unit": "GB-hours of guest RAM",
-        "job_overhead_s": over,
         "jobs": len(jobs),
         "total": round(math.fsum(p["total"] for p in per.values()), 3),
         "ranked": round(ranked, 3) if ranked is not None else None,
@@ -5803,10 +5804,7 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
         f"{c['always']:.1f} "
         + ("always run" if c["ranked"] is not None else "subtests")
     )
-    parts.append(
-        f"{c['fixed']:.1f} fixed setup ({c['jobs']} jobs x "
-        f"{c['job_overhead_s']:.0f} s)"
-    )
+    parts.append(f"{c['fixed']:.1f} fixed setup ({c['jobs']} jobs)")
     return [
         f"cost by ltvm's estimate: {c['total']:.1f} GB-hours of guest RAM: "
         + ", ".join(parts)
@@ -6055,6 +6053,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 dial=dial,
                 subtest_shape=place_subtest,
                 must_run=must_run,
+                keeps_mount=lambda shape: keeps_mounted(
+                    cfg, cfg["shapes"][shape]
+                ),
             )
 
         jobs = cut(cfg["chunk_minutes"] * 60)

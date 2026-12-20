@@ -448,17 +448,19 @@ class TestPlanCost:
     def test_parts_add_up_to_the_jobs(self) -> None:
         cfg: dict[str, Any] = {"vcpus": 4, "mem": 2048, "mdt_disks": 1}
         cfg["shapes"] = ss.shapes_from_args([], {**cfg, "ost_disks": 2})
-        over = sp.JOB_OVERHEAD_SECONDS
+        over = 90.0
         jobs = [
             {
                 "suite": "sanity",
                 "shape": "single",
+                "setup": over,
                 "est": 3600 + over,
                 "weights": {"1": 1800.0, "2": 1800.0},
             },
             {
                 "suite": "sanity",
                 "shape": "cluster",
+                "setup": over,
                 "est": 1800 + over,
                 "weights": {"3": 1800.0},
             },
@@ -478,7 +480,7 @@ class TestPlanCost:
         line = sq.cost_lines(c)[0]
         assert line.startswith("cost by ltvm's estimate: 6.2 GB-hours")
         assert "1.0 ranked and kept by the dial, 1.0 mandatory" in line
-        assert "0.2 fixed setup (2 jobs x 90 s)" in line
+        assert "0.2 fixed setup (2 jobs)" in line
         bare = sq.plan_cost(jobs, cfg)
         assert bare["ranked"] is None and bare["always"] == 6.0
         assert "6.0 subtests" in sq.cost_lines(bare)[0]

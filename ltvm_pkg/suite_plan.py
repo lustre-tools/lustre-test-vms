@@ -44,9 +44,13 @@ from typing import Any
 DEFAULT_SUBTEST_SECONDS = 10.0
 # CI's mean scaled to a local run when no local run says better.
 CI_SCALE = 0.5
-# What a job costs outside its subtests: llmountcleanup, auster -r's
-# format and mount, the final cleanup and module unload.
-JOB_OVERHEAD_SECONDS = 90.0
+# What a job costs outside its subtests, measured on Sookie (December
+# 2026).  A suite's first job mounts afresh: llmountcleanup of what the
+# VM ran before, auster -r's format and mount, the final cleanup (22 to
+# 24 s as a VM's first job, 46 s after another suite).  Its later jobs
+# run on the mount the one before left, where the queue keeps mounts.
+MOUNT_JOB_SECONDS = 46.0
+KEPT_MOUNT_JOB_SECONDS = 7.0
 # Recent durations kept per subtest.
 KEEP = 5
 # Results files the store remembers having read, so a second collect of
@@ -747,14 +751,20 @@ def plan(
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
     must_run: MustRun | None = None,
+    keeps_mount: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
     run it), shape (the queue's name for what it runs on), suite, env,
     tests (its subtests, None when unknown),
     only (what --only gets; None runs the whole suite), weights (seconds
-    per subtest), est (seconds, with JOB_OVERHEAD_SECONDS) and sources
-    (how many subtest figures came from where).
+    per subtest), setup (seconds outside the subtests), est (seconds,
+    with setup) and sources (how many subtest figures came from where).
+
+    The first job of each suite, environment and shape gets
+    MOUNT_JOB_SECONDS of setup, and its later jobs
+    KEPT_MOUNT_JOB_SECONDS, unless *keeps_mount* says that shape's jobs
+    do not leave their mount for the next.
 
     *selections* narrows suites to some of their subtests, each of a
     suite's selections in turn, and so do a spec's own extra selections
@@ -803,6 +813,17 @@ def plan(
     if dial is not None:
         dial.record = apply_dial(resolved, dial)
     jobs: list[dict[str, Any]] = []
+    mounted: set[tuple[str, str, tuple[str, ...]]] = set()
+
+    def setup(spec: SuiteSpec, env: list[str]) -> float:
+        shape = spec.shape or "single"
+        key = (shape, spec.suite, tuple(sorted(env)))
+        if key in mounted:
+            return KEPT_MOUNT_JOB_SECONDS
+        if keeps_mount is None or keeps_mount(shape):
+            mounted.add(key)
+        return MOUNT_JOB_SECONDS
+
     for r in resolved:
         spec, env, listed, tests = r.spec, r.env, r.listed, r.tests
         if tests is None:
@@ -817,6 +838,7 @@ def plan(
                     {},
                     sum(r.secs.values()) or chunk_seconds,
                     _count(r.src),
+                    setup=setup(spec, env),
                 )
             )
             continue
@@ -873,6 +895,7 @@ def plan(
                     sum(w.values()),
                     _count({t: src[t] for t in piece}),
                     extra,
+                    setup=setup(job_spec, env),
                 )
             )
     return jobs
@@ -1451,6 +1474,7 @@ def _job(
     subtest_seconds: float,
     sources: dict[str, int],
     except_: list[str] | None = None,
+    setup: float = MOUNT_JOB_SECONDS,
 ) -> dict[str, Any]:
     return {
         "id": jid,
@@ -1463,7 +1487,8 @@ def _job(
         "only": only,
         "except": list(except_ or []),
         "weights": weights,
-        "est": round(subtest_seconds + JOB_OVERHEAD_SECONDS),
+        "setup": setup,
+        "est": round(subtest_seconds + setup),
         "sources": sources,
         "placed": spec.placed,
         "state": "pending",

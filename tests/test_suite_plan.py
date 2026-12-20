@@ -409,12 +409,37 @@ class TestPlan:
         ids = [j["id"] for j in jobs]
         assert ids == ["sanity.1of3", "sanity.2of3", "sanity.3of3", "pfl"]
         assert [t for j in jobs[:3] for t in j["only"]] == names
-        assert jobs[0]["est"] == 400 + sp.JOB_OVERHEAD_SECONDS
+        # The suite's first job mounts; the next two run on its mount.
+        assert jobs[0]["est"] == 400 + sp.MOUNT_JOB_SECONDS
+        assert [j["setup"] for j in jobs] == [
+            sp.MOUNT_JOB_SECONDS,
+            sp.KEPT_MOUNT_JOB_SECONDS,
+            sp.KEPT_MOUNT_JOB_SECONDS,
+            sp.MOUNT_JOB_SECONDS,
+        ]
+        assert jobs[1]["est"] == 400 + sp.KEPT_MOUNT_JOB_SECONDS
         assert jobs[0]["sources"] == {"local": 4}
         # A suite run whole passes no --only, so nothing the parse
         # missed is left out.
         assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
         assert jobs[3]["kind"] == "single"
+
+    def test_every_job_mounts_where_mounts_are_not_kept(
+        self, tmp_path: Path
+    ) -> None:
+        names = [str(i) for i in range(1, 7)]
+        tree = _tree(tmp_path, {"sanity.sh": _script(names)})
+        store = self._store(tmp_path, {n: 100 for n in names})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            200,
+            store=store,
+            ci=None,
+            keeps_mount=lambda shape: False,
+        )
+        assert len(jobs) == 3
+        assert {j["setup"] for j in jobs} == {sp.MOUNT_JOB_SECONDS}
 
     def test_ci_comes_first_and_is_asked_once(self, tmp_path: Path) -> None:
         tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3"])})
