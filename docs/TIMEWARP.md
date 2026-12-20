@@ -9,7 +9,7 @@ This can shorten a recovery test that spends most of its time waiting
 for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
-Use a disposable x86_64 Rocky 9 or Rocky 10 guest under Linux KVM.
+Use a disposable x86_64 Rocky 9 or Rocky 10 guest under Linux KVM or WHPX.
 For example, to run a recovery suite on one VM, use the following
 commands.
 
@@ -60,9 +60,12 @@ cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
 configuration and Module.symvers. The guest needs neither headers nor a
 compiler. A missing tree, failed build or rejected module fails the run.
 
-The guest needs kvm-clock, kernel tracepoints and kprobes. The supervisor
-checks `/proc/timer_list` for high resolution timers and a local APIC
-device using `hrtimer_interrupt` in one-shot mode on every online CPU.
+The guest needs kernel tracepoints and kprobes, plus a clocksource and
+per-CPU timer it can use. Under KVM these are kvm-clock and the local
+APIC timer. Under WHPX these are the Hyper-V reference TSC page and
+synthetic timer. The supervisor checks `/proc/timer_list` for high
+resolution timers using `hrtimer_interrupt` in one-shot mode on every
+online CPU.
 It refuses active broadcast timers. Use a VM whose idle states leave
 the local timer running, as on the published microVMs. The module rejects
 a kernel enforcing IBT before looking up any function. Some internal
@@ -91,7 +94,8 @@ systemd cannot restart that service. It leaves those settings alone.
 
 The supervisor loads the module and selects ltvm for auster's setup,
 tests and cleanup. On stop or exit it revokes the grant, switches to
-kvm-clock, unloads the module and restores both keepalive settings.
+the original clocksource, unloads the module and restores both keepalive
+settings.
 An active clocksource pins the module, so rmmod while selected fails
 as busy. Monotonic time keeps the elapsed interval.
 

@@ -45,7 +45,23 @@ def command(*args: str) -> str:
     ).strip()
 
 
-def check_timers() -> None:
+BASE_CLOCKS = {
+    "kvm-clock": r"lapic(-deadline)?",
+    "hyperv_clocksource_tsc_page": "Hyper-V clockevent",
+}
+
+
+def check_source() -> str:
+    source = SOURCE.read_text().strip()
+    if source not in BASE_CLOCKS:
+        raise RuntimeError(
+            f"--timewarp cannot use clocksource {source}; "
+            "use kvm-clock or the Hyper-V reference TSC page"
+        )
+    return source
+
+
+def check_timers(source: str = "kvm-clock") -> None:
     online = Path("/sys/devices/system/cpu/online").read_text()
     timers = Path("/proc/timer_list").read_text()
     cpus = set()
@@ -67,14 +83,16 @@ def check_timers() -> None:
         if (
             match
             and re.match(r"Tick Device: mode:\s+1\n", block)
-            and re.search(r"(?m)^Clock Event Device: lapic(-deadline)?$", block)
+            and re.search(
+                rf"(?m)^Clock Event Device: {BASE_CLOCKS[source]}$", block
+            )
             and re.search(r"(?m)^\s*event_handler:\s+hrtimer_interrupt$", block)
         ):
             local.add(int(match[1]))
     bad = cpus - (high & local)
     if bad:
         raise RuntimeError(
-            f"high resolution local APIC with hrtimer_interrupt required on CPUs {sorted(bad)}"
+            f"high resolution local timer with hrtimer_interrupt required on CPUs {sorted(bad)}"
         )
 
 
@@ -326,6 +344,7 @@ def initial_state() -> dict[str, Any]:
     if STATE.exists():
         return json.loads(STATE.read_text())
     return {
+        "clocksource": check_source(),
         "sync": sync_units(),
         "keepalive": {k: (IPV4 / k).read_text() for k in KEEPALIVE},
         "target_ns": time.time_ns() - time.monotonic_ns(),
@@ -353,9 +372,8 @@ def cleanup(
     if PARAMS.is_dir():
         (PARAMS / "grant").write_text("0")
     if SOURCE.read_text().strip() == "ltvm":
-        select("kvm-clock")
-    if SOURCE.read_text().strip() != "kvm-clock":
-        raise RuntimeError("--timewarp requires kvm-clock")
+        select(state.get("clocksource", "kvm-clock"))
+    check_source()
     stats: dict[str, Any] = {}
     if PARAMS.is_dir():
         stats["skipped_ns"] = int((PARAMS / "skipped_ns").read_text())
@@ -415,8 +433,7 @@ def reset_clock(*, keep_active: bool = False) -> None:
     try:
         if STATE.exists() or PARAMS.is_dir():
             cleanup(keep_active=keep_active)
-        if SOURCE.read_text().strip() != "kvm-clock":
-            raise RuntimeError("--timewarp requires kvm-clock")
+        check_source()
     finally:
         if not keep_active:
             clear_active_if_safe()
@@ -424,8 +441,10 @@ def reset_clock(*, keep_active: bool = False) -> None:
 
 def enable(directory: Path) -> None:
     check_cmdline()
-    check_timers()
+    source = check_source()
+    check_timers(source)
     state = initial_state()
+    state["clocksource"] = source
     check_sync(state["sync"])
     state["accounted"] = False
     save(STATE, state)
@@ -435,7 +454,11 @@ def enable(directory: Path) -> None:
         if int(previous) > 2:
             (IPV4 / key).write_text("2")
     try:
-        command("insmod", str(directory / "ltvm_timewarp.ko"))
+        command(
+            "insmod",
+            str(directory / "ltvm_timewarp.ko"),
+            f"base_clock={source}",
+        )
     except subprocess.CalledProcessError:
         if "ltvm_timewarp: kernel IBT is enabled" in command("dmesg"):
             raise RuntimeError(
