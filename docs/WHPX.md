@@ -389,8 +389,8 @@ The patches are meant for upstream QEMU:
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a
 long pause can advance guest time and trigger lockup reports on resume.
-The Linux timewarp module supports the Hyper-V reference TSC page and
-per-CPU synthetic timers on the supported Rocky kernels.
+The Linux timewarp module uses the Hyper-V reference TSC page and per-CPU
+synthetic timers on Rocky 9, Rocky 10 and Debian 13.
 
 ## Current limits
 

@@ -319,6 +319,17 @@ static void softirq_entry(void *data, unsigned int vec)
 	activity(raw_smp_processor_id());
 }
 
+static bool cpu_rcu_watching(int cpu)
+{
+#ifdef CT_RCU_WATCHING
+	return ct_rcu_watching_cpu_acquire(cpu) & CT_RCU_WATCHING;
+#elif defined(RCU_DYNTICKS_IDX)
+	return ct_dynticks_cpu_acquire(cpu) & RCU_DYNTICKS_IDX;
+#else
+#error "ltvm_timewarp needs per-CPU RCU context tracking"
+#endif
+}
+
 static bool advance(unsigned int cpu, struct cpumask *stale)
 {
 	ktime_t first = KTIME_MAX;
@@ -334,7 +345,7 @@ static bool advance(unsigned int cpu, struct cpumask *stale)
 
 	for_each_online_cpu(c) {
 		/* An interrupt can run before the idle exit tracepoint. */
-		if (c != cpu && (ct_rcu_watching_cpu_acquire(c) & CT_RCU_WATCHING))
+		if (c != cpu && cpu_rcu_watching(c))
 			return false;
 	}
 	for_each_online_cpu(c) {

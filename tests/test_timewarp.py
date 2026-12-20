@@ -64,6 +64,30 @@ def test_switches_are_independent() -> None:
     assert "ntp_tick_adj=0" in timewarp.tickless_args("ntp_tick_adj=0")
 
 
+@pytest.mark.parametrize("python3_ok", (True, False))
+def test_timewarp_uses_an_available_guest_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python3_ok: bool
+) -> None:
+    monkeypatch.setattr(suite_run, "run_dir", lambda _: str(tmp_path))
+    for name, rc in (("python3", int(not python3_ok)), ("python3.11", 0)):
+        python = tmp_path / name
+        python.write_text(f"#!/bin/sh\nexit {rc}\n")
+        python.chmod(0o755)
+
+    script = suite_run.run_script(
+        "test", "/usr/lib64/lustre", "sanity", timewarp=True
+    )
+    initial = script.split("exec 9>/run/ltvm-timewarp.lock", 1)[0]
+    result = subprocess.run(
+        ["/bin/bash", "-c", initial + '\nprintf "%s" "$timewarp_python"'],
+        env={**os.environ, "PATH": str(tmp_path)},
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert result.stdout == ("python3" if python3_ok else "python3.11")
+
+
 @pytest.fixture
 def no_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     forbidden = Mock(side_effect=AssertionError("unexpected clock operation"))
@@ -204,6 +228,14 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert loads == [(archive, "builder")]
 
 
+def test_debian_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
+    timewarp.check_platform("debian13", "x86_64")
+    with pytest.raises(RuntimeError, match="x86_64"):
+        timewarp.check_platform("debian13", "aarch64")
+
+
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
     for kind in ("cluster", "vm"):
         t = suite_run.SuiteTarget("c", kind, "v", ["v", "v2"])
@@ -270,7 +302,9 @@ def test_launch_and_interrupt(
         script = tar.extractfile("run.sh")
         assert script
         text = script.read().decode()
-        assert text.index("llmountcleanup") < text.index("exec python3")
+        assert text.index("llmountcleanup") < text.index(
+            'exec "$timewarp_python"'
+        )
         assert text.index("flock -n") < text.index("llmountcleanup")
         assert text.index("flock -n") < text.index("VM disk configuration")
         assert text.index("flock -n") < text.index(

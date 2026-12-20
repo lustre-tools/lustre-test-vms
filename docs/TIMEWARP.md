@@ -9,7 +9,8 @@ This can shorten a recovery test that spends most of its time waiting
 for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
-Use a disposable x86_64 Rocky 9 or Rocky 10 guest under Linux KVM or WHPX.
+Use a disposable x86_64 Rocky 9, Rocky 10 or Debian 13 guest under Linux
+KVM or WHPX.
 For example, to run a recovery suite on one VM, use the following
 commands.
 
