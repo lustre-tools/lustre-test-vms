@@ -1,0 +1,31 @@
+From 3bebccc75805023adbf1a0150b3b59b75cdb3d03 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:52:45 -0600
+Subject: [PATCH] block/win32-aio: preserve padding and release rejected
+ requests
+
+---
+ block/win32-aio.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/block/win32-aio.c b/block/win32-aio.c
+index 1605cbd..f459136 100644
+--- a/block/win32-aio.c
++++ b/block/win32-aio.c
+@@ -95,5 +95,5 @@ static void win32_aio_process_completion(QEMUWin32AIOState *s,
+         if (waiocb->ret == 0 && waiocb->is_read) {
+             QEMUIOVector *qiov = waiocb->qiov;
+-            iov_from_buf(qiov->iov, qiov->niov, 0, waiocb->buf, qiov->size);
++            iov_from_buf(qiov->iov, qiov->niov, 0, waiocb->buf, count);
+         }
+         qemu_vfree(waiocb->buf);
+@@ -179,5 +179,9 @@ BlockAIOCB *win32_aio_submit(BlockDriverState *bs,
+ out_dec_count:
+     aio->count--;
++    if (!waiocb->is_linear) {
++        qemu_vfree(waiocb->buf);
++    }
+ out:
++    aio_context_unref(waiocb->req_ctx);
+     qemu_aio_unref(waiocb);
+     return NULL;
