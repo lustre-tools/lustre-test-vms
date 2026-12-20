@@ -1,7 +1,7 @@
-From dad3e257501dc213c6d1148e8a1fbda8e7499c13 Mon Sep 17 00:00:00 2001
+From fe0fcb8e5bf114f00fc3b2591a6ac6998f916f4b Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:32:47 -0600
-Subject: [PATCH] target/i386/whpx: allow disabling nested virtualization
+Subject: [PATCH 15/20] target/i386/whpx: allow disabling nested virtualization
 
 Leave nested virtualization enabled by default when the partition
 can expose it. Add an accelerator option that skips enabling
@@ -12,7 +12,7 @@ the nested virtualization partition property.
  2 files changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
-index b15f3d8..9ecf153 100644
+index 9e051d0..9722a48 100644
 --- a/include/system/whpx-internal.h
 +++ b/include/system/whpx-internal.h
 @@ -42,6 +42,7 @@ struct whpx_state {
@@ -24,12 +24,12 @@ index b15f3d8..9ecf153 100644
      bool hyperv_enlightenments_allowed;
      bool hyperv_enlightenments_required;
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 1c868a0..5f0df7c 100644
+index fcdfef8..ea372d2 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
-@@ -3061,6 +3061,16 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
+@@ -3722,6 +3722,16 @@ static bool whpx_get_snapshot(Object *obj, Error **errp)
+     return whpx_global.snapshot;
  }
-
 
 +static bool whpx_get_nested_virt(Object *obj, Error **errp)
 +{
@@ -43,8 +43,8 @@ index 1c868a0..5f0df7c 100644
 +
  void whpx_arch_accel_class_init(ObjectClass *oc)
  {
-     object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
-@@ -3077,6 +3087,10 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
+     object_class_property_add_enum(oc, "snapshot", "OnOffAuto",
+@@ -3743,6 +3753,10 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
                                     &OnOffAuto_type_info, NULL, whpx_set_ssd);
      object_class_property_set_description(oc, "ssd",
          "Separate security domain");
@@ -55,7 +55,7 @@ index 1c868a0..5f0df7c 100644
  }
 
  int whpx_accel_init(AccelState *as, MachineState *ms)
-@@ -3278,7 +3292,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3944,7 +3958,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
      whpx_rdtsc_cap = processor_features.Bank0.RdtscpSupport;
      whpx_invpcid_cap = processor_features.Bank0.InvpcidSupport;
 

@@ -1,7 +1,8 @@
-From 75768e12f8eca6e93ea27765afb19a5ead742408 Mon Sep 17 00:00:00 2001
+From e4c99c09a213b24d36919cc0088682d27ab41926 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:29:27 -0600
-Subject: [PATCH] virtio: share RDMA and Ethernet queues with a Windows backend
+Subject: [PATCH 18/20] virtio: share RDMA and Ethernet queues with a Windows
+ backend
 
 ---
  hw/virtio/meson.build                  |   5 +
@@ -17,7 +18,7 @@ index b59f455..a0a8108 100644
 +++ b/hw/virtio/meson.build
 @@ -66,6 +66,11 @@ system_virtio_ss.add(when: 'CONFIG_VIRTIO_NSM', if_true: [files('cbor-helpers.c'
  system_virtio_ss.add(when: 'CONFIG_VHOST_USER_SCMI', if_true: files('vhost-user-scmi.c'))
- 
+
  virtio_pci_ss = ss.source_set()
 +
 +if host_os == 'windows'

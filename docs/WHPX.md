@@ -329,12 +329,13 @@ The patches are meant for upstream QEMU:
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
 | `0004` target/i386/whpx | Suspends partition time while the guest is stopped. |
 | `0005` io | Allows binary file migration on Windows. |
-| `0006` to `0009` WHPX | Track dirty RAM, preserve vCPU and Hyper-V state, and report whether snapshot mode is available. |
-| `0010` backends | Backs guest RAM with a shareable Windows section. |
-| `0011` hw/virtio | Exposes the shmrdma and shmnet virtio devices over Windows shared RAM. |
-| `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
-| `0021` target/i386/whpx | Adds the nested-virt accelerator setting. |
-| `0022` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
+| `0006` to `0012` WHPX | Track dirty RAM, save processor and Hyper-V state, and report snapshot availability. |
+| `0013`, `0019` Windows block I/O | Align unbuffered requests and preserve short-read padding. |
+| `0014` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
+| `0015` target/i386/whpx | Adds the nested-virt accelerator setting. |
+| `0016` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
+| `0017`, `0018` Windows shared memory | Share guest RAM with the Windows daemon and expose shmrdma and shmnet devices. |
+| `0020` target/i386/whpx | Saves and restores the Hyper-V VP runtime counter. |
 
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a

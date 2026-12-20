@@ -1,7 +1,8 @@
-From bf52a88e7600d7fea72cdb4f31ad6778b77f5f90 Mon Sep 17 00:00:00 2001
+From cd60f11b2ca3c4ce60002584181ee24dc5a1ad7d Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:20:44 -0600
-Subject: [PATCH] block/file-win32: bounce unaligned buffers for unbuffered I/O
+Subject: [PATCH 13/20] block/file-win32: bounce unaligned buffers for
+ unbuffered I/O
 
 ---
  block/file-win32.c | 68 ++++++++++++++++++++++++++++++++++++++++------

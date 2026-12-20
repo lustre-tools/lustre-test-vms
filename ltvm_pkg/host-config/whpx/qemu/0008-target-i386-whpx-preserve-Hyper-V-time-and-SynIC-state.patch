@@ -1,7 +1,7 @@
-From 3ec262ba22e61d437a6376a9d90a9447ec356897 Mon Sep 17 00:00:00 2001
+From 185c71c98515db7f680fcea310c4e9457f0df884 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:19:26 -0600
-Subject: [PATCH 8/9] target/i386/whpx: preserve Hyper-V time and SynIC state
+Subject: [PATCH 08/20] target/i386/whpx: preserve Hyper-V time and SynIC state
 
 Working message for human revision. Save partition reference time and hypercall registers, and restore the per-VP SynIC pages, registers and timers.
 ---
@@ -15,7 +15,7 @@ index ffcd823..8ed1b43 100644
 @@ -2836,12 +2836,39 @@ static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
      WHvX64RegisterPendingDebugException,
  };
- 
+
 +static const WHV_REGISTER_NAME whpx_synic_regs[] = {
 +    WHvRegisterVpAssistPage,
 +    WHvRegisterScontrol,
@@ -55,7 +55,7 @@ index ffcd823..8ed1b43 100644
 @@ -2988,6 +3015,166 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
      return true;
  }
- 
+
 +static bool whpx_synic_needed(void *opaque)
 +{
 +    return whpx_global.hyperv_enlightenments_enabled;
@@ -230,7 +230,7 @@ index ffcd823..8ed1b43 100644
 +        NULL,
 +    },
  };
- 
+
  static void whpx_snapshot_cpu_destroy(CPUState *cpu)
 @@ -3710,8 +3901,9 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
              ret = -EINVAL;
