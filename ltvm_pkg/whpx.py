@@ -1080,6 +1080,26 @@ def _stop_previous_network(
         time.sleep(0.05)
 
 
+def _restore_legacy_switch(port: int, relay: tuple[int, list[str]]) -> None:
+    exe = _bin() / "ltvm-vswitch.exe"
+    if not exe.is_file():
+        raise WhpxError(
+            f"the old switch on port {port} is needed by running guests, "
+            f"but {exe} is missing"
+        )
+    logs = store() / "log"
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f"vswitch-{port}.log"
+    proc = _detached([str(exe), str(port)], log)
+    deadline = time.monotonic() + 5
+    while not _previous_uplink(port, relay):
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            raise WhpxError(
+                f"the old switch on port {port} did not recover; see {log}"
+            )
+        time.sleep(0.1)
+
+
 def _relay_key(port: int) -> Path:
     path = vm_state.VM_DIR / f".whpx-uplink-{port}.key"
     try:
@@ -1147,9 +1167,14 @@ def ensure_network() -> str | None:
                         if guest_win in existing[1].replace("\\", "/")
                         else None
                     )
-                if existing is not None or not network_busy(port):
+                if existing is not None:
                     _stop_previous_network(port, existing, old_relay)
                     listening = False
+                elif old_relay is not None and old_relay[1][-1] != revision:
+                    if old_relay[1][1] == "ltvm-whpx0" and network_busy(port):
+                        _restore_legacy_switch(port, old_relay)
+                        return None
+                    _stop_previous_network(port, None, old_relay)
         try:
             key = _relay_key(port)
             key_win = whpx_qmp.wsl_unc_path(key)
