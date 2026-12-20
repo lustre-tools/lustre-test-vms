@@ -1,0 +1,36 @@
+From c5c8e01a41c1eec1495181989aa6c49f9395afb2 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:02:22 -0600
+Subject: [PATCH 5/9] io: allow Windows file migration
+
+Working message for human revision. Use binary I/O and accept blocking mode changes for seekable Windows files.
+---
+ io/channel-file.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/io/channel-file.c b/io/channel-file.c
+index 2487ada..3b32067 100644
+--- a/io/channel-file.c
++++ b/io/channel-file.c
+@@ -74,6 +74,7 @@ qio_channel_file_new_path(const char *path,
+ 
+     ioc = QIO_CHANNEL_FILE(object_new(TYPE_QIO_CHANNEL_FILE));
+ 
++    flags |= O_BINARY;
+     if (flags & O_CREAT) {
+         ioc->fd = qemu_create(path, flags & ~O_CREAT, mode, errp);
+     } else {
+@@ -223,8 +224,11 @@ static int qio_channel_file_set_blocking(QIOChannel *ioc,
+                                          Error **errp)
+ {
+ #ifdef WIN32
+-    /* not implemented */
+-    error_setg_errno(errp, errno, "Failed to set FD nonblocking");
++    /* Regular files are always ready for I/O on Windows. */
++    if (enabled || qio_channel_has_feature(ioc, QIO_CHANNEL_FEATURE_SEEKABLE)) {
++        return 0;
++    }
++    error_setg(errp, "Nonblocking file I/O is unsupported on Windows");
+     return -1;
+ #else
+     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
