@@ -800,6 +800,8 @@ class VMInfo:
     backend: str = ""
     # A whpx VM's Windows process id; ``pid`` is its WSL-side stub.
     backend_pid: int = 0
+    whpx_shm_client: str = ""
+    whpx_shm_pipe: str = ""
 
     @property
     def info_path(self) -> Path:
@@ -973,6 +975,8 @@ class VMInfo:
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
             f"BACKEND={self.backend}\n"
             f"BACKEND_PID={self.backend_pid}\n"
+            f"WHPX_SHM_CLIENT={self.whpx_shm_client}\n"
+            f"WHPX_SHM_PIPE={self.whpx_shm_pipe}\n"
         )
         _atomic_write(self.info_path, text)
 
@@ -1065,6 +1069,11 @@ class VMInfo:
     def update_backend_pid(self, pid: int) -> None:
         self.backend_pid = pid
         self._update_field("BACKEND_PID", pid)
+
+    def update_whpx_shm_control(self, client: str, pipe: str) -> None:
+        self._update_fields({"WHPX_SHM_CLIENT": client, "WHPX_SHM_PIPE": pipe})
+        self.whpx_shm_client = client
+        self.whpx_shm_pipe = pipe
 
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
@@ -1213,6 +1222,8 @@ class VMInfo:
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
             backend=vals.get("BACKEND", ""),
             backend_pid=int(vals.get("BACKEND_PID", "") or 0),
+            whpx_shm_client=vals.get("WHPX_SHM_CLIENT", ""),
+            whpx_shm_pipe=vals.get("WHPX_SHM_PIPE", ""),
         )
 
     @staticmethod

@@ -107,18 +107,29 @@ def _own_socket(vm: VMInfo, nic: str) -> str:
     return sock
 
 
-def control_socket(vm: VMInfo, link: Link) -> Path | str:
+@dataclass(frozen=True)
+class WindowsControl:
+    exe: Path
+    pipe: str
+
+
+def control_socket(vm: VMInfo, link: Link) -> Path | WindowsControl:
     """The control socket of the daemon carrying *link*."""
     from . import shmrdma
 
+    sock = _own_socket(vm, link.nic)
     if vm.backend:
         from . import whpx
 
-        if "shmrdma-control" not in whpx.qemu_features():
-            raise LinkError("this Windows shmrdmad has no link-fault controls")
-        return whpx.shmrdma_pipe(_own_socket(vm, link.nic))
+        if not vm.whpx_shm_client:
+            raise LinkError(
+                f"{vm.name}: restart with a WHPX QEMU bundle with shmrdma-control"
+            )
+        pipe = whpx.shmrdma_pipe(sock) if sock else vm.whpx_shm_pipe
+        if not pipe:
+            raise LinkError(f"{vm.name}: Windows shmrdmad pipe is missing")
+        return WindowsControl(Path(vm.whpx_shm_client), pipe)
     d = shmrdma.daemon_for(vm)
-    sock = _own_socket(vm, link.nic)
     if sock and sock not in (str(d.rdma_socket), str(d.net_socket)):
         raise LinkError(
             f"{vm.name} {link.nic} uses a shmrdmad of its own ({sock}); "
@@ -137,18 +148,22 @@ def change_lock(vm: VMInfo) -> Iterator[None]:
         yield
 
 
-def request(ctl: Path | str, line: str, timeout: float = 5.0) -> list[str]:
+def request(
+    ctl: Path | WindowsControl, line: str, timeout: float = 5.0
+) -> list[str]:
     """Send one request and return the reply's lines before ``ok``."""
-    if isinstance(ctl, str) and ctl.startswith("\\\\.\\pipe\\"):
+    if isinstance(ctl, WindowsControl):
         from . import whpx
 
         try:
-            lines = whpx.shmrdma_request(ctl, line, timeout).splitlines()
+            lines = whpx.shmrdma_request(
+                ctl.exe, ctl.pipe, line, timeout
+            ).splitlines()
         except whpx.WhpxError as exc:
             raise LinkError(str(exc)) from exc
     else:
         lines = (
-            _unix_request(Path(ctl), line, timeout)
+            _unix_request(ctl, line, timeout)
             .decode(errors="replace")
             .splitlines()
         )
@@ -195,14 +210,11 @@ def set_carrier(vm: VMInfo, link: Link, up: bool) -> None:
             else f"{vm.name} {link.nic} is a passthrough NIC: QEMU has no "
             f"carrier for it"
         )
+    windows_shared = vm.backend and link.on_switch
+    if windows_shared:
+        control_socket(vm, link)
     try:
-        if vm.backend and link.on_switch:
-            from . import whpx
-
-            if "shmrdma-control" not in whpx.qemu_features():
-                raise LinkError(
-                    "this WHPX QEMU has no shared NIC carrier control"
-                )
+        if windows_shared:
             qmp_execute(
                 vm.socket_path,
                 "qom-set",
@@ -266,7 +278,7 @@ def clear_fault(vm: VMInfo, link: Link) -> bool:
 
 def rules(vm: VMInfo) -> dict[str, dict[str, str]]:
     """The rules on *vm*'s links, by NIC name."""
-    endpoints: dict[Path | str, list[Link]] = {}
+    endpoints: dict[Path | WindowsControl, list[Link]] = {}
     for link in links_of(vm):
         try:
             ctl = control_socket(vm, link)

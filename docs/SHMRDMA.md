@@ -348,7 +348,8 @@ example `shmrdmad.exe \\.\pipe\vm-lab` from the QEMU bundle.
 Use `--nic shmnet:socket=//./pipe/vm-lab` or
 `--shmrdma=//./pipe/vm-lab` to connect to it. The process must come
 from the same Windows QEMU bundle. ltvm starts its default daemon
-automatically and looks up a custom daemon when the VM starts.
+automatically and looks up a custom daemon when the VM starts. Link
+commands use the daemon client and pipe recorded at that start.
 
 The `shmrdma-reclaim` feature discards pages in QEMU's view and tells
 each daemon which ranges to trim from its working set. Reclaim reduces

@@ -968,9 +968,8 @@ def shmrdma_pipe(external: str = "") -> str:
     return rf"\\.\pipe\{name}"
 
 
-def shmrdma_request(pipe: str, line: str, timeout: float) -> str:
+def shmrdma_request(exe: Path, pipe: str, line: str, timeout: float) -> str:
     """Send a link command using the Windows daemon's client."""
-    exe = qemu_dir() / "shmrdmad.exe"
     try:
         result = subprocess.run(
             [str(exe), "--control", pipe, line],

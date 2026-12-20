@@ -2765,6 +2765,13 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     except whpx.WhpxError as e:
         die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
 
+    if shm_endpoints and "shmrdma-control" in features:
+        vm.update_whpx_shm_control(
+            str((whpx.qemu_dir() / "shmrdmad.exe").resolve()),
+            shm_endpoints.get("", ("", 0))[0],
+        )
+    elif vm.whpx_shm_client:
+        vm.update_whpx_shm_control("", "")
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
     vm.update_backend_pid(whpx.pin_vm(vm, fast=placement is None))
