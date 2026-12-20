@@ -477,10 +477,13 @@ def _lock(name: str) -> Iterator[None]:
     """
     path = vm_state.VM_DIR / f".whpx-{name}.lock"
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o644)
     except PermissionError:
-        sudo_run(["install", "-m", "0666", "/dev/null", str(path)], quiet=True)
-        fd = os.open(path, os.O_RDWR)
+        # touch, which keeps an existing file: replacing it would give
+        # this process a lock nobody else holds.
+        sudo_run(["touch", str(path)], quiet=True)
+        sudo_run(["chmod", "0644", str(path)], quiet=True)
+        fd = os.open(path, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
