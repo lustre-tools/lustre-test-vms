@@ -1482,12 +1482,14 @@ class TestSeedKdumpBoot:
         (cmd,) = [c.args[1] for c in mock_ssh.call_args_list]
         assert cmd.startswith("test -f /boot/vmlinuz-5.14.0-test")
         assert "systemctl --no-block start kdump " in cmd
-        assert "restart" not in cmd
+        assert "restart kdump" not in cmd
         assert "dracut" not in cmd
         # NMI panic for every later boot too, for kernels older than
         # sysctl.* on the cmdline.
         assert "kernel.panic_on_unrecovered_nmi = 1" in cmd
         assert f"sysctl -q -p {vm_commands.NMI_SYSCTL_CONF}" in cmd
+        # journald's info messages off the console from here on.
+        assert vm_commands.JOURNALD_CONSOLE_CONF in cmd
 
     def test_fast_path_script_runs(self, tmp_path: Path) -> None:
         """The probe script itself, run by a real shell: the exit status
@@ -1584,6 +1586,26 @@ class TestSeedKdumpBoot:
         else:
             assert conf.read_text() == want
             assert log.read_text() == f"-q -p {conf}\n"
+
+    def test_journald_console_level(self, tmp_path: Path) -> None:
+        """The script itself, in a shell: a runtime drop-in, gone at the
+        next boot so its progress shows, and journald restarted without
+        waiting for it."""
+        conf = tmp_path / "run" / "journald.conf.d" / "90-ltvm-console.conf"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log = tmp_path / "systemctl.log"
+        (bindir / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        (bindir / "systemctl").chmod(0o755)
+        assert vm_commands.JOURNALD_CONSOLE_CONF.startswith("/run/")
+        script = vm_commands._journald_console_script().replace(
+            os.path.dirname(vm_commands.JOURNALD_CONSOLE_CONF),
+            str(conf.parent),
+        )
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        assert conf.read_text() == "[Journal]\nMaxLevelConsole=notice\n"
+        assert log.read_text() == "--no-block restart systemd-journald\n"
 
     def test_fast_path_debian_uses_kdump_config(self, tmp_path: Path) -> None:
         vm = self._vm(tmp_path, os_id="ubuntu24")

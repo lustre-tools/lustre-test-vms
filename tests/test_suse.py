@@ -211,7 +211,7 @@ class TestKdump:
         cmds = self._seed(tmp_path, present=True)
         assert any("test -f /var/lib/kdump/initrd" in c for c in cmds)
         assert any("systemctl --no-block start kdump " in c for c in cmds)
-        assert not any("restart" in c for c in cmds)
+        assert not any("restart kdump" in c for c in cmds)
         assert not any("mkdumprd" in c for c in cmds)
 
     def test_missing_initrd_is_built_by_the_service(
