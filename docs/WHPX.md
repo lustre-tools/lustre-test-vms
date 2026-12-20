@@ -132,20 +132,29 @@ must provide dirty page tracking, partition time control, and VP
 state APIs with the in-kernel interrupt controller enabled.
 `snapshot=off` in `accel_options` disables the mode.
 
-QEMU saves the stopped guest's x2APIC, CPU registers, and XSAVE state.
-Hyper-V enlightenments can stay enabled. The stream includes partition
-reference time, hypercall configuration, and per-vCPU SynIC pages and
-timers. Reuse the same Windows QEMU build and accelerator options when
-restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md) covers disk and
-cluster consistency, restore, and cleanup.
+QEMU saves the stopped guest's x2APIC, CPU registers, MTRRs, XSAVE
+state, and VP state used by nested KVM. It preserves Hyper-V partition
+reference time, VP run time, hypercall configuration, and per-vCPU
+SynIC pages and timers. Reuse the same Windows QEMU build and
+accelerator options when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
+covers disk and cluster consistency, restore, and cleanup.
 
-WHPX uses QEMU's sequential file migration. A snapshot directory on
-a Windows drive lets QEMU read and write the RAM file directly. For
-example, set `LTVM_SNAPSHOT_DIR=/mnt/c/ltvm/snapshots` for save and restore.
-When the snapshot directory is on WSL storage, ltvm stages the RAM
-file under the Windows store. It copies the RAM file out after resuming
-a saved guest and copies it back before stopping a guest for restore.
-The root and data disks follow the usual memory snapshot procedure.
+WHPX uses QEMU's sequential file migration. Snapshots default to
+`<store>/snapshots` so QEMU can open the RAM files directly. Set
+`LTVM_SNAPSHOT_DIR` to use another directory. On WSL storage, ltvm
+copies RAM files from the Windows store after resuming the saved
+guest. It copies them back before stopping a guest for restore.
+ltvm copies data disks between Windows paths through Windows file
+I/O and preserves sparse extents when the Windows version supports it.
+Windows commit admission uses a native query with a PowerShell
+fallback.
+
+Standalone WHPX P2P memory backed by private RAM can travel with a
+snapshot when QEMU has the `ivshmem-plain` feature. Shared-memory NICs
+and RDMA devices also have state in shmrdmad, which the snapshot
+cannot rewind. CPU placement is a host setting reapplied when QEMU
+starts. Restore resumes the guest after all nodes have loaded their
+state.
 
 ## Crashes
 

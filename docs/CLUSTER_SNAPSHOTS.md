@@ -54,12 +54,13 @@ data disks' allocated blocks.
 | MDT/OST data disks (raw) | sparse copy into the snapshot directory | sparse copy to a temporary beside the disk, renamed over it |
 | ltvm's own records | `.info` and `.cluster` fields, in `manifest.json` | deploy fields written back; configuration compared |
 
-Snapshots live in `OVERLAYS/snapshots/<scope>/<tag>/` (`cluster-<name>`
-or `vm-<name>`). On native VMs the default is on the overlay filesystem.
-`LTVM_SNAPSHOT_DIR` changes the snapshot directory.
-For WHPX, placing this directory on a Windows drive lets QEMU open the
-RAM file directly. Otherwise ltvm stages the stream under the WHPX
-store. See [WHPX memory snapshots](WHPX.md#memory-snapshots).
+Snapshots live under `snapshots/<scope>/<tag>/` (`cluster-<name>` or
+`vm-<name>`). The default base is the Linux overlay directory for a
+native VM and the Windows store for WHPX. With no override, ltvm also
+looks in the other default store for earlier snapshots.
+`LTVM_SNAPSHOT_DIR` selects another location. If a WHPX snapshot is
+stored on WSL, ltvm stages its RAM files under the Windows store.
+See [WHPX memory snapshots](WHPX.md#memory-snapshots).
 
 The internal root snapshot's name carries a random suffix, so a VM's
 own snapshot and its cluster's can share a tag.  The disk-only `ltvm vm
@@ -143,26 +144,21 @@ boot whatever mix is on disk.
 
 ### Clocks
 
-QMP `stop` freezes the guest's kvmclock, and the migration stream
-carries it, so a restored guest's monotonic and wall clocks continue
-from the instant of the snapshot, on every node alike (checked: a
-guest's uptime goes on from its value at the snapshot, and the nodes
-agree).  The nodes' clocks differ from each other only by the spread of
-the `stop` and `cont` calls, so Lustre's timers (pings, lock callbacks,
-obd timeouts, the server's ping evictor) see no time pass.  A restored
-cluster kept its mounts and showed no eviction, reconnection or
-recovery, through two restores, a sanity subset and several idle
-minutes.
+On x86 KVM, QMP `stop` freezes the guest's kvm-clock. WHPX suspends
+partition time and saves the guest TSC and Hyper-V reference time.
+In both cases, wall time and monotonic time resume from the saved point
+on each restored node. From the host or from the discarded VM's point
+of view, both clocks rewind. Inside the restored VM, the clocks and
+the filesystem state resume together, so Lustre deadlines advance
+from the restored state. Keep peers that share the state in the same
+snapshot.
 
-The cost is that a guest's wall clock lags the host by the snapshot's
-age.  ltvm does not step it.  Lustre compares wall clock times for
-export deadlines and the ping evictor, so a large forward step on a
-server can expire requests and evict clients.  The rocky9 images run no
-NTP daemon, so nothing steps it behind ltvm's back.  Tests that compare
-a guest's time with the host's will see the lag.  This holds for x86
-guests on kvm-clock, the default; another clocksource (for example
-`clocksource=tsc` in `--kernel-args`) sees the pause, and is not
-qualified.
+Guest wall time lags the host by roughly the time since the snapshot.
+The Rocky 9 image used for verification has no active NTP service.
+ltvm leaves the guest clock alone. A time service configured to step
+the guest clock may expire Lustre requests on a large forward step.
+The KVM checks used kvm-clock and the WHPX checks used the Hyper-V
+reference TSC page. Other clock sources need separate validation.
 
 ### Network
 

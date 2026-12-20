@@ -64,6 +64,24 @@ class TestPaths:
         assert whpx.win_path("/mnt/c/ltvm/a b/x.qcow2") == "C:/ltvm/a b/x.qcow2"
         assert whpx.win_path(Path("/mnt/d")) == "D:/"
 
+    def test_copy_uses_windows_paths(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def host_tool(*args: str) -> str:
+            calls.append(args)
+            return ""
+
+        monkeypatch.setattr(whpx, "_host_tool", host_tool)
+        assert whpx.copy_snapshot_disk(
+            Path("/mnt/c/ltvm/data disk"), Path("/mnt/c/ltvm/copy")
+        )
+        assert not whpx.copy_snapshot_disk(
+            Path("/mnt/c/ltvm/data disk"), tmp_path / "copy"
+        )
+        assert calls == [("copy", "C:/ltvm/data disk", "C:/ltvm/copy")]
+
     def test_win_path_refuses_a_linux_path(self) -> None:
         with pytest.raises(whpx.WhpxError, match="not on a Windows drive"):
             whpx.win_path("/opt/qemu-vms/overlays/x.qcow2")
@@ -271,9 +289,19 @@ class TestWindowsMemory:
         monkeypatch.setenv("LTVM_WHPX_COMMIT_CHECK", "off")
         assert whpx.memory_problem(_vm(mem=2048)) is None
 
+    def test_commit_from_windows_host_tool(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(whpx, "_host_tool", _returns("2048000 4096000\n"))
+        assert whpx.commit_mb() == (2000, 4000)
+
     def test_commit_from_powershell(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        def unavailable(*args: str, **kwargs: Any) -> str:
+            raise whpx.WhpxError("host tool unavailable")
+
+        monkeypatch.setattr(whpx, "_host_tool", unavailable)
         monkeypatch.setattr(whpx, "powershell", _returns("2048000 4096000\n"))
         assert whpx.commit_mb() == (2000, 4000)
 
@@ -445,12 +473,63 @@ class TestFeatureGates:
         )
         assert vm_commands.run_state(vm) == "running"
 
+    def test_snapshot_device_support(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "qemu_features",
+            _returns(frozenset({"snapshot", "ivshmem-plain"})),
+        )
+        assert mem_snapshot.unsupported(_vm(pin=True, p2pmem="64M")) == []
+        assert (
+            "ivshmem on shared memory"
+            in mem_snapshot.unsupported(_vm(backend="", p2pmem="64M"))[0]
+        )
+        assert (
+            "state in shmrdmad"
+            in mem_snapshot.unsupported(_vm(shmrdma="auto"))[0]
+        )
+        reasons = mem_snapshot.unsupported(
+            _vm(p2pmem="64M", nics=[NicSpec.parse("shmnet")])
+        )
+        assert any("Windows shared section" in reason for reason in reasons)
+        assert any("ivshmem on shared memory" in reason for reason in reasons)
+
     def test_restore_ignores_old_windows_process_id(self) -> None:
         vm = _vm(backend_pid=101)
         saved = mem_snapshot.config_of(vm)
         assert "backend_pid" not in saved
         saved["backend_pid"] = 99
         assert mem_snapshot.config_changes(saved, vm) == []
+
+    def test_find_snapshots_in_both_default_stores(
+        self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LTVM_SNAPSHOT_DIR", raising=False)
+        monkeypatch.setattr(mem_snapshot, "OVERLAYS", tmp_path / "overlays")
+        vm = _vm()
+        native_scope = mem_snapshot.scope_dir(mem_snapshot.VM, vm.name)
+        windows_scope = mem_snapshot.scope_dir(
+            mem_snapshot.VM, vm.name, backend=whpx.BACKEND
+        )
+        assert windows_scope == store / "snapshots" / f"vm-{vm.name}"
+
+        for scope, tag in [(native_scope, "legacy"), (windows_scope, "new")]:
+            d = scope / tag
+            d.mkdir(parents=True)
+            (d / mem_snapshot.MANIFEST).write_text("{}")
+
+        assert mem_snapshot.snapshot_dir(mem_snapshot.VM, vm.name, "new") == (
+            windows_scope / "new"
+        )
+        assert [
+            s["tag"]
+            for s in mem_snapshot.list_snapshots(mem_snapshot.VM, vm.name)
+        ] == ["legacy", "new"]
+        mem_snapshot.remove_scope(mem_snapshot.VM, vm.name)
+        assert not windows_scope.exists()
+        assert not native_scope.exists()
 
     def test_stage_memory_file(self, store: Path, tmp_path: Path) -> None:
         vm = _vm()

@@ -38,6 +38,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterator
@@ -377,14 +378,18 @@ def commit_mb() -> tuple[int, int] | None:
     limit (RAM plus page files).
     """
     try:
-        out = powershell(
-            "$o = Get-CimInstance Win32_OperatingSystem; "
-            "'{0} {1}' -f $o.FreeVirtualMemory, $o.TotalVirtualMemorySize",
-            timeout=20,
-        )
+        out = _host_tool("commit", timeout=20)
         free, total = (int(x) // 1024 for x in out.split())
     except (WhpxError, subprocess.TimeoutExpired, OSError, ValueError):
-        return None
+        try:
+            out = powershell(
+                "$o = Get-CimInstance Win32_OperatingSystem; "
+                "'{0} {1}' -f $o.FreeVirtualMemory, $o.TotalVirtualMemorySize",
+                timeout=20,
+            )
+            free, total = (int(x) // 1024 for x in out.split())
+        except (WhpxError, subprocess.TimeoutExpired, OSError, ValueError):
+            return None
     return free, total
 
 
@@ -814,6 +819,51 @@ def _stale(built: Path, source: Path) -> bool:
 
 def _stamp(built: Path, source: Path) -> None:
     shutil.copyfile(source, built.with_name(built.name + ".src"))
+
+
+def _host_tool(*args: str, timeout: float | None = None) -> str:
+    source = (SOURCES / "ltvm-whpx-host.cs").read_bytes()
+    digest = hashlib.sha256(source).hexdigest()[:16]
+    exe = _bin() / f"ltvm-whpx-host-{digest}.exe"
+    if not exe.exists():
+        with _lock("host-tool"):
+            if not exe.exists():
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=exe.parent) as work:
+                    cs = Path(work) / "ltvm-whpx-host.cs"
+                    cs.write_bytes(source)
+                    tmp = Path(work) / exe.name
+                    code = win_path(cs.resolve()).replace("'", "''")
+                    output = win_path(tmp.resolve()).replace("'", "''")
+                    powershell(
+                        f"Add-Type -Path '{code}' -OutputAssembly '{output}' "
+                        "-OutputType ConsoleApplication",
+                        timeout=120,
+                    )
+                    os.replace(tmp, exe)
+    result = subprocess.run(
+        [str(exe), *args],
+        cwd=_interop_cwd(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if result.returncode:
+        raise WhpxError(
+            result.stderr.strip() or f"exit status {result.returncode}"
+        )
+    return result.stdout
+
+
+def copy_snapshot_disk(source: Path, destination: Path) -> bool:
+    """Use Windows file I/O when both paths refer to Windows files."""
+    try:
+        src = win_path(source.resolve())
+        dst = win_path(destination.resolve())
+        _host_tool("copy", src, dst)
+    except (WhpxError, subprocess.TimeoutExpired, OSError):
+        return False
+    return True
 
 
 def build_switch() -> Path:
