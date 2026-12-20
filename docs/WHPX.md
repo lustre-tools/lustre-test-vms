@@ -373,5 +373,9 @@ per-CPU synthetic timers on the supported Rocky kernels.
 - Host PCI passthrough.
 - Memory snapshots with Windows shared-memory NICs or shmrdma.
 - KSM on Windows.
+- Guest hardware performance counters require PMU support from the Windows
+  Hypervisor Platform. When WHP reports no PMU, `perf stat -e
+  instructions,cycles true` reports both events as unsupported. The
+  `.wslconfig` hardware performance counter setting applies to the WSL VM.
 - Sharing data disks with a native VM.
 - Only x86_64 guests.
