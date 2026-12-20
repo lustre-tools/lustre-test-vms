@@ -44,7 +44,7 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `qemu_url` | `LTVM_WHPX_QEMU_URL` | the GitHub release | where to fetch ltvm's QEMU from: a mirror, or `file:///path` |
    | `commit_check` | `LTVM_WHPX_COMMIT_CHECK` | `on` | `off` starts a guest without checking Windows has memory for it |
    | `default` | `LTVM_BACKEND` | (native) | `whpx` makes it the default for new VMs |
-   | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` stops pinning to the fast cores |
+   | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` disables automatic preference for fast cores |
    | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | the switch's port on 127.0.0.1 |
    | `qmp_base` | `LTVM_WHPX_QMP_BASE` | 44000 | a VM's QMP port is this plus the last octet of its address |
 
@@ -102,6 +102,36 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   factor of 2.6 on metadata tests.  ltvm pins each QEMU and the switch
   to the cores of the highest efficiency class.
 
+## CPU placement and NUMA
+
+`--pin` gives each vCPU its own physical core. ltvm reads Windows CPU
+sets to group the logical processors into cores. It applies thread
+affinity to the Windows thread IDs from QMP before the guest boots.
+It moves the other QEMU threads present at startup to the SMT siblings
+when available. Later threads can run on any CPU in the VM's process
+mask. The fast cores are preferred by default. `--no-pin` overrides
+`[host] pin` and leaves the automatic fast-core setting in effect.
+`ltvm list` and `PIN_CPUS` report the selected Windows logical CPU
+indices. This works on hosts with a single Windows processor group.
+
+`--l3-bind` uses Windows last-level cache groups when there are several
+and `--pin` did not get a placement. `ltvm list` and `L3_CPUS` report the
+logical processors that QEMU can run on. The i7-14700KF has one L3 group
+shared by its performance and efficiency cores.
+
+`--numa-nodes` and `--numa-dist` set the guest topology independently of
+host placement. For example, a two-vCPU, 2 GiB guest with
+`--numa-nodes 2 --numa-dist '10,31;31,10'` has one vCPU and about 1 GiB
+on each node. Check `/sys/devices/system/node/node*/distance` in the
+guest.
+
+`--host-node 0` works on a single-node Windows host, where all guest
+memory and CPUs are already on node 0. On a host with several NUMA
+nodes, ltvm refuses `--host-node` because Windows QEMU lacks guest
+RAM binding. `VirtualAllocExNuma` could express a preferred node in
+QEMU's allocator and Windows can use memory from other nodes when the
+preferred node runs out. [Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
+
 ## Memory
 
 A whpx guest's memory is Windows's, not WSL's, so ltvm's WSL budget,
@@ -110,7 +140,8 @@ admission and packing leave whpx guests out.  Two things stand in.
 - **Before a start** ltvm asks Windows how much commit is free.
   Windows charges a guest's whole size (`-m` plus about 300 MB) when
   QEMU starts, whatever the guest touches, against a limit of RAM plus
-  page files.  A guest that would leave less than 2 GB of commit free
+  page files. The `--p2pmem` BAR adds its size to the commit charge.
+  A guest that would leave less than 2 GB of commit free
   is refused, with the numbers.  More guests fit with a larger Windows
   page file or a smaller `memory=` for WSL in `.wslconfig`.
 - **While it runs** the guest reports the pages it frees
@@ -120,6 +151,33 @@ admission and packing leave whpx guests out.  Two things stand in.
   This lowers what the guests hold in RAM, not what they charge
   against the commit limit.  `ltvm list` shows each guest's Windows
   working set.
+
+## PCI devices and peer-to-peer memory
+
+`--p2pmem 64M` gives the guest an emulated PCI memory BAR backed by
+private QEMU RAM. It requires a QEMU build with the `ivshmem-plain`
+feature and a guest image with `ltvm_p2pmem.ko`. The driver publishes
+`/sys/bus/pci/devices/<bdf>/p2pmem/allocate` for userspace to map. The
+standalone device supports `near=auto` and `near=none`. DMA through
+shmrdma also needs the BAR and guest RAM to be accessible to the
+shmrdma backend.
+
+`--nic passthrough` requires a QEMU device that can assign a physical
+PCI function to its WHP partition. WinHvPlatform exports a VPCI API
+for this. It allocates a resource, assigns it to a partition's IOMMU
+domain, and exposes MMIO and interrupt mapping. QEMU's WHPX backend
+does not implement that device and Windows has no Linux VFIO interface.
+[WinHvPlatform VPCI API](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform#virtual-pci-vpci-devices)
+
+Whole-function assignment requires a compatible device and a supported
+host path to remove it from Windows and make it assignable. Microsoft's
+documented Hyper-V DDA workflow is for Windows Server. An SR-IOV route
+would need a host NIC driver and platform able to provision a VF with
+an identity that WHP can allocate. Standard ltvm virtio NICs can exercise
+Lustre networking and link failover. Tests of VFIO, device drivers,
+hardware offloads or physical DMA need the corresponding assigned device.
+[Hyper-V DDA](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/plan/plan-for-deploying-devices-using-discrete-device-assignment)
+[WHP VPCI resource allocation](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvallocatevpciresource)
 
 ## Crashes
 
@@ -136,8 +194,8 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`); ltvm reads it and turns on page
-reporting and `ltvm vm nmi` only with a QEMU that has them.  To ship a
+build has (`ram-discard`, `nmi`, `ivshmem-plain`). ltvm checks
+these for page reporting, `ltvm vm nmi` and `--p2pmem`. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -149,6 +207,7 @@ The patches are meant for upstream QEMU:
 | `0001` net/socket | Disables Nagle on a connection QEMU accepts.  ltvm's guests all dial the switch, and QEMU already does this on a connection it makes, so it changes nothing here; it matters to two QEMUs joined directly. |
 | `0002` system/physmem | Gives discarded guest RAM back to Windows, which is what page reporting needs. |
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
+| `0020` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
 
 ## What a whpx VM cannot do
 
@@ -157,8 +216,8 @@ The patches are meant for upstream QEMU:
   Saving works with two small QEMU changes, but loading fails
   restoring the interrupt controller of a guest in x2APIC mode; the
   experiment is in `plans/ltvm-whpx/experiments/` of the design docs.
-- Passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma`, `--p2pmem`,
-  `--host-node`, `--pin` and `--disk-prealloc`.
+- Passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma` and
+  `--disk-prealloc`.
 - Guest reclaim (`--guest-reclaim`), and KSM: Windows has no page
   sharing between processes' private memory.
 - Sharing data disks with a native VM.

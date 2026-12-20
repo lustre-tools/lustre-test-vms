@@ -1496,6 +1496,8 @@ def _resolve_os_and_kernel(
         getattr(args, "host_node", -1),
         getattr(args, "p2pmem", "") or "",
     )
+    if _backend_for(args):
+        feats.difference_update({shmrdma_req.HOST_NODE, shmrdma_req.P2PMEM})
     if feats:
         target = shmrdma_req.Target(
             os_target,
@@ -1572,7 +1574,14 @@ def _validate_create_bounds(
         die(f"--mem must be > 0 (got {args.mem})")
     if getattr(args, "shmrdma", ""):
         _check_shmrdma_socket(args.shmrdma)
-    problem = host_node_problem(getattr(args, "host_node", -1))
+    backend = _backend_for(args)
+    node = getattr(args, "host_node", -1)
+    if backend:
+        from . import whpx_placement
+
+        problem = whpx_placement.host_node_problem(node)
+    else:
+        problem = host_node_problem(node)
     if problem:
         die(problem)
 
@@ -1613,6 +1622,8 @@ def _validate_create_bounds(
     # the rollback umbrella so a failed create rebinds the device.
     passthrough_bdfs = [n.bdf for n in extra_nic_types if n.bdf]
     if passthrough_bdfs:
+        if backend:
+            die(whpx.pci_assignment_problem())
         from ltvm_pkg import vfio as _vfio
 
         if not _vfio.iommu_enabled():
@@ -4111,6 +4122,8 @@ def cmd_set(args: argparse.Namespace) -> None:
     cache = getattr(args, "disk_cache", None)
     shm = getattr(args, "shmrdma", None)
     host_node = getattr(args, "host_node", None)
+    if host_node is not None:
+        host_node = max(host_node, -1)
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
@@ -4118,11 +4131,6 @@ def cmd_set(args: argparse.Namespace) -> None:
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
     kdump = getattr(args, "kdump", None)
-    if host_node is not None:
-        problem = host_node_problem(host_node)
-        if problem:
-            die(problem)
-        host_node = max(host_node, -1)
     speed_arg = getattr(args, "eth0_speed", None)
     set_kernel = bool(getattr(args, "current_kernel", None))
     if (
@@ -4195,6 +4203,14 @@ def cmd_set(args: argparse.Namespace) -> None:
             changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
             vm.shmrdma = shm
         if host_node is not None and host_node != vm.host_node:
+            if vm.backend:
+                from . import whpx_placement
+
+                problem = whpx_placement.host_node_problem(host_node)
+            else:
+                problem = host_node_problem(host_node)
+            if problem:
+                die(problem)
             changes.append(f"host node {vm.host_node} -> {host_node}")
             vm.host_node = host_node
         if p2p is not None:

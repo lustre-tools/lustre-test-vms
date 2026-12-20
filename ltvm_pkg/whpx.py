@@ -322,17 +322,23 @@ def networking_mode() -> str:
 
 def vm_problem(vm: Any) -> str | None:
     """Why *vm* cannot be a WHPX guest, or None."""
+    from . import p2pmem, whpx_placement
+
     if vm.arch not in ("", "x86_64"):
         return "the whpx backend runs x86_64 guests only"
     for nic in vm.nics:
+        if nic.type == "passthrough":
+            return pci_assignment_problem()
         if nic.type not in ("tcp", "softroce"):
             return f"the whpx backend has no {nic.type} NICs"
     if vm.shmrdma or vm.shared_ram:
         return "the whpx backend has no shmrdma"
-    if vm.p2pmem:
-        return "the whpx backend has no --p2pmem"
-    if vm.host_node >= 0:
-        return "the whpx backend cannot bind a guest to a host NUMA node"
+    if vm.p2pmem and (
+        problem := p2pmem.problem(vm.p2pmem, vm.shmrdma, vm.nics)
+    ):
+        return problem
+    if problem := whpx_placement.host_node_problem(vm.host_node):
+        return problem
     if vm.disk_dir and not on_windows_drive(vm.disk_dir):
         return (
             f"--disk-dir {vm.disk_dir} is not on a Windows drive "
@@ -351,6 +357,13 @@ def vm_problem(vm: Any) -> str | None:
                 f"whpx VM: a Windows QEMU and a Linux one cannot share them"
             )
     return None
+
+
+def pci_assignment_problem() -> str:
+    return (
+        "--nic passthrough needs host PCI assignment. QEMU on WHPX "
+        "has no WinHvPlatform VPCI device backend"
+    )
 
 
 # ── Windows memory ───────────────────────────────────────
@@ -392,6 +405,10 @@ def memory_problem(vm: Any) -> str | None:
         return None
     free, limit = commit
     need = vm.mem + GUEST_OVERHEAD_MB
+    if vm.p2pmem:
+        from . import p2pmem
+
+        need += p2pmem.parse(vm.p2pmem).size_mb
     if free - need >= COMMIT_RESERVE_MB:
         return None
     return (
@@ -754,10 +771,10 @@ def fast_core_mask() -> int:
     return mask
 
 
-def pin_processes(filter_expr: str) -> list[int]:
+def pin_processes(filter_expr: str, *, fast: bool = True) -> list[int]:
     """Pin the Windows processes matching *filter_expr* to the fast
     cores, if the host has slow ones, and return their Windows pids."""
-    mask = fast_core_mask()
+    mask = fast_core_mask() if fast else 0
     pin = (
         f"(Get-Process -Id $_.ProcessId).ProcessorAffinity = {mask}; "
         if mask
@@ -774,11 +791,12 @@ def pin_processes(filter_expr: str) -> list[int]:
         return []
 
 
-def pin_vm(vm: Any) -> int:
+def pin_vm(vm: Any, *, fast: bool = True) -> int:
     """Pin *vm*'s QEMU and return its Windows pid, 0 if not found."""
     name = re.escape(vm.name)
     pids = pin_processes(
-        f"$_.Name -eq '{_QEMU_EXE}' -and $_.CommandLine -match ' -name {name} '"
+        f"$_.Name -eq '{_QEMU_EXE}' -and $_.CommandLine -match ' -name {name} '",
+        fast=fast,
     )
     return pids[0] if pids else 0
 
