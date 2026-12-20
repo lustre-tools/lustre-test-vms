@@ -930,6 +930,11 @@ class TestPruneStore:
 
 
 class TestBackendChoice:
+    def test_default_store_is_private(
+        self, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        assert whpx.store().is_relative_to(tmp_path_factory.getbasetemp())
+
     def test_default_is_native(self, store: Path) -> None:
         assert vm_commands._backend_for(argparse.Namespace()) == ""
 
