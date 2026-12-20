@@ -235,6 +235,16 @@ interrupt wakes a halted CPU so its ordinary timer handler runs due
 timers and programs the next event. An idle VM can keep a host core
 busy doing this.
 
+While the module is loaded it turns off KVM halt polling for the
+guest's vCPUs through the KVM poll control MSR, when the host offers
+it, and restores each vCPU's setting on unload. Without this, KVM
+spins on the host after each guest halt waiting for a wakeup, and the
+woken CPUs and remote scheduler wakeups that time warp produces make
+that spinning a large share of QEMU's CPU. On replay-single with the
+LU-21666 debug series it cut QEMU CPU from 876 to 688 seconds with the
+same wall time. Short wakeups pay the full halt exit instead, which
+added about 10% to wall time on replay-single 70b and 70c alone.
+
 The other CPUs' quiescent states are sampled at the decision point.
 An interrupt may change one immediately after that sample.
 
