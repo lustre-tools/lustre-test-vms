@@ -1572,8 +1572,10 @@ def _previous_uplink(port: int, relay: tuple[int, list[str]] | None) -> bool:
     if relay is None:
         return False
     pid, args = relay
+    tap = Path("/sys/class/net") / args[1]
+    if len(args) >= 5:
+        return _uplink_up(port, tap, args[-1])
     try:
-        tap = Path("/sys/class/net") / args[1]
         if (tap / "carrier").read_text().strip() != "1":
             return False
         links = Path(f"/proc/{pid}/fd").iterdir()
@@ -1833,6 +1835,7 @@ def ensure_network() -> str | None:
                 )
             if relay_exe is not None:
                 _set_uplink_tap(tap)
+                uplink_exe = switch_exe or build_switch(port)
                 started.append(
                     _detached(
                         [
@@ -1840,6 +1843,7 @@ def ensure_network() -> str | None:
                             tap.name,
                             str(port),
                             str(key),
+                            str(uplink_exe),
                             revision,
                         ],
                         relay_log,

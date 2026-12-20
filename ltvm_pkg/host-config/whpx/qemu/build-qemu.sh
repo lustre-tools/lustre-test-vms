@@ -12,11 +12,12 @@ set -euo pipefail
 
 QEMU_TAG=v11.2.0
 # Bump with any change to the patches or the build; whpx.py names it.
-BUILD=3
+BUILD=4
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot snapshot-pmu shmrdma pause-clock direct-file-io"
 FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover"
+FEATURES+=" win32-file-vector-io win32-file-sparse-zeroes"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)

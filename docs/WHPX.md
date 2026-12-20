@@ -103,6 +103,16 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   `--disk-cache none` and `directsync` on the root disk require the
   Windows QEMU build with `direct-file-io`. Windows QEMU needs aligned
   I/O buffers when it bypasses the host page cache.
+  Builds with `win32-file-vector-io` transfer each threaded block
+  request with one Windows file I/O call. Builds with
+  `win32-file-sparse-zeroes` can discard and zero ranges of sparse
+  raw disks through NTFS. Zero writes can reclaim runs containing an
+  aligned 64 KiB allocation unit. Smaller writes and writes that must
+  preserve allocation still write the data. With this feature ltvm
+  disables zero detection for ordinary writes to raw data disks,
+  because automatic NTFS hole punching slows buffered I/O. Explicit
+  discard and zero requests can still reclaim space. Preallocated
+  data disks continue to ignore discards and zero detection.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
@@ -139,7 +149,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
   the last VM stops. Each switch port has its own relay and TAP. The
   relay opens the TAP after it and the switch authenticate with a
-  per-switch key kept in WSL.
+  per-switch key kept in WSL. The relay uses Windows interop pipes to
+  a helper that connects to the switch over Windows loopback. This
+  avoids the throughput limit in the Windows to WSL direction of
+  mirrored TCP loopback. The guest sockets and relay authentication
+  are the same for both transports.
   Starting a WHPX VM checks the switch and relay on its configured
   port. If TCP guests are still running, ltvm recovers missing TCP
   helpers using the original binaries in the store. These guests can

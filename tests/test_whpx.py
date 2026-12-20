@@ -679,6 +679,20 @@ def test_uplink_requires_relay_for_that_port(
     assert not whpx._uplink_up(44901, tap, "new")
 
 
+def test_previous_uplink_accepts_authenticated_pipe_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = ["relay", "ltvm-whpx44901", "44901", "key", "switch.exe", "old"]
+    monkeypatch.setattr(
+        whpx,
+        "_uplink_up",
+        lambda port, tap, rev: (
+            (port, tap.name, rev) == (44901, "ltvm-whpx44901", "old")
+        ),
+    )
+    assert whpx._previous_uplink(44901, (123, args))
+
+
 @pytest.mark.parametrize("busy", [True, False])
 def test_switch_upgrade_waits_for_guests(
     store: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
@@ -1414,17 +1428,15 @@ class TestLaunch:
         request: pytest.FixtureRequest,
     ) -> tuple[VMInfo, list[str]]:
         seen: list[str] = []
-        incoming = getattr(request, "param", False)
+        mode = getattr(request, "param", False)
+        incoming = mode is True
+        features = {"ivshmem-plain"}
+        if incoming:
+            features.add("snapshot")
+        elif mode == "sparse-zeroes":
+            features.add("win32-file-sparse-zeroes")
         monkeypatch.setattr(
-            whpx,
-            "qemu_features",
-            _returns(
-                frozenset(
-                    {"ivshmem-plain", "snapshot"}
-                    if incoming
-                    else {"ivshmem-plain"}
-                )
-            ),
+            whpx, "qemu_features", _returns(frozenset(features))
         )
         monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
 
@@ -1505,6 +1517,15 @@ class TestLaunch:
             "id=rootfs,file=C:/s/overlays/co1-single.qcow2,format=qcow2"
         )
         assert "file=C:/s/overlays/co1-single-disk1.img" in drives[1]
+        assert "discard=unmap,detect-zeroes=unmap" in drives[1]
+
+    @pytest.mark.parametrize("launched", ["sparse-zeroes"], indirect=True)
+    def test_windows_sparse_disk_preserves_buffered_zero_writes(
+        self, launched: tuple[VMInfo, list[str]]
+    ) -> None:
+        _, argv = launched
+        disk = next(arg for arg in argv if arg.startswith("id=disk1,"))
+        assert "discard=unmap,detect-zeroes=off" in disk
 
     @pytest.mark.parametrize("launched", [True], indirect=True)
     def test_incoming_argv(self, launched: tuple[VMInfo, list[str]]) -> None:

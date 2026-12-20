@@ -45,7 +45,8 @@ def _receive_frame(conn, expected):
 
 @pytest.fixture
 def switch_port(request, tmp_path):
-    secure = getattr(request, "param", False)
+    mode = getattr(request, "param", False)
+    secure = mode is True
     windows_dir = os.environ.get("LTVM_TEST_WHPX_WINDOWS_DIR")
     if not windows_dir:
         pytest.skip("set LTVM_TEST_WHPX_WINDOWS_DIR to a Windows scratch path")
@@ -90,7 +91,8 @@ def switch_port(request, tmp_path):
                 assert select.select([switch.stdout], [], [], 5)[0]
                 line = switch.stdout.readline().strip()
                 assert line.startswith("listening on 127.0.0.1:"), line
-                yield int(line.rsplit(":", 1)[1])
+                port = int(line.rsplit(":", 1)[1])
+                yield (port, scratch / exe) if mode == "stdio" else port
             finally:
                 if switch.poll() is None:
                     subprocess.run(
@@ -100,6 +102,45 @@ def switch_port(request, tmp_path):
                         check=True,
                     )
                 switch.wait(timeout=5)
+
+
+@pytest.mark.parametrize("switch_port", ["stdio"], indirect=True)
+def test_switch_stdio_uplink_transfers_frames_in_both_directions(switch_port):
+    port, exe = switch_port
+    a = bytes.fromhex("020000000001")
+    b = bytes.fromhex("020000000002")
+    with (
+        _connect(port) as peer,
+        subprocess.Popen(
+            [str(exe), "--stdio-uplink", str(port)],
+            cwd=exe.parent,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as uplink,
+    ):
+        try:
+            outbound = _frame(b, a, 65000)
+            uplink.stdin.write(outbound)
+            uplink.stdin.flush()
+            _receive_frame(peer, outbound)
+
+            expected = _frame(a, b, 65000)
+            peer.sendall(expected)
+            received = bytearray()
+            while len(received) < len(expected):
+                assert select.select([uplink.stdout], [], [], 5)[0]
+                chunk = os.read(
+                    uplink.stdout.fileno(), len(expected) - len(received)
+                )
+                assert chunk
+                received.extend(chunk)
+            assert received == expected
+            uplink.stdin.close()
+            assert uplink.wait(timeout=5) == 0
+        finally:
+            if uplink.poll() is None:
+                uplink.kill()
 
 
 def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
@@ -167,6 +208,7 @@ def test_relay_completes_frames_and_shuts_down_on_tap_eof(tmp_path):
     harness = tmp_path / "relay-test.c"
     harness.write_text(
         r"""
+#define _GNU_SOURCE
 #include <assert.h>
 #include <sys/uio.h>
 
@@ -227,7 +269,12 @@ int main(void)
     assert(pipe(tap) == 0);
     tapfd = tap[0];
     close(tap[1]);
-    tap_to_sock(&peers[1]);
+    struct uplink link = {
+        .input = peers[1],
+        .output = peers[1],
+        .child = -1,
+    };
+    tap_to_sock(&link);
     assert(read(peers[0], got, sizeof(got)) == 0);
     return 0;
 }
@@ -254,3 +301,64 @@ int main(void)
         capture_output=True,
     )
     subprocess.run([str(runner)], check=True, timeout=5, capture_output=True)
+
+
+@pytest.mark.parametrize(
+    ("direct", "aio"), [(False, "threads"), (True, "threads"), (True, "native")]
+)
+def test_windows_file_zeroing_and_vectored_io(direct, aio):
+    windows_dir = os.environ.get("LTVM_TEST_WHPX_WINDOWS_DIR")
+    qemu_io = os.environ.get("LTVM_TEST_WHPX_QEMU_IO")
+    if not windows_dir or not qemu_io:
+        pytest.skip("requires a Windows scratch path and patched qemu-io.exe")
+
+    exe = Path(qemu_io).resolve()
+    with tempfile.TemporaryDirectory(dir=windows_dir) as temp:
+        raw = Path(temp) / "disk.raw"
+        opts = (
+            "driver=raw,discard=unmap,"
+            f"file.driver=file,file.filename={whpx.win_path(raw)},file.aio={aio},"
+            f"file.cache.direct={'on' if direct else 'off'}"
+        )
+
+        def run(*commands, succeeds=True):
+            argv = [str(exe), "--image-opts", opts]
+            for command in commands:
+                argv += ["-c", command]
+            r = subprocess.run(
+                argv, cwd=exe.parent, capture_output=True, text=True, timeout=20
+            )
+            assert (r.returncode == 0) == succeeds, r.stdout + r.stderr
+
+        raw.touch()
+        whpx.make_sparse(raw)
+        with raw.open("r+b") as f:
+            f.truncate(16 << 20)
+        run("write -P 90 0 16M")
+        run("write -z -n -u 1M 4K", succeeds=False)
+        run(
+            "read -P 90 1M 4K",
+            "write -z -u 1M 4K",
+            "read -P 0 1M 4K",
+            "write -z -n -u 1M 8M",
+            "discard 10M 2M",
+            "read -P 90 0 1M",
+            "read -P 0 1M 8M",
+            "read -P 90 9M 1M",
+            "read -P 0 10M 2M",
+            "writev -P 33 10M 512 3584 4096",
+            "readv -P 33 10M 512 3584 4096",
+            "read -P 90 12M 4M",
+            "flush",
+        )
+        raw.unlink()
+        raw.write_bytes(bytes([90]) * (16 << 20))
+        run("write -z -n -u 1M 8M", succeeds=False)
+        run(
+            "discard 10M 2M",
+            "read -P 90 0 16M",
+            "write -z -u 1M 8M",
+            "read -P 0 1M 8M",
+            "read -P 90 9M 7M",
+            "flush",
+        )
