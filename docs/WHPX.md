@@ -101,9 +101,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   `cluster failover --how freeze` requires the `freeze-failover`
   feature. Its QMP stop lets guest time advance for the MMP check.
   After takeover, ltvm cold-starts the old primary to discard its
-  stale target state. With `--hold`, the primary stays paused until
-  failback restarts it. Run the first client on a separate node so it
-  can drive takeover while the primary is paused.
+  stale target state. In matched ldiskfs tests on both native KVM and
+  WHPX, an in-place thaw let the old primary rewrite both MMP records
+  and left both mounts writable. With `--hold`, the primary stays
+  paused until failback restarts it. Run the first client on a separate
+  node so it can drive takeover while the primary is paused.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
