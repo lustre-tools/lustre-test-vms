@@ -44,7 +44,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
 
-from . import site_config, vm_state
+from . import site_config, vm_state, whpx_qmp
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .priv import invoking_user, sudo_run
 
@@ -239,6 +239,8 @@ def qmp_port(vm: Any) -> int:
     ltvm gives every VM on a host its own address in the main subnet,
     so the octet is unique among them.
     """
+    if vm.backend_qmp_port:
+        return int(vm.backend_qmp_port)
     base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
     return base + int(vm.ip.rsplit(".", 1)[1])
 
@@ -294,6 +296,8 @@ def host_problem() -> str | None:
         return f"no Windows QEMU at {qemu_binary()} ([whpx] qemu)"
     if not shutil.which("powershell.exe"):
         return "powershell.exe is not on PATH (is WSL interop off?)"
+    if not shutil.which("openssl"):
+        return "the whpx backend needs openssl for QMP authentication"
     mode = networking_mode()
     if mode and mode != "mirrored":
         return (
@@ -433,13 +437,8 @@ def working_set_mb(vm: Any) -> int | None:
 # ── QMP over TCP ─────────────────────────────────────────
 
 
-def qmp_endpoint(path: Path) -> tuple[str, int] | None:
-    """The TCP endpoint behind a VM's ``socket_path``, or None.
-
-    A WHPX VM has no QMP socket at that path.  Every QMP caller passes
-    the path, so the endpoint is found from the .info beside it, which
-    leaves those callers alone.
-    """
+def qmp_address(path: Path) -> whpx_qmp.Address | None:
+    """Resolve a WHPX monitor from the VM's .info beside its socket path."""
     if path.suffix != ".qmp":
         return None
     try:
@@ -449,11 +448,61 @@ def qmp_endpoint(path: Path) -> tuple[str, int] | None:
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if vals.get("BACKEND") != BACKEND or "IP" not in vals:
         return None
-    base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
     try:
-        return "127.0.0.1", base + int(vals["IP"].rsplit(".", 1)[1])
+        port = int(vals.get("BACKEND_QMP_PORT") or 0)
+        if not port:
+            base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
+            port = base + int(vals["IP"].rsplit(".", 1)[1])
     except (ValueError, IndexError):
         return None
+    creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
+    return whpx_qmp.Address(port, creds)
+
+
+def qmp_endpoint(path: Path) -> tuple[str, int] | None:
+    addr = qmp_address(path)
+    return ("127.0.0.1", addr.port) if addr else None
+
+
+def monitor_address(
+    vm: vm_state.VMInfo, *, watch: bool = False
+) -> whpx_qmp.Address:
+    port = watch_port(vm) if watch else qmp_port(vm)
+    creds = whpx_qmp.credentials_path(vm.socket_path, vm.backend_qmp_tls)
+    return whpx_qmp.Address(port, creds)
+
+
+def monitor_arg(vm: vm_state.VMInfo, *, watch: bool = False) -> str:
+    addr = monitor_address(vm, watch=watch)
+    secure = ",tls-creds=ltvm-qmp" if addr.credentials is not None else ""
+    return f"tcp:127.0.0.1:{addr.port},server=on,wait=off{secure}"
+
+
+@contextlib.contextmanager
+def qmp_credentials(vm: vm_state.VMInfo) -> Iterator[str]:
+    previous = vm.backend_qmp_tls
+    previous_port = vm.backend_qmp_port
+    try:
+        path = whpx_qmp.create_credentials(vm.socket_path)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise WhpxError(f"creating QMP credentials: {exc}") from exc
+    vm.backend_qmp_tls = path.name
+    vm.backend_qmp_port = qmp_port(vm)
+    try:
+        try:
+            arg = whpx_qmp.object_arg(path)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise WhpxError(
+                f"preparing QMP credentials for Windows: {exc}"
+            ) from exc
+        yield arg
+    except BaseException:
+        whpx_qmp.remove_credentials(vm.socket_path, path.name)
+        vm.backend_qmp_tls = previous
+        vm.backend_qmp_port = previous_port
+        raise
+    else:
+        whpx_qmp.remove_credentials(vm.socket_path, previous)
 
 
 def _listening(port: int, timeout: float = 0.5) -> bool:
@@ -978,9 +1027,17 @@ def start(vm: Any, argv: list[str], log: IO[Any]) -> int:
     """Start QEMU and return the pid of its Linux-side stub.
 
     A Windows QEMU cannot daemonize, so it stays a child of this ltvm
-    in its own session and outlives it.  It is up once its QMP port
-    answers.
+    in its own session and outlives it. Both configured monitors must
+    authenticate with the credentials created for this launch.
     """
+    from .host_dump import Qmp, QmpClosed, kdump_wanted
+
+    monitors = [monitor_address(vm)]
+    if not kdump_wanted(vm):
+        monitors.append(monitor_address(vm, watch=True))
+    for addr in monitors:
+        if _listening(addr.port, timeout=0.1):
+            raise WhpxError(f"QMP port 127.0.0.1:{addr.port} is already in use")
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -989,16 +1046,29 @@ def start(vm: Any, argv: list[str], log: IO[Any]) -> int:
         start_new_session=True,
         cwd=_interop_cwd(),
     )
-    port = qmp_port(vm)
     deadline = time.monotonic() + 30
-    while not _listening(port, timeout=0.2):
+    try:
+        for addr in monitors:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    raise WhpxError(f"QEMU exited during startup (rc={rc})")
+                if time.monotonic() >= deadline:
+                    raise WhpxError(
+                        f"QEMU did not authenticate on 127.0.0.1:{addr.port} in 30 s"
+                    )
+                try:
+                    with contextlib.closing(Qmp(addr, timeout=0.25)):
+                        break
+                except (OSError, QmpClosed):
+                    time.sleep(0.05)
         rc = proc.poll()
         if rc is not None:
-            raise WhpxError(f"QEMU exited at once (rc={rc})")
-        if time.monotonic() > deadline:
+            raise WhpxError(f"QEMU exited during startup (rc={rc})")
+        vm.save_backend_qmp()
+    except BaseException:
+        if proc.poll() is None:
             proc.kill()
-            raise WhpxError(
-                f"QEMU did not open its QMP port, 127.0.0.1:{port}, in 30 s"
-            )
-        time.sleep(0.1)
+        proc.wait()
+        raise
     return proc.pid

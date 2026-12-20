@@ -33,6 +33,7 @@ import re
 import select
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -40,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import site_config, vm_state
+from . import site_config, vm_state, whpx_qmp
 from .vm_state import VMInfo
 
 DEFAULT_KDUMP = False
@@ -103,21 +104,22 @@ def watch_socket(name: str) -> Path:
     return vm_state.SOCKETS / f"{name}.watch.qmp"
 
 
-def _watch_address(vm: VMInfo) -> Path | tuple[str, int]:
+def _watch_address(vm: VMInfo) -> Path | whpx_qmp.Address:
     """The watcher's QMP: a Unix socket, or a TCP port of a whpx VM's
     Windows QEMU."""
     if vm.backend:
         from . import whpx
 
-        return ("127.0.0.1", whpx.watch_port(vm))
+        return whpx.monitor_address(vm, watch=True)
     return watch_socket(vm.name)
 
 
 def _watch_arg(vm: VMInfo) -> str:
-    addr = _watch_address(vm)
-    if isinstance(addr, tuple):
-        return f"tcp:{addr[0]}:{addr[1]},server=on,wait=off"
-    return f"unix:{addr},server=on,wait=off"
+    if vm.backend:
+        from . import whpx
+
+        return whpx.monitor_arg(vm, watch=True)
+    return f"unix:{watch_socket(vm.name)},server=on,wait=off"
 
 
 def boot_args(vm: VMInfo) -> str:
@@ -267,9 +269,13 @@ class Qmp:
     """One QMP connection that keeps the events it reads."""
 
     def __init__(
-        self, addr: Path | tuple[str, int], timeout: float = 10
+        self,
+        addr: Path | tuple[str, int] | whpx_qmp.Address,
+        timeout: float = 10,
     ) -> None:
-        if isinstance(addr, tuple):
+        if isinstance(addr, whpx_qmp.Address):
+            self.sock = addr.connect(timeout)
+        elif isinstance(addr, tuple):
             self.sock = socket.create_connection(addr, timeout=timeout)
         else:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -277,8 +283,14 @@ class Qmp:
             self.sock.connect(str(addr))
         self.buf = bytearray()
         self.events: list[dict[str, Any]] = []
-        self._read_frame(timeout)  # the greeting
-        self.execute("qmp_capabilities")
+        try:
+            greeting = self._read_frame(timeout)
+            if greeting is None or "QMP" not in greeting:
+                raise QmpClosed("QMP greeting missing")
+            self.execute("qmp_capabilities", timeout=timeout)
+        except BaseException:
+            self.sock.close()
+            raise
 
     def close(self) -> None:
         self.sock.close()
@@ -290,10 +302,24 @@ class Qmp:
             wait = None
             if deadline is not None:
                 wait = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([self.sock], [], [], wait)
-            if not ready:
+            pending = (
+                self.sock.pending()
+                if isinstance(self.sock, ssl.SSLSocket)
+                else 0
+            )
+            if not pending and not select.select([self.sock], [], [], wait)[0]:
                 return None
-            chunk = self.sock.recv(65536)
+            tls = isinstance(self.sock, ssl.SSLSocket)
+            previous = self.sock.gettimeout()
+            if tls:
+                self.sock.settimeout(wait)
+            try:
+                chunk = self.sock.recv(65536)
+            except (ssl.SSLWantReadError, TimeoutError):
+                return None
+            finally:
+                if tls:
+                    self.sock.settimeout(previous)
             if not chunk:
                 raise QmpClosed("QMP socket closed")
             self.buf.extend(chunk)
@@ -521,12 +547,14 @@ def _log(msg: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
 
-def _connect(path: Path | tuple[str, int], wait: float = 30) -> Qmp | None:
+def _connect(
+    path: Path | tuple[str, int] | whpx_qmp.Address, wait: float = 30
+) -> Qmp | None:
     deadline = time.monotonic() + wait
     while True:
         try:
             return Qmp(path)
-        except OSError:
+        except (OSError, QmpClosed):
             if time.monotonic() > deadline:
                 return None
             time.sleep(0.2)

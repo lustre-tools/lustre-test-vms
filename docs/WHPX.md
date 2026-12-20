@@ -31,8 +31,8 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    back to Windows and deliver an NMI (see "ltvm's QEMU" below).  To
    run another QEMU, name its directory in `[whpx] qemu`; 9.2 is the
    oldest with the `reconnect-ms` option the NICs use, and a stock one
-   lacks those two features.  No Windows feature had to be enabled on
-   Windows 11.
+   lacks those two features. A custom build needs GnuTLS for the
+   monitors. WSL needs the `openssl` command to create credentials.
 3. Tell ltvm where things are, in `/etc/ltvm.conf` or the environment
    (`sudo` drops the environment, and cluster nodes are created under
    it, so prefer the file):
@@ -81,8 +81,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
-- **QMP** is TCP on 127.0.0.1 instead of a Unix socket.
-  `qmp_execute()` finds the port from the VM's `.info`.
+- **QMP** uses mutual TLS on 127.0.0.1 for both the main monitor and
+  the crash dump watcher. Every launch creates fresh credentials in
+  the WSL filesystem, readable by the ltvm group. The clients read
+  the saved port and credentials from the VM's `.info`. Restart VMs
+  launched with an older ltvm to enable TLS.
 - **Network.**  Every guest NIC is a TCP connection (QEMU's `-netdev
   stream`) to `ltvm-vswitch`, a small learning switch that runs on
   Windows, so traffic between guests does not leave Windows.  One tap
@@ -105,6 +108,22 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   Windows puts a windowless QEMU on the efficiency cores, which cost a
   factor of 2.6 on metadata tests.  ltvm pins each QEMU and the switch
   to the cores of the highest efficiency class.
+
+## Windows account boundary
+
+Users of one WSL distro can run Windows programs as the same Windows
+account through interop. Those users share control of that account's
+WHPX processes and its files on Windows drives. A second WSL user on
+the same Windows account can terminate QEMU with `taskkill.exe` and
+access a writable overlay in that account's store.
+
+A different Windows account can attempt a loopback connection. It
+needs this launch's client credential to issue QMP commands, and the
+client requires the same launch's trusted server certificate.
+Windows account permissions on the WSL distro and its storage
+protect the credentials. Keep mutually untrusted users in separate
+Windows accounts. A local process can still occupy a monitor while
+it waits for a TLS handshake.
 
 ## Memory
 

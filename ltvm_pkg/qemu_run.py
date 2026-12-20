@@ -42,6 +42,7 @@ from . import (
     vcpu_pin,
     vm_state,
     whpx,
+    whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import network_names, prefixes
@@ -2618,11 +2619,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
 
 
 def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
-    """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
-
-    No tap, no vhost, no cgroup scope and no second QMP monitor: the
-    NICs are ports on ltvm-vswitch.
-    """
+    """Start *vm* as a Windows QEMU on WHPX."""
     problem = whpx.host_problem() or whpx.vm_problem(vm)
     if problem:
         die(f"{vm.name}: {problem}")
@@ -2636,6 +2633,25 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     except whpx.WhpxError as e:
         die(f"{vm.name}: {e}")
 
+    _prepare_log(vm)
+    try:
+        with whpx.qmp_credentials(vm) as tls:
+            qemu_args = _whpx_qemu_args(vm, boot_args, kernel_copy, tls)
+            with open(vm.log_path, "w") as log:
+                pid = whpx.start(vm, qemu_args, log)
+    except (OSError, whpx.WhpxError) as e:
+        die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
+
+    vm.update_pid(pid)
+    vm.update_last_boot(int(time.time()))
+    vm.update_backend_pid(whpx.pin_vm(vm))
+    if not host_dump.kdump_wanted(vm):
+        host_dump.start_watcher(vm, 0, [])
+
+
+def _whpx_qemu_args(
+    vm: VMInfo, boot_args: str, kernel_copy: Path, tls: str
+) -> list[str]:
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     qemu_args = [
         whpx.qemu_binary(),
@@ -2674,8 +2690,10 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         "-device",
         f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
         + speed_device_opts(vm.eth0_speed),
+        "-object",
+        tls,
         "-qmp",
-        f"tcp:127.0.0.1:{whpx.qmp_port(vm)},server=on,wait=off",
+        whpx.monitor_arg(vm),
     ]
     for idx, nic, _tap, mac in vm.extra_nics():
         qemu_args += [
@@ -2689,21 +2707,7 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
     qemu_args += host_dump.qemu_args(vm)
-    qemu_args = whpx.windows_args(qemu_args)
-
-    _prepare_log(vm)
-    try:
-        # Truncated, as QEMU's file chardev does on the other hosts.
-        with open(vm.log_path, "w") as log:
-            pid = whpx.start(vm, qemu_args, log)
-    except whpx.WhpxError as e:
-        die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
-
-    vm.update_pid(pid)
-    vm.update_last_boot(int(time.time()))
-    vm.update_backend_pid(whpx.pin_vm(vm))
-    if not host_dump.kdump_wanted(vm):
-        host_dump.start_watcher(vm, 0, [])
+    return whpx.windows_args(qemu_args)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2808,7 +2812,10 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
-    if is_macos() or vm.backend:
+    if vm.backend:
+        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_qmp_tls)
+        return
+    if is_macos():
         return
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
     if os.geteuid() != 0 and rootless.readiness().ok:
