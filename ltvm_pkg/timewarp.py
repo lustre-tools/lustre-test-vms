@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from . import kernel_store, shmrdma
+from . import kernel_store, release_package, shmrdma
 from .target_config import TargetConfig
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo
 from .zfs_build import user_cache_root
@@ -97,6 +97,15 @@ def build(vm: VMInfo) -> Path:
     ko = out / "ltvm_timewarp.ko"
     with shmrdma._kmod_lock(out):
         if not ko.is_file():
+            target = TargetConfig(vm.os_id)
+            tag = target.container_tag
+            if not release_package.container_image_id(tag) and not (
+                release_package.load_saved_container(target)
+            ):
+                raise RuntimeError(
+                    f"--timewarp needs build container {tag}; "
+                    f"run ltvm build container {vm.os_id}"
+                )
             out.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(dir=out) as tmp:
                 for name in FILES:
@@ -113,7 +122,7 @@ def build(vm: VMInfo) -> Path:
                     f"{tmp}:/src",
                     "--entrypoint",
                     "make",
-                    TargetConfig(vm.os_id).container_tag,
+                    tag,
                     "-C",
                     "/kbuild",
                     "M=/src",

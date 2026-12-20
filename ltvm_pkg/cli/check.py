@@ -114,12 +114,12 @@ def _child_args(
 
 def cmd_build_check(args: argparse.Namespace) -> int:
     from ltvm_pkg.cli.build import (
-        _load_saved_container,
         _preflight_podman,
         _resolve_lustre_tree,
     )
     from ltvm_pkg.lustre_version import git_version, read_version_file
     from ltvm_pkg.paths import usable_cpus
+    from ltvm_pkg.release_package import load_saved_container
 
     use_json = args.json
     out = sys.stderr if use_json else sys.stdout
@@ -179,7 +179,7 @@ def cmd_build_check(args: argparse.Namespace) -> int:
             bc.resolve(
                 s,
                 arch_for(s.target, getattr(args, "arch", None)),
-                load_saved=_load_saved_container,
+                load_saved=load_saved_container,
             )
             for s in specs
         ]
