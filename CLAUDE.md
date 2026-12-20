@@ -3839,6 +3839,19 @@ another version removes it and `autom4te.cache` first.  A
 version nothing can determine (no tags, no version file) is a
 WARNING at the start and the end of the build.
 
+A checkout that lacks the newest tag describes itself from an older
+one: without `2.17.90`, the tree that tag sits on builds as 2.17.61,
+and subtests gated on 2.17.90 skip (replay-single 0e, 33c, 93c).
+The commit each release tag sits on also sets DEFAULT_VERSION in
+LUSTRE-VERSION-GEN, so a described release older than the tree's own
+DEFAULT_VERSION means the tag is missing (`stale_tags_warning`): the
+build warns, and so do `deploy-lustre` and `cluster deploy` when they
+skip the build (`version_warning`), naming `git fetch --tags`.  Those
+deploys also warn when the last build's release (config.h) differs
+from what git describes now: tags fetched after a build change no
+source, so the staging looks current and keeps the old version until
+`ltvm build lustre` runs.  It runs git locally and never fetches.
+
 A build that skips configure would keep the last configure's
 version, so after a commit the tools report the old one.
 `refresh_configured_version` puts HEAD's in place without a
