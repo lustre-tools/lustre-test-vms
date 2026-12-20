@@ -1019,6 +1019,7 @@ def _print_cluster_plan(
     disk_floor: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
+    backend: str = "",
 ) -> None:
     """Report what `cluster create` would do, for --dry-run.
 
@@ -1060,6 +1061,8 @@ def _print_cluster_plan(
     )
     variant_desc = f" variant={variant}" if variant != "base" else ""
     print(f"  target:  {os_target or 'default'}{arch_desc}{variant_desc}")
+    if backend:
+        print(f"  backend: {backend}")
     print(f"  kernel:  {kernel or 'target default'}")
     print(f"  cpu/mem: {vcpus} vcpus, {mem_desc}")
     if disk_size:
@@ -1096,12 +1099,15 @@ def _require_cluster_disk(
     disk_dir: str | None,
     floor_arg: str | None,
     wait_seconds: int,
+    *,
+    backend: str = "",
+    preallocate: bool = False,
 ) -> None:
     """Admit the cluster's disk growth as one unit (disk_reserve), or
     wait up to *wait_seconds* for it: each node's create then finds its
     VM reserved and adds nothing of its own, so no cluster is left half
     made for want of disk space."""
-    from . import disk_floor
+    from . import disk_floor, whpx
     from .vm_commands import _parse_disk_size, wait_for_disk_room
 
     try:
@@ -1116,7 +1122,8 @@ def _require_cluster_disk(
             mgs_disk = 1 if (n.is_mgs and not n.is_mds) else 0
             disks = n.mdt_disks + mgs_disk + n.ost_disks
         data += disks * size + sum(node_nvme.get(n.name) or [])
-    data_dir = Path(disk_dir or disk_floor.overlays_dir())
+    root_dir = whpx.overlays() if backend else disk_floor.overlays_dir()
+    data_dir = Path(disk_dir or root_dir)
     nodes = [n.name for n in node_specs]
     wait_for_disk_room(
         cluster_name,
@@ -1124,9 +1131,10 @@ def _require_cluster_disk(
             floor,
             data_dir,
             len(nodes) * disk_floor.ROOT_GROWTH,
-            int(data * disk_floor.DATA_FILL),
+            data if preallocate else int(data * disk_floor.DATA_FILL),
             nodes=nodes,
             name=cluster_name,
+            root_dir=root_dir,
         ),
         wait_seconds,
     )
@@ -1141,6 +1149,7 @@ def _require_cluster_memory(
     unmerged_ram: bool = False,
     owner_id: str | None = None,
     reclaim: bool = False,
+    backend: str = "",
 ) -> None:
     """Refuse a cluster whose nodes cannot all start, before any does.
 
@@ -1159,9 +1168,6 @@ def _require_cluster_memory(
     )
     from .target_config import TargetConfig
 
-    budget = guest_memory_budget()
-    if budget is None:
-        return
     sizes = {}
     for node in node_specs:
         if mem is not None:
@@ -1172,6 +1178,16 @@ def _require_cluster_memory(
             sizes[node.name] = TargetConfig(target).default_mem
         except (ValueError, FileNotFoundError):
             return
+    if backend:
+        from . import whpx
+
+        problem = whpx.memory_shortfall(list(sizes.values()))
+        if problem and (not wait_seconds or not problem[1]):
+            die(problem[0])
+        return
+    budget = guest_memory_budget()
+    if budget is None:
+        return
     need = sum(
         charged_mb(m, unmerged_ram, budget.overcommit) for m in sizes.values()
     )
@@ -1257,9 +1273,11 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
     # so it needs the same character whitelist as VM names.
     from .vm_commands import (
+        _backend_for,
         _validate_disk_options,
         _validate_kernel_args,
         _validate_vm_name,
+        _validate_whpx_platform,
         parse_nics,
     )
 
@@ -1274,7 +1292,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             orphaned = False
         if orphaned is False:
             die(f"cluster '{cluster_name}' already exists")
-        if orphaned:
+        if orphaned and not getattr(args, "dry_run", False):
             record.unlink(missing_ok=True)
             print(
                 f"removed stale cluster record {cluster_name}: "
@@ -1396,6 +1414,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             f"always cache=none"
         )
     _validate_disk_options(args)
+    _validate_whpx_platform(args, arch or "")
+    backend = _backend_for(args)
     disk_opts = {
         "disk_dir": args.disk_dir,
         "disk_cache": args.disk_cache,
@@ -1487,6 +1507,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             owner_id=owner_id,
             disable_nesting=disable_nesting,
             no_ksm=no_ksm,
+            backend=backend,
             **disk_opts,
         )
         return
@@ -1509,6 +1530,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 guest_reclaim=getattr(args, "guest_reclaim", None),
             )
         ),
+        backend=backend,
     )
 
     _require_cluster_disk(
@@ -1519,6 +1541,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         args.disk_dir,
         disk_opts["disk_floor"],
         wait_seconds,
+        backend=backend,
+        preallocate=bool(args.disk_prealloc),
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
@@ -1567,7 +1591,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
-                    backend=getattr(args, "backend", None),
+                    backend=backend or "native",
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],

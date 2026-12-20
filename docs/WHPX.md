@@ -42,7 +42,10 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `store` | `LTVM_WHPX_STORE` | `/mnt/c/ltvm` | where the guests' disks and ltvm's QEMU live; must be on a Windows drive |
    | `qemu` | `LTVM_WHPX_QEMU` | (ltvm's own) | directory holding another `qemu-system-x86_64.exe` to run |
    | `qemu_url` | `LTVM_WHPX_QEMU_URL` | the GitHub release | where to fetch ltvm's QEMU from: a mirror, or `file:///path` |
-   | `commit_check` | `LTVM_WHPX_COMMIT_CHECK` | `on` | `off` starts a guest without checking Windows has memory for it |
+   | `commit_check` | `LTVM_WHPX_COMMIT_CHECK` | `on` | `off` skips Windows memory admission |
+   | `commit_reserve_mb` | `LTVM_WHPX_COMMIT_RESERVE_MB` | 2048 | Windows commit to keep free, in MiB |
+   | `available_reserve_mb` | `LTVM_WHPX_AVAILABLE_RESERVE_MB` | 1024 | Windows physical memory to keep available, in MiB |
+   | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | extra WHPX accelerator options, such as `hyperv=off` |
    | `default` | `LTVM_BACKEND` | (native) | `whpx` makes it the default for new VMs |
    | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` stops pinning to the fast cores |
    | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | the switch's port on 127.0.0.1 |
@@ -72,9 +75,21 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   mtime, so a rebuilt image gets a new copy.  `ltvm destroy` of a
   whpx VM removes the copies nothing uses any more: an image copy no
   overlay in the store names, a kernel copy no whpx VM boots, and an
-  older release of ltvm's QEMU once no whpx VM runs.  A copy used
+  older release of ltvm's QEMU once no whpx VM runs. A host-wide
+  `ltvm clean` previews the same unused copies and their sizes.
+  `ltvm clean --apply` deletes them. A copy used
   within the last hour is kept, so a create in progress keeps its
   image.  `ltvm doctor` names disks in the store that belong to no VM.
+- **Data disks and NVMe.** With `--disk-prealloc=falloc`, ltvm extends
+  nonsparse NTFS files and checks their allocation. `--disk-prealloc=full`
+  writes and flushes zeros. The guest's discards leave the disks
+  allocated in both modes. `--ost-pi` uses sparse qcow2 to identify
+  which sectors have no protection tags yet. This requires sparse
+  disks, so it cannot be used with `--disk-prealloc`. Recreate WHPX PI
+  VMs that were made with raw disks.
+  `--disk-cache none` and `directsync` on the root disk require the
+  Windows QEMU build with `direct-file-io`. Windows QEMU needs aligned
+  I/O buffers when it bypasses the host page cache.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
@@ -104,22 +119,41 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 
 ## Memory
 
-A whpx guest's memory is Windows's, not WSL's, so ltvm's WSL budget,
-admission and packing leave whpx guests out.  Two things stand in.
+A WHPX guest uses Windows memory. The WSL guest budget and packing
+apply to native VMs. `ltvm list` shows the Windows host's commit and
+available RAM alongside the WHPX guests' configured RAM and working
+sets. The JSON summary puts those values in `totals.windows`.
 
-- **Before a start** ltvm asks Windows how much commit is free.
-  Windows charges a guest's whole size (`-m` plus about 300 MB) when
-  QEMU starts, whatever the guest touches, against a limit of RAM plus
-  page files.  A guest that would leave less than 2 GB of commit free
-  is refused, with the numbers.  More guests fit with a larger Windows
-  page file or a smaller `memory=` for WSL in `.wslconfig`.
-- **While it runs** the guest reports the pages it frees
-  (`free-page-reporting` on its balloon) and ltvm's QEMU gives them
-  back to Windows.  In a test a 2 GB guest that filled and freed 800
-  MB went from 1,560 MB resident back to 784 MB within 15 seconds.
-  This lowers what the guests hold in RAM, not what they charge
-  against the commit limit.  `ltvm list` shows each guest's Windows
-  working set.
+Windows charges the guest's whole size plus about 300 MiB of startup
+overhead against commit. ltvm checks that charge against available
+commit and checks that available physical RAM can cover startup
+overhead and the physical reserve. `create` and `start` can wait for
+memory using `--wait`. A cluster without `--wait` checks its nodes
+together before creating any of them. As on native, individual
+starts recheck under the host launch lock.
+
+The virtio balloon reports free pages to ltvm's QEMU, which returns
+resident memory to Windows while keeping its commit charge.
+`--guest-reclaim` lets compatible guest kernels report blocks as small
+as 32 KiB. Every WHPX guest runs without page sharing. The KSM part of
+guest reclaim only applies to native Linux QEMU.
+
+## Multiple users
+
+Use the same switch port for all users of a host bridge. The relay
+belongs to the user who started it. Linux users need the usual ltvm
+permissions for VM state and access to their Windows store. Windows
+ACLs govern QEMU's file access. New VMs save their store path and QMP
+port in their ltvm state so a caller's overrides do not move an
+existing VM. Older VMs continue to use the configured defaults.
+
+The loopback QMP ports for the VM and its crash watcher accept
+unauthenticated local clients. Use WHPX on a trusted host. Windows
+named pipes would need a broker and ACLs tied to the caller's identity.
+With WSL users that share a Windows identity, the broker also needs
+per-user access control on the Linux side. Authenticated per-VM
+connections or OS-enforced per-user binding rules could provide the
+same isolation. A loopback bind alone limits network reach.
 
 ## Crashes
 
@@ -136,7 +170,8 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`); ltvm reads it and turns on page
+build has (`ram-discard`, `nmi`, `pause-clock`, `direct-file-io`);
+ltvm reads it and turns on page
 reporting and `ltvm vm nmi` only with a QEMU that has them.  To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
@@ -149,6 +184,14 @@ The patches are meant for upstream QEMU:
 | `0001` net/socket | Disables Nagle on a connection QEMU accepts.  ltvm's guests all dial the switch, and QEMU already does this on a connection it makes, so it changes nothing here; it matters to two QEMUs joined directly. |
 | `0002` system/physmem | Gives discarded guest RAM back to Windows, which is what page reporting needs. |
 | `0003` target/i386/whpx | Delivers an NMI asked for through the monitor. |
+| `0030` target/i386/whpx | Freezes partition time after QMP stop. The next vCPU run resumes the partition clock. |
+| `0031` block/file-win32 | Aligns unbuffered I/O so a Windows QEMU can open and use a qcow2 root disk with `cache=none` or `directsync`. |
+
+With patch `0030`, a guest keeps its Hyper-V clock and timers across
+an ordinary QMP pause. When using a Windows QEMU build without it, a
+long pause can advance guest time and trigger lockup reports on resume.
+The Linux timewarp module supports the Hyper-V reference TSC page and
+per-CPU synthetic timers on the supported Rocky kernels.
 
 ## What a whpx VM cannot do
 
@@ -157,12 +200,9 @@ The patches are meant for upstream QEMU:
   Saving works with two small QEMU changes, but loading fails
   restoring the interrupt controller of a guest in x2APIC mode; the
   experiment is in `plans/ltvm-whpx/experiments/` of the design docs.
-- Passthrough, o2ib, RoCE and shmrdma NICs, `--shmrdma`, `--p2pmem`,
-  `--host-node`, `--pin` and `--disk-prealloc`.
-- Guest reclaim (`--guest-reclaim`), and KSM: Windows has no page
-  sharing between processes' private memory.
+- Passthrough, shmrdma NICs, `--shmrdma`, `--p2pmem`, `--host-node`
+  and `--pin`.
+- `--l3-bind` uses the native Linux CPU affinity implementation.
+- KSM has no Windows equivalent for QEMU's private guest RAM.
 - Sharing data disks with a native VM.
 - Only x86_64 guests.
-
-A guest paused through QMP keeps its clock running, so after a long
-`stop` it logs soft lockups on `cont`.

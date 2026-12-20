@@ -324,8 +324,8 @@ def admit(
     directory: Path | None = None,
     nodes_of: Callable[[str], NodeDisks | None] = node_disks,
 ) -> disk_floor.Room | None:
-    """Reserve *machine* for this process when every filesystem keeps
-    *floor* free after it and every reservation on the host have grown.
+    """Reserve *machine* when its filesystems keep *floor* free after
+    the machine and every reservation on those filesystems have grown.
     The Room, refused or not; None when nothing was checked: a live
     owner already reserved the machine's VMs (a queue's or a cluster's
     child create), or *floor* is 0 (reserved all the same)."""
@@ -336,9 +336,14 @@ def admit(
             return None
         r = None
         if floor > 0:
-            r = disk_floor.room(
-                floor, machine.new(), s.running, statvfs=statvfs
-            )
+            new = machine.new()
+            devices = {disk_floor.device_of(path) or path for path, _ in new}
+            running = [
+                entry
+                for entry in s.running
+                if (disk_floor.device_of(entry[0]) or entry[0]) in devices
+            ]
+            r = disk_floor.room(floor, new, running, statvfs=statvfs)
             if not r.ok:
                 return r
         try:

@@ -2058,12 +2058,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["native", "whpx"],
         default=None,
         help=(
-            "How the VM run.  whpx (WSL2 only): as Windows QEMU on the "
-            "Windows Hypervisor Platform rather than nested KVM in WSL, "
-            "which is much faster at metadata and small I/O.  No memory "
-            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
-            "default is /etc/ltvm.conf's [whpx] default, else native.  "
-            "See docs/whpx.md."
+            "How the VM runs. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
         ),
     )
     _vm_create_args.add_argument(
@@ -2075,6 +2072,7 @@ def build_parser() -> argparse.ArgumentParser:
             "for timing runs: a merged page costs a host fault when the "
             "guest writes it.  Costs host memory: the VM counts in full "
             "against the memory budget, [memory] overcommit or not.  "
+            "WHPX guests always run without page merging. "
             "`ltvm vm set --ksm on|off` changes it on a stopped VM."
         ),
     )
@@ -2100,7 +2098,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Have the guest give back the memory it has free: free page "
             "reporting down to 32 KiB blocks, and freed pages zeroed for "
-            "KSM (guest kernel arguments; --kernel-args can override "
+            "KSM on native Linux (guest kernel arguments; --kernel-args can override "
             "each).  On by "
             "default; --no-guest-reclaim overrides [memory] guest_reclaim "
             "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
@@ -2824,7 +2822,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "clean",
         parents=[common],
-        help="Prune stale per-target artifacts (default: dry-run preview)",
+        help="Prune stale artifacts and Windows store copies (default: dry-run)",
     )
     _clean_target = sp.add_argument(
         "target",
@@ -3373,12 +3371,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["native", "whpx"],
         default=None,
         help=(
-            "How the nodes run.  whpx (WSL2 only): as Windows QEMU on the "
-            "Windows Hypervisor Platform rather than nested KVM in WSL, "
-            "which is much faster at metadata and small I/O.  No memory "
-            "snapshots, NMI, passthrough, shmrdma or pinning.  The "
-            "default is /etc/ltvm.conf's [whpx] default, else native.  "
-            "See docs/whpx.md."
+            "How the nodes run. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
         ),
     )
     ccp.add_argument(

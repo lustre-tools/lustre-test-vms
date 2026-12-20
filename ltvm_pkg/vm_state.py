@@ -798,6 +798,8 @@ class VMInfo:
     # "" is the host's native accelerator (KVM, HVF); "whpx" is a
     # Windows QEMU started from WSL2 (whpx.py).
     backend: str = ""
+    backend_store: str = ""
+    backend_qmp_port: int = 0
     # A whpx VM's Windows process id; ``pid`` is its WSL-side stub.
     backend_pid: int = 0
 
@@ -822,7 +824,11 @@ class VMInfo:
         if self.backend:
             from . import whpx
 
-            return whpx.overlays()
+            return (
+                Path(self.backend_store) / "overlays"
+                if self.backend_store
+                else whpx.overlays()
+            )
         return OVERLAYS
 
     @property
@@ -972,6 +978,8 @@ class VMInfo:
             f"OST_PI={self.ost_pi}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
             f"BACKEND={self.backend}\n"
+            f"BACKEND_STORE={self.backend_store}\n"
+            f"BACKEND_QMP_PORT={self.backend_qmp_port or ''}\n"
             f"BACKEND_PID={self.backend_pid}\n"
         )
         _atomic_write(self.info_path, text)
@@ -1212,6 +1220,8 @@ class VMInfo:
             ost_pi=vals.get("OST_PI", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
             backend=vals.get("BACKEND", ""),
+            backend_store=vals.get("BACKEND_STORE", ""),
+            backend_qmp_port=int(vals.get("BACKEND_QMP_PORT", "") or 0),
             backend_pid=int(vals.get("BACKEND_PID", "") or 0),
         )
 

@@ -15,7 +15,7 @@ QEMU_TAG=v11.2.0
 BUILD=1
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
-FEATURES="ram-discard nmi"
+FEATURES="ram-discard nmi pause-clock direct-file-io"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
