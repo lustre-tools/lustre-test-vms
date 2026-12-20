@@ -75,6 +75,55 @@ Tickless was as fast as the periodic tick on whole suites and took 8%
 less host CPU, so it became the default.  The differences in wall time
 among the bound arms are within the 2 to 4 minutes between rounds.
 
+## Guest clock (2026-12-20)
+
+An x86_64 KVM guest boots with `clocksource=tsc tsc=reliable` when the
+host's own clock is the TSC (`[host] clock = auto`, the default).
+`[host] clock = kvm-clock` in /etc/ltvm.conf keeps the guest kernel's
+choice, `[host] clock = tsc` skips the look at the host, and
+`--kernel-args clocksource=kvm-clock` does it for one VM (the last
+`clocksource=` wins).
+
+Left alone, the guest chooses kvm-clock.  QEMU's `-cpu host` does not
+pass the invariant TSC flag, so an AMD guest with several CPUs takes
+the TSC to be unsynchronised and does not offer it at all, and an Intel
+guest offers it but rates kvm-clock higher.  Every time read then goes
+through the paravirtual clock: the TSC, plus a version check and a
+scale and offset from a page the host updates.  With the TSC as the
+clock it is the TSC and one multiplication.  No read exits to the host
+either way, so this is guest CPU time and not exits.
+
+The host's clock is the test because a host kernel that keeps the TSC
+as its clock has found it stable and the same on every CPU, which is
+what the guest is told with `tsc=reliable` (it also turns off the
+guest's clocksource watchdog, which a busy host can trip).  A host on
+hpet or acpi_pm has rejected its TSC, and its guests stay on kvm-clock.
+
+Time for one `clock_gettime(CLOCK_REALTIME)` in a rocky9 guest, one
+pinned thread, switching the clock through sysfs and back, twice or
+more each way:
+
+| host | vDSO, kvm-clock | vDSO, TSC | system call, kvm-clock | system call, TSC |
+|---|---|---|---|---|
+| Sookie, 16 vCPUs | 33 ns | 28.5 ns | 221 ns | 208 ns |
+| WSL2 desktop, 2 vCPUs | 14.9 ns | 12.3 ns | 80 ns | 77 ns |
+
+What it buys depends on how often the kernel reads the clock.  The
+case that led here is Lustre with full debug logging (`debug=-1`),
+which stamps every message: on Sookie, a 16-vCPU guest with a
+read-time-formatting build of Lustre wrote a function entry or exit
+message in 61 ns where it took 78 ns, a mixed set of messages in 120 ns
+where it took 135 ns, and a create and unlink workload ran 4.7% fewer
+kernel instructions.  Ordinary test runs read the clock far less often
+and were not measured.
+
+A memory snapshot (`ltvm vm snapshot --memory`) restores the same way
+on either clock: on the WSL2 desktop the guest came back 26 to 29 s
+behind the host after that long a gap, on the TSC and on kvm-clock.
+
+`--timewarp` builds its clock on kvm-clock, so its supervisor moves a
+guest that booted on the TSC to kvm-clock, and leaves it there.
+
 ## L3 binding
 
 Binding each VM's QEMU to the CPUs of one L3 cache group is now the

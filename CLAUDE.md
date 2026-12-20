@@ -1522,6 +1522,17 @@ guest takes 0.15 of a host CPU instead of 0.01
 `nohz=off` (`qemu_run.periodic_tick`); `--kernel-args nohz=off` does it
 for one VM (the last `nohz=` wins).
 
+**Guest clock:** an x86_64 KVM guest boots with `clocksource=tsc
+tsc=reliable` when the host's own clock is the TSC
+(`qemu_run.tsc_clock`).  QEMU's `-cpu host` leaves out the invariant
+TSC flag, so the guest otherwise chooses kvm-clock, and each time read
+costs 3 to 13 ns more in the kernel; with Lustre's full debug logging,
+which stamps every message, that was 11 to 21% of a message on Sookie
+([docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md)).  `[host] clock =
+kvm-clock` in /etc/ltvm.conf keeps the guest's own choice, `tsc` skips
+the look at the host, and `--kernel-args clocksource=kvm-clock` does it
+for one VM.  `--timewarp` needs kvm-clock and switches the guest to it.
+
 **Host cpufreq:** `ltvm doctor` reports a load-following governor
 (schedutil, ondemand, conservative, powersave) and `--fix` sets
 performance, now and at boot (`/etc/tmpfiles.d/ltvm-cpufreq.conf`;

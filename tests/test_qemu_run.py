@@ -71,6 +71,23 @@ def _site_tick(
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
 
 
+def _site_clock(
+    tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    host: str | None,
+) -> None:
+    """[host] clock = *setting* on a host whose own clock is *host*."""
+    if setting is not None:
+        conf = tmp / "ltvm.conf"
+        conf.write_text(f"[host]\nclock = {setting}\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+    if host is not None:
+        source = tmp / "current_clocksource"
+        source.write_text(f"{host}\n")
+        monkeypatch.setattr(qemu_run, "HOST_CLOCKSOURCE", source)
+
+
 def _make_vm(
     tmp_vmdir: Path,
     *,
@@ -660,6 +677,101 @@ class TestLaunchQemuCommand:
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert append.index(" nohz=off") < append.index(" nohz=on")
+
+    @pytest.mark.parametrize(
+        "setting,host,tsc",
+        [
+            (None, "tsc", True),
+            ("auto", "tsc", True),
+            (None, "hpet", False),
+            (None, "hyperv_clocksource_tsc_page", False),
+            (None, None, False),
+            ("kvm-clock", "tsc", False),
+            ("tsc", "hpet", True),
+            ("tsc", None, True),
+            ("bogus", "tsc", True),
+            ("bogus", "hpet", False),
+        ],
+    )
+    def test_guest_clock_follows_the_hosts(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        setting: str | None,
+        host: str | None,
+        tsc: bool,
+    ) -> None:
+        """An x86 KVM guest reads the TSC for its clock when the host
+        does; [host] clock in /etc/ltvm.conf says otherwise, and a
+        value it does not know falls back to auto."""
+        _site_clock(tmp_vmdir, monkeypatch, setting, host)
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        with patch.object(
+            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
+        ):
+            _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert (" clocksource=tsc tsc=reliable" in append) == tsc
+
+    @pytest.mark.parametrize(
+        "arch,machine",
+        [
+            ("x86_64", "q35,accel=tcg"),
+            ("x86_64", "q35,accel=hvf"),
+            ("aarch64", "virt,accel=kvm"),
+        ],
+    )
+    def test_tsc_clock_is_for_x86_kvm_guests(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        arch: str,
+        machine: str,
+    ) -> None:
+        """kvm-clock is what the TSC replaces, and only an x86 KVM
+        guest has it."""
+        _site_clock(tmp_vmdir, monkeypatch, "tsc", "tsc")
+        vm = _make_vm(tmp_vmdir, arch=arch)
+        h = _LaunchHarness()
+        with patch.object(
+            qemu_run, "qemu_machine_for_arch", return_value=machine
+        ):
+            _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert "clocksource" not in append
+
+    def test_users_clocksource_comes_after_ltvms(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--kernel-args clocksource=kvm-clock wins, since the last
+        clocksource= does."""
+        _site_clock(tmp_vmdir, monkeypatch, None, "tsc")
+        vm = _make_vm(tmp_vmdir)
+        vm.kernel_args = "clocksource=kvm-clock"
+        h = _LaunchHarness()
+        with patch.object(
+            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
+        ):
+            _run_launch(vm, h)
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert append.index(" clocksource=tsc") < append.index(
+            " clocksource=kvm-clock"
+        )
+
+    def test_bad_clock_setting_warns_once(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _site_clock(tmp_vmdir, monkeypatch, "fast", "tsc")
+        monkeypatch.setattr(qemu_run, "_site_config_warned", set())
+        assert qemu_run.tsc_clock() is True
+        assert qemu_run.tsc_clock() is True
+        err = capsys.readouterr().err
+        assert err.count("ignoring [host] clock") == 1
+        assert "'fast'" in err
 
     def test_aarch64_gets_no_tick_args(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir, arch="aarch64")
