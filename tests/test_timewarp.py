@@ -161,9 +161,25 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         timewarp,
         "TargetConfig",
-        lambda _: SimpleNamespace(container_tag="builder"),
+        lambda _: SimpleNamespace(
+            container_tag="builder", container_output_dir=lambda: tmp_path
+        ),
     )
     builds = []
+    loads = []
+    archive = tmp_path / "image.tar"
+    archive.touch()
+
+    monkeypatch.setattr(
+        timewarp.release_package,
+        "container_image_id",
+        lambda _: "image-id" if loads else None,
+    )
+    monkeypatch.setattr(
+        timewarp.release_package,
+        "load_container_archive",
+        lambda path, tag: loads.append((path, tag)),
+    )
 
     def run(cmd: list[str], **kw: Any) -> Any:
         builds.append(cmd)
@@ -185,6 +201,7 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     kernel.rename(tmp_path / "old")
     with pytest.raises(RuntimeError, match="current kernel"):
         timewarp.build(vm)
+    assert loads == [(archive, "builder")]
 
 
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:

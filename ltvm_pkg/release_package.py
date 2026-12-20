@@ -67,6 +67,7 @@ DEFAULT_VARIANT = "base"
 # builder agree on which of several built kernels is the newest --
 # a disagreement means publishing artifacts the build never produced.
 from .target_config import (  # noqa: E402
+    TargetConfig,
     kernel_dir_version_key,
     resolve_kernel_dir,
 )
@@ -614,6 +615,20 @@ def load_container_archive(archive: Path, tag: str) -> str:
             f"{tagged.stderr.strip()}"
         )
     return ref
+
+
+def load_saved_container(tc: TargetConfig) -> bool:
+    """Load a fetched or published build container into this user's store."""
+    archive = tc.container_output_dir() / "image.tar"
+    if not archive.is_file():
+        return False
+    print(f"Loading build container from {archive}", file=sys.stderr)
+    try:
+        load_container_archive(archive, tc.container_tag)
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return False
+    return True
 
 
 def container_image_id(tag: str) -> str | None:
