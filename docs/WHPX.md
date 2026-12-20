@@ -88,10 +88,10 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Data disks and NVMe.** With `--disk-prealloc=falloc`, ltvm extends
   nonsparse NTFS files and checks their allocation. `--disk-prealloc=full`
   writes and flushes zeros. The guest's discards leave the disks
-  allocated in both modes. `--ost-pi` uses sparse qcow2 to identify
-  which sectors have no protection tags yet. This requires sparse
-  disks, so it cannot be used with `--disk-prealloc`. Recreate WHPX PI
-  VMs that were made with raw disks.
+  allocated in both modes. `--ost-pi` uses qcow2 with extended L2
+  entries to track unwritten sectors even with `--disk-prealloc`.
+  ltvm uses Linux `qemu-img` to create those images on NTFS. Recreate
+  WHPX PI VMs that were made with raw disks.
   `--disk-cache none` and `directsync` on the root disk require the
   Windows QEMU build with `direct-file-io`. Windows QEMU needs aligned
   I/O buffers when it bypasses the host page cache.
@@ -186,13 +186,12 @@ mask. The fast cores are preferred by default. `--no-pin` overrides
 `ltvm list` and `PIN_CPUS` report the selected Windows logical CPU
 indices. This works on hosts with a single Windows processor group.
 ltvm caches Windows CPU topology in the store until WSL restarts.
-Windows hosts with multiple processor groups retain their default
-scheduling for WHPX guests.
-
-`--l3-bind` uses Windows last-level cache groups when there are several
-and `--pin` did not get a placement. `ltvm list` and `L3_CPUS` report the
-logical processors that QEMU can run on. The i7-14700KF has one L3 group
-shared by its performance and efficiency cores.
+`--l3-bind` reads the Windows L3 relationships and sets CPU sets on
+QEMU's vCPU threads at startup and restore when `--pin` did not get a
+placement. It supports caches that span processor groups. `ltvm list`
+and `L3_CPUS` report Windows CPU numbers as the processor group times
+64 plus the CPU's index within that group. The i7-14700KF has one L3
+group shared by its performance and efficiency cores.
 
 `--numa-nodes` and `--numa-dist` set the guest topology independently of
 host placement. For example, a two-vCPU, 2 GiB guest with
@@ -200,12 +199,10 @@ host placement. For example, a two-vCPU, 2 GiB guest with
 on each node. Check `/sys/devices/system/node/node*/distance` in the
 guest.
 
-`--host-node 0` works on a single-node Windows host, where all guest
-memory and CPUs are already on node 0. On a host with several NUMA
-nodes, ltvm refuses `--host-node` because Windows QEMU lacks guest
-RAM binding. `VirtualAllocExNuma` could express a preferred node in
-QEMU's allocator and Windows can use memory from other nodes when the
-preferred node runs out. [Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
+`--host-node` selects a preferred Windows NUMA node for private and
+shared guest RAM with a QEMU bundle that lists `win32-numa`. Windows can
+allocate from other nodes if the preferred node runs out. Node 0 also
+works on single-node hosts with earlier bundles. [Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
 
 ## Nested virtualization
 
@@ -282,8 +279,9 @@ supports placing it next to a selected `shmrdma` device with `near=ethN`.
 `--nic passthrough` on WHPX requires a VPCI device backend in QEMU.
 Assigning a NIC virtual function also requires an SR-IOV NIC whose
 Windows driver provisions VFs. Whole-function assignment requires a
-host path that makes the PCI function assignable, such as Hyper-V DDA
-on a supported server.
+host and firmware that support Hyper-V DDA and a PCI function that
+can be dismounted. Microsoft documents this workflow on Windows Server
+2016 and later and Azure Local. Windows client editions lack supported DDA.
 [Hyper-V DDA](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/plan/plan-for-deploying-devices-using-discrete-device-assignment)
 [WHP VPCI resource allocation](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvallocatevpciresource)
 
@@ -308,6 +306,7 @@ stage EL9 dependencies from the host when guest package access is slow.
 `ltvm vm snapshot --memory`, `ltvm cluster snapshot`, and suite queue
 `--snapshots` work with a Windows QEMU whose `LTVM-QEMU` file lists
 `snapshot`. Start the VMs with that build before taking a snapshot.
+Windows aarch64 guests save RAM and CPU state through TCG.
 ltvm enables `snapshot=auto` with this build. The Windows hypervisor
 must provide dirty page tracking, partition time control, and VP
 state APIs with the in-kernel interrupt controller enabled.
@@ -399,4 +398,8 @@ per-CPU synthetic timers on the supported Rocky kernels.
   instructions,cycles true` reports both events as unsupported. The
   `.wslconfig` hardware performance counter setting applies to the WSL VM.
 - Sharing data disks with a native VM.
-- Only x86_64 guests.
+- On x86 Windows, aarch64 guests run in TCG with the
+  `aarch64-tcg` bundle. They use the same switch, storage and QMP
+  as x86 guests. TCG has no WHPX acceleration, hardware PMU, x86
+  NMI, or nested KVM. Use a target such as `rocky9-64k` for a
+  matching ARM kernel, image and Lustre packages.

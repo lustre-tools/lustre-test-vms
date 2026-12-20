@@ -5,8 +5,9 @@ creation, page faults, small I/O).  A Windows QEMU on the Windows
 Hypervisor Platform runs the same guest one level down.  ltvm itself
 stays in WSL:
 
-- QEMU is ``qemu-system-x86_64.exe``, started through WSL interop.  Its
-  Linux-side process is a stub named like QEMU, with QEMU's command line
+- QEMU starts through WSL interop as ``qemu-system-x86_64.exe`` for WHPX
+  acceleration or ``qemu-system-aarch64.exe`` for TCG. Its Linux-side
+  process is a stub named like QEMU, with QEMU's command line
   in /proc, and killing the stub ends the Windows process, so the pid
   ltvm records, ``is_running`` and ``kill_qemu`` work as on Linux.
 - The files QEMU opens (root overlay, data disks, base image, kernel)
@@ -120,8 +121,14 @@ def store() -> Path:
     return Path(_setting("LTVM_WHPX_STORE", "store", DEFAULT_STORE))
 
 
-def accel(*, disable_nesting: bool = False) -> str:
+def uses_tcg(arch: str) -> bool:
+    return arch == "aarch64"
+
+
+def accel(*, disable_nesting: bool = False, arch: str = "x86_64") -> str:
     """QEMU's -accel value, including any site or environment options."""
+    if uses_tcg(arch):
+        return "tcg"
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
     options = extra.split(",") if extra else []
     features = qemu_features()
@@ -182,8 +189,20 @@ def qemu_dir() -> Path:
     return Path(DEFAULT_QEMU)
 
 
-def qemu_binary() -> str:
-    return str(qemu_dir() / _QEMU_EXE)
+def qemu_binary(arch: str = "x86_64") -> str:
+    exe = "qemu-system-aarch64.exe" if uses_tcg(arch) else _QEMU_EXE
+    return str(qemu_dir() / exe)
+
+
+def memory_node(vm: vm_state.VMInfo, features: frozenset[str]) -> int:
+    return vm.host_node if "win32-numa" in features else -1
+
+
+def machine(vm: vm_state.VMInfo, features: frozenset[str]) -> str:
+    model = "virt,gic-version=max" if uses_tcg(vm.arch) else MACHINE
+    if vm.numa_nodes <= 1 and (vm.shared_ram or memory_node(vm, features) >= 0):
+        model += ",memory-backend=ram0"
+    return model
 
 
 def _qemu_marker() -> dict[str, str]:
@@ -444,18 +463,14 @@ def shared_create_problem(
 
 
 def platform_problem(arch: str) -> str | None:
-    if arch not in ("", "x86_64"):
-        return "the whpx backend runs x86_64 guests only"
+    if arch not in ("", "x86_64", "aarch64"):
+        return f"the whpx backend does not support {arch} guests"
     return None
 
 
-def disk_problem(
-    disk_dir: str, *, ost_pi: bool, preallocate: bool
-) -> str | None:
+def disk_problem(disk_dir: str) -> str | None:
     if disk_dir and not on_windows_drive(disk_dir):
         return f"--disk-dir {disk_dir} is not on a Windows drive (/mnt/<letter>/...)"
-    if ost_pi and preallocate:
-        return "WHPX --ost-pi needs sparse disks for unwritten protection tags"
     return None
 
 
@@ -463,9 +478,7 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     """Why *vm* cannot be a WHPX guest, or None."""
     from . import p2pmem, whpx_placement
 
-    problem = platform_problem(vm.arch) or disk_problem(
-        vm.disk_dir, ost_pi=bool(vm.ost_pi), preallocate=bool(vm.disk_prealloc)
-    )
+    problem = platform_problem(vm.arch) or disk_problem(vm.disk_dir)
     if problem:
         return problem
     for nic in vm.nics:
@@ -503,15 +516,26 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     return None
 
 
+def qemu_arch_problem(arch: str, features: frozenset[str]) -> str | None:
+    if uses_tcg(arch) and (
+        "aarch64-tcg" not in features or not Path(qemu_binary(arch)).is_file()
+    ):
+        return "aarch64 guests require the Windows QEMU bundle with aarch64-tcg"
+    return None
+
+
 def launch_problem(
     vm: vm_state.VMInfo, *, incoming: bool = False
 ) -> str | None:
     features = qemu_features()
-    if vm.disable_nesting and "nested-virt" not in features:
+    if problem := qemu_arch_problem(vm.arch, features):
+        return problem
+    tcg = uses_tcg(vm.arch)
+    if vm.disable_nesting and not tcg and "nested-virt" not in features:
         return "--disable-nesting requires ltvm's Windows QEMU with nested-virt support"
     if vm.p2pmem and "ivshmem-plain" not in features:
         return "--p2pmem requires WHPX QEMU with ivshmem-plain"
-    if incoming and "snapshot" not in features:
+    if incoming and not tcg and "snapshot" not in features:
         return "its Windows QEMU lacks the snapshot feature"
     if (
         vm.cache_mode in ("none", "directsync")

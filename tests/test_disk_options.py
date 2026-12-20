@@ -563,6 +563,33 @@ class TestCreateDisks:
         assert [c[0] for c in sudo.cmds] == ["truncate"]
         assert all(c[0] != "truncate" for c in rec.cmds)
 
+    def test_windows_pi_preallocation_keeps_extended_l2(
+        self, tmp_path: Path
+    ) -> None:
+        vm = VMInfo(
+            name="d-a",
+            ip="",
+            backend="whpx",
+            ost_pi="mixed",
+            disk_prealloc="falloc",
+        )
+        calls: list[list[str]] = []
+        size = 4096
+        disk = tmp_path / "pi.img"
+
+        def make(cmd: list[str]) -> None:
+            calls.append(cmd)
+            disk.write_bytes(bytes(size))
+
+        vm_commands._create_preallocated_disk(
+            vm, disk, size, make, "extended_l2=on,cluster_size=16384"
+        )
+        assert calls[0][4:7] == [
+            "qcow2",
+            "-o",
+            "preallocation=metadata,extended_l2=on,cluster_size=16384",
+        ]
+
     def test_prealloc_uses_qemu_img(self, vm_dirs: Any) -> None:
         vm = VMInfo(name="d-a", ip="", ost_disks=1, disk_prealloc="falloc")
         rec = _Recorder()

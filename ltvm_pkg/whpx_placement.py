@@ -23,6 +23,9 @@ public static extern bool GetSystemCpuSetInformation(
     IntPtr info, uint len, out uint ret, IntPtr proc, uint flags);
 [DllImport("kernel32.dll", SetLastError=true)]
 public static extern bool GetNumaHighestNodeNumber(out uint node);
+[DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool GetLogicalProcessorInformationEx(
+    int relation, IntPtr info, ref uint len);
 '@
 $k = Add-Type -MemberDefinition $sig -Name Placement -Namespace Ltvm -PassThru
 $node = [uint32]0
@@ -30,20 +33,50 @@ if (!$k::GetNumaHighestNodeNumber([ref]$node)) { throw 'GetNumaHighestNodeNumber
 "node $node"
 $len = [uint32]0
 $nullPtr = [IntPtr]::Zero
+$m = [Runtime.InteropServices.Marshal]
+# RelationCache. Offsets are from SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX
+# and CACHE_RELATIONSHIP on 64-bit Windows.
+[void]$k::GetLogicalProcessorInformationEx(2, $nullPtr, [ref]$len)
+$buf = $m::AllocHGlobal([int]$len)
+$l3 = @{}
+try {
+    if (!$k::GetLogicalProcessorInformationEx(2, $buf, [ref]$len)) {
+        throw 'GetLogicalProcessorInformationEx(RelationCache) failed'
+    }
+    for ($off = 0; $off -lt $len; $off += $size) {
+        $size = $m::ReadInt32($buf, $off + 4)
+        if ($m::ReadByte($buf, $off + 8) -ne 3) { continue }
+        # Older Windows headers have one GroupMask and no GroupCount.
+        $count = [Math]::Max(1, $m::ReadInt16($buf, $off + 38))
+        for ($i = 0; $i -lt $count; $i++) {
+            $entry = $off + 40 + 16 * $i
+            $mask = $m::ReadInt64($buf, $entry)
+            $group = $m::ReadInt16($buf, $entry + 8)
+            for ($cpu = 0; $cpu -lt 64; $cpu++) {
+                if ($mask -band ([int64]1 -shl $cpu)) {
+                    $l3[(64 * $group + $cpu)] = $off
+                }
+            }
+        }
+    }
+} finally {
+    $m::FreeHGlobal($buf)
+}
+$len = [uint32]0
 [void]$k::GetSystemCpuSetInformation($nullPtr, 0, [ref]$len, $nullPtr, 0)
 $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal([int]$len)
 try {
     if (!$k::GetSystemCpuSetInformation($buf, $len, [ref]$len, $nullPtr, 0)) {
         throw 'GetSystemCpuSetInformation failed'
     }
-    $m = [Runtime.InteropServices.Marshal]
     for ($off = 0; $off -lt $len; $off += $size) {
         $size = $m::ReadInt32($buf, $off)
         if ($m::ReadInt32($buf, $off + 4) -ne 0) { continue }
         $group = $m::ReadInt16($buf, $off + 12)
         $cpu = $m::ReadByte($buf, $off + 14)
         $core = $m::ReadByte($buf, $off + 15)
-        $llc = $m::ReadByte($buf, $off + 16)
+        $llc = $l3[(64 * $group + $cpu)]
+        if ($null -eq $llc) { $llc = -1 }
         $numa = $m::ReadByte($buf, $off + 17)
         $eff = $m::ReadByte($buf, $off + 18)
         "cpu $group $cpu $core $llc $numa $eff"
@@ -63,6 +96,10 @@ class Cpu:
     llc: int
     node: int
     efficiency: int = 0
+
+    @property
+    def number(self) -> int:
+        return self.group * 64 + self.index
 
 
 def _parse_topology(text: str) -> tuple[int, list[Cpu]]:
@@ -88,7 +125,7 @@ _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 @functools.cache
 def topology() -> tuple[int, list[Cpu]]:
     # The WSL boot ID invalidates the cache across Windows reboots too.
-    cache = whpx.store() / "cpu-topology"
+    cache = whpx.store() / "cpu-topology-l3"
     boot_id = ""
     with contextlib.suppress(OSError, UnicodeError, whpx.WhpxError):
         boot_id = _BOOT_ID.read_text().strip()
@@ -119,14 +156,13 @@ def host_node_problem(node: int) -> str | None:
         highest, cpus = topology()
     except _PLACEMENT_ERRORS as e:
         return f"--host-node {node}: cannot read Windows NUMA topology: {e}"
-    if highest == 0 and {cpu.node for cpu in cpus} == {0}:
-        if node == 0:
-            return None
-        return f"--host-node {node}: Windows has only NUMA node 0"
-    return (
-        f"--host-node {node}: WHPX ltvm supports host node 0 on single-node "
-        "Windows hosts. QEMU for Windows cannot bind guest RAM to a NUMA node"
-    )
+    if highest == 0 and node == 0:
+        return None
+    if node >= 128 or node not in {cpu.node for cpu in cpus}:
+        return f"--host-node {node}: Windows has no supported NUMA node {node} with CPUs"
+    if "win32-numa" not in whpx.qemu_features():
+        return f"--host-node {node}: the Windows QEMU bundle needs win32-numa"
+    return None
 
 
 _CPU_LOAD = r"""
@@ -189,10 +225,6 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
         return None
     try:
         _highest, cpus = topology()
-        if {cpu.group for cpu in cpus} != {0}:
-            raise whpx.WhpxError(
-                "placement requires a single Windows processor group"
-            )
     except _PLACEMENT_ERRORS as e:
         if pin or vm.l3_bind:
             print(
@@ -201,10 +233,11 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
             )
         return None
 
-    nodes = {c.index: c.node for c in cpus}
+    nodes = {c.number: c.node for c in cpus}
     fast = whpx.fast_core_mask()
-    busy = _busy(cpus) if pin else None
-    if pin:
+    single_group = {cpu.group for cpu in cpus} == {0}
+    busy = _busy(cpus) if single_group else {}
+    if pin and single_group:
         by_core: dict[int, list[int]] = defaultdict(list)
         for c in cpus:
             by_core[c.core].append(c.index)
@@ -223,16 +256,21 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
             file=sys.stderr,
         )
 
+    if pin and not single_group:
+        print(
+            f"warning: {vm.name}: --pin requires one Windows processor group",
+            file=sys.stderr,
+        )
     if not l3:
         return None
     by_cache: dict[int, list[int]] = defaultdict(list)
     for c in cpus:
-        by_cache[c.llc].append(c.index)
-    if len(by_cache) < 2:
+        if c.llc >= 0:
+            by_cache[c.llc].append(c.number)
+    if not by_cache or (len(by_cache) == 1 and not vm.l3_bind):
         if vm.l3_bind:
             print(
-                f"note: {vm.name}: Windows has one L3 cache group",
-                file=sys.stderr,
+                f"note: {vm.name}: Windows reports no L3 cache", file=sys.stderr
             )
         return None
 
@@ -241,7 +279,7 @@ def plan_for(vm: VMInfo) -> vcpu_pin.Plan | l3_bind.Choice | None:
         vm.vcpus,
         groups,
         l3_bind.group_load(vm.name, groups, vm.backend),
-        busy if busy is not None else _busy(cpus),
+        busy,
         nodes,
         vm.host_node,
     )
@@ -308,6 +346,62 @@ try {
 """
 
 
+_L3_AFFINITY = r"""
+$ErrorActionPreference = 'Stop'
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class LtvmL3 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GroupAffinity {
+        public UIntPtr Mask;
+        public UInt16 Group;
+        public UInt16 Reserved0, Reserved1, Reserved2;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+    [DllImport("kernel32.dll")]
+    public static extern uint GetProcessIdOfThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool SetThreadSelectedCpuSetMasks(
+        IntPtr thread, GroupAffinity[] masks, ushort count);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+Add-Type -TypeDefinition $code
+$masks = [LtvmL3+GroupAffinity[]]::new($groups.Count)
+$i = 0
+foreach ($group in $groups.Keys) {
+    $mask = [LtvmL3+GroupAffinity]::new()
+    $mask.Group = [uint16]$group
+    $mask.Mask = [UIntPtr]$groups[$group]
+    $masks[$i++] = $mask
+}
+$changed = @()
+try {
+    # THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION
+    foreach ($id in $tids) {
+        $h = [LtvmL3]::OpenThread(0x0c00, $false, $id)
+        if ($h -eq [IntPtr]::Zero) { throw "could not open QEMU vCPU thread $id" }
+        if ([LtvmL3]::GetProcessIdOfThread($h) -ne $ownerPid -or
+            ![LtvmL3]::SetThreadSelectedCpuSetMasks($h, $masks, $masks.Length)) {
+            [void][LtvmL3]::CloseHandle($h)
+            throw "could not set CPU sets for QEMU vCPU thread $id"
+        }
+        $changed += $h
+    }
+} catch {
+    foreach ($h in $changed) {
+        [void][LtvmL3]::SetThreadSelectedCpuSetMasks($h, $null, 0)
+    }
+    throw
+} finally {
+    foreach ($h in $changed) { [void][LtvmL3]::CloseHandle($h) }
+}
+"""
+
+
 def _mask(cpus: list[int] | tuple[int, ...]) -> str:
     # ProcessorAffinity takes a signed IntPtr, and SetThreadAffinityMask
     # takes an unsigned pointer. Preserve bit 63 in both APIs.
@@ -336,7 +430,23 @@ def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
         if vm.backend_pid <= 0:
             raise whpx.WhpxError("Windows QEMU PID is unknown")
         if isinstance(plan, l3_bind.Choice):
-            set_process_affinity(vm.backend_pid, sum(1 << c for c in plan.cpus))
+            l3_tids = sorted(set(vcpu_pin.vcpu_threads(vm)))
+            if not l3_tids:
+                raise whpx.WhpxError("QMP returned no vCPU threads")
+            by_group: dict[int, list[int]] = defaultdict(list)
+            for cpu in plan.cpus:
+                group, index = divmod(cpu, 64)
+                by_group[group].append(index)
+            masks = "; ".join(
+                f"{group} = ({_mask(indices)})"
+                for group, indices in sorted(by_group.items())
+            )
+            whpx.powershell(
+                f"$ownerPid = {vm.backend_pid}\n"
+                f"$tids = @({','.join(map(str, l3_tids))})\n"
+                f"$groups = @{{{masks}}}\n" + _L3_AFFINITY,
+                timeout=10,
+            )
             vm.update_l3_cpus(cpus)
             print(
                 f"{vm.name}: QEMU bound to {l3_bind.describe(plan.cpus, plan.node)}"

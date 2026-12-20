@@ -157,7 +157,7 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     windows = vm.backend == whpx.BACKEND
     result = {
         "machine": (
-            whpx.MACHINE
+            whpx.machine(vm, whpx.qemu_features())
             if windows
             else qemu_machine_for_arch(vm.arch or "x86_64")
         ),
@@ -165,7 +165,9 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
         "kdump": host_dump.kdump_wanted(vm),
     }
     if windows:
-        result["accel"] = whpx.accel(disable_nesting=vm.disable_nesting)
+        result["accel"] = whpx.accel(
+            disable_nesting=vm.disable_nesting, arch=vm.arch
+        )
     return result
 
 
@@ -211,7 +213,7 @@ def unsupported(vm: VMInfo) -> list[str]:
     why = []
     windows = vm.backend == whpx.BACKEND
     features = whpx.qemu_features() if windows else frozenset()
-    if windows:
+    if windows and not whpx.uses_tcg(vm.arch):
         if "snapshot" not in features:
             why.append(
                 "a whpx guest whose Windows QEMU lacks the snapshot feature"
@@ -451,11 +453,17 @@ def _space_problem(
     )
 
 
+def _qemu_platform(vm: VMInfo) -> str:
+    if vm.backend == whpx.BACKEND and whpx.uses_tcg(vm.arch):
+        return f"{whpx.BACKEND}-{vm.arch}"
+    return vm.backend or vm.arch
+
+
 def qemu_build(platform: str) -> str:
     """The version line of the QEMU selected for an architecture or WHPX."""
     binary = (
-        whpx.qemu_binary()
-        if platform == whpx.BACKEND
+        whpx.qemu_binary(platform.removeprefix(f"{whpx.BACKEND}-"))
+        if platform == whpx.BACKEND or platform.startswith(f"{whpx.BACKEND}-")
         else qemu_binary_for_arch(platform or "x86_64")
     )
     try:
@@ -477,7 +485,7 @@ def qemu_build(platform: str) -> str:
 def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
     return {
         platform: qemu_build(platform)
-        for platform in sorted({vm.backend or vm.arch for vm in vms})
+        for platform in sorted({_qemu_platform(vm) for vm in vms})
     }
 
 
@@ -502,7 +510,7 @@ def _version_problems(
             out.append(
                 f"{vm.name}: crash policy changed since QEMU started; stop and start it first"
             )
-        version = builds[vm.backend or vm.arch]
+        version = builds[_qemu_platform(vm)]
         match = _VERSION_RE.search(version)
         if not match:
             if vm.backend == whpx.BACKEND:
@@ -514,12 +522,11 @@ def _version_problems(
             info = qmp.default_qmp(vm, "query-version")
             v = info["qemu"]
             if vm.backend == whpx.BACKEND:
-                enabled = qmp.default_qmp(
+                if not whpx.uses_tcg(vm.arch) and not qmp.default_qmp(
                     vm,
                     "qom-get",
                     {"path": "/machine", "property": "whpx-snapshot"},
-                )
-                if not enabled:
+                ):
                     if (
                         "snapshot-pmu" in whpx.qemu_features()
                         and qmp.default_qmp(
@@ -671,8 +678,16 @@ def create(
         builds = _qemu_builds(vms)
         build_id = whpx.qemu_build_id() if backend else ""
         versions = _version_problems(vms, effective, builds)
-        if backend and (
-            not build_id or not builds[backend].endswith(f" {build_id})")
+        windows_builds = {
+            builds[_qemu_platform(vm)]
+            for vm in vms
+            if vm.backend == whpx.BACKEND
+        }
+        if windows_builds and (
+            not build_id
+            or any(
+                not build.endswith(f" {build_id})") for build in windows_builds
+            )
         ):
             versions.append(
                 "the Windows QEMU bundle must carry a matching build-id in LTVM-QEMU and --version"
@@ -1085,7 +1100,7 @@ def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, WhpxLaunch]:
             finally:
                 whpx_qmp.remove_credentials(vm.socket_path, creds.name)
             plans[vm.name] = plan
-            if plan.accel not in accelerators:
+            if not whpx.uses_tcg(vm.arch) and plan.accel not in accelerators:
                 whpx.check_snapshot_mode(plan.accel)
                 accelerators.add(plan.accel)
         except (

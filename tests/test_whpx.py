@@ -234,13 +234,9 @@ class TestVmProblem:
     @pytest.mark.parametrize(
         ("fields", "why"),
         [
-            ({"arch": "aarch64"}, "x86_64 guests only"),
+            ({"arch": "riscv64"}, "does not support riscv64 guests"),
             ({"shmrdma": "x"}, "no shmrdma"),
             ({"disk_dir": "/home/me/disks"}, "not on a Windows drive"),
-            (
-                {"disk_prealloc": "falloc", "ost_pi": "512"},
-                "needs sparse disks",
-            ),
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
             (
                 {"nics": [NicSpec.parse("passthrough:0000:04:00.0")]},
@@ -253,6 +249,26 @@ class TestVmProblem:
     ) -> None:
         problem = whpx.vm_problem(_vm(**fields))
         assert problem and why in problem
+
+    def test_aarch64_selects_tcg_and_its_own_binary(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(arch="aarch64", disable_nesting=True)
+        assert whpx.vm_problem(vm) is None
+        assert "aarch64-tcg" in (whpx.launch_problem(vm) or "")
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(store))
+        monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "snapshot=off")
+        (store / "qemu-system-aarch64.exe").touch()
+        (store / "LTVM-QEMU").write_text("features=aarch64-tcg\n")
+        assert whpx.launch_problem(vm, incoming=True) is None
+        assert whpx.qemu_binary(vm.arch) == str(
+            store / "qemu-system-aarch64.exe"
+        )
+        assert mem_snapshot.effective_of(vm)["accel"] == "tcg"
+        assert (
+            mem_snapshot.effective_of(vm)["machine"] == "virt,gic-version=max"
+        )
+        assert mem_snapshot.unsupported(vm) == []
 
     @pytest.mark.parametrize("nic_type", ["tcp", "softroce"])
     def test_stream_nic_is_supported(self, store: Path, nic_type: str) -> None:
@@ -381,14 +397,41 @@ class TestPlacement:
     def test_single_host_node(self, topology: None) -> None:
         assert whpx.vm_problem(_vm(host_node=0)) is None
         why = whpx.vm_problem(_vm(host_node=1))
-        assert why and "Windows has only NUMA node 0" in why
+        assert why and "no supported NUMA node 1" in why
 
-    def test_multi_node_memory_binding_is_refused(
+    def test_multi_node_memory_preference(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(whpx_placement, "topology", _returns((2, [])))
-        why = whpx.vm_problem(_vm(host_node=0))
-        assert why and "cannot bind guest RAM" in why
+        cpus = [
+            whpx_placement.Cpu(0, 0, 0, 0, 0),
+            whpx_placement.Cpu(1, 0, 0, 1, 2),
+        ]
+        monkeypatch.setattr(whpx_placement, "topology", _returns((2, cpus)))
+        vm = _vm(host_node=2)
+        assert "win32-numa" in (whpx.vm_problem(vm) or "")
+        assert whpx.memory_node(vm, frozenset()) == -1
+        features = frozenset({"win32-numa"})
+        monkeypatch.setattr(whpx, "qemu_features", _returns(features))
+        assert whpx.vm_problem(vm) is None
+        assert "no supported NUMA node 1" in (
+            whpx.vm_problem(_vm(host_node=1)) or ""
+        )
+        assert whpx.memory_node(vm, features) == 2
+        assert whpx.machine(vm, features) == "q35,memory-backend=ram0"
+        assert whpx.machine(_vm(host_node=2, numa_nodes=2), features) == "q35"
+        args = qemu_run.smp_args(
+            4,
+            1024,
+            2,
+            shared=True,
+            host_node=2,
+            host_policy="preferred",
+            shared_backend="memory-backend-win32-shared",
+        )
+        assert [arg for arg in args if arg.startswith("memory-backend-")] == [
+            "memory-backend-win32-shared,id=numa0,size=512M,share=on,host-nodes=2,policy=preferred",
+            "memory-backend-win32-shared,id=numa1,size=512M,share=on,host-nodes=2,policy=preferred",
+        ]
 
     def test_smt_placement_and_efficiency_cores(
         self, topology: None, monkeypatch: pytest.MonkeyPatch
@@ -410,6 +453,36 @@ class TestPlacement:
             _vm(pin=False, l3_bind=True, vcpus=2)
         ) == (l3_bind.Choice((4, 5), 0))
         assert whpx_placement.plan_for(_vm(pin=False, l3_bind=False)) is None
+
+    def test_l3_uses_cache_relationships_across_processor_groups(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        result = whpx_placement._parse_topology(
+            "node 2\ncpu 0 0 0 16 0 0\ncpu 1 0 0 16 0 0\ncpu 1 1 1 32 2 0\n"
+        )
+        monkeypatch.setattr(whpx_placement, "topology", _returns(result))
+        monkeypatch.setattr(l3_bind, "group_load", _returns([0, 0]))
+        vm = _vm(pin=False, l3_bind=True, vcpus=2, backend_pid=34)
+        plan = whpx_placement.plan_for(vm)
+        assert plan == l3_bind.Choice((0, 64), 0)
+        assert isinstance(plan, l3_bind.Choice)
+        monkeypatch.setattr(vcpu_pin, "vcpu_threads", _returns([11, 12]))
+        monkeypatch.setattr(VMInfo, "update_l3_cpus", _returns())
+        scripts: list[str] = []
+
+        def record(script: str, *, timeout: int) -> str:
+            scripts.append(script)
+            return ""
+
+        monkeypatch.setattr(whpx, "powershell", record)
+        assert whpx_placement.apply(vm, plan)
+        assert "$tids = @(11,12)" in scripts[0]
+        assert "$ownerPid = 34" in scripts[0]
+        assert "$groups = @{0 =" in scripts[0] and "; 1 =" in scripts[0]
+        assert "SetThreadSelectedCpuSetMasks" in scripts[0]
+        assert "L3 group" in capsys.readouterr().out
 
     def test_no_cpu_placement_on_multi_group_host(
         self, topology: None, monkeypatch: pytest.MonkeyPatch

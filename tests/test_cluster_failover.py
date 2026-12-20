@@ -139,6 +139,27 @@ def _pair_with_primary() -> Any:
     return pair
 
 
+def test_freeze_is_refused_for_windows_tcg(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    pair.primary.arch = "aarch64"
+    with (
+        patch.object(
+            cluster_failover.ClusterInfo, "load", return_value=_cluster()
+        ),
+        patch.object(cluster_failover, "_require"),
+        patch.object(cluster_failover, "_Pair", return_value=pair),
+        pytest.raises(SystemExit),
+    ):
+        cluster_failover.cmd_cluster_failover(args)
+    assert "needs WHPX acceleration" in capsys.readouterr().err
+
+
 def test_a_kill_that_cannot_signal_stops_before_the_move() -> None:
     with (
         patch.object(cluster_failover, "_signal_qemu", return_value=False),

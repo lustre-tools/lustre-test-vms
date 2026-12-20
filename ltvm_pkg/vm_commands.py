@@ -1771,11 +1771,7 @@ def _validate_disk_options(args: argparse.Namespace) -> None:
                 f"so that both QEMUs see each other's writes"
             )
     if _backend_for(args):
-        problem = whpx.disk_problem(
-            disk_dir,
-            ost_pi=bool(getattr(args, "ost_pi", None)),
-            preallocate=bool(prealloc),
-        )
+        problem = whpx.disk_problem(disk_dir)
         if problem:
             die(problem)
     args.disk_dir = disk_dir
@@ -1925,20 +1921,26 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
 
         for n, (disk, size) in enumerate(zip(disks, sizes)):
             if vm.backend and vm.ost_pi and vm.mdt_disks <= n < len(data_disks):
-                # Windows raw files do not report holes to the NVMe PI device.
-                make_disk(
-                    [
-                        QEMU_IMG,
-                        "create",
-                        "-q",
-                        "-f",
-                        "qcow2",
-                        "-o",
-                        "extended_l2=on,cluster_size=16384",
-                        str(disk),
-                        str(size),
-                    ]
-                )
+                # Extended L2 preserves unwritten status at 512-byte granularity.
+                options = "extended_l2=on,cluster_size=16384"
+                if vm.disk_prealloc:
+                    _create_preallocated_disk(
+                        vm, disk, size, make_disk, options
+                    )
+                else:
+                    make_disk(
+                        [
+                            QEMU_IMG,
+                            "create",
+                            "-q",
+                            "-f",
+                            "qcow2",
+                            "-o",
+                            options,
+                            str(disk),
+                            str(size),
+                        ]
+                    )
             elif vm.disk_prealloc:
                 _create_preallocated_disk(vm, disk, size, make_disk)
             else:
@@ -1966,7 +1968,11 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
 
 
 def _create_preallocated_disk(
-    vm: VMInfo, disk: Path, size: int, make: Callable[[list[str]], None]
+    vm: VMInfo,
+    disk: Path,
+    size: int,
+    make: Callable[[list[str]], None],
+    qcow2_options: str = "",
 ) -> None:
     """Create one fully allocated data disk.
 
@@ -1975,7 +1981,7 @@ def _create_preallocated_disk(
     record that in the VM.
     """
 
-    if vm.backend:
+    if vm.backend and not qcow2_options:
         if vm.disk_prealloc == "falloc":
             # Extending a nonsparse NTFS file reserves its full allocation.
             make(["truncate", "-s", str(size), str(disk)])
@@ -2001,19 +2007,30 @@ def _create_preallocated_disk(
         return
 
     def create(mode: str) -> None:
+        options = f"preallocation={mode}"
+        if qcow2_options:
+            # Extending the NTFS file reserves its clusters without writing.
+            if mode == "falloc":
+                options = "preallocation=metadata"
+            options += f",{qcow2_options}"
         make(
             [
                 QEMU_IMG,
                 "create",
                 "-q",
                 "-f",
-                "raw",
+                "qcow2" if qcow2_options else "raw",
                 "-o",
-                f"preallocation={mode}",
+                options,
                 str(disk),
                 str(size),
             ]
         )
+
+        if qcow2_options and disk.stat().st_blocks * 512 < size:
+            raise RuntimeError(
+                f"{disk}: filesystem allocated fewer than {size} bytes"
+            )
 
     if vm.disk_prealloc != "falloc":
         create(vm.disk_prealloc)
@@ -2295,6 +2312,18 @@ def cmd_create(args: argparse.Namespace) -> None:
             root_size=root_size,
         )
         return
+
+    if _backend_for(args) and whpx.uses_tcg(os_arts.arch):
+        if problem := whpx.host_problem():
+            die(problem)
+        try:
+            whpx.ensure_qemu()
+        except whpx.WhpxError as exc:
+            die(str(exc))
+        if problem := whpx.qemu_arch_problem(
+            os_arts.arch, whpx.qemu_features()
+        ):
+            die(problem)
 
     wait = getattr(args, "wait", 0) or 0
     waited = _wait_for_disk(
