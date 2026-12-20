@@ -8,6 +8,7 @@ import os
 import pty
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ def _wrapper(tmp_path: Path) -> Path:
     )
     assert m, "setup-ssh.sh no longer writes /usr/local/bin/ssh"
     stub = tmp_path / "real-ssh"
-    stub.write_text('#!/bin/bash\npwd\nprintf "%s\\n" "$@"\n')
+    stub.write_text('#!/bin/bash\npwd -P\nprintf "%s\\n" "$@"\n')
     stub.chmod(0o755)
     wrapper = tmp_path / "ssh"
     wrapper.write_text(m.group(1).replace("/usr/bin/ssh", str(stub)))
@@ -100,14 +101,14 @@ class TestWrapper:
         gets plain ssh, in its own directory."""
         wrapper = _wrapper(tmp_path)
         lines = _run_wrapper(wrapper, tmp_path, *own, "node1", "true")
-        assert lines == [str(tmp_path), *own, "node1", "true"]
+        assert lines == [str(tmp_path.resolve()), *own, "node1", "true"]
 
     def test_interactive_left_alone(self, tmp_path: Path) -> None:
         """A person at a terminal gets plain ssh: relative paths in
         their arguments keep working, and a login gains nothing."""
         wrapper = _wrapper(tmp_path)
         lines = _run_wrapper(wrapper, tmp_path, "-i", "key", "node1", tty=True)
-        assert lines == [str(tmp_path), "-i", "key", "node1"]
+        assert lines == [str(tmp_path.resolve()), "-i", "key", "node1"]
 
 
 class TestProfileTrim:
@@ -180,6 +181,10 @@ def _run_pam(pamdir: Path) -> None:
     )
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="the image build runs it with GNU sed",
+)
 class TestPam:
     def test_el(self, tmp_path: Path) -> None:
         """sshd's session stack loses pam_systemd; auth, account and
