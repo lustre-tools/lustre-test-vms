@@ -1,7 +1,7 @@
 From cf8a2f106728364de064941168787d5e61f73cc9 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:46:48 -0600
-Subject: [PATCH 12/23] whpx: wrap snapshot state code to QEMU style
+Subject: [PATCH 12/24] whpx: wrap snapshot state code to QEMU style
 
 Working message for human revision. Keep the original commits
 available for the private integration branch.

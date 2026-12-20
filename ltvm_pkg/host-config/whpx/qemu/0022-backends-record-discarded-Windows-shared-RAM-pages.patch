@@ -1,7 +1,7 @@
 From 64acda4c54168eeb8a357104e18cd3fe13220091 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 11:01:26 -0600
-Subject: [PATCH 22/23] backends: record discarded Windows shared RAM pages
+Subject: [PATCH 22/24] backends: record discarded Windows shared RAM pages
 
 ---
  backends/hostmem-win32-shared.c        | 49 ++++++++++++++++++++++++--

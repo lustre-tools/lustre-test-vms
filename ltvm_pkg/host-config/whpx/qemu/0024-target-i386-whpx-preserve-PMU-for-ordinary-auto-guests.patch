@@ -1,0 +1,92 @@
+From b5e901583cbc80cab7029414c75d854a58d2d527 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 11:12:13 -0600
+Subject: [PATCH 24/24] target/i386/whpx: preserve PMU for ordinary auto guests
+
+An automatic snapshot request leaves guest PMU and LBR enabled when
+provided by WHP. Allow an explicit snapshot guest to opt out of PMU
+state and report whether the active machine exposes it.
+
+AI-used-for: code, tests and draft commit message pending human revision
+---
+ target/i386/whpx/whpx-all.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index acfe623..f87a6fb 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -63,6 +63,8 @@ static bool is_modern_os = true;
+ static bool whpx_msr_exits_available = true;
+ static bool whpx_nested_enabled;
+ static OnOffAuto whpx_snapshot_mode = ON_OFF_AUTO_OFF;
++static bool whpx_snapshot_disable_pmu;
++static bool whpx_guest_pmu;
+
+ static const WHV_REGISTER_NAME whpx_register_names[] = {
+
+@@ -3816,6 +3818,16 @@ static void whpx_set_nested_virt(Object *obj, bool enabled, Error **errp)
+     whpx_global.nested_virt_disabled = !enabled;
+ }
+
++static void whpx_set_snapshot_disable_pmu(Object *obj, bool value, Error **errp)
++{
++    whpx_snapshot_disable_pmu = value;
++}
++
++static bool whpx_get_guest_pmu(Object *obj, Error **errp)
++{
++    return whpx_guest_pmu;
++}
++
+ void whpx_arch_accel_class_init(ObjectClass *oc)
+ {
+     object_class_property_add_enum(oc, "snapshot", "OnOffAuto",
+@@ -3823,6 +3835,10 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
+                                    whpx_set_snapshot);
+     object_class_property_set_description(oc, "snapshot",
+         "Enable migration of paused guests");
++    object_class_property_add_bool(oc, "snapshot-disable-pmu", NULL,
++                                   whpx_set_snapshot_disable_pmu);
++    object_class_property_set_description(oc, "snapshot-disable-pmu",
++        "Let snapshot mode disable a guest performance monitor");
+     object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
+                                    &OnOffAuto_type_info, NULL,
+                                    whpx_set_unknown_msr);
+@@ -3854,6 +3870,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+     WHV_CAPABILITY_FEATURES features = {0};
+     WHV_PROCESSOR_FEATURES_BANKS processor_features;
+     WHV_PROCESSOR_PERFMON_FEATURES perfmon_features;
++    bool host_pmu;
+
+     UINT32 cpuidExitList[] = {0x0, 0x1, 0x6, 0x7, 0xb, 0xd, 0x14, 0x24, 0x29, 0x1E,
+         0x40000000, 0x40000001, 0x40000010, 0x80000000, 0x80000001,
+@@ -4191,7 +4208,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+         goto error;
+     }
+
++    host_pmu = is_modern_os &&
++        (perfmon_features.PmuSupport || perfmon_features.LbrSupport);
+     whpx->snapshot = whpx_snapshot_mode != ON_OFF_AUTO_OFF &&
++        (!host_pmu || whpx_snapshot_disable_pmu ||
++         whpx_snapshot_mode == ON_OFF_AUTO_ON) &&
+         whpx_irqchip_in_kernel() && features.DirtyPageTracking &&
+         whp_dispatch.WHvQueryGpaRangeDirtyBitmap &&
+         whp_dispatch.WHvSuspendPartitionTime &&
+@@ -4218,6 +4239,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+             goto error;
+         }
+     }
++    whpx_guest_pmu = host_pmu && !whpx->snapshot;
+
+     hr = whp_dispatch.WHvSetupPartition(whpx->partition);
+     if (FAILED(hr)) {
+@@ -4238,6 +4260,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+
+     object_property_add_bool(OBJECT(ms), "whpx-snapshot",
+                              whpx_get_snapshot, NULL);
++    object_property_add_bool(OBJECT(ms), "whpx-guest-pmu",
++                             whpx_get_guest_pmu, NULL);
+     whpx_memory_init();
+     whpx_init_emu();
+     qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);

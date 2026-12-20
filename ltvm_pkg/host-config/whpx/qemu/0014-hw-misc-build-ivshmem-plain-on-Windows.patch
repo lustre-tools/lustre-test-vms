@@ -1,7 +1,7 @@
 From 73ac11d24900151949d0ea4cb5b626552c3486bd Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:11:04 -0600
-Subject: [PATCH 14/23] hw/misc: build ivshmem-plain on Windows
+Subject: [PATCH 14/24] hw/misc: build ivshmem-plain on Windows
 
 The plain PCI device maps a memory backend directly into BAR 2.
 Windows can supply that memory without eventfd, POSIX fd passing

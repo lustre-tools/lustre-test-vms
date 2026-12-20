@@ -1,7 +1,7 @@
 From 3a7c3ef60a45db25dd69f9504c50089e0def28e8 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 00:57:24 -0600
-Subject: [PATCH 03/23] target/i386/whpx: deliver external NMIs
+Subject: [PATCH 03/24] target/i386/whpx: deliver external NMIs
 
 WORKING MESSAGE, to be rewritten by a person before this is
 sent to qemu-devel (docs/devel/llm-usage.rst).

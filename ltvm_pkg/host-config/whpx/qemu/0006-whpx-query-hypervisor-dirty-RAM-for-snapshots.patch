@@ -1,7 +1,7 @@
 From 69c6803aef2a2660d291b2e56152a60e188e242d Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:03:43 -0600
-Subject: [PATCH 06/23] whpx: query hypervisor dirty RAM for snapshots
+Subject: [PATCH 06/24] whpx: query hypervisor dirty RAM for snapshots
 
 Working message for human revision. Track writes to writable mappings in snapshot mode and sync them into the QEMU dirty bitmap.
 ---

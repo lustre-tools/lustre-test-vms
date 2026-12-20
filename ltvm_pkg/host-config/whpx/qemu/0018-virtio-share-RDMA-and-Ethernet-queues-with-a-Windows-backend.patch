@@ -1,7 +1,7 @@
 From ed46a3783b7bbaa4f46b6060735500cbd022aad1 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:29:27 -0600
-Subject: [PATCH 18/23] virtio: share RDMA and Ethernet queues with a Windows
+Subject: [PATCH 18/24] virtio: share RDMA and Ethernet queues with a Windows
  backend
 
 ---

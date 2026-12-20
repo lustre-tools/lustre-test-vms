@@ -1,7 +1,7 @@
 From a9d693b13a88d5f090c0fd2ad363107fe99f27be Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 11:02:58 -0600
-Subject: [PATCH 21/23] target/i386/whpx: disable PMU in snapshot mode
+Subject: [PATCH 21/24] target/i386/whpx: disable PMU in snapshot mode
 
 WHPX passes through the host performance monitoring capabilities,
 while the guest counters and controls are outside the available

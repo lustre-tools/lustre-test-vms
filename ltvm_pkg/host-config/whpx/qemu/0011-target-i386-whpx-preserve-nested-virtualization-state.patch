@@ -1,7 +1,7 @@
 From 71ca7205cfb264b44ea70b5323491c929cce39b7 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:38:00 -0600
-Subject: [PATCH 11/23] target/i386/whpx: preserve nested virtualization state
+Subject: [PATCH 11/24] target/i386/whpx: preserve nested virtualization state
 
 Working message for human revision. Use the Windows nested state API
 and preserve the extended pending-event registers.

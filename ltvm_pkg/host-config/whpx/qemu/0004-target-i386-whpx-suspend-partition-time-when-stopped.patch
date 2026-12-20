@@ -1,7 +1,7 @@
 From 1a20bd257a2f0dcd929888c9c3aeff6e2c62ed44 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:08:30 -0600
-Subject: [PATCH 04/23] target/i386/whpx: suspend partition time when stopped
+Subject: [PATCH 04/24] target/i386/whpx: suspend partition time when stopped
 
 Suspend the partition after the virtual CPUs have stopped. WHPX resumes partition time when the first virtual CPU runs again.
 ---

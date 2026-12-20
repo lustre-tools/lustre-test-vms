@@ -359,7 +359,7 @@ The patches are meant for upstream QEMU:
 | `0016` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
 | `0017`, `0018` Windows shared memory | Share guest RAM with the Windows daemon and expose shmrdma and shmnet devices. |
 | `0020` target/i386/whpx | Saves and restores the Hyper-V VP runtime counter. |
-| `0021` target/i386/whpx | Hides the PMU and last branch records from snapshot-enabled guests. |
+| `0021`, `0024` target/i386/whpx | Keep PMU state available for ordinary guests and let snapshot jobs choose a migratable CPU. |
 | `0022`, `0023` Windows shared memory | Track discarded pages and expose shared BARs, guest NUMA RAM and multiple Ethernet queues to the daemon. |
 
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across

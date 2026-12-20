@@ -1,7 +1,7 @@
 From 561a51c17a24803dc2459e62e52032e79a8007b2 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sat, 19 Dec 2026 23:01:42 -0600
-Subject: [PATCH 01/23] net/socket: disable Nagle on accepted connections
+Subject: [PATCH 01/24] net/socket: disable Nagle on accepted connections
 
 WORKING MESSAGE, to be rewritten by a person before this is
 sent to qemu-devel (docs/devel/llm-usage.rst).
