@@ -1144,6 +1144,8 @@ def windows_args(args: list[str]) -> list[str]:
 
 def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
     """Start QEMU and return its WSL interop PID and its Windows PID."""
+    from .vm_commands import qmp_execute
+
     port = qmp_port(vm)
     if _listening(port, timeout=0.2):
         raise WhpxError(f"QMP port 127.0.0.1:{port} is already in use")
@@ -1161,10 +1163,23 @@ def start(vm: Any, argv: list[str], log: IO[Any]) -> tuple[int, int]:
         )
         try:
             deadline = time.monotonic() + 30
-            while not (pid_path.exists() and _listening(port, timeout=0.2)):
+            while True:
                 rc = proc.poll()
                 if rc is not None:
                     raise WhpxError(f"QEMU exited at once (rc={rc})")
+                if pid_path.exists():
+                    try:
+                        name = qmp_execute(
+                            vm.socket_path, "query-name", timeout=0.2
+                        ).get("name")
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                    else:
+                        if name != vm.name:
+                            raise WhpxError(
+                                f"QMP port 127.0.0.1:{port} belongs to {name!r}"
+                            )
+                        break
                 if time.monotonic() > deadline:
                     raise WhpxError(
                         f"QEMU did not become ready on 127.0.0.1:{port} in 30 s"

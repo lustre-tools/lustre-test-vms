@@ -724,6 +724,7 @@ class TestLaunch:
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
+        monkeypatch.setattr(qemu_run, "_shmrdma_preflight", _returns(None))
         monkeypatch.setattr(
             whpx, "cached_kernel", _returns(Path("/mnt/c/s/kernels/vmlinuz-1"))
         )
@@ -781,22 +782,36 @@ class TestLaunch:
         assert all(f"host_mtu={whpx.GUEST_MTU}" in n for n in nics)
         assert not any(a.startswith("tap,") for a in argv)
 
+    @pytest.mark.parametrize("name", ["co1-single", "different-vm"])
     def test_qemu_writes_its_windows_pid(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
+        self, store: Path, monkeypatch: pytest.MonkeyPatch, name: str
     ) -> None:
         seen: list[Path] = []
+        killed: list[bool] = []
 
         def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
             pidfile = Path(argv[argv.index("-pidfile") + 1])
             seen.append(pidfile)
             pidfile.write_text("27608\n")
-            return SimpleNamespace(pid=4242)
+            return SimpleNamespace(
+                pid=4242, poll=_returns(None), kill=lambda: killed.append(True)
+            )
 
         monkeypatch.setattr(whpx, "win_path", str)
         monkeypatch.setattr(whpx.subprocess, "Popen", popen)
-        monkeypatch.setattr(whpx, "_listening", _returns(True))
+        monkeypatch.setattr(whpx, "_listening", _returns(False))
+        monkeypatch.setattr(
+            vm_commands, "qmp_execute", _returns({"name": name})
+        )
+        vm = _vm()
         with (store / "log").open("w") as log:
-            assert whpx.start(_vm(), ["qemu.exe"], log) == (4242, 27608)
+            if name == vm.name:
+                assert whpx.start(vm, ["qemu.exe"], log) == (4242, 27608)
+                assert not killed
+            else:
+                with pytest.raises(whpx.WhpxError, match="belongs to"):
+                    whpx.start(vm, ["qemu.exe"], log)
+                assert killed == [True]
         assert len(seen) == 1 and not seen[0].exists()
 
     def test_records_the_pid(self, launched: tuple[VMInfo, list[str]]) -> None:
