@@ -28,7 +28,9 @@ keep their current QEMU. On their next start they use the new QEMU and
 boot from their existing disks. Memory snapshots require the QEMU build
 that saved them. Restore with the old installation or cold boot and
 create a new memory snapshot. For a private installation,
-`LTVM_QEMU_PREFIX` selects the installation directory.
+run `LTVM_QEMU_PREFIX=/your/qemu/prefix ./ltvm install --qemu` and set the
+same prefix when running ltvm. The directory must be writable, and the
+host must already have the package's runtime libraries.
 
 It also sets the host up so VMs need no sudo: it creates an
 `ltvm` group, adds you to it (and to `kvm`), and makes QEMU's

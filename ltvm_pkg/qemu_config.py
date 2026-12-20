@@ -1,4 +1,4 @@
-"""Linux QEMU release and installation layout."""
+"""QEMU releases and installation layout."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 QEMU_VERSION = "11.2.0"
+QEMU_MACOS_VERSION = "11.1.3-2"
 QEMU_SOURCE_SHA256 = (
     "baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5"
 )
@@ -17,8 +18,10 @@ LINUX_BUILD_IMAGES = {
     "el8": "quay.io/rockylinux/rockylinux:8.10",
     "el9": "quay.io/rockylinux/rockylinux:9",
     "el10": "quay.io/rockylinux/rockylinux:10",
+    "ubuntu2204": "docker.io/library/ubuntu:22.04",
     "ubuntu2404": "docker.io/library/ubuntu:24.04",
     "ubuntu2604": "docker.io/library/ubuntu:26.04",
+    "debian12": "docker.io/library/debian:12",
     "debian13": "docker.io/library/debian:13",
 }
 

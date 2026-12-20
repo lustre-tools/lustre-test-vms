@@ -410,7 +410,7 @@ architecture in the filename is the **host** architecture. Build both
 host architectures, using native builders where available.
 
 ```bash
-for distro in el8 el9 el10 ubuntu2404 ubuntu2604 debian13; do
+for distro in el8 el9 el10 ubuntu2204 ubuntu2404 ubuntu2604 debian12 debian13; do
     python3 scripts/build-linux-qemu.py "$distro" ./qemu-release --jobs 12
 done
 ```
@@ -418,9 +418,8 @@ done
 Pass `--source /path/to/qemu-source.tar.xz` to reuse a download. The build
 checks the source digest and writes the archive and its SHA-256 companion
 to the output directory. `--arch` selects a different container platform
-when the builder can run it. The build runs inside Podman. EL8 builds
-GLib in the container and links it into QEMU because its system GLib is
-older than QEMU requires.
+when the builder can run it. The build runs inside Podman. EL8 links GLib and PCRE2 built in the container
+because the system libraries are older than QEMU and GLib require.
 
 Upload both files for each distro and host architecture to the
 `qemu-<version>` GitHub release before shipping the ltvm update. The

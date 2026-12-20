@@ -30,6 +30,7 @@ from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
     LINUX_CURRENT,
+    QEMU_MACOS_VERSION,
     QEMU_PREFIX,
     QEMU_VERSION,
     linux_asset,
@@ -1934,7 +1935,6 @@ def podman_idle_lock() -> Iterator[bool]:
 # qemu-macos-<version>; bump this with a new one,
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
-QEMU_MACOS_VERSION = "11.1.3-2"
 _QEMU_MACOS_SHA256 = (
     "513b073974f7940a7cc14ed3050ae98adec18383e0615a56188379e24fcc5791"
 )
@@ -2218,6 +2218,8 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
             and current.resolve().name.startswith(release + "-")
         ):
             _validate_linux_qemu(current.resolve())
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                _setup_bridge_helper(host)
             _install_qemu_path_profile()
             log.info("QEMU %s already installed", QEMU_VERSION)
             return
@@ -2231,9 +2233,14 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
             _fetch_prebuilt_qemu(asset, stage)
             if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
                 if host.pkg_mgr == "apt":
+                    glib = (
+                        "libglib2.0-0"
+                        if distro in ("ubuntu2204", "debian12")
+                        else "libglib2.0-0t64"
+                    )
                     _pkg_install(
                         host,
-                        "libglib2.0-0t64",
+                        glib,
                         "libpixman-1-0",
                         "libfdt1",
                         "libcap-ng0",
@@ -2257,6 +2264,8 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
             switch.symlink_to(destination.name)
             switch.replace(current)
 
+        if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+            _setup_bridge_helper(host)
     _install_qemu_path_profile()
     log.info("Installed QEMU %s at %s", QEMU_VERSION, destination)
 
@@ -3806,6 +3815,9 @@ def run_setup(
         _run_setup_macos(steps=steps, force=force)
         return
 
+    if steps == ["qemu"] and QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
+        install_qemu(HostInfo(), force=force)
+        return
     if os.geteuid() != 0:
         raise RuntimeError("Must run as root")
 

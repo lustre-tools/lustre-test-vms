@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .qemu_config import DEFAULT_QEMU_PREFIX, LINUX_CURRENT, QEMU_PREFIX
+from .qemu_config import DEFAULT_QEMU_PREFIX, LINUX_CURRENT
 from .vm_state import BRIDGE, OVERLAYS, SOCKETS, VM_DIR
 
 GROUP = "ltvm"
@@ -79,14 +79,13 @@ def is_setuid_root(path: Path) -> bool:
 
 
 def _helper_candidates() -> tuple[Path, ...]:
-    if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
-        current = QEMU_PREFIX / LINUX_CURRENT
-        if current.is_symlink():
-            packaged = current.resolve() / "libexec" / "qemu-bridge-helper"
-            if packaged.is_relative_to(QEMU_PREFIX) and all(
-                _root_only(path) for path in (packaged, *packaged.parents)
-            ):
-                return (packaged, *HELPER_CANDIDATES)
+    current = DEFAULT_QEMU_PREFIX / LINUX_CURRENT
+    if current.is_symlink():
+        packaged = current.resolve() / "libexec" / "qemu-bridge-helper"
+        if packaged.is_relative_to(DEFAULT_QEMU_PREFIX) and all(
+            _root_only(path) for path in (packaged, *packaged.parents)
+        ):
+            return (packaged, *HELPER_CANDIDATES)
     return HELPER_CANDIDATES
 
 

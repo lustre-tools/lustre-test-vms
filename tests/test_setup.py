@@ -1704,6 +1704,21 @@ class TestVerifyReportsNat:
 
 
 class TestPackagedLinuxQemu:
+    def test_qemu_only_private_prefix(self, tmp_path, monkeypatch):
+        import ltvm_pkg.host_setup as hs
+
+        host = MagicMock()
+        install = MagicMock()
+        monkeypatch.setattr(hs, "QEMU_PREFIX", tmp_path)
+        monkeypatch.setattr(hs, "is_macos", lambda: False)
+        monkeypatch.setattr(hs.os, "geteuid", lambda: 1000)
+        monkeypatch.setattr(hs, "HostInfo", lambda: host)
+        monkeypatch.setattr(hs, "install_qemu", install)
+
+        hs.run_setup(steps=["qemu"], force=True)
+
+        install.assert_called_once_with(host, force=True)
+
     @pytest.mark.parametrize(
         "arch,distro,version,tag",
         [
