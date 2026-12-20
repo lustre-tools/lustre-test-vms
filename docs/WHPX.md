@@ -24,6 +24,14 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    ```
 
    then `wsl --shutdown`.  `wslinfo --networking-mode` prints the mode.
+
+   In NAT mode, WSL's 127.0.0.1 reaches WSL listeners. The mutual TLS
+   QMP monitor and crash watcher listen on Windows 127.0.0.1, as does
+   the switch's authenticated TAP relay listener. QEMU can still
+   reach the Windows Unix socket used by its NICs. The Linux relay
+   cannot connect to the switch. Without that relay, the
+   guests lose their path to the bridge for DHCP, DNS and SSH.
+   Start and doctor report the mode when `wslinfo` can read it.
 2. QEMU needs no installing.  The first whpx VM downloads ltvm's own
    QEMU for Windows (about 60 MB, checksum pinned in `whpx.py`) into
    `<store>/qemu-<version>`.  It is upstream QEMU plus the patches in
@@ -224,17 +232,29 @@ feature. The option is fixed at creation.
 
 Users of one WSL distro can run Windows programs as the same Windows
 account through interop. Those users share control of that account's
-WHPX processes and its files on Windows drives. A second WSL user on
-the same Windows account can terminate QEMU with `taskkill.exe` and
-access a writable overlay in that account's store.
+WHPX processes and its files on Windows drives, including overlays,
+data disks and memory snapshots. Different Linux UIDs, store
+directories and switch ports still use the same Windows access token.
+Windows ACLs that grant this token access apply equally to both users.
+Linux permissions on ltvm state and credentials govern Linux-side
+access. The shared Windows account can still open Windows files and
+stop its Windows QEMU processes directly.
 
 A different unprivileged Windows account can attempt a loopback connection. It
 needs this launch's client credential to issue QMP commands, and the
 client requires the same launch's trusted server certificate.
 Windows account permissions on the WSL distro and its storage
 protect the credentials. Keep mutually untrusted users in separate
-Windows accounts. A local process can still occupy a monitor while
-it waits for a TLS handshake.
+Windows accounts with separate WSL distributions and stores and the
+usual Windows account permissions. Windows administrators can take
+control of either account's files and processes. A local process can
+still occupy a monitor while it waits for a TLS handshake.
+
+A broker that runs QEMU under the shared interop account inherits
+the same boundary. A broker for mutually untrusted Linux users
+would need a separate Windows identity for QEMU and the store, a
+Linux-side service that authenticates the caller's UID, and a
+Windows service endpoint that only that service can reach.
 
 ## Memory
 

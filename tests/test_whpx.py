@@ -143,6 +143,23 @@ class TestFastCores:
         monkeypatch.setenv("LTVM_WHPX_PIN", "off")
         assert whpx.fast_core_mask() == 0
 
+    def test_process_mask_uses_windows_helper(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+
+        def helper(*args: str, timeout: float, build: bool) -> str:
+            calls.append((args, timeout, build))
+            return ""
+
+        def unexpected(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("process affinity fell back to PowerShell")
+
+        monkeypatch.setattr(whpx, "_host_tool", helper)
+        monkeypatch.setattr(whpx, "powershell", unexpected)
+        whpx_placement.set_process_affinity(4321, 1 << 63 | 3)
+        assert calls == [(("affinity", "4321", "8000000000000003"), 10, False)]
+
     def test_mask_is_cached_until_reboot(
         self, topology_cache: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -450,6 +467,23 @@ class TestHostProblem:
         monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/no-such-qemu")
         problem = whpx.host_problem()
         assert problem and "no Windows QEMU at /mnt/c/no-such-qemu" in problem
+
+    def test_nat_explains_unreachable_listeners_at_start_and_in_doctor(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(whpx, "is_wsl2", _returns(True))
+        monkeypatch.setattr(whpx, "networking_mode", _returns("nat"))
+        monkeypatch.setattr(whpx, "site_default", _returns(True))
+        message = (
+            "Windows QMP and the switch uplink listen on Windows 127.0.0.1"
+        )
+        with pytest.raises(whpx.WhpxError, match=message):
+            qemu_run.prepare_whpx_launch(_vm(), incoming=False)
+        assert vm_commands._check_whpx([]) == 1
+        assert message in capsys.readouterr().out
 
 
 def _bundle(store: Path, features: str = "ram-discard nmi") -> Path:
