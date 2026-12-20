@@ -163,7 +163,9 @@ def test_a_failed_sigstop_gives_the_link_back() -> None:
 
 
 @pytest.mark.parametrize("stop_fails", [False, True])
-def test_whpx_freeze_thaws_before_restoring_the_link(stop_fails: bool) -> None:
+def test_whpx_freeze_restores_the_link_only_if_stop_fails(
+    stop_fails: bool,
+) -> None:
     pair = _pair_with_primary()
     pair.primary.backend = "whpx"
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -179,32 +181,32 @@ def test_whpx_freeze_thaws_before_restoring_the_link(stop_fails: bool) -> None:
                 cluster_failover._fault(pair, "freeze", 60)
         else:
             cluster_failover._fault(pair, "freeze", 60)
-            cluster_failover._resume(pair.primary, "freeze")
 
-    assert calls == [
+    assert calls[:2] == [
         ("set_link", {"name": "net0", "up": False}),
         ("x-stop-keep-clock-running", {"timeout": 60}),
-        ("cont", {}),
-        ("set_link", {"name": "net0", "up": True}),
     ]
+    expected = [("cont", {}), ("set_link", {"name": "net0", "up": True})]
+    assert calls[2:] == (expected if stop_fails else [])
 
 
-def test_whpx_failback_thaws_a_held_guest() -> None:
+def test_whpx_failback_restarts_a_held_guest() -> None:
     vm = _pair_with_primary().primary
     vm.backend = "whpx"
     with (
         patch.object(cluster_failover, "is_running", return_value=True),
         patch.object(cluster_failover, "_wait_ssh") as wait,
+        patch.object(cluster_failover, "kill_qemu") as kill,
+        patch.object(cluster_failover.subprocess, "run") as start,
         patch.object(
             cluster_failover, "_qmp", return_value={"status": "paused"}
         ) as qmp,
     ):
+        start.return_value.returncode = 0
         cluster_failover._unfault(vm, 60)
-    assert [args[1] for args, _ in qmp.call_args_list] == [
-        "query-status",
-        "cont",
-        "set_link",
-    ]
+    qmp.assert_called_once_with(vm, "query-status")
+    kill.assert_called_once_with(vm)
+    assert start.call_args.args[0][-2:] == ["start", vm.name]
     wait.assert_called_once_with(vm, 60)
 
 

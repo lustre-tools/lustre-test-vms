@@ -93,9 +93,6 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
-  `cluster failover --how freeze` requires a real process suspend that
-  leaves guest time running. The WSL stub does not suspend Windows
-  QEMU, and an ordinary QMP pause freezes the guest clock used by MMP.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
@@ -202,9 +199,10 @@ per-CPU synthetic timers on the supported Rocky kernels.
 
 `ltvm cluster failover --how freeze` uses the separate stop command from
 patch `0033`. It keeps partition time running while the guest is stopped,
-so the resumed server can detect the MMP takeover. The first client must
-run on another node because it runs the takeover command while the
-primary is stopped.
+and restarts the old primary after the takeover. An in-place thaw can
+let the old guest write to a target now held by the partner. With
+`--hold`, the primary stays stopped until failback restarts it. The first
+client must run on another node to drive the takeover.
 
 ## What a whpx VM cannot do
 
