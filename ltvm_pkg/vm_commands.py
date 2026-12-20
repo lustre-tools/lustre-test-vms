@@ -3858,11 +3858,6 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
                 EXIT_TIMEOUT,
             )
 
-    # A dump the host wrote needs no guest to fetch it from.
-    host_dir = host_dump.latest(args.name)
-    if not running and host_dir is None:
-        return _handler_error(args, f"VM '{args.name}' not running")
-
     # GNU build ID of the kernel the VM is actually running.  The
     # kernel artifact dir is keyed on kernel VERSION, so a rebuild
     # overwrites vmlinux in place: the newest vmlinux on disk can have
@@ -3871,6 +3866,11 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
     # below rather than handing triage a vmlinux that cannot work.
     # The QEMU that dumped a guest still runs the kernel it crashed.
     running_build_id = _vm_kernel_build_id(vm) if running else None
+
+    # The watcher can finish writing the dump while SSH reconnects.
+    host_dir = host_dump.latest(args.name)
+    if not running and host_dir is None:
+        return _handler_error(args, f"VM '{args.name}' not running")
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     local_dir = outdir / f"crash-{args.name}-{ts}"
@@ -3904,7 +3904,7 @@ def _fetch_guest_vmcore(
             vm.ip,
             "find /var/crash -maxdepth 3 -type f"
             r" \( -name 'vmcore' -o -name 'dump.*' \)"
-            " 2>/dev/null | xargs ls -dt 2>/dev/null | head -1",
+            " -exec ls -dt {} + 2>/dev/null | head -1",
             timeout=10,
         )
     except subprocess.TimeoutExpired as e:
@@ -3925,7 +3925,7 @@ def _fetch_guest_vmcore(
     if not vmcore_path:
         return _handler_error(args, "no vmcore found in /var/crash/")
 
-    r = run_ssh(vm.ip, f"ls -lh {vmcore_path}", timeout=5)
+    r = run_ssh(vm.ip, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
     print(f"found: {r.stdout.strip()}")
 
     local_dir.mkdir(parents=True, exist_ok=True)
