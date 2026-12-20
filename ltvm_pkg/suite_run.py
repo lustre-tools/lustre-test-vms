@@ -1092,8 +1092,8 @@ def _rsync(
 
 
 def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
-    if timeout is not None:
-        argv.insert(1, "--timeout=300")
+    # An I/O timeout only: a stalled guest fails the copy, a long one does not.
+    argv.insert(1, "--timeout=300")
     try:
         r = subprocess.run(
             argv,
@@ -1154,10 +1154,10 @@ def collect(
 ) -> tuple[int, int] | None:
     """Copy the run back; returns the debug logs left behind, if any
     were and they could be counted (*count*: one more ssh, for callers
-    that report them).  With *timeout*, rsync gives up
-    after that long, or after 5 minutes without I/O
-    (subprocess.TimeoutExpired).  A run with the wait census brings
-    each node's back too; *final* (the run is over) stops its samplers."""
+    that report them).  rsync gives up after 5 minutes without I/O,
+    and with *timeout* after that long (subprocess.TimeoutExpired).
+    A run with the wait census brings each node's back too; *final*
+    (the run is over) stops its samplers."""
     dest.mkdir(parents=True, exist_ok=True)
     if not timewarp:
         if (dest / "timewarp-requested").is_file():

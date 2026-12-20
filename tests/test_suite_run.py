@@ -540,6 +540,27 @@ class TestResults:
         argv = suite_run.rsync_argv(t, RID, tmp_path, debug_logs=True)
         assert "--exclude" not in argv
 
+    def test_collect_rsync_has_an_io_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Without an overall timeout too: the queue's usual copy."""
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(ip="10.0.0.9"),
+        )
+        argvs: list[list[str]] = []
+
+        def run(argv: list[str], **kw: Any) -> Any:
+            argvs.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(suite_run.subprocess, "run", run)
+        t = suite_run.SuiteTarget("co1", "vm", "co1", ["co1"])
+        suite_run.collect(t, RID, tmp_path, count=False)
+        suite_run.collect(t, RID, tmp_path, count=False, timeout=60)
+        assert [a.count("--timeout=300") for a in argvs] == [1, 1]
+
     def test_collect_counts_the_debug_logs_it_left(
         self,
         monkeypatch: pytest.MonkeyPatch,
