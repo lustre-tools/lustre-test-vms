@@ -928,9 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Install ltvm: QEMU, network, scripts, SSH, ltvm to PATH",
     )
-    sp.add_argument(
-        "--qemu", action="store_true", help="Build and install QEMU only"
-    )
+    sp.add_argument("--qemu", action="store_true", help="Install QEMU only")
     sp.add_argument(
         "--network", action="store_true", help="Configure bridge + dnsmasq only"
     )

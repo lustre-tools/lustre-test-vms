@@ -1703,126 +1703,48 @@ class TestVerifyReportsNat:
         assert "All checks passed." in capsys.readouterr().out
 
 
-class TestInstallQemuOnArm64:
-    """An aarch64 host runs aarch64 guests under KVM; x86_64 is cross-arch."""
-
-    def _install(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        pkg_mgr: str = "apt",
-        available: int = 0,
-    ) -> tuple[list[str], Path]:
-        """*available* is the rc of `dnf list --available`."""
+class TestPackagedLinuxQemu:
+    @pytest.mark.parametrize(
+        "arch,distro,version,tag",
+        [
+            ("aarch64", "almalinux", "9.7", "el9-aarch64"),
+            ("x86_64", "rocky", "10.1", "el10-x86_64"),
+            ("x86_64", "ubuntu", "24.04", "ubuntu2404-x86_64"),
+            ("x86_64", "debian", "13", "debian13-x86_64"),
+        ],
+    )
+    def test_switches_packaged_qemu_together(
+        self, tmp_path, monkeypatch, arch, distro, version, tag
+    ):
         import ltvm_pkg.host_setup as hs
 
-        prefix = tmp_path / "qemu"
-        installed: list[str] = []
-        have: dict[str, str] = {}
-        provides = {
-            "qemu-system-arm": ("aarch64", "/usr/bin/qemu-system-aarch64"),
-            "qemu-kvm": ("aarch64", "/usr/libexec/qemu-kvm"),
-            "qemu-system-x86": ("x86_64", "/usr/bin/qemu-system-x86_64"),
-            "qemu-system-x86_64": ("x86_64", "/usr/bin/qemu-system-x86_64"),
-            "qemu-utils": ("img", "/usr/bin/qemu-img"),
-            "qemu-img": ("img", "/usr/bin/qemu-img"),
-        }
+        monkeypatch.setattr(platform, "machine", lambda: arch)
+        monkeypatch.setattr(hs, "QEMU_PREFIX", tmp_path)
+        legacy = tmp_path / "bin"
+        legacy.mkdir()
+        (legacy / "qemu-system-x86_64").write_text("old executable")
+        fetch = MagicMock()
+        validate = MagicMock()
+        monkeypatch.setattr(hs, "_fetch_prebuilt_qemu", fetch)
+        monkeypatch.setattr(hs, "_validate_linux_qemu", validate)
+        host = MagicMock(id=distro, version=version)
 
-        def pkg_install(host: Any, *pkgs: str, **kw: Any) -> None:
-            for pkg in pkgs:
-                installed.append(pkg)
-                arch, path = provides[pkg]
-                have[arch] = path
+        hs.install_qemu(host)
 
-        monkeypatch.setattr(platform, "machine", lambda: "aarch64")
-        monkeypatch.setattr(hs, "QEMU_PREFIX", prefix)
-        monkeypatch.setattr(
-            hs, "_qemu_installed_version", lambda arch="x86_64": None
-        )
-        monkeypatch.setattr(
-            hs, "_system_qemu_has_virt", lambda: have.get("aarch64")
-        )
-        monkeypatch.setattr(
-            hs, "_system_qemu_has_microvm", lambda: have.get("x86_64")
-        )
-        monkeypatch.setattr(hs, "_pkg_install", pkg_install)
-        monkeypatch.setattr(
-            hs, "_run", lambda *a, **kw: MagicMock(returncode=available)
-        )
-        monkeypatch.setattr(
-            hs,
-            "_run_quiet",
-            lambda *a, **kw: MagicMock(stdout="QEMU emulator version 7.2.22"),
-        )
-        monkeypatch.setattr(hs, "_install_qemu_path_profile", lambda: None)
-        monkeypatch.setattr(hs, "_fetch_prebuilt_qemu", lambda host: False)
-        monkeypatch.setattr(
-            hs.shutil,
-            "which",
-            lambda name: have.get("img") if name == "qemu-img" else None,
-        )
-        hs.install_qemu(MagicMock(pkg_mgr=pkg_mgr))
-        return installed, prefix / "bin"
+        current = tmp_path / hs.LINUX_CURRENT
+        asset, stage = fetch.call_args.args
+        assert asset == f"qemu-{hs.QEMU_VERSION}-{tag}.tar.gz"
+        assert validate.call_args.args == (stage,)
+        installed = current.resolve()
+        assert hs.qemu_bin_dir(tmp_path) == installed / "bin"
+        assert (legacy / "qemu-system-x86_64").read_text() == "old executable"
 
-    def test_apt_installs_aarch64_first(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        installed, bin_dir = self._install(tmp_path, monkeypatch)
-        assert installed == ["qemu-system-arm", "qemu-system-x86", "qemu-utils"]
-        assert (bin_dir / "qemu-img").readlink() == Path("/usr/bin/qemu-img")
-        assert (bin_dir / "qemu-system-aarch64").readlink() == Path(
-            "/usr/bin/qemu-system-aarch64"
-        )
-        assert (bin_dir / "qemu-system-x86_64").readlink() == Path(
-            "/usr/bin/qemu-system-x86_64"
-        )
-
-    def test_dnf_takes_qemu_kvm_for_the_host_arch(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        installed, bin_dir = self._install(tmp_path, monkeypatch, "dnf")
-        assert installed == ["qemu-kvm", "qemu-system-x86_64", "qemu-img"]
-        assert (bin_dir / "qemu-system-aarch64").readlink() == Path(
-            "/usr/libexec/qemu-kvm"
-        )
-
-    def test_el_has_no_cross_arch_package(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        installed, bin_dir = self._install(tmp_path, monkeypatch, "dnf", 1)
-        assert installed == ["qemu-kvm", "qemu-img"]
-        assert not (bin_dir / "qemu-system-x86_64").exists()
-
-    def test_installed_qemu_still_gets_qemu_img(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A host whose QEMU came without qemu-img: a rerun installs it."""
-        import ltvm_pkg.host_setup as hs
-
-        prefix = tmp_path / "qemu"
-        (prefix / "bin").mkdir(parents=True)
-        installed: list[str] = []
-        have: dict[str, str] = {}
-
-        def pkg_install(host: Any, *pkgs: str, **kw: Any) -> None:
-            installed.extend(pkgs)
-            have["img"] = "/usr/bin/qemu-img"
-
-        monkeypatch.setattr(hs, "QEMU_PREFIX", prefix)
-        monkeypatch.setattr(
-            hs, "_qemu_installed_version", lambda arch="x86_64": "10.2.1"
-        )
-        monkeypatch.setattr(hs, "_pkg_install", pkg_install)
-        monkeypatch.setattr(
-            hs.shutil,
-            "which",
-            lambda name: have.get("img") if name == "qemu-img" else None,
-        )
-        hs.install_qemu(MagicMock(pkg_mgr="apt"))
-        assert installed == ["qemu-utils"]
-        assert (prefix / "bin" / "qemu-img").readlink() == Path(
-            "/usr/bin/qemu-img"
-        )
+        hs.install_qemu(host)
+        assert fetch.call_count == 1
+        validate.side_effect = RuntimeError("invalid release")
+        with pytest.raises(RuntimeError, match="invalid release"):
+            hs.install_qemu(host, force=True)
+        assert current.resolve() == installed
 
     def test_verify_needs_only_the_aarch64_qemu(
         self,

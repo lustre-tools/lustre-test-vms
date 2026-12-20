@@ -4290,7 +4290,7 @@ def _check_export_tools() -> list[str]:
 
     warnings: list[str] = []
     for tool in ("parted", "qemu-img", "mkfs.vfat"):
-        if _shutil.which(tool) is None:
+        if _shutil.which(QEMU_IMG if tool == "qemu-img" else tool) is None:
             warnings.append(
                 f"missing host tool: {tool} (needed by `ltvm target export`)"
             )

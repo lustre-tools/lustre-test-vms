@@ -424,7 +424,12 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
             kwargs = {"preexec_fn": functools.partial(become, pw), "env": env}
     elif os.geteuid() != 0:
         say = f"  Running {installer} install (will sudo)..."
-        cmd = ["sudo", *cmd]
+        preserve = (
+            ["--preserve-env=LTVM_QEMU_PREFIX"]
+            if "LTVM_QEMU_PREFIX" in os.environ
+            else []
+        )
+        cmd = ["sudo", *preserve, *cmd]
     print(say, file=stdout or sys.stdout)
     try:
         subprocess.run(cmd, check=True, stdout=stdout, **kwargs)

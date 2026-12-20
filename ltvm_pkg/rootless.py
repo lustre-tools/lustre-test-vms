@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .qemu_config import DEFAULT_QEMU_PREFIX, LINUX_CURRENT, QEMU_PREFIX
 from .vm_state import BRIDGE, OVERLAYS, SOCKETS, VM_DIR
 
 GROUP = "ltvm"
@@ -43,7 +44,6 @@ HOSTS_DIR = VM_DIR / "hosts.d"
 KVM_DEVICE = Path("/dev/kvm")
 BRIDGE_ACL = Path("/etc/qemu/bridge.conf")
 
-# Debian/Ubuntu, then Fedora/RHEL.  ltvm's prebuilt QEMU ships no helper.
 # The root LaunchDaemon that reloads dnsmasq when hosts.d changes.
 DNSMASQ_RELOAD_LABEL = "io.github.ltvm.dnsmasq-reload"
 DNSMASQ_RELOAD_PLIST = Path(
@@ -78,20 +78,38 @@ def is_setuid_root(path: Path) -> bool:
     )
 
 
+def _helper_candidates() -> tuple[Path, ...]:
+    if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+        current = QEMU_PREFIX / LINUX_CURRENT
+        if current.is_symlink():
+            packaged = current.resolve() / "libexec" / "qemu-bridge-helper"
+            if packaged.is_relative_to(QEMU_PREFIX) and all(
+                _root_only(path) for path in (packaged, *packaged.parents)
+            ):
+                return (packaged, *HELPER_CANDIDATES)
+    return HELPER_CANDIDATES
+
+
+def _root_only(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return st.st_uid == 0 and not (
+        st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode)
+    )
+
+
 def installed_helper() -> Path | None:
-    """The bridge helper the distro installed, setuid or not."""
-    for path in HELPER_CANDIDATES:
-        if path.is_file():
-            return path
-    return None
+    """The installed bridge helper, including one awaiting setup."""
+    return next((path for path in _helper_candidates() if path.is_file()), None)
 
 
 def bridge_helper() -> Path | None:
     """A bridge helper an unprivileged QEMU can use, or None."""
-    for path in HELPER_CANDIDATES:
-        if is_setuid_root(path):
-            return path
-    return None
+    return next(
+        (path for path in _helper_candidates() if is_setuid_root(path)), None
+    )
 
 
 # The ACL path a qemu-bridge-helper reads is compiled in: QEMU's own build

@@ -108,14 +108,14 @@ class TestQemuAssetVerification:
             with pytest.raises(RuntimeError, match="Checksum mismatch"):
                 host_setup._verify_qemu_asset("https://x/a", local, local.name)
 
-    def test_absent_digest_warns_but_proceeds(self, tmp_path: Path) -> None:
-        """Assets published before .sha256 existed must still install."""
+    def test_absent_digest_refuses(self, tmp_path: Path) -> None:
         local = self._write(tmp_path, b"tarball contents")
 
         with patch.object(
             host_setup, "_run", return_value=MagicMock(returncode=22)
         ):
-            host_setup._verify_qemu_asset("https://x/a", local, local.name)
+            with pytest.raises(RuntimeError, match="Missing published SHA-256"):
+                host_setup._verify_qemu_asset("https://x/a", local, local.name)
 
 
 class TestPrerequisitesReportFailure:
