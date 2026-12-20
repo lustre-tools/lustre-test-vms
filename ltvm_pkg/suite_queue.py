@@ -892,6 +892,22 @@ class Ops:
             return False
         return True
 
+    def remove_run(self, vm: str, run_id: str) -> None:
+        """Delete a run's directory in the guest; one that stays only
+        takes space."""
+        try:
+            node = self._t(vm).exec_node
+            suite_run._ssh(
+                node, f"rm -rf {shlex.quote(suite_run.run_dir(run_id))}"
+            )
+        except (
+            Unreachable,
+            VMNotFound,
+            OSError,
+            subprocess.SubprocessError,
+        ):
+            pass
+
     def record(
         self, vm: str, run_id: str, dest: Path, probe: bool = True
     ) -> dict[str, Any] | None:
@@ -2720,6 +2736,10 @@ class Queue:
                 )
             )
             self.log_mandatory(vm, job)
+            if not requested and not crashed and not fails and att["rc"] == 0:
+                # Its results are in the queue's directory and its job
+                # is settled, so --resume will not look for the run.
+                self.ops.remove_run(vm, att["run_id"])
             order = summary.get("random_order")
             if order and not order["matches"]:
                 self.log(f"{vm}: {job['id']} {random_order.describe(order)}")

@@ -14,7 +14,7 @@ import pytest
 
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg.suite_run import RunStatus, Unreachable
+from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
 from tests.test_suite_plan import results_yml
 
 
@@ -221,6 +221,9 @@ class FakeOps(sq.Ops):
             (dest / "inputs.json").write_text(json.dumps(rec))
         return rec
 
+    def remove_run(self, vm: str, run_id: str) -> None:
+        self._call(f"remove {run_id}", vm)
+
     def save_crash(self, vm: str, dest: Path) -> None:
         self._call("save_crash", vm)
 
@@ -323,6 +326,47 @@ class TestKeepMounted:
             _job("sanity.2of2", ["2"], 500),
         ]
         assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
+
+
+class TestRemoveRun:
+    """A passed job's run directory goes from the guest once its results
+    are in; a failed one stays for whoever looks into it."""
+
+    def test_only_passed_runs(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 600), _job("sanityn", ["1"], 500)]
+        ops = FakeOps(
+            {
+                "sanity": [_pass(["1"])],
+                "sanityn": [{"verdict": "done", "results": [("1", "FAIL", 3)]}]
+                * 3,
+            }
+        )
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        removed = [w.split()[1] for w, _ in ops.calls if w.startswith("remove")]
+        assert removed == [jobs[0]["attempts"][0]["run_id"]]
+        assert jobs[0]["state"] == "done"
+
+    def test_the_guest_command(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        got: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            sq.suite_run,
+            "_ssh",
+            lambda node, cmd, **kw: got.append((node, cmd)),
+        )
+        ops = sq.Ops({}, tmp_path)
+        monkeypatch.setattr(
+            ops, "_t", lambda vm: SuiteTarget(vm, "cluster", "c1", ["c1", "s1"])
+        )
+        ops.remove_run("tt-q1", "sanity.1")
+        assert got == [("c1", "rm -rf /root/ltvm-suite/sanity.1")]
+
+        def unreachable(*a: Any, **kw: Any) -> None:
+            raise sq.Unreachable("no answer")
+
+        monkeypatch.setattr(sq.suite_run, "_ssh", unreachable)
+        ops.remove_run("tt-q1", "sanity.1")
 
 
 class TestFreshJobs:

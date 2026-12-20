@@ -2157,7 +2157,11 @@ rsyncs the run dir back without `*.debug_log.*` and parses results.yml
 line by line (a killed suite leaves invalid YAML).  `--debug-logs` (on
 `collect` and on `run --wait`) copies the debug logs too; without it
 the summary counts the ones left in the guest (`debug_logs_skipped`
-under `--json`).  `--start-at`, `--stop-at`, `--except` and `--only`
+under `--json`); the queue does not count them.  The run dir stays in
+the guest after `suite run`, so `collect` can copy it again.  The queue
+deletes a job's run dir once the job passed and is settled in its state
+(`Ops.remove_run`), so a kept VM's root disk does not fill with them;
+it keeps failed, crashed and timewarp runs, and mount runs.  `--start-at`, `--stop-at`, `--except` and `--only`
 become auster's own options: auster's `run_suites()` unsets ONLY,
 EXCEPT, START_AT and STOP_AT before each suite, so `run` takes them out
 of `--env` and passes them as options (`suite_run.split_selection()`).
