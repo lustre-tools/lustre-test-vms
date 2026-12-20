@@ -1,7 +1,7 @@
 From c337f15ff4e391fbbd39599cd38326d1c93de8a0 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:20:22 -0600
-Subject: [PATCH 09/24] target/i386/whpx: report snapshot availability on the
+Subject: [PATCH 09/25] target/i386/whpx: report snapshot availability on the
  machine
 
 Working message for human revision. Let the accelerator negotiate snapshot support with the host and report the result through QOM.

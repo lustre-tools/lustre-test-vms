@@ -1,7 +1,7 @@
 From d3ff006850afcfbc276aa6555046b80f16ecaaf3 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:52:45 -0600
-Subject: [PATCH 19/24] block/win32-aio: preserve padding and release rejected
+Subject: [PATCH 19/25] block/win32-aio: preserve padding and release rejected
  requests
 
 ---

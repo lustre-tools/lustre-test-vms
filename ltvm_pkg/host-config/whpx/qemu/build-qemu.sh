@@ -12,11 +12,11 @@ set -euo pipefail
 
 QEMU_TAG=v11.2.0
 # Bump with any change to the patches or the build; whpx.py names it.
-BUILD=2
+BUILD=3
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot snapshot-pmu shmrdma pause-clock direct-file-io"
-FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control"
+FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
@@ -44,6 +44,7 @@ cp "$repo/shmrdma/daemon/"*.{c,h} "$work/shmrdma/daemon/"
 cp "$repo/shmrdma/include/"*.h "$work/shmrdma/include/"
 cd "$work/qemu"
 git -c user.name=ltvm -c user.email=ltvm@localhost am -q "$work/patches"/*.patch
+build_id=$(git rev-parse HEAD^{tree})
 
 cmp include/hw/virtio/win32-shm-protocol.h "$work/shmrdma/include/win32-shm-protocol.h"
 
@@ -59,7 +60,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 		--target-list=x86_64-softmmu --enable-whpx --enable-slirp \
 		--disable-docs --disable-sdl --disable-gtk --disable-opengl \
 		--disable-rust --disable-werror --disable-guest-agent \
-		--disable-tools --with-pkgversion="ltvm '"$VERSION"'" \
+		--disable-tools --with-pkgversion="ltvm '"$VERSION $build_id"'" \
 		--prefix=/qemu > /work/configure.log 2>&1
 	ninja -j "$LTVM_QEMU_BUILD_JOBS" > /work/build.log 2>&1
 	DESTDIR=/work/stage ninja -j "$LTVM_QEMU_BUILD_JOBS" install > /work/install.log 2>&1
@@ -96,7 +97,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 '
 
 bundle="$work/bundle"
-printf 'version=%s\nfeatures=%s\n' "$VERSION" "$FEATURES" > "$bundle/LTVM-QEMU"
+printf 'version=%s\nbuild-id=%s\nfeatures=%s\n' "$VERSION" "$build_id" "$FEATURES" > "$bundle/LTVM-QEMU"
 cp COPYING "$bundle/COPYING"
 mv "$work/patches" "$bundle/"
 

@@ -1,7 +1,7 @@
 From b5e901583cbc80cab7029414c75d854a58d2d527 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 11:12:13 -0600
-Subject: [PATCH 24/24] target/i386/whpx: preserve PMU for ordinary auto guests
+Subject: [PATCH 24/25] target/i386/whpx: preserve PMU for ordinary auto guests
 
 An automatic snapshot request leaves guest PMU and LBR enabled when
 provided by WHP. Allow an explicit snapshot guest to opt out of PMU

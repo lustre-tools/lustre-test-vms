@@ -29,6 +29,10 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    `<store>/qemu-<version>`.  It is upstream QEMU plus the patches in
    `ltvm_pkg/host-config/whpx/qemu/`, which let it give guest memory
    back to Windows and deliver an NMI (see "ltvm's QEMU" below).  To
+   use the expanded WHPX features in this document, install bundle
+   `11.2.0-3` or a newer bundle with the required feature markers. This
+   includes memory snapshots, Windows shared-memory devices, nested
+   virtualization controls, direct file I/O and freeze failover. To
    run another QEMU, name its directory in `[whpx] qemu`; 9.2 is the
    oldest with the `reconnect-ms` option the NICs use, and a stock one
    lacks those two features. A custom build needs GnuTLS for the
@@ -94,9 +98,10 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
-  `cluster failover --how freeze` requires a real process suspend that
-  leaves guest time running. The WSL stub does not suspend Windows
-  QEMU, and an ordinary QMP pause freezes the guest clock used by MMP.
+  `cluster failover --how freeze` requires the `freeze-failover`
+  feature. Its QMP stop lets guest time advance for the MMP check. Run
+  the first client on a separate node so it can take over while the
+  primary is paused.
 - **Console.**  The serial console is QEMU's standard output, which
   ltvm points at the VM's usual log, so `ltvm vm console-log` and the
   boot watcher are unchanged.
@@ -104,7 +109,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   the crash dump watcher. Every launch creates fresh credentials in
   the WSL filesystem, readable by the ltvm group. The clients read
   the saved port and credentials from the VM's `.info`. Restart VMs
-  launched with an older ltvm to enable TLS.
+  launched with an older ltvm to enable TLS. If a live guest loses its
+  credential files, stop and start it to generate a fresh set. Doctor
+  identifies missing credentials. Keep a legacy guest's original
+  WHPX store configured until it starts once with this release. The
+  successful start records its overlay store and monitor port.
 - **Network.** Management, TCP and SoftRoCE NICs use a Windows Unix socket
   (QEMU's `-netdev stream`) to `ltvm-vswitch`. The socket ACL grants
   access to the Windows account that starts ltvm. Traffic between
@@ -119,11 +128,14 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   the last VM stops. Each switch port has its own relay and TAP. The
   relay opens the TAP after it and the switch authenticate with a
   per-switch key kept in WSL.
-  If the switch dies, start any whpx VM on that port and it comes back.
-  Running guests and the relay reconnect by themselves. When ltvm
-  finds older helpers with running guests, it keeps using them, and
-  doctor reports the pending upgrade. It replaces the old helpers on
-  the next start after the switch's guests have stopped.
+  Starting a WHPX VM checks the switch and relay on its configured
+  port. If TCP guests are still running, ltvm recovers missing TCP
+  helpers using the original binaries in the store. These guests can
+  reconnect once that switch and relay are ready. If ltvm cannot
+  identify the transport or recover a required helper, it reports
+  the blocked start. Stop the affected guests before upgrading the
+  helpers. Doctor reports a pending upgrade while the older switch
+  is still serving guests.
   The guest announces its IPv4 address at link-up so SSH can proceed
   before the host's next ARP retry.
 - **MTU.**  The links have no segmentation offload, so the guests'
@@ -305,8 +317,8 @@ ordinary VMs keep it and memory snapshots are refused. For a VM that
 needs snapshots, use `snapshot=on` in `accel_options` to disable the
 guest performance monitor and last branch recording. `suite queue
 --snapshots` also allows QEMU to disable them on machines that use
-snapshots. Reuse the same Windows QEMU build and accelerator options
-when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
+snapshots. Restore requires the same Windows QEMU build ID from
+`LTVM-QEMU`, accelerator options and crash policy. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
 covers disk and cluster consistency, restore, and cleanup.
 
 WHPX uses QEMU's sequential file migration. Snapshots default to
@@ -340,9 +352,9 @@ works.  `ltvm vm nmi` panics a guest either way.
 `ltvm_pkg/host-config/whpx/qemu/` holds the patches and
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
-the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-bundle provides. ltvm checks them before enabling features that need
-changes to QEMU. To ship a
+the zip. The `LTVM-QEMU` file records the feature set and the build ID,
+which is the git tree hash of the patched QEMU source. QEMU also
+reports that ID in its package version. To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -365,6 +377,7 @@ The patches are meant for upstream QEMU:
 | `0020` target/i386/whpx | Saves and restores the Hyper-V VP runtime counter. |
 | `0021`, `0024` target/i386/whpx | Keep PMU state available for ordinary guests and let snapshot jobs choose a migratable CPU. |
 | `0022`, `0023` Windows shared memory | Track discarded pages and expose shared BARs, guest NUMA RAM and multiple Ethernet queues to the daemon. |
+| `0025` monitor/WHPX | Stops vCPUs while partition time advances for the failover freeze fault. |
 
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a

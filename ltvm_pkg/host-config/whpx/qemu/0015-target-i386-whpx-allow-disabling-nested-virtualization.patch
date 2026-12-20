@@ -1,7 +1,7 @@
 From 651db6399534ce1cc84ad31288cc05d665f37f5b Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:32:47 -0600
-Subject: [PATCH 15/24] target/i386/whpx: allow disabling nested virtualization
+Subject: [PATCH 15/25] target/i386/whpx: allow disabling nested virtualization
 
 Leave nested virtualization enabled by default when the partition
 can expose it. Add an accelerator option that skips enabling
