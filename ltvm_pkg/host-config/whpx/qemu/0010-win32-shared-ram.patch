@@ -1,23 +1,23 @@
-From a4370d702f16b5770156237803f349d797592134 Mon Sep 17 00:00:00 2001
+From 3ac8bf6879825edc28c62a4c6bc63865c2149027 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:05:41 -0600
-Subject: [PATCH 10/11] backends: allocate shared guest RAM sections on Windows
+Subject: [PATCH] backends: allocate shared guest RAM sections on Windows
 
 ---
- backends/hostmem-win32-shared.c       | 79 +++++++++++++++++++++++++++
+ backends/hostmem-win32-shared.c       | 80 +++++++++++++++++++++++++++
  backends/meson.build                  |  4 +-
  include/system/hostmem-win32-shared.h | 11 ++++
  qapi/qom.json                         |  3 +
- 4 files changed, 96 insertions(+), 1 deletion(-)
+ 4 files changed, 97 insertions(+), 1 deletion(-)
  create mode 100644 backends/hostmem-win32-shared.c
  create mode 100644 include/system/hostmem-win32-shared.h
 
 diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
 new file mode 100644
-index 0000000..04cd04c
+index 0000000..090681e
 --- /dev/null
 +++ b/backends/hostmem-win32-shared.c
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +#include "qemu/osdep.h"
@@ -45,14 +45,15 @@ index 0000000..04cd04c
 +    uint64_t size = backend->size;
 +
 +    if (!size || size % qemu_real_host_page_size()) {
-+        error_setg(errp, "memory size must be a nonzero multiple of host page size");
++        error_setg(errp, "memory size must be a multiple of host page size");
 +        return false;
 +    }
 +
 +    s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
 +                                    size >> 32, (DWORD)size, NULL);
 +    if (!s->section) {
-+        error_setg_win32(errp, GetLastError(), "cannot create guest RAM section");
++        error_setg_win32(errp, GetLastError(),
++                         "cannot create guest RAM section");
 +        return false;
 +    }
 +    s->view = MapViewOfFile(s->section, FILE_MAP_ALL_ACCESS, 0, 0, size);

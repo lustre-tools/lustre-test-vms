@@ -1,14 +1,13 @@
-From 8c5cb0ea59eb4f6ef50806a52620d3c536ef3972 Mon Sep 17 00:00:00 2001
+From 75768e12f8eca6e93ea27765afb19a5ead742408 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:29:27 -0600
-Subject: [PATCH 11/11] virtio: share RDMA and Ethernet queues with a Windows
- backend
+Subject: [PATCH] virtio: share RDMA and Ethernet queues with a Windows backend
 
 ---
  hw/virtio/meson.build                  |   5 +
- hw/virtio/virtio-win32-shm.c           | 409 +++++++++++++++++++++++++
+ hw/virtio/virtio-win32-shm.c           | 418 +++++++++++++++++++++++++
  include/hw/virtio/win32-shm-protocol.h |  53 ++++
- 3 files changed, 467 insertions(+)
+ 3 files changed, 476 insertions(+)
  create mode 100644 hw/virtio/virtio-win32-shm.c
  create mode 100644 include/hw/virtio/win32-shm-protocol.h
 
@@ -30,10 +29,10 @@ index b59f455..a0a8108 100644
  virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk-pci.c'))
 diff --git a/hw/virtio/virtio-win32-shm.c b/hw/virtio/virtio-win32-shm.c
 new file mode 100644
-index 0000000..b606da8
+index 0000000..d4824f5
 --- /dev/null
 +++ b/hw/virtio/virtio-win32-shm.c
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,418 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +#include "qemu/osdep.h"
@@ -147,7 +146,10 @@ index 0000000..b606da8
 +    if (cmd == WIN_SHM_START) {
 +        MemoryRegion *ram = host_memory_backend_get_memory(s->memdev);
 +        WinShmRegions regions = {
-+            .listener = { .name = "win32-shm", .region_add = win_shm_region_add },
++            .listener = {
++                .name = "win32-shm",
++                .region_add = win_shm_region_add,
++            },
 +            .ram = ram,
 +            .request = &req,
 +        };
@@ -202,7 +204,8 @@ index 0000000..b606da8
 +
 +    if (s->active && !s->paused) {
 +        for (unsigned i = 0; i < s->queues; i++) {
-+            uint16_t used = lduw_le_phys(&address_space_memory, s->used_addr[i]);
++            uint16_t used = lduw_le_phys(&address_space_memory,
++                                         s->used_addr[i]);
 +
 +            if (used != s->last_used[i]) {
 +                s->last_used[i] = used;
@@ -305,11 +308,12 @@ index 0000000..b606da8
 +
 +    if (!s->memdev || !object_dynamic_cast(OBJECT(s->memdev),
 +                                          TYPE_MEMORY_BACKEND_WIN32_SHARED)) {
-+        error_setg(errp, "win32-shm needs a memory-backend-win32-shared memdev");
++        error_setg(errp, "win32-shm needs memory-backend-win32-shared");
 +        return;
 +    }
-+    if (!s->net &&
-+        (!s->tag || strlen(s->tag) >= sizeof_field(struct virtio_fs_config, tag))) {
++    size_t max_tag_len = sizeof_field(struct virtio_fs_config, tag) - 1;
++
++    if (!s->net && (!s->tag || strlen(s->tag) > max_tag_len)) {
 +        error_setg(errp, "win32-shm RDMA requires a virtio-fs tag");
 +        return;
 +    }
@@ -327,7 +331,8 @@ index 0000000..b606da8
 +                             NULL, OPEN_EXISTING, flags, NULL);
 +    }
 +    if (s->pipe == INVALID_HANDLE_VALUE) {
-+        error_setg_win32(errp, GetLastError(), "win32-shm: open %s", s->pipe_path);
++        error_setg_win32(errp, GetLastError(), "win32-shm: open %s",
++                         s->pipe_path);
 +        return;
 +    }
 +    if (!GetNamedPipeServerProcessId(s->pipe, &pid) || pid != s->daemon_pid) {
@@ -338,7 +343,8 @@ index 0000000..b606da8
 +
 +    s->kick = CreateEventW(NULL, FALSE, FALSE, NULL);
 +    s->call = CreateEventW(NULL, FALSE, FALSE, NULL);
-+    if (!s->kick || !s->call || qemu_add_wait_object(s->call, win_shm_call, s)) {
++    if (!s->kick || !s->call ||
++        qemu_add_wait_object(s->call, win_shm_call, s)) {
 +        error_setg(errp, "win32-shm: cannot allocate virtqueue events");
 +        if (s->kick) {
 +            CloseHandle(s->kick);
@@ -405,8 +411,10 @@ index 0000000..b606da8
 +{
 +    VirtIOWinShmPCI *s = VIRTIO_WIN32_SHM_PCI(vpci);
 +
-+    pci_config_set_class(PCI_DEVICE(vpci)->config, s->dev.net
-+                         ? PCI_CLASS_NETWORK_ETHERNET : PCI_CLASS_STORAGE_OTHER);
++    uint16_t pci_class = s->dev.net ? PCI_CLASS_NETWORK_ETHERNET
++                                    : PCI_CLASS_STORAGE_OTHER;
++
++    pci_config_set_class(PCI_DEVICE(vpci)->config, pci_class);
 +    vpci->nvectors = WIN_SHM_QUEUES + 1;
 +    qdev_realize(DEVICE(&s->dev), BUS(&vpci->bus), errp);
 +}

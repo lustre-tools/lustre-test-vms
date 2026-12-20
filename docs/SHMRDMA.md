@@ -318,7 +318,7 @@ and cannot use these features.
 Use a Windows QEMU bundle with `shmrdma` in `LTVM-QEMU` and its
 matching `shmrdmad.exe`. The WHPX launch path starts a daemon for the
 user and bundle automatically. It logs under the WHPX store's `log/`
-and exits when it has had no connected VMs for 30 seconds. Management NICs still connect to
+and exits on its next 30-second idle check after the VMs disconnect. Management NICs still connect to
 `ltvm-vswitch`. Shared-memory switch ports and RDMA peers must use the
 same Windows daemon. A native VM on the WSL side can reach a WHPX VM's
 ordinary NICs but cannot join these shared-memory fabrics.
