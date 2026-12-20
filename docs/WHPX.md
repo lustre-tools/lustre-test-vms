@@ -135,7 +135,9 @@ state APIs with the in-kernel interrupt controller enabled.
 QEMU saves the stopped guest's x2APIC, CPU registers, MTRRs, XSAVE
 state, and VP state used by nested KVM. It preserves Hyper-V partition
 reference time, VP run time, hypercall configuration, and per-vCPU
-SynIC pages and timers. Reuse the same Windows QEMU build and
+SynIC pages and timers. Snapshot mode disables the guest performance
+monitor and last branch recording because WHP does not provide their
+state to QEMU. Reuse the same Windows QEMU build and
 accelerator options when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
 covers disk and cluster consistency, restore, and cleanup.
 

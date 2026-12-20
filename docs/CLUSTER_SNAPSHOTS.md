@@ -270,6 +270,10 @@ fields) is written back, since the disks now hold that deploy.
   allocated blocks, counting what every other machine and snapshot on
   the host has reserved and not yet written (`disk_reserve`).  Its own
   reservation lasts while the command runs.
+- A WHPX snapshot on WSL storage also reserves space for the staging
+  files on the Windows drive. Create checks the space before pausing.
+  Restore checks it before replacing any disk. The Windows reservation
+  is released after the staging files are removed.
 - The internal root snapshot pins the overlay's blocks as they were, so
   a node's overlay grows by what it rewrites afterwards until the
   snapshot is deleted.
