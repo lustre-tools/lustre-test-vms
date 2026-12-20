@@ -992,6 +992,9 @@ timing store. A phase (setup, a subtest, cleanup) that skips more than
 `--timewarp-budget` guest seconds (1800 by default) without
 test-framework progress returns the run to ordinary time, so a hung
 test ends by the queue's deadline; `guard` in timewarp.json names it.
+`--timewarp-vcpus N` gives the time warp jobs' VMs N vCPUs instead of
+`--vcpus`. On recovery-small, 2 vCPUs ran about as fast as 4 on two
+thirds of the host CPU, but fewer vCPUs can hide races.
 Read `docs/TIMEWARP.md` before relying on it.
 
 `--dial PCT` (try it with `--dry-run` first) runs only the subtests

@@ -216,6 +216,13 @@ class Ops:
         # Older queues with --timewarp admitted only eligible single VMs.
         return bool(self.cfg.get("timewarp")) and not self.is_cluster(shape)
 
+    def vcpus_for(self, shape: str, s: dict[str, Any]) -> int:
+        """A single VM's vCPUs: --timewarp-vcpus for a time warp job."""
+        tw = self.cfg.get("timewarp_vcpus")
+        if tw and self.timewarp_for(shape):
+            return int(tw)
+        return int(s["vcpus"])
+
     # Lifecycle, through the checkout's own ltvm.
     def _ltvm(
         self,
@@ -342,7 +349,7 @@ class Ops:
         mdt_disks, ost_disks = suite_shape.single_disks(s)
         argv += [
             "--vcpus",
-            str(s["vcpus"]),
+            str(self.vcpus_for(shape, s)),
             "--mem",
             str(s["mem"]),
             "--mdt-disks",
@@ -538,6 +545,8 @@ class Ops:
         memory before it starts QEMU, and that wait costs no VM time."""
         s = self.spec(shape)
         n, vcpus, mem = suite_shape.size(s)
+        if s["kind"] != suite_shape.CLUSTER:
+            vcpus = self.vcpus_for(shape, s)
         got_v = got_m = 0
         boots: list[float] = []
         for node in self.nodes(name, shape):
@@ -5090,6 +5099,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
             if getattr(args, "timewarp_budget", None) is not None
             else {}
         ),
+        **(
+            {"timewarp_vcpus": args.timewarp_vcpus}
+            if getattr(args, "timewarp_vcpus", None)
+            else {}
+        ),
         **random_order_config(args),
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
@@ -5246,7 +5260,11 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
     if not cfg.get("timewarp"):
         if cfg.get("timewarp_budget") is not None:
             die("--timewarp-budget needs --timewarp")
+        if cfg.get("timewarp_vcpus"):
+            die("--timewarp-vcpus needs --timewarp")
         return
+    if cfg.get("timewarp_vcpus") is not None and cfg["timewarp_vcpus"] < 1:
+        die("--timewarp-vcpus must be at least 1")
 
     from .cli.util import arch_for
     from .timewarp import check_platform, tickless_args
@@ -5892,8 +5910,13 @@ def print_plan(
         shape = job_shape(j)
         clock = ""
         if cfg.get("timewarp"):
+            tw_vcpus = cfg.get("timewarp_vcpus")
             clock = (
-                "  [timewarp]"
+                (
+                    f"  [timewarp, {tw_vcpus} vCPU]"
+                    if tw_vcpus
+                    else "  [timewarp]"
+                )
                 if ops.timewarp_for(shape)
                 else "  [ordinary time]"
             )
@@ -6048,6 +6071,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "timewarp_budget", suite_run.TIMEWARP_BUDGET
         ):
             die("--resume keeps the queue's own --timewarp-budget setting")
+        tw_vcpus = getattr(args, "timewarp_vcpus", None)
+        if tw_vcpus and tw_vcpus != saved["config"].get("timewarp_vcpus"):
+            die("--resume keeps the queue's own --timewarp-vcpus setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:

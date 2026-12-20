@@ -4423,6 +4423,15 @@ def build_parser() -> argparse.ArgumentParser:
         "0 for no limit)",
     )
     sqp.add_argument(
+        "--timewarp-vcpus",
+        dest="timewarp_vcpus",
+        type=int,
+        metavar="N",
+        help="With --timewarp: vCPUs for the VMs of jobs that run under "
+        "time warp (default --vcpus). 2 uses about a third less host CPU "
+        "than 4 at nearly the same speed, but fewer vCPUs can hide races",
+    )
+    sqp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",

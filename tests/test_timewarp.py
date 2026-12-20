@@ -354,6 +354,43 @@ def test_mixed_queue_plan(
     assert start.call_args.kwargs["timewarp"] is False
     assert start.call_args.kwargs["timewarp_budget"] is None
 
+    def vcpus(argv: list[str]) -> str:
+        return argv[argv.index("--vcpus") + 1]
+
+    assert vcpus(ops.create_argv("vm", "el9")) == "4"
+    cfg["timewarp_vcpus"] = 2
+    assert vcpus(ops.create_argv("vm", "el9")) == "2"
+    assert vcpus(ops.create_argv("vm", "single")) == "4"
+    assert vcpus(ops.create_argv("vm", "c2")) == "4"
+    assert (
+        suite_queue.cmd_suite_queue(
+            parser.parse_args([*args, "--timewarp-vcpus", "2"])
+        )
+        == 0
+    )
+    plan = capsys.readouterr().out
+    assert "sanity+el9" in plan and "[timewarp, 2 vCPU]" in plan
+
+
+def test_queue_timewarp_vcpus_needs_timewarp(tmp_path: Path) -> None:
+    tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
+    parser = ltvm.build_parser()
+    args = parser.parse_args(
+        [
+            "suite",
+            "queue",
+            "--lustre-tree",
+            str(tree),
+            "--no-ci",
+            "--dry-run",
+            "--timewarp-vcpus",
+            "2",
+            "sanity",
+        ]
+    )
+    with pytest.raises(SystemExit):
+        suite_queue.cmd_suite_queue(args)
+
 
 @pytest.mark.parametrize(
     "create_opts",
