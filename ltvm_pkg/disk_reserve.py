@@ -351,3 +351,13 @@ def admit(
         except OSError as e:
             disk_floor._warn(f"cannot reserve disk space in {d}: {e}")
         return r
+
+
+def forget(name: str) -> None:
+    """Release this process's reservation for a finished operation."""
+    directory = reserve_dir()
+    with host_lock(directory):
+        own = _mine.get(directory)
+        if own is not None and own.machines.pop(name, None) is not None:
+            with contextlib.suppress(OSError):
+                own.write()

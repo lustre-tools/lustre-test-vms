@@ -818,7 +818,7 @@ class TestFeatureGates:
         vm = _vm()
         path = tmp_path / "guest.ram"
         with mem_snapshot._ram_paths(
-            [vm], {vm.name: path}, saving=True
+            [vm], {vm.name: path}, saving=True, floor=0
         ) as staged:
             temp = staged[vm.name]
             assert temp.parent.parent == store
@@ -827,11 +827,47 @@ class TestFeatureGates:
         assert not temp.exists()
 
         with mem_snapshot._ram_paths(
-            [vm], {vm.name: path}, saving=False
+            [vm], {vm.name: path}, saving=False, floor=0
         ) as staged:
             temp = staged[vm.name]
             assert temp.read_bytes() == b"memory"
         assert not temp.exists()
+        assert path.read_bytes() == b"memory"
+
+    @pytest.mark.parametrize("saving", [True, False])
+    def test_stage_memory_checks_space_before_writing(
+        self,
+        store: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        saving: bool,
+    ) -> None:
+        vm = _vm(mem=1024, p2pmem="64M")
+        path = tmp_path / "guest.ram"
+        path.write_bytes(b"memory")
+
+        def refuse(
+            reservation: str, need: int, floor: int, scope: Path, label: str
+        ) -> str:
+            assert reservation.startswith("snapshot-ram:")
+            assert need == ((1024 + 64) * 1024**2 if saving else 6)
+            assert floor == 10 * 1024**3
+            assert scope.parent == store
+            return "cannot reserve WHPX RAM staging"
+
+        monkeypatch.setattr(mem_snapshot, "_space_problem", refuse)
+        monkeypatch.setattr(
+            mem_snapshot.disk_reserve, "forget", lambda name: None
+        )
+        with pytest.raises(
+            mem_snapshot.SnapshotError, match="WHPX RAM staging"
+        ):
+            with mem_snapshot._ram_paths(
+                [vm], {vm.name: path}, saving=saving, floor=10 * 1024**3
+            ):
+                pytest.fail("disk admission should precede any RAM transfer")
+
+        assert not list(store.glob(".snapshot-*"))
         assert path.read_bytes() == b"memory"
 
 

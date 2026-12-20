@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor, whpx
+from . import disk_floor, disk_reserve, p2pmem, whpx
 from . import mem_snapshot_qmp as qmp
 from .vm_state import (
     OVERLAYS,
@@ -398,27 +398,25 @@ def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
 def snapshot_bytes(vms: list[VMInfo]) -> int:
     """The most a snapshot of *vms* writes: each guest's RAM and the
     blocks its data disks hold."""
-    need = sum(vm.mem for vm in vms) * 1024 * 1024
+    need = sum(_ram_bytes(vm) for vm in vms)
     return need + disk_floor.allocated(p for _o, p in data_disks(vms))
 
 
-def _space_problem(
-    kind: str, name: str, vms: list[VMInfo], floor: int, scope: Path
-) -> str | None:
-    """Reserve the snapshot's room host wide (disk_reserve), or say why
-    the snapshot directory's filesystem would keep less than *floor*.
-    The reservation names the snapshot, not its nodes, so it adds to
-    what their own reservations hold; it lasts while this process
-    runs, which covers the write."""
-    from . import disk_reserve
+def _ram_bytes(vm: VMInfo) -> int:
+    bar = p2pmem.parse(vm.p2pmem).size_mb if vm.p2pmem else 0
+    return (vm.mem + bar) * disk_floor.MIB
 
-    need = snapshot_bytes(vms)
+
+def _space_problem(
+    reservation: str, need: int, floor: int, scope: Path, label: str
+) -> str | None:
+    """Reserve space for a snapshot or a staged copy of its RAM."""
     where = scope.parent
     r = disk_reserve.admit(
         floor,
         disk_reserve.Machine(
-            f"snapshot:{kind}-{name}",
-            (f"snapshot:{kind}-{name}",),
+            reservation,
+            (reservation,),
             where,
             0,
             where,
@@ -430,7 +428,7 @@ def _space_problem(
     if r is None or r.ok:
         return None
     return (
-        f"not enough space for the snapshot in {where}: it needs up to "
+        f"not enough space for {label} in {where}: it needs up to "
         f"{disk_floor.fmt(need)}; {r.reason} (--disk-floor)"
     )
 
@@ -609,7 +607,13 @@ def create(
     )
     scope = scope_dir(kind, name, backend=backend)
     final = scope / tag
-    space = _space_problem(kind, name, vms, floor, scope)
+    space = _space_problem(
+        f"snapshot:{kind}-{name}",
+        snapshot_bytes(vms),
+        floor,
+        scope,
+        "the snapshot",
+    )
     if space:
         raise SnapshotError(space)
     with _locked(vms):
@@ -619,17 +623,21 @@ def create(
         versions = _version_problems(vms, effective)
         if versions:
             raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
-        return _create(kind, name, vms, tag, final, cluster, log, effective)
+        return _create(
+            kind, name, vms, tag, final, cluster, log, effective, floor
+        )
 
 
 @contextlib.contextmanager
 def _ram_paths(
-    vms: list[VMInfo], paths: dict[str, Path], *, saving: bool
+    vms: list[VMInfo], paths: dict[str, Path], *, saving: bool, floor: int
 ) -> Iterator[dict[str, Path]]:
     """Stage a WHPX stream when the snapshot directory is on WSL storage."""
     with contextlib.ExitStack() as stack:
         staged = paths.copy()
         directory = None
+        reservation = ""
+        need = 0
         for vm in vms:
             path = paths[vm.name]
             if vm.backend != whpx.BACKEND:
@@ -640,6 +648,8 @@ def _ram_paths(
             except whpx.WhpxError:
                 pass
             if directory is None:
+                reservation = f"snapshot-ram:{secrets.token_hex(8)}"
+                stack.callback(disk_reserve.forget, reservation)
                 directory = Path(
                     stack.enter_context(
                         tempfile.TemporaryDirectory(
@@ -648,6 +658,13 @@ def _ram_paths(
                     )
                 )
             staged[vm.name] = directory / path.name
+            need += _ram_bytes(vm) if saving else path.stat().st_size
+        if directory is not None:
+            problem = _space_problem(
+                reservation, need, floor, directory, "WHPX RAM staging"
+            )
+            if problem:
+                raise SnapshotError(problem)
         transfers = [
             (path, paths[name]) if saving else (paths[name], path)
             for name, path in staged.items()
@@ -671,6 +688,7 @@ def _create(
     cluster: ClusterInfo | None,
     log: Callable[[str], None],
     effective: dict[str, dict[str, Any]],
+    floor: int,
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -695,7 +713,7 @@ def _create(
     needs_resume = False
     stuck: qmp.SnapshotQmpError | None = None
     try:
-        with _ram_paths(vms, ram, saving=True) as paths:
+        with _ram_paths(vms, ram, saving=True, floor=floor) as paths:
             needs_resume = True
             try:
                 qmp.pause_all(vms)
@@ -971,7 +989,9 @@ def restore(
         }
         t0 = time.monotonic()
         try:
-            with _ram_paths(vms, paths, saving=False) as ram:
+            with _ram_paths(
+                vms, paths, saving=False, floor=disk_floor.floor_of({})
+            ) as ram:
                 copied = time.monotonic() - t0
                 timings = _restore(manifest, vms, wait_seconds, ram)
         except OSError as e:
