@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import vm_claim
+from . import vm_claim, whpx
 from .qemu_run import _signal_qemu, die, is_running
 from .vm_net import run_ssh, sshpass_ssh_argv
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
@@ -38,8 +38,8 @@ HOWS = {
     "umount": "unmount the targets (a planned move)",
     "kill": "SIGKILL the QEMU process (power loss)",
     "panic": "crash the kernel; a vmcore is saved, then the node reboots",
-    "freeze": "SIGSTOP the QEMU process (a hung node); resumed after the "
-    "takeover. Native Linux guests only",
+    "freeze": "stop the guest while its clock runs (a hung node); resumed "
+    "after takeover. WHPX requires the freeze-failover QEMU feature",
     "split-brain": "take the link down while the node runs, then try the "
     "takeover: MMP must refuse it.  Exit 0 when it did",
 }
@@ -227,10 +227,14 @@ def require_no_moved_facets(cluster: ClusterInfo, action: str) -> None:
     )
 
 
-def _qmp(vm: VMInfo, command: str, **arguments: Any) -> Any:
+def _qmp(
+    vm: VMInfo, command: str, *, timeout: float = 5, **arguments: Any
+) -> Any:
     from .vm_commands import qmp_execute
 
-    return qmp_execute(vm.socket_path, command, arguments or None)
+    return qmp_execute(
+        vm.socket_path, command, arguments or None, timeout=timeout
+    )
 
 
 def _ssh_up(vm: VMInfo) -> bool:
@@ -277,10 +281,15 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
         except subprocess.TimeoutExpired:
             pass  # the panic took ssh down with it
     elif how == "freeze":
-        # The link goes down first: the partner then sees the node stop
-        # answering at the same moment as it stops.
+        # The partner sees the node stop answering as soon as it stops.
         _qmp(vm, "set_link", name=_NETDEV, up=False)
-        if not _signal_qemu(vm, signal.SIGSTOP):
+        if vm.backend:
+            try:
+                _qmp(vm, "x-stop-keep-clock-running", timeout=timeout)
+            except (OSError, RuntimeError) as exc:
+                _resume(vm, "freeze")
+                die(f"cannot freeze {vm.name}; nothing moved: {exc}")
+        elif not _signal_qemu(vm, signal.SIGSTOP):
             _qmp(vm, "set_link", name=_NETDEV, up=True)
             die(f"cannot send SIGSTOP to the QEMU of {vm.name}; nothing moved")
     elif how == "split-brain":
@@ -289,9 +298,10 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
 
 def _resume(vm: VMInfo, how: str) -> None:
     if how == "freeze":
-        # Before any QMP command: a stopped QEMU does not answer.  A
-        # SIGCONT to a QEMU that runs does nothing.
-        _signal(vm, signal.SIGCONT, "it stays stopped")
+        if vm.backend:
+            _qmp(vm, "cont")
+        else:
+            _signal(vm, signal.SIGCONT, "it stays stopped")
     _qmp(vm, "set_link", name=_NETDEV, up=True)
 
 
@@ -332,12 +342,13 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     _require(cluster)
     pair = _Pair(cluster, args.node)
     if args.how == "freeze" and pair.primary.backend:
-        die(
-            "--how freeze requires stopping the QEMU process while guest time "
-            "continues. SIGSTOP cannot suspend the Windows QEMU through its "
-            "WSL stub, and QMP stop with the WHPX clock fix freezes guest "
-            "time, which hides the takeover from MMP"
-        )
+        if "freeze-failover" not in whpx.qemu_features():
+            die(
+                "--how freeze on WHPX needs the Windows QEMU freeze-failover "
+                "feature to keep guest time running while the guest is stopped"
+            )
+        if pair.primary.name == pair.client.name:
+            die("--how freeze needs the first client on a node that stays up")
     for vm in (pair.primary, pair.partner, pair.client):
         if not is_running(vm):
             die(f"{vm.name} is not running")
@@ -406,6 +417,9 @@ def _unfault(vm: VMInfo, timeout: int) -> None:
         if r.returncode != 0:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
     elif vm.backend:
+        status = _qmp(vm, "query-status")
+        if status["status"] == "paused":
+            _qmp(vm, "cont")
         _qmp(vm, "set_link", name=_NETDEV, up=True)
     else:
         _resume(vm, "freeze")

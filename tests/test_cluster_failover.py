@@ -162,6 +162,83 @@ def test_a_failed_sigstop_gives_the_link_back() -> None:
     assert [a["up"] for _, a in calls] == [False, True]
 
 
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_whpx_freeze_thaws_before_restoring_the_link(stop_fails: bool) -> None:
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def qmp(vm: Any, cmd: str, **args: Any) -> None:
+        calls.append((cmd, args))
+        if stop_fails and cmd == "x-stop-keep-clock-running":
+            raise RuntimeError("stop refused")
+
+    with patch.object(cluster_failover, "_qmp", side_effect=qmp):
+        if stop_fails:
+            with pytest.raises(SystemExit):
+                cluster_failover._fault(pair, "freeze", 60)
+        else:
+            cluster_failover._fault(pair, "freeze", 60)
+            cluster_failover._resume(pair.primary, "freeze")
+
+    assert calls == [
+        ("set_link", {"name": "net0", "up": False}),
+        ("x-stop-keep-clock-running", {"timeout": 60}),
+        ("cont", {}),
+        ("set_link", {"name": "net0", "up": True}),
+    ]
+
+
+def test_whpx_failback_thaws_a_held_guest() -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    with (
+        patch.object(cluster_failover, "is_running", return_value=True),
+        patch.object(cluster_failover, "_wait_ssh") as wait,
+        patch.object(
+            cluster_failover, "_qmp", return_value={"status": "paused"}
+        ) as qmp,
+    ):
+        cluster_failover._unfault(vm, 60)
+    assert [args[1] for args, _ in qmp.call_args_list] == [
+        "query-status",
+        "cont",
+        "set_link",
+    ]
+    wait.assert_called_once_with(vm, 60)
+
+
+@pytest.mark.parametrize(
+    ("features", "message"),
+    [
+        (frozenset(), "needs the Windows QEMU freeze-failover feature"),
+        (frozenset({"freeze-failover"}), "needs the first client on a node"),
+    ],
+)
+def test_whpx_freeze_checks_requirements_before_faulting(
+    features: frozenset[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    pair.client = pair.primary
+    args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
+    with (
+        patch.object(ClusterInfo, "load"),
+        patch.object(cluster_failover, "_require"),
+        patch.object(cluster_failover, "_Pair", return_value=pair),
+        patch.object(
+            cluster_failover.whpx, "qemu_features", return_value=features
+        ),
+        patch.object(cluster_failover, "_fault") as fault,
+        pytest.raises(SystemExit),
+    ):
+        cluster_failover.cmd_cluster_failover(args)
+    fault.assert_not_called()
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("split", "text"),
     [([], "refused by MMP"), (["ost1"], "SPLIT BRAIN: ost1")],

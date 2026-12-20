@@ -1,0 +1,143 @@
+From 532b11a91c55c48ae19bafe8730621581dbc08a8 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 12:13:26 -0600
+Subject: [PATCH] whpx: let failover tests stop a guest with its clock running
+
+Add a QMP stop operation that keeps partition time running for
+this stop only. A guest can then detect the elapsed time on thaw
+while an ordinary QMP stop still freezes partition time.
+---
+ include/accel/accel-ops.h      |  1 +
+ include/system/whpx-internal.h |  1 +
+ monitor/qmp-cmds.c             | 22 ++++++++++++++++++++++
+ qapi/misc.json                 | 10 ++++++++++
+ target/i386/whpx/whpx-all.c    | 17 ++++++++++++++++-
+ 5 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/include/accel/accel-ops.h b/include/accel/accel-ops.h
+index 9f3f329..0f77e41 100644
+--- a/include/accel/accel-ops.h
++++ b/include/accel/accel-ops.h
+@@ -35,6 +35,7 @@ struct AccelClass {
+     /* system related hooks */
+     void (*setup_post)(AccelState *as);
+     void (*pre_resume_vm)(AccelState *as, bool step_pending);
++    int (*stop_with_running_clock)(AccelState *as);
+     bool (*has_memory)(AccelState *accel, AddressSpace *as,
+                        hwaddr start_addr, hwaddr size);
+
+diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
+index b15f3d8..fd9c572 100644
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -39,6 +39,7 @@ struct whpx_state {
+     int32_t running_cpus;
+     struct whpx_breakpoints breakpoints;
+     bool step_pending;
++    bool keep_clock_running;
+
+     bool kernel_irqchip_allowed;
+     bool kernel_irqchip_required;
+diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
+index 7525a88..8eb6ca3 100644
+--- a/monitor/qmp-cmds.c
++++ b/monitor/qmp-cmds.c
+@@ -14,6 +14,7 @@
+  */
+
+ #include "qemu/osdep.h"
++#include "accel/accel-ops.h"
+ #include "qemu/sockets.h"
+ #include "monitor-internal.h"
+ #include "monitor-hmp-internal.h"
+@@ -64,6 +65,27 @@ void qmp_stop(Error **errp)
+     }
+ }
+
++void qmp_x_stop_keep_clock_running(Error **errp)
++{
++    AccelState *accel = current_accel();
++    AccelClass *ac = accel ? ACCEL_GET_CLASS(accel) : NULL;
++    int ret;
++
++    if (!ac || !ac->stop_with_running_clock) {
++        error_setg(errp, "Accelerator cannot stop with guest time running");
++        return;
++    }
++    if (!runstate_is_running() || qemu_system_dump_in_progress()) {
++        error_setg(errp, "Guest must be running with no dump in progress");
++        return;
++    }
++
++    ret = ac->stop_with_running_clock(accel);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Unable to stop the guest cleanly");
++    }
++}
++
+ void qmp_cont(Error **errp)
+ {
+     BlockBackend *blk;
+diff --git a/qapi/misc.json b/qapi/misc.json
+index 4469e44..50f06b6 100644
+--- a/qapi/misc.json
++++ b/qapi/misc.json
+@@ -159,6 +159,16 @@
+ ##
+ { 'command': 'stop' }
+
++##
++# @x-stop-keep-clock-running:
++#
++# Stop a running guest while leaving its accelerator clock running.
++# Use this to simulate an unresponsive host for failover tests.
++#
++# Since: 11.2
++##
++{ 'command': 'x-stop-keep-clock-running' }
++
+ ##
+ # @cont:
+ #     Resume guest VM execution.
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index dfbd47d..919bfd6 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2818,7 +2818,8 @@ static void whpx_partition_update_state(void *opaque, bool running,
+     struct whpx_state *whpx = opaque;
+     HRESULT hr;
+
+-    if (running || !whp_dispatch.WHvSuspendPartitionTime) {
++    if (running || whpx->keep_clock_running ||
++        !whp_dispatch.WHvSuspendPartitionTime) {
+         return;
+     }
+
+@@ -2829,6 +2830,17 @@ static void whpx_partition_update_state(void *opaque, bool running,
+     }
+ }
+
++static int whpx_stop_with_running_clock(AccelState *as)
++{
++    struct whpx_state *whpx = &whpx_global;
++    int ret;
++
++    whpx->keep_clock_running = true;
++    ret = vm_stop(RUN_STATE_PAUSED);
++    whpx->keep_clock_running = false;
++    return ret;
++}
++
+ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
+ {
+     CPUX86State *env = opaque;
+@@ -3080,6 +3092,9 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
+
+ void whpx_arch_accel_class_init(ObjectClass *oc)
+ {
++    AccelClass *ac = ACCEL_CLASS(oc);
++
++    ac->stop_with_running_clock = whpx_stop_with_running_clock;
+     object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
+                                    &OnOffAuto_type_info, NULL,
+                                    whpx_set_unknown_msr);

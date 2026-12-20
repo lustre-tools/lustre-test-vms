@@ -175,9 +175,9 @@ works.  `ltvm vm nmi` panics a guest either way.
 `build-qemu.sh`, which builds the release tag with them in QEMU's own
 Fedora cross-compiling container (podman, about ten minutes) and packs
 the zip.  The zip carries `LTVM-QEMU`, a file naming the features the
-build has (`ram-discard`, `nmi`, `pause-clock`, `direct-file-io`);
-ltvm reads it and turns on page
-reporting and `ltvm vm nmi` only with a QEMU that has them.  To ship a
+build has (`ram-discard`, `nmi`, `pause-clock`, `direct-file-io`,
+`freeze-failover`). ltvm reads it to check that the selected QEMU
+supports the requested feature.  To ship a
 new one, bump `VERSION` or `BUILD` in the script, publish the zip as
 the GitHub release `qemu-windows-<version>`, and put the version and
 the sha256 the script prints in `whpx.py`.
@@ -192,12 +192,19 @@ The patches are meant for upstream QEMU:
 | `0030` target/i386/whpx | Freezes partition time after QMP stop. The next vCPU run resumes the partition clock. |
 | `0031` block/file-win32 | Aligns unbuffered I/O so a Windows QEMU can open and use a qcow2 root disk with `cache=none` or `directsync`. |
 | `0032` block/win32-aio | Preserves EOF zero padding for aligned bounce reads and releases failed AIO submissions. |
+| `0033` monitor/whpx | Can stop the guest with the WHPX partition clock still running for the failover freeze fault. |
 
 With patch `0030`, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a
 long pause can advance guest time and trigger lockup reports on resume.
 The Linux timewarp module supports the Hyper-V reference TSC page and
 per-CPU synthetic timers on the supported Rocky kernels.
+
+`ltvm cluster failover --how freeze` uses the separate stop command from
+patch `0033`. It keeps partition time running while the guest is stopped,
+so the resumed server can detect the MMP takeover. The first client must
+run on another node because it runs the takeover command while the
+primary is stopped.
 
 ## What a whpx VM cannot do
 
