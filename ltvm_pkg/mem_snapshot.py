@@ -147,11 +147,16 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     from . import page_reporting
     from .vm_state import qemu_machine_for_arch
 
+    windows = vm.backend == whpx.BACKEND
     result = {
-        "machine": qemu_machine_for_arch(vm.arch or "x86_64"),
+        "machine": (
+            whpx.MACHINE
+            if windows
+            else qemu_machine_for_arch(vm.arch or "x86_64")
+        ),
         "page_reporting": page_reporting.wanted(vm),
     }
-    if vm.backend == whpx.BACKEND:
+    if windows:
         result["accel"] = whpx.accel(disable_nesting=vm.disable_nesting)
     return result
 
@@ -461,9 +466,13 @@ def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
 _VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
 
 
-def _version_problems(vms: list[VMInfo]) -> list[str]:
+def _version_problems(
+    vms: list[VMInfo], effective: dict[str, dict[str, Any]]
+) -> list[str]:
     """A node whose QEMU is older than the installed one cannot be
     restored by the installed one: refuse it now rather than then."""
+    from .page_reporting import DEVICE_ID
+
     out = []
     for vm in vms:
         version = qemu_build(vm.backend or vm.arch)
@@ -481,11 +490,23 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
                 )
                 if not enabled:
                     out.append(f"{vm.name}: WHPX snapshot mode is unavailable")
-                if whpx.running_accel(vm) != whpx.accel(
-                    disable_nesting=vm.disable_nesting
-                ):
+                expected = effective[vm.name]
+                if whpx.running_accel(vm) != expected["accel"]:
                     out.append(
                         f"{vm.name}: WHPX accelerator settings changed; "
+                        "stop and start it first"
+                    )
+                if whpx.running_machine(vm) != expected["machine"]:
+                    out.append(
+                        f"{vm.name}: WHPX machine changed; stop and start it first"
+                    )
+                devices = qmp.default_qmp(
+                    vm, "qom-list", {"path": "/machine/peripheral"}
+                )
+                balloon = any(device["name"] == DEVICE_ID for device in devices)
+                if balloon != expected["page_reporting"]:
+                    out.append(
+                        f"{vm.name}: page_reporting changed since QEMU started; "
                         "stop and start it first"
                     )
         except (RuntimeError, OSError, KeyError, TypeError) as e:
@@ -591,13 +612,14 @@ def create(
     space = _space_problem(kind, name, vms, floor, scope)
     if space:
         raise SnapshotError(space)
-    versions = _version_problems(vms)
-    if versions:
-        raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
     with _locked(vms):
         if snapshot_dir(kind, name, tag).exists():
             raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
-        return _create(kind, name, vms, tag, final, cluster, log)
+        effective = {vm.name: effective_of(vm) for vm in vms}
+        versions = _version_problems(vms, effective)
+        if versions:
+            raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
+        return _create(kind, name, vms, tag, final, cluster, log, effective)
 
 
 @contextlib.contextmanager
@@ -648,6 +670,7 @@ def _create(
     final: Path,
     cluster: ClusterInfo | None,
     log: Callable[[str], None],
+    effective: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -738,7 +761,7 @@ def _create(
                 "ram": ram[vm.name].name,
                 "ram_bytes": sizes.get(vm.name, 0),
                 "config": config_of(vm),
-                "effective": effective_of(vm),
+                "effective": effective[vm.name],
                 "deploy": {k: getattr(vm, k) for k in _DEPLOY},
             }
             for vm in vms
@@ -872,8 +895,15 @@ def restore_problems(
             continue
         for change in config_changes(node["config"], vm):
             out.append(f"{vm.name}: {change}")
+        effective = effective_of(vm)
         for key, was in (node.get("effective") or {}).items():
-            here = effective_of(vm).get(key)
+            here = effective.get(key)
+            if (
+                key == "machine"
+                and vm.backend == whpx.BACKEND
+                and was in ("q35,accel=kvm", "q35,accel=tcg")
+            ):
+                was = "q35"
             if here != was:
                 out.append(
                     f"{vm.name}: {key} is {here!r} on this host now, "

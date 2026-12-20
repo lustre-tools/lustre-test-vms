@@ -2692,7 +2692,7 @@ def _start_qemu_whpx(
         die(f"{vm.name}: {e}")
 
     mtu = f",host_mtu={whpx.GUEST_MTU}"
-    machine = "q35"
+    machine = whpx.MACHINE
     backend = "memory-backend-win32-shared"
     if shm_endpoints and vm.numa_nodes <= 1:
         machine += ",memory-backend=ram0"

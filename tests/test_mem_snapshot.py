@@ -36,7 +36,7 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(ms, "run_state", lambda vm: "running")
-    monkeypatch.setattr(ms, "_version_problems", lambda vms: [])
+    monkeypatch.setattr(ms, "_version_problems", lambda vms, effective: [])
     monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
     monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
     # GNU cp's --reflink and --sparse are not on macOS; one test below
@@ -779,7 +779,7 @@ class TestReviewChecks:
             },
         )
         vm = VMInfo(name="co1-a", ip="192.168.100.5")
-        (why,) = ms._version_problems([vm])
+        (why,) = ms._version_problems([vm], {vm.name: ms.effective_of(vm)})
         assert "runs QEMU 9.1.0" in why
 
 
