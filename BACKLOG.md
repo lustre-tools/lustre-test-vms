@@ -84,6 +84,11 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   its buffers".  That exact test also closes single VM gaps.  Move
   ltvm's control traffic off the cluster network (above), and have the
   host hold jumps while it has a command in flight.
+- Any design: timewarp holds jumps while a guest has an established
+  TCP connection to another address (`guest.external_tcp`), so the
+  persistent node-to-node ssh connections the image now keeps
+  (ControlMaster) would block every jump.  Exempt them or close them
+  between commands.
 - **Host-side timewarp through KVM, no guest module.**  Works for every
   guest kernel and for clusters without nesting.  A QEMU patch and a
   coordinator; weeks.
@@ -105,6 +110,12 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   pages.  Unknown gain; measure.
 - **Strip module DWARF for queue guests**, keeping the originals on
   the host for crash analysis.  About 313 MiB less unpacked per deploy.
+- **Shared deployed layer per build** (low value).  Deploy once per
+  staging hash into a template overlay that later VMs boot on: per
+  extra VM 15 s, about 2 host CPU-s once deploys are uncompressed, 289
+  MB of disk writes.  Minutes per review queue; bisect and the flake
+  farm gain most.  Overlaps memory snapshots.  Design work is template
+  invalidation.
 - **Decode debug logs only when someone reads them.**  The failure
   collector runs `lctl dk` to text on every node; keep the raw file and
   decode on demand.
