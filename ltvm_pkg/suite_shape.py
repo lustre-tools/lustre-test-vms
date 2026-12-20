@@ -76,6 +76,9 @@ A few shapes are named in PRESETS and need no --shape:
     interop                   the smallest cluster: one server with every
                               MDT and OST, and one client; an interop
                               queue's default
+    mdt4                      one VM with 4 MDTs, for the subtests that
+                              need more than 2 (the queue sends those
+                              in SUBTEST_NEEDS there by itself)
 """
 
 from __future__ import annotations
@@ -139,6 +142,9 @@ REMOTE_SPEC = "cluster:servers=combined,clients=1"
 # The default shape of an interop queue.
 INTEROP = "interop"
 PI = "pi"
+# One VM with 4 MDTs, as Autotest's DNE groups have: the shape the
+# subtests that need 3 or 4 MDTs (mdts>=4 in SUBTEST_NEEDS) run on.
+MDT4 = "mdt4"
 PI_SUBTESTS = {
     "sanity": frozenset(
         {
@@ -166,6 +172,7 @@ PRESETS: dict[str, str] = {
     ),
     INTEROP: REMOTE_SPEC,
     PI: "single:osts=2,ost_pi=mixed",
+    MDT4: "single:mdts=4",
     "pi512": "single:osts=1,ost_pi=512",
     "pi4096": "single:osts=1,ost_pi=4096",
 }
@@ -251,43 +258,43 @@ MDS2 = "cluster:mds=2,clients=1"
 # settings, MDTs and OSTs per host among them, come from the single VM;
 # remote, alone or with bounds, is a combined server and one client.  The entries are subtests
 # Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
-# DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  A
-# subtest that needs 3 MDTs gets 4, and one that needs a bigger disk
-# gets 5G, so each group shares a VM.
+# DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  One
+# that needs a bigger disk gets 5G, so each group shares a VM.  A
+# subtest that needs more MDTs than the VM has is not listed here: the
+# suite's scripts say so (suite_mdts), and one that needs 3 or 4 gets
+# MDT_NEED, an entry here overriding.
 SUBTEST_NEEDS: dict[str, dict[str, str]] = {
-    "replay-single": {"112m": "mdts>=4", "112n": "mdts>=4"},
+    # mds2 and mds3 on separate hosts, as well as 3 MDTs.
+    "recovery-small": {"145": MDS2},
     "sanity": {
-        "24E": "mdts>=4",
         "24H": MDS2,
         "27T": REMOTE,
-        "31q": "mdts>=4",
         "48f": MDS2,
         "51b": "disk>=5G",
         "51c": "disk>=5G",
         "51f": "mem>=2560",
-        "51k": "mdts>=4",
         "56xc": "disk>=5G",
         "78": REMOTE,
         "100": REMOTE,
-        "230k": "mdts>=4",
-        "230u": "mdts>=4",
-        "230v": "mdts>=4",
         "300k": "remote,disk>=5G",
         "300m": "mdts<=1",
         "300ui": "mdts<=1",
-        "310a": "mdts>=4",
-        "310b": "mdts>=4",
-        "310c": "mdts>=4",
         "398c": "mem>=2560",
         # No floor for 857: after 51f it hits LU-21428's LBUG every time.
     },
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
-    "sanity-quota": {"16b": "mdts>=4", "96": "disk>=5G"},
+    "sanity-quota": {"96": "disk>=5G"},
     # Five fsx processes at once, OOM-killed at 2048 MiB under kdump's
     # reserve on both backends.
     "sanityn": {"16k": "mem>=2560"},
 }
+# The need of a subtest whose scripts ask for 3 or 4 MDTs (suite_mdts),
+# where the single VM has fewer.  More than Autotest's 4 is a subtest
+# meant to skip, and 2 is the default VM's own.
+MDT_NEED = "mdts>=4"
+MAX_MDTS = 4
+
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
 _SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
@@ -504,16 +511,21 @@ def subtest_shape(
     shapes: dict[str, dict[str, Any]],
     *,
     items: list[tuple[str, str, str]] | None = None,
+    mdts: int = 0,
 ) -> str | None:
     """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
-    added to *shapes* when new; None when it has none, its shape is a
+    or failing one, the *mdts* its scripts ask for (suite_mdts), added
+    to *shapes* when new; None when it has none, its shape is a
     cluster, or its shape already meets it.  A memory floor at or above
     the shape's memory still gives *name* back, so the subtest runs in
     a job of its own on a fresh VM."""
     if shapes[name]["kind"] != SINGLE:
         return None
+    table = SUBTEST_NEEDS.get(suite, {})
     if items is None:
-        items = parse_need(SUBTEST_NEEDS.get(suite, {}).get(test, ""))
+        items = parse_need(table.get(test, ""))
+    if not items and test not in table and 2 < mdts <= MAX_MDTS:
+        items = parse_need(MDT_NEED)
     if not items:
         return None
     fit = fit_need(name, items, shapes)

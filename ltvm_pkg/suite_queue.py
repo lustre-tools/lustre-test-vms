@@ -5332,8 +5332,16 @@ def _legacy_subtest_shape(
         if not shapes[suite_shape.PI].get("ost_pi"):
             raise suite_plan.PlanError("the automatic pi shape requires ost_pi")
         return suite_shape.PI
+    mdts = 0
+    if needs is None or "mdtcount" not in needs.fields:
+        from .suite_mdts import mdt_needs
+
+        tree = scripts_tree(cfg)
+        mdts = mdt_needs(Path(tree), suite).get(test, 0) if tree else 0
     items = suite_needs.legacy_items(suite, test, needs) if needs else None
-    return suite_shape.subtest_shape(suite, test, name, shapes, items=items)
+    return suite_shape.subtest_shape(
+        suite, test, name, shapes, items=items, mdts=mdts
+    )
 
 
 def subtest_shape(
