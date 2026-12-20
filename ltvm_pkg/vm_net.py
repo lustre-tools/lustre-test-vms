@@ -792,6 +792,18 @@ def _unregister_ssh_name_locked(name: str) -> None:
             _chown_to_real_user(backup)
 
 
+# Shell that adds the key on stdin to root's authorized_keys unless the
+# file has it already: create, start and snapshot restore all call
+# deploy_ssh_key on a guest that may keep the file.
+ADD_KEY_COMMAND = (
+    "mkdir -p ~/.ssh && chmod 700 ~/.ssh && k=$(cat) && "
+    "f=~/.ssh/authorized_keys && touch $f && "
+    '{ grep -qxF -- "$k" $f || { '
+    'if [ -n "$(tail -c1 $f)" ]; then echo >> $f; fi; '
+    "printf '%s\\n' \"$k\" >> $f; }; } && chmod 600 $f"
+)
+
+
 def deploy_ssh_key(ip: str) -> None:
     """Copy the invoking user's SSH public key to the VM."""
     _, ssh_dir = _real_user_ssh_dir()
@@ -806,9 +818,7 @@ def deploy_ssh_key(ip: str) -> None:
     key_data = pubkey.read_text().rstrip("\n") + "\n"
     ssh_cmd = sshpass_ssh_argv(
         ip,
-        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-        "cat >> ~/.ssh/authorized_keys && "
-        "chmod 600 ~/.ssh/authorized_keys",
+        ADD_KEY_COMMAND,
         extra_opts=["-o", "ConnectTimeout=5"],
     )
     try:

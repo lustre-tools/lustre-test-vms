@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import vm_net
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ROOT_SIZE_BYTES, VMInfo, VMNotFound
 
@@ -963,6 +965,39 @@ class TestDeploySshKey:
         ):
             with pytest.raises(SystemExit):
                 deploy_ssh_key("192.168.100.99")
+
+
+class TestAddKeyCommand:
+    """The guest side of deploy_ssh_key adds a key once."""
+
+    def _add(self, home: Path, key: str) -> None:
+        subprocess.run(
+            ["sh", "-c", vm_net.ADD_KEY_COMMAND],
+            input=key + "\n",
+            text=True,
+            check=True,
+            env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        )
+
+    def test_a_restart_does_not_add_the_key_again(self, tmp_path: Path) -> None:
+        self._add(tmp_path, "ssh-ed25519 AAAA me@host")
+        self._add(tmp_path, "ssh-ed25519 AAAA me@host")
+        keys = tmp_path / ".ssh" / "authorized_keys"
+        assert keys.read_text() == "ssh-ed25519 AAAA me@host\n"
+        assert keys.stat().st_mode & 0o777 == 0o600
+
+    def test_keeps_other_keys_and_a_last_line_without_newline(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".ssh").mkdir()
+        keys = tmp_path / ".ssh" / "authorized_keys"
+        keys.write_text("ssh-ed25519 SHARED ltvm")
+        self._add(tmp_path, "ssh-ed25519 AAAA me@host")
+        self._add(tmp_path, "ssh-ed25519 SHARED ltvm")
+        assert keys.read_text().splitlines() == [
+            "ssh-ed25519 SHARED ltvm",
+            "ssh-ed25519 AAAA me@host",
+        ]
 
 
 class TestResolveOsArtifactsPerKernel:
