@@ -503,6 +503,37 @@ class TestFeatureGates:
         saved["backend_pid"] = 99
         assert mem_snapshot.config_changes(saved, vm) == []
 
+    def test_snapshot_checks_the_running_machine_and_balloon(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(page_reporting=False)
+        effective = mem_snapshot.effective_of(vm)
+        assert effective["machine"] == "q35"
+        monkeypatch.setattr(
+            mem_snapshot, "qemu_build", _returns("QEMU emulator version 11.2.0")
+        )
+        monkeypatch.setattr(whpx, "running_accel", _returns(effective["accel"]))
+        monkeypatch.setattr(whpx, "running_machine", _returns("pc"))
+        responses = {
+            "query-version": {"qemu": {"major": 11, "minor": 2, "micro": 0}},
+            "qom-get": True,
+            "qom-list": [
+                {"name": "balloon0", "type": "child<virtio-balloon-pci>"}
+            ],
+        }
+        monkeypatch.setattr(
+            mem_snapshot.qmp,
+            "default_qmp",
+            lambda vm, cmd, *args: responses[cmd],
+        )
+        problems = mem_snapshot._version_problems([vm], {vm.name: effective})
+        assert any("WHPX machine changed" in problem for problem in problems)
+        assert any("page_reporting changed" in problem for problem in problems)
+
+        monkeypatch.setattr(whpx, "running_machine", _returns("q35"))
+        responses["qom-list"] = []
+        assert mem_snapshot._version_problems([vm], {vm.name: effective}) == []
+
     def test_find_snapshots_in_both_default_stores(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

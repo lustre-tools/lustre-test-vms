@@ -30,9 +30,8 @@ from .host_setup import is_macos
 from .vm_state import VMInfo
 
 DEFAULT = True
-DEVICE = (
-    "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on"
-)
+DEVICE_ID = "balloon0"
+DEVICE = f"virtio-balloon-pci,id={DEVICE_ID},free-page-reporting=on,deflate-on-oom=on"
 
 
 def site_default() -> bool:

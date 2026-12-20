@@ -2644,7 +2644,7 @@ def _start_qemu_whpx(
         "-name",
         vm.name,
         "-machine",
-        "q35",
+        whpx.MACHINE,
         "-accel",
         whpx.accel(),
         "-cpu",

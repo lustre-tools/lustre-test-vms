@@ -50,6 +50,7 @@ from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .priv import invoking_user, sudo_run
 
 BACKEND = "whpx"
+MACHINE = "q35"
 
 DEFAULT_STORE = "/mnt/c/ltvm"
 DEFAULT_QEMU = "/mnt/c/Program Files/qemu"
@@ -126,11 +127,21 @@ def accel() -> str:
 
 def running_accel(vm: vm_state.VMInfo) -> str:
     """The WHPX options of the Windows QEMU launched through WSL."""
+    return _running_arg(vm, b"-accel")
+
+
+def running_machine(vm: vm_state.VMInfo) -> str:
+    return _running_arg(vm, b"-machine")
+
+
+def _running_arg(vm: vm_state.VMInfo, option: bytes) -> str:
     argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
     try:
-        return os.fsdecode(argv[argv.index(b"-accel") + 1])
+        return os.fsdecode(argv[argv.index(option) + 1])
     except (ValueError, IndexError) as e:
-        raise WhpxError("cannot find the running QEMU's -accel option") from e
+        raise WhpxError(
+            f"cannot find the running QEMU's {os.fsdecode(option)} option"
+        ) from e
 
 
 def bundled_qemu_dir() -> Path:
