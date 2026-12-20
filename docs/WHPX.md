@@ -199,10 +199,12 @@ per-CPU synthetic timers on the supported Rocky kernels.
 
 `ltvm cluster failover --how freeze` uses the separate stop command from
 patch `0033`. It keeps partition time running while the guest is stopped,
-and restarts the old primary after the takeover. An in-place thaw can
-let the old guest write to a target now held by the partner. With
-`--hold`, the primary stays stopped until failback restarts it. The first
-client must run on another node to drive the takeover.
+and cold-restarts the old primary after takeover. This is a safety
+workaround for an in-place thaw failure observed on both WHPX and native
+KVM. Native Linux resumes QEMU with `SIGCONT`. In the matched ldiskfs
+test, the old primary rewrote both MMP records and both mounts stayed
+read-write. With WHPX `--hold`, the primary stays paused until failback
+restarts it. The first client must run on another node to drive takeover.
 
 ## What a whpx VM cannot do
 
