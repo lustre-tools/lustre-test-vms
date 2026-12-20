@@ -115,3 +115,98 @@ def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
         expected = _frame(slow, a)
         sender.sendall(expected)
         _receive_frame(healthy, expected)
+
+
+def test_relay_completes_frames_and_shuts_down_on_tap_eof(tmp_path):
+    compiler = shutil.which("cc")
+    if not compiler or not Path("/usr/include/linux/if_tun.h").is_file():
+        pytest.skip("requires a C compiler and Linux TAP headers")
+    harness = tmp_path / "relay-test.c"
+    harness.write_text(
+        r"""
+#include <assert.h>
+#include <sys/uio.h>
+
+ssize_t partial_writev(int fd, const struct iovec *iov, int count);
+#define writev partial_writev
+#define main relay_main
+#include "ltvm-taprelay.c"
+#undef main
+#undef writev
+
+static int calls;
+
+ssize_t partial_writev(int fd, const struct iovec *iov, int count)
+{
+    unsigned char data[5];
+    size_t size = 0;
+
+    if (calls++ % 2 == 0) {
+        errno = EINTR;
+        return -1;
+    }
+    for (int i = 0; i < count && size < sizeof(data); ++i) {
+        size_t len = iov[i].iov_len;
+        if (len > sizeof(data) - size)
+            len = sizeof(data) - size;
+        memcpy(data + size, iov[i].iov_base, len);
+        size += len;
+    }
+    return write(fd, data, size);
+}
+
+int main(void)
+{
+    unsigned char first[15] = { 1, 2, 3 };
+    unsigned char second[16] = { 4, 5, 6 };
+    unsigned char got[sizeof(first) + 4];
+    int peers[2], tap[2];
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0);
+    assert(write_frame(peers[0], first, sizeof(first)) == 0);
+    assert(recv(peers[1], got, sizeof(got), MSG_WAITALL) == sizeof(got));
+    assert(memcmp(got, "\0\0\0\x0f", 4) == 0);
+    assert(memcmp(got + 4, first, sizeof(first)) == 0);
+
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, tap) == 0);
+    tapfd = tap[0];
+    assert(write_frame(peers[0], first, sizeof(first)) == 0);
+    assert(write_frame(peers[0], second, sizeof(second)) == 0);
+    assert(shutdown(peers[0], SHUT_WR) == 0);
+    sock_to_tap(peers[1]);
+    assert(read(tap[1], got, sizeof(got)) == sizeof(first));
+    assert(memcmp(got, first, sizeof(first)) == 0);
+    assert(read(tap[1], got, sizeof(got)) == sizeof(second));
+    assert(memcmp(got, second, sizeof(second)) == 0);
+    close(tap[0]);
+    close(tap[1]);
+
+    assert(pipe(tap) == 0);
+    tapfd = tap[0];
+    close(tap[1]);
+    tap_to_sock(&peers[1]);
+    assert(read(peers[0], got, sizeof(got)) == 0);
+    return 0;
+}
+""",
+    )
+    runner = tmp_path / "relay-test"
+    subprocess.run(
+        [
+            compiler,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=alignment",
+            "-fno-sanitize-recover=alignment",
+            "-pthread",
+            "-I",
+            str(whpx.SOURCES),
+            "-o",
+            str(runner),
+            str(harness),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([str(runner)], check=True, timeout=5, capture_output=True)
