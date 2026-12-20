@@ -1,5 +1,6 @@
 """Compile and exercise the WHPX Ethernet helpers without a bridge or sudo."""
 
+import hmac
 import os
 import select
 import shutil
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from ltvm_pkg import whpx
+from ltvm_pkg import whpx, whpx_qmp
 
 
 def _connect(port, receive_buffer=None):
@@ -43,7 +44,8 @@ def _receive_frame(conn, expected):
 
 
 @pytest.fixture
-def switch_port():
+def switch_port(request, tmp_path):
+    secure = getattr(request, "param", False)
     windows_dir = os.environ.get("LTVM_TEST_WHPX_WINDOWS_DIR")
     if not windows_dir:
         pytest.skip("set LTVM_TEST_WHPX_WINDOWS_DIR to a Windows scratch path")
@@ -54,11 +56,13 @@ def switch_port():
         scratch = Path(temp)
         exe = f"ltvm-test-switch-{scratch.name}.exe"
         shutil.copy(whpx.SOURCES / "ltvm-vswitch.cs", scratch / "switch.cs")
+        flags = [] if secure else ["/define:LTVM_TEST_TCP"]
         subprocess.run(
             [
                 str(compiler),
                 "/nologo",
                 "/optimize+",
+                *flags,
                 f"/out:{exe}",
                 "switch.cs",
             ],
@@ -66,8 +70,17 @@ def switch_port():
             check=True,
             capture_output=True,
         )
+        args = [str(scratch / exe), "0"]
+        if secure:
+            key = tmp_path / "uplink.key"
+            key.write_bytes(b"k" * 32)
+            args += [
+                whpx.win_path(scratch / "guest" / "s"),
+                whpx_qmp.wsl_unc_path(key),
+                "0123456789abcdef",
+            ]
         with subprocess.Popen(
-            [str(scratch / exe), "0"],
+            args,
             cwd=scratch,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -124,16 +137,33 @@ def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
         _receive_frame(healthy, expected)
 
 
-def test_switch_acknowledges_relay(switch_port):
-    with _connect(switch_port) as relay:
-        relay.sendall(b"LTVR")
-        _receive_frame(relay, b"LTVA")
+@pytest.mark.parametrize("switch_port", [True], indirect=True)
+def test_switch_authenticates_relay_before_admission(switch_port):
+    key = b"k" * 32
+    client = os.urandom(32)
+    revision = b"0123456789abcdef"
+    for valid in (False, True):
+        with _connect(switch_port) as relay:
+            relay.sendall(client)
+            with relay.makefile("rb") as lines:
+                response = lines.read(64)
+            challenge = client + response[:32] + revision
+            assert response[32:] == hmac.digest(key, b"S" + challenge, "sha256")
+            if valid:
+                relay.sendall(hmac.digest(key, b"R" + challenge, "sha256"))
+                _receive_frame(relay, b"LTVA")
+            else:
+                relay.sendall(bytes(32))
+                assert not relay.recv(1)
 
 
 def test_relay_completes_frames_and_shuts_down_on_tap_eof(tmp_path):
     compiler = shutil.which("cc")
-    if not compiler or not Path("/usr/include/linux/if_tun.h").is_file():
-        pytest.skip("requires a C compiler and Linux TAP headers")
+    if not compiler or not all(
+        Path("/usr/include", header).is_file()
+        for header in ("linux/if_tun.h", "openssl/hmac.h")
+    ):
+        pytest.skip("requires a C compiler, Linux TAP and OpenSSL headers")
     harness = tmp_path / "relay-test.c"
     harness.write_text(
         r"""
@@ -218,6 +248,7 @@ int main(void)
             "-o",
             str(runner),
             str(harness),
+            "-lcrypto",
         ],
         check=True,
         capture_output=True,

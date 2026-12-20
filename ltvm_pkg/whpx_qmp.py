@@ -51,7 +51,7 @@ def credentials_path(socket_path: Path, name: str) -> Path | None:
 
 def create_credentials(socket_path: Path) -> Path:
     """Give one launch a private CA and a certificate for both peers."""
-    _windows_path(socket_path.parent.resolve())
+    wsl_unc_path(socket_path.parent.resolve())
     root = Path(
         tempfile.mkdtemp(
             prefix=f".{socket_path.stem}.qmp-", dir=socket_path.parent
@@ -138,19 +138,19 @@ def create_credentials(socket_path: Path) -> Path:
         raise
 
 
-def _windows_path(directory: Path) -> str:
+def wsl_unc_path(path: Path) -> str:
     result = subprocess.run(
-        ["wslpath", "-w", str(directory)],
+        ["wslpath", "-w", str(path)],
         check=True,
         capture_output=True,
         text=True,
         timeout=5,
     )
-    windows_path = result.stdout.strip().replace(",", ",,")
+    windows_path = result.stdout.strip()
     if not windows_path.lower().startswith(
         ("\\\\wsl.localhost\\", "\\\\wsl$\\")
     ):
-        raise ValueError("QMP credentials must be in the WSL filesystem")
+        raise ValueError(f"{path} must be in the WSL filesystem")
     return windows_path
 
 
@@ -159,7 +159,7 @@ def object_arg(directory: Path) -> str:
         raise ValueError(
             "QMP credentials directory is accessible to other users"
         )
-    windows_path = _windows_path(directory)
+    windows_path = wsl_unc_path(directory).replace(",", ",,")
     return (
         "tls-creds-x509,id=ltvm-qmp,endpoint=server,verify-peer=on,"
         f"dir={windows_path}"

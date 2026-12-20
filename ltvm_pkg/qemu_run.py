@@ -2628,7 +2628,7 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
         problem = whpx.memory_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
-        whpx.ensure_network()
+        guest_socket = whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
     except whpx.WhpxError as e:
         die(f"{vm.name}: {e}")
@@ -2636,7 +2636,9 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
     _prepare_log(vm)
     try:
         with whpx.qmp_credentials(vm) as tls:
-            qemu_args = _whpx_qemu_args(vm, boot_args, kernel_copy, tls)
+            qemu_args = _whpx_qemu_args(
+                vm, boot_args, kernel_copy, tls, guest_socket
+            )
             with open(vm.log_path, "w") as log:
                 pid = whpx.start(vm, qemu_args, log)
     except (OSError, whpx.WhpxError) as e:
@@ -2650,7 +2652,11 @@ def _start_qemu_whpx(vm: VMInfo, boot_args: str, kernel: Path) -> None:
 
 
 def _whpx_qemu_args(
-    vm: VMInfo, boot_args: str, kernel_copy: Path, tls: str
+    vm: VMInfo,
+    boot_args: str,
+    kernel_copy: Path,
+    tls: str,
+    guest_socket: str | None,
 ) -> list[str]:
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     qemu_args = [
@@ -2686,7 +2692,7 @@ def _whpx_qemu_args(
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
         f"cache={vm.cache_mode}",
         "-netdev",
-        whpx.netdev("net0"),
+        whpx.netdev("net0", guest_socket),
         "-device",
         f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
         + speed_device_opts(vm.eth0_speed),
@@ -2698,7 +2704,7 @@ def _whpx_qemu_args(
     for idx, nic, _tap, mac in vm.extra_nics():
         qemu_args += [
             "-netdev",
-            whpx.netdev(f"net{idx}"),
+            whpx.netdev(f"net{idx}", guest_socket),
             "-device",
             f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
             + speed_device_opts(nic.speed),
