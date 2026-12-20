@@ -10,12 +10,20 @@ using System.Threading;
 public static class LtvmVswitch
 {
     const int MaxFrame = 70000;
+    const int MaxQueuedBytes = 4 << 20;
+    const int MaxQueuedFrames = 256;
 
     sealed class Port
     {
-        public Socket Sock;
-        public readonly object Tx = new object();
+        public readonly Socket Sock;
+        public readonly Queue<byte[]> Tx = new Queue<byte[]>();
+        public int QueuedBytes;
         public volatile bool Live = true;
+
+        public Port(Socket sock)
+        {
+            Sock = sock;
+        }
     }
 
     static readonly object TableLock = new object();
@@ -28,23 +36,70 @@ public static class LtvmVswitch
                ((ulong)b[o + 3] << 16) | ((ulong)b[o + 4] << 8) | b[o + 5];
     }
 
-    static void Send(Port p, byte[] buf, int off, int len)
+    static void Enqueue(Port p, byte[] frame)
     {
-        if (!p.Live) return;
+        lock (p.Tx)
+        {
+            if (!p.Live || p.Tx.Count == MaxQueuedFrames ||
+                p.QueuedBytes + frame.Length > MaxQueuedBytes)
+                return;
+            p.Tx.Enqueue(frame);
+            p.QueuedBytes += frame.Length;
+            Monitor.Pulse(p.Tx);
+        }
+    }
+
+    static void ClosePort(Port p)
+    {
+        lock (TableLock)
+        {
+            if (!p.Live) return;
+            p.Live = false;
+            List<Port> keep = new List<Port>(ports);
+            keep.Remove(p);
+            ports = keep.ToArray();
+            List<ulong> gone = new List<ulong>();
+            foreach (KeyValuePair<ulong, Port> kv in macs)
+                if (kv.Value == p) gone.Add(kv.Key);
+            foreach (ulong k in gone) macs.Remove(k);
+        }
+        lock (p.Tx)
+        {
+            p.Tx.Clear();
+            p.QueuedBytes = 0;
+            Monitor.Pulse(p.Tx);
+        }
+        p.Sock.Close();
+    }
+
+    static void WritePort(object arg)
+    {
+        Port p = (Port)arg;
         try
         {
-            lock (p.Tx)
+            for (;;)
             {
-                while (len > 0)
+                byte[] frame;
+                lock (p.Tx)
                 {
-                    int n = p.Sock.Send(buf, off, len, SocketFlags.None);
-                    if (n <= 0) { p.Live = false; return; }
-                    off += n; len -= n;
+                    while (p.Live && p.Tx.Count == 0)
+                        Monitor.Wait(p.Tx);
+                    if (!p.Live) return;
+                    frame = p.Tx.Dequeue();
+                    p.QueuedBytes -= frame.Length;
+                }
+                int sent = 0;
+                while (sent < frame.Length)
+                {
+                    int n = p.Sock.Send(frame, sent, frame.Length - sent, SocketFlags.None);
+                    if (n <= 0) return;
+                    sent += n;
                 }
             }
         }
-        catch (SocketException) { p.Live = false; }
-        catch (ObjectDisposedException) { p.Live = false; }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        finally { ClosePort(p); }
     }
 
     static void Serve(object arg)
@@ -52,7 +107,6 @@ public static class LtvmVswitch
         Port me = (Port)arg;
         byte[] buf = new byte[4 * MaxFrame];
         int have = 0;
-        ulong lastSrc = ulong.MaxValue;
         try
         {
             for (;;)
@@ -70,24 +124,28 @@ public static class LtvmVswitch
                     ulong src = Mac(buf, f + 6);
                     Port dst = null;
                     bool flood = (buf[f] & 1) != 0;
-                    if (src != lastSrc || !flood)
+                    lock (TableLock)
                     {
-                        lock (TableLock)
-                        {
-                            macs[src] = me;
-                            lastSrc = src;
-                            if (!flood && !macs.TryGetValue(Mac(buf, f), out dst)) flood = true;
-                        }
+                        if (!me.Live) return;
+                        macs[src] = me;
+                        if (!flood && !macs.TryGetValue(Mac(buf, f), out dst)) flood = true;
                     }
+                    if (dst == me)
+                    {
+                        off += 4 + len;
+                        continue;
+                    }
+                    byte[] frame = new byte[4 + len];
+                    Buffer.BlockCopy(buf, off, frame, 0, frame.Length);
                     if (flood)
                     {
                         Port[] all = ports;
                         for (int i = 0; i < all.Length; i++)
-                            if (all[i] != me) Send(all[i], buf, off, 4 + len);
+                            if (all[i] != me) Enqueue(all[i], frame);
                     }
-                    else if (dst != me)
+                    else
                     {
-                        Send(dst, buf, off, 4 + len);
+                        Enqueue(dst, frame);
                     }
                     off += 4 + len;
                 }
@@ -100,20 +158,7 @@ public static class LtvmVswitch
         }
         catch (SocketException) { }
         catch (ObjectDisposedException) { }
-        finally
-        {
-            me.Live = false;
-            lock (TableLock)
-            {
-                List<Port> keep = new List<Port>(ports);
-                keep.Remove(me);
-                ports = keep.ToArray();
-                List<ulong> gone = new List<ulong>();
-                foreach (KeyValuePair<ulong, Port> kv in macs) if (kv.Value == me) gone.Add(kv.Key);
-                foreach (ulong k in gone) macs.Remove(k);
-            }
-            try { me.Sock.Close(); } catch (Exception) { }
-        }
+        finally { ClosePort(me); }
     }
 
     public static int Main(string[] args)
@@ -125,29 +170,37 @@ public static class LtvmVswitch
             return 2;
         }
         TcpListener ls = new TcpListener(IPAddress.Loopback, port);
+        ls.ExclusiveAddressUse = true;
         try { ls.Start(64); }
         catch (SocketException e)
         {
             Console.Error.WriteLine("cannot listen on 127.0.0.1:" + port + ": " + e.Message);
             return 1;
         }
+        Console.WriteLine("listening on " + ls.LocalEndpoint);
         for (;;)
         {
             Socket s = ls.AcceptSocket();
             s.NoDelay = true;
             s.SendBufferSize = 1 << 20;
             s.ReceiveBufferSize = 1 << 20;
-            Port p = new Port();
-            p.Sock = s;
+            Port p = new Port(s);
             lock (TableLock)
             {
                 List<Port> all = new List<Port>(ports);
                 all.Add(p);
                 ports = all.ToArray();
             }
-            Thread t = new Thread(Serve);
-            t.IsBackground = true;
-            t.Start(p);
+            try
+            {
+                new Thread(WritePort) { IsBackground = true }.Start(p);
+                new Thread(Serve) { IsBackground = true }.Start(p);
+            }
+            catch (SystemException e)
+            {
+                Console.Error.WriteLine("cannot start switch port: " + e.Message);
+                ClosePort(p);
+            }
         }
     }
 }
