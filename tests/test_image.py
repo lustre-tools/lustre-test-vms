@@ -16,6 +16,12 @@ from ltvm_pkg.target_config import TARGETS_DIR
 from tests.host_marks import x86_host  # noqa: F401
 
 
+@pytest.mark.parametrize("target", ["ubuntu2604", "ubuntu2604-server"])
+def test_ubuntu2604_images_select_gnu_coreutils(target: str) -> None:
+    dockerfile = (TARGETS_DIR / target / "image.Dockerfile").read_text()
+    assert "coreutils-from-gnu coreutils-from-uutils-" in dockerfile
+
+
 def _make_target_config(tmp_path: Path, name: str = "rocky9") -> MagicMock:
     """Return a MagicMock TargetConfig with sensible defaults."""
     tc = MagicMock()
