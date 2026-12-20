@@ -316,6 +316,15 @@ def select(name: str) -> None:
         raise RuntimeError(f"could not select clocksource {name}")
 
 
+def use_kvm_clock() -> None:
+    """Leave the module's clock, or the TSC a guest may have booted on
+    ([host] clock), for kvm-clock, which the module's clock is built on."""
+    if SOURCE.read_text().strip() in ("ltvm", "tsc"):
+        select("kvm-clock")
+    if SOURCE.read_text().strip() != "kvm-clock":
+        raise RuntimeError("--timewarp requires kvm-clock")
+
+
 def save(path: Path, data: dict[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data) + "\n")
@@ -352,10 +361,7 @@ def cleanup(
     state = initial_state()
     if PARAMS.is_dir():
         (PARAMS / "grant").write_text("0")
-    if SOURCE.read_text().strip() == "ltvm":
-        select("kvm-clock")
-    if SOURCE.read_text().strip() != "kvm-clock":
-        raise RuntimeError("--timewarp requires kvm-clock")
+    use_kvm_clock()
     stats: dict[str, Any] = {}
     if PARAMS.is_dir():
         stats["skipped_ns"] = int((PARAMS / "skipped_ns").read_text())
@@ -415,8 +421,7 @@ def reset_clock(*, keep_active: bool = False) -> None:
     try:
         if STATE.exists() or PARAMS.is_dir():
             cleanup(keep_active=keep_active)
-        if SOURCE.read_text().strip() != "kvm-clock":
-            raise RuntimeError("--timewarp requires kvm-clock")
+        use_kvm_clock()
     finally:
         if not keep_active:
             clear_active_if_safe()

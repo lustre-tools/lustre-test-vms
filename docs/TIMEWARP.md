@@ -60,9 +60,11 @@ cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
 configuration and Module.symvers. The guest needs neither headers nor a
 compiler. A missing tree, failed build or rejected module fails the run.
 
-The guest needs kvm-clock, kernel tracepoints and kprobes. The supervisor
-checks `/proc/timer_list` for high resolution timers and a local APIC
-device using `hrtimer_interrupt` in one-shot mode on every online CPU.
+The guest needs kvm-clock, kernel tracepoints and kprobes. A guest that
+booted on the TSC (`[host] clock`) is switched to kvm-clock and stays on
+it after the run. The supervisor checks `/proc/timer_list` for high
+resolution timers and a local APIC device using `hrtimer_interrupt` in
+one-shot mode on every online CPU.
 It refuses active broadcast timers. Use a VM whose idle states leave
 the local timer running, as on the published microVMs. The module rejects
 a kernel enforcing IBT before looking up any function. Some internal

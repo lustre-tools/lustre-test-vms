@@ -1956,10 +1956,23 @@ def test_active_marker_clears_on_setup_exit(
     assert (tmp_path / "clock-stopped").exists()
 
 
+@pytest.mark.parametrize("stale_state", [False, True])
+def test_guest_booted_on_the_tsc_moves_to_kvm_clock(
+    machine: Mock, stale_state: bool
+) -> None:
+    """ltvm boots guests on the TSC where the host's is stable ([host]
+    clock); the module's clock needs kvm-clock under it."""
+    guest.SOURCE.write_text("tsc")
+    if stale_state:
+        guest.save(guest.STATE, guest.initial_state())
+    guest.reset_clock()
+    assert guest.SOURCE.read_text() == "kvm-clock"
+
+
 def test_reset_clears_safe_marker_after_clock_source_error(
     machine: Mock,
 ) -> None:
-    guest.SOURCE.write_text("tsc")
+    guest.SOURCE.write_text("hpet")
     guest.ACTIVE.touch()
     with pytest.raises(RuntimeError, match="kvm-clock"):
         guest.reset_clock()
