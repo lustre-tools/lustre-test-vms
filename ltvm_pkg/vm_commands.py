@@ -4259,6 +4259,18 @@ def cmd_restore(args: argparse.Namespace) -> None:
 # ── set ──────────────────────────────────────────────────
 
 
+def _set_live_memory(vm: VMInfo, mem: int) -> None:
+    if vm.backend != whpx.BACKEND or not is_running(vm):
+        die(f"{vm.name}: --live needs a running WHPX VM")
+    if mem > vm.mem:
+        die(f"{vm.name}: balloon target exceeds its boot size of {vm.mem} MiB")
+    try:
+        qmp_execute(vm.socket_path, "balloon", {"value": mem << 20})
+    except (OSError, RuntimeError) as exc:
+        die(f"{vm.name}: could not set the balloon target: {exc}")
+    print(f"{vm.name}: requested a balloon target of {mem} MiB")
+
+
 def cmd_set(args: argparse.Namespace) -> None:
     """Change the vCPUs, memory, NUMA layout, disk cache or eth0 speed of
     a stopped VM.
@@ -4286,25 +4298,30 @@ def cmd_set(args: argparse.Namespace) -> None:
     kdump = getattr(args, "kdump", None)
     speed_arg = getattr(args, "eth0_speed", None)
     set_kernel = bool(getattr(args, "current_kernel", None))
-    if (
-        not set_kernel
-        and args.vcpus is None
-        and args.mem is None
-        and numa is None
-        and dist_inline is None
-        and dist_file is None
-        and cache is None
-        and shm is None
-        and host_node is None
-        and p2p is None
-        and ksm is None
-        and pin is None
-        and l3 is None
-        and reporting is None
-        and reclaim is None
-        and kdump is None
-        and speed_arg is None
-    ):
+    other_changes = set_kernel or any(
+        value is not None
+        for value in (
+            args.vcpus,
+            numa,
+            dist_inline,
+            dist_file,
+            cache,
+            shm,
+            host_node,
+            p2p,
+            ksm,
+            pin,
+            l3,
+            reporting,
+            reclaim,
+            kdump,
+            speed_arg,
+        )
+    )
+    live = getattr(args, "live", False)
+    if live and (args.mem is None or other_changes):
+        die("--live requires --mem and accepts no other changes")
+    if args.mem is None and not other_changes:
         die(
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
@@ -4337,6 +4354,9 @@ def cmd_set(args: argparse.Namespace) -> None:
     vm_claim.require(args.name, "change")
     with _in_hand([args.name], "set"):
         vm = VMInfo.load(args.name)
+        if live:
+            _set_live_memory(vm, args.mem)
+            return
         if is_running(vm):
             die(f"{vm.name} is running; stop it first (`ltvm stop {vm.name}`)")
         if vm.backend and ksm == "on":

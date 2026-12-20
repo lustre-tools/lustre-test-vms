@@ -690,11 +690,37 @@ def _reserve_mb(name: str, default: int) -> int:
     return default
 
 
-def guest_memory_mb(mem: int, p2p: str) -> int:
+def file_ram_dir(features: frozenset[str] | None = None) -> Path | None:
+    value = _setting("LTVM_WHPX_RAM_DIR", "ram_dir", "").strip()
+    if not value:
+        return None
+    if features is None:
+        ensure_qemu()
+        features = qemu_features()
+    if "file-backed-ram" not in features:
+        raise WhpxError("[whpx] ram_dir requires QEMU with file-backed-ram")
+    path = Path(value).resolve()
+    if not on_windows_drive(path) or not path.is_dir():
+        raise WhpxError("[whpx] ram_dir must be an existing Windows directory")
+    return path
+
+
+def machine(vm: vm_state.VMInfo, ram_dir: Path | None) -> str:
+    if vm.numa_nodes <= 1:
+        if vm.shared_ram:
+            return f"{MACHINE},memory-backend=ram0"
+        if ram_dir is not None:
+            return f"{MACHINE},memory-backend=pc.ram"
+    return MACHINE
+
+
+def guest_memory_mb(mem: int, p2p: str, ram_dir: Path | None = None) -> int:
     """The Windows commit charge before the fixed QEMU startup overhead."""
     from . import p2pmem
 
-    return mem + (p2pmem.parse(p2p).size_mb if p2p else 0)
+    return (mem if ram_dir is None else 0) + (
+        p2pmem.parse(p2p).size_mb if p2p else 0
+    )
 
 
 def _commit_check() -> bool:
@@ -715,9 +741,24 @@ def prepare_memory_check() -> None:
 
 
 def memory_shortfall(
-    sizes: list[int], *, build_helper: bool = True
+    sizes: list[int],
+    *,
+    build_helper: bool = True,
+    ram_files: tuple[Path, int] | None = None,
 ) -> tuple[str, bool] | None:
     """The Windows admission failure and whether it can clear."""
+    if ram_files is not None:
+        path, size_mb = ram_files
+        # Leave one extra MiB per VM for the shared RAM metadata.
+        need_disk = size_mb + len(sizes)
+        disk = shutil.disk_usage(path)
+        free_mb = disk.free >> 20
+        if free_mb < need_disk:
+            return (
+                f"{path} has {free_mb} MiB free; the guest RAM files "
+                f"need {need_disk} MiB",
+                disk.total >> 20 >= need_disk,
+            )
     if not _commit_check():
         return None
     memory = windows_memory(build_helper=build_helper)

@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -55,6 +56,7 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LTVM_WHPX_STORE", str(root))
     monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/qemu")
     monkeypatch.delenv("LTVM_BACKEND", raising=False)
+    monkeypatch.delenv("LTVM_WHPX_RAM_DIR", raising=False)
     return root
 
 
@@ -536,6 +538,67 @@ class TestQemuChoice:
 
 
 class TestWindowsMemory:
+    def test_disk_backing_requires_feature_and_a_windows_directory(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LTVM_WHPX_RAM_DIR", str(store))
+        with pytest.raises(whpx.WhpxError, match="requires QEMU"):
+            whpx.file_ram_dir(frozenset())
+        features = frozenset({"file-backed-ram"})
+        with pytest.raises(whpx.WhpxError, match="Windows directory"):
+            whpx.file_ram_dir(features)
+        monkeypatch.setattr(whpx, "on_windows_drive", _returns(True))
+        assert whpx.file_ram_dir(features) == store
+
+    def test_disk_backed_ram_keeps_startup_and_bar_commit(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "windows_memory",
+            _returns(whpx.WindowsMemory(2700, 50000, 10000, 32000)),
+        )
+        monkeypatch.setattr(
+            whpx.shutil,
+            "disk_usage",
+            _returns(SimpleNamespace(total=4096 << 20, free=4096 << 20)),
+        )
+        assert whpx.guest_memory_mb(1024, "", store) == 0
+        assert whpx.guest_memory_mb(1024, "128M", store) == 128
+        assert whpx.memory_shortfall([0, 0], ram_files=(store, 2048)) is None
+        assert whpx.memory_shortfall([0, 128], ram_files=(store, 2048))
+        verdict = whpx.memory_shortfall([0, 0], ram_files=(store, 4096))
+        assert verdict == (
+            f"{store} has 4096 MiB free; the guest RAM files need 4098 MiB",
+            False,
+        )
+
+    def test_live_memory_sets_balloon_and_preserves_boot_size(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(mem=1024)
+        vm.save()
+        monkeypatch.setattr(vm_commands.vm_claim, "require", _returns(None))
+        monkeypatch.setattr(vm_commands, "is_running", _returns(True))
+        calls = []
+
+        def qmp(path: Path, command: str, args: dict[str, int]) -> None:
+            calls.append((path, command, args))
+
+        monkeypatch.setattr(vm_commands, "qmp_execute", qmp)
+        vm_commands.cmd_set(
+            argparse.Namespace(name=vm.name, live=True, mem=768, vcpus=None)
+        )
+        assert calls == [(vm.socket_path, "balloon", {"value": 768 << 20})]
+        assert VMInfo.load(vm.name).mem == 1024
+        with pytest.raises(SystemExit):
+            vm_commands.cmd_set(
+                argparse.Namespace(
+                    name=vm.name, live=True, mem=2048, vcpus=None
+                )
+            )
+        assert len(calls) == 1
+
     def test_refuses_past_the_commit_limit(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1380,7 +1443,8 @@ class TestLaunch:
         request: pytest.FixtureRequest,
     ) -> tuple[VMInfo, list[str]]:
         seen: list[str] = []
-        incoming = getattr(request, "param", False)
+        incoming = getattr(request, "param", False) is True
+        file_ram = getattr(request, "param", False) == "file"
         monkeypatch.setattr(
             whpx,
             "qemu_features",
@@ -1447,6 +1511,10 @@ class TestLaunch:
         )
         vm.save()
         monkeypatch.setattr(whpx, "prepare_memory_check", _returns())
+        if file_ram:
+            monkeypatch.setattr(
+                whpx, "file_ram_dir", _returns(Path("/mnt/c/ram,files"))
+            )
         plan = qemu_run.prepare_whpx_launch(vm, incoming=incoming)
         qemu_run._start_qemu_whpx(
             vm, plan, "C:/store/guest/s", incoming=incoming
@@ -1471,6 +1539,23 @@ class TestLaunch:
             "id=rootfs,file=C:/s/overlays/co1-single.qcow2,format=qcow2"
         )
         assert "file=C:/s/overlays/co1-single-disk1.img" in drives[1]
+
+    @pytest.mark.parametrize("launched", ["file"], indirect=True)
+    def test_disk_backed_ram_argv(
+        self, launched: tuple[VMInfo, list[str]]
+    ) -> None:
+        vm, argv = launched
+        assert argv[argv.index("-machine") + 1] == "q35,memory-backend=pc.ram"
+        assert mem_snapshot.effective_of(vm)["machine"] == (
+            "q35,memory-backend=pc.ram"
+        )
+        assert (
+            f"memory-backend-win32-shared,id=pc.ram,size={vm.mem}M,"
+            "backing-dir=C:/ram,,files"
+        ) in argv
+        assert any(
+            opt.startswith("memory-backend-ram,id=p2pmem") for opt in argv
+        )
 
     @pytest.mark.parametrize("launched", [True], indirect=True)
     def test_incoming_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
@@ -1545,13 +1630,15 @@ class TestLaunch:
 
             return run
 
+        def prepare(*_args: Any, **_kwargs: Any) -> qemu_run.WhpxLaunch:
+            step("prepare", False)()
+            return qemu_run.WhpxLaunch("whpx", frozenset(), "", "", [], "", {})
+
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
         monkeypatch.setattr(qemu_run, "_launch_lock", launch_lock)
-        monkeypatch.setattr(
-            qemu_run, "prepare_whpx_launch", step("prepare", False)
-        )
+        monkeypatch.setattr(qemu_run, "prepare_whpx_launch", prepare)
         monkeypatch.setattr(whpx, "ensure_network", step("network", False))
         monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
         monkeypatch.setattr(qemu_run, "_start_qemu_whpx", step("spawn", True))

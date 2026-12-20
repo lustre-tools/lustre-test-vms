@@ -2532,13 +2532,18 @@ def build_parser() -> argparse.ArgumentParser:
         "set",
         parents=[common],
         help="Change the vCPUs, memory, NUMA layout, disk cache or "
-        "kernel of a stopped VM (next start)",
+        "kernel of a stopped VM, or balloon a running WHPX VM",
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
     _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
     vsetp.add_argument("--vcpus", type=int, default=None, help="New vCPU count")
     vsetp.add_argument(
         "--mem", type=int, default=None, help="New memory size in MB"
+    )
+    vsetp.add_argument(
+        "--live",
+        action="store_true",
+        help="Use --mem as a balloon target for this running WHPX VM",
     )
     vsetp.add_argument(
         "--numa-nodes",
