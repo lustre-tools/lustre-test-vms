@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -269,6 +270,47 @@ class TestVmProblem:
             mem_snapshot.effective_of(vm)["machine"] == "virt,gic-version=max"
         )
         assert mem_snapshot.unsupported(vm) == []
+
+    def test_create_checks_arm_bundle_before_disk_allocation(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(vm_commands, "SOCKETS", store.parent / "sockets")
+        monkeypatch.setattr(vm_commands, "_handle_existing_vm", _returns(False))
+        monkeypatch.setattr(
+            vm_commands, "_validate_create_bounds", _returns(([], []))
+        )
+        monkeypatch.setattr(vm_commands, "check_tap_collision", _returns())
+        monkeypatch.setattr(vm_commands, "_check_root_size_fits", _returns())
+        monkeypatch.setattr(
+            vm_commands,
+            "_resolve_os_and_kernel",
+            _returns(
+                (
+                    SimpleNamespace(arch="aarch64"),
+                    "root.ext4",
+                    "Image",
+                    "5.14",
+                    "rocky9-64k",
+                    "base",
+                )
+            ),
+        )
+        monkeypatch.setattr(whpx, "host_problem", _returns())
+        monkeypatch.setattr(whpx, "ensure_qemu", _returns())
+        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
+        with pytest.raises(SystemExit):
+            vm_commands.cmd_create(
+                argparse.Namespace(
+                    name="co1-single", backend="whpx", json=False
+                )
+            )
+        assert (
+            "aarch64 guests require the Windows QEMU bundle"
+            in capsys.readouterr().err
+        )
 
     @pytest.mark.parametrize("nic_type", ["tcp", "softroce"])
     def test_stream_nic_is_supported(self, store: Path, nic_type: str) -> None:

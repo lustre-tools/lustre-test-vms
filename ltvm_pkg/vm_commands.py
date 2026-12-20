@@ -2247,8 +2247,6 @@ def cmd_create(args: argparse.Namespace) -> None:
     if _backend_for(args) and (
         shmrdma_flag or any(nic.on_switch for nic in extra_nic_types)
     ):
-        from . import whpx
-
         why = whpx.shared_create_problem(
             shmrdma_flag,
             extra_nic_types,
