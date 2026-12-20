@@ -152,7 +152,7 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
         "page_reporting": page_reporting.wanted(vm),
     }
     if vm.backend == whpx.BACKEND:
-        result["accel"] = whpx.accel()
+        result["accel"] = whpx.accel(disable_nesting=vm.disable_nesting)
     return result
 
 
@@ -196,7 +196,9 @@ def unsupported(vm: VMInfo) -> list[str]:
             why.append(
                 "a whpx guest whose Windows QEMU lacks the snapshot feature"
             )
-        elif "snapshot=off" in whpx.accel().split(","):
+        elif "snapshot=off" in whpx.accel(
+            disable_nesting=vm.disable_nesting
+        ).split(","):
             why.append("a whpx guest with snapshots disabled in accel_options")
     transport = "Windows shared section" if windows else "vhost-user"
     if vm.shmrdma:
@@ -479,7 +481,9 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
                 )
                 if not enabled:
                     out.append(f"{vm.name}: WHPX snapshot mode is unavailable")
-                if whpx.running_accel(vm) != whpx.accel():
+                if whpx.running_accel(vm) != whpx.accel(
+                    disable_nesting=vm.disable_nesting
+                ):
                     out.append(
                         f"{vm.name}: WHPX accelerator settings changed; "
                         "stop and start it first"
