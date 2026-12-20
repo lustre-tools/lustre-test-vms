@@ -982,12 +982,13 @@ that only skips on the shape stops the farm.  `--prep SCRIPT` runs a
 script on every node first (a fail_loc hook, a test of your own).
 docs/FLAKE_FARM.md has the details.
 
-`--timewarp` on a single VM queue (or `create` plus `suite run`)
-skips guest time while the VM is idle: recovery-small ran about 5
-times faster and replay-single about 3.5 times, with the same results.
-Off by default; single x86_64 Rocky 9 or 10 VMs only, no clusters.
-Results record the skipped time, and its runs stay out of the timing
-store.  A phase (setup, a subtest, cleanup) that skips more than
+`--timewarp` skips idle guest time on supported single x86_64 Rocky 9
+or 10 VMs. Cluster jobs and single VMs on unsupported targets or with
+NVMe PI run in ordinary time. The option defaults to off.
+Try `ltvm suite queue --review --subtests-key split --timewarp --dry-run`
+to see the clock mode of each job. Resume keeps the planned modes.
+Results record the skipped time, and only ordinary jobs train the
+timing store. A phase (setup, a subtest, cleanup) that skips more than
 `--timewarp-budget` guest seconds (1800 by default) without
 test-framework progress returns the run to ordinary time, so a hung
 test ends by the queue's deadline; `guard` in timewarp.json names it.
