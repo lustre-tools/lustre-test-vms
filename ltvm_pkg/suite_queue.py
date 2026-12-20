@@ -827,6 +827,7 @@ class Ops:
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
                 timewarp=bool(self.cfg.get("timewarp")),
+                timewarp_budget=self.cfg.get("timewarp_budget"),
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
                 random_seed=seed,
@@ -2642,6 +2643,8 @@ class Queue:
                     else {"incomplete": True}
                 )
             self.save()
+        if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):
+            self.log(f"{vm}: {job['id']}: {tripped}")
         took = _fmt(att["ended"] - att["started"])
         if att.get("uncollected_failure"):
             with self.lock:
@@ -5053,6 +5056,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
+        **(
+            {"timewarp_budget": args.timewarp_budget}
+            if getattr(args, "timewarp_budget", None) is not None
+            else {}
+        ),
         **random_order_config(args),
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
@@ -5964,6 +5972,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "timewarp"
         ):
             die("--resume keeps the queue's own --timewarp setting")
+        budget = getattr(args, "timewarp_budget", None)
+        if budget is not None and budget != saved["config"].get(
+            "timewarp_budget", suite_run.TIMEWARP_BUDGET
+        ):
+            die("--resume keeps the queue's own --timewarp-budget setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
@@ -6079,6 +6092,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
             if cfg.get("timewarp"):
                 die(f"shape {shape}: NVMe PI cannot be used with --timewarp")
+    if cfg.get("timewarp_budget") is not None and not cfg.get("timewarp"):
+        die("--timewarp-budget needs --timewarp")
     if cfg.get("timewarp") and cfg.get("wait_census"):
         die("--wait-census cannot be used with --timewarp")
     if cfg.get("timewarp"):

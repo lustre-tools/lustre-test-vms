@@ -205,6 +205,10 @@ SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
 SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
 SHORT_TIMEOUTS_RC = 3
 
+# Guest seconds a timewarp run may skip between test-framework progress
+# lines before the clock returns to ordinary time.
+TIMEWARP_BUDGET = 1800
+
 
 def timeouts_command(short: bool) -> str:
     """Shell that sets the node's module options for the run's profile;
@@ -288,6 +292,7 @@ def run_script(
     slow: bool = False,
     short_timeouts: bool = False,
     timewarp: bool = False,
+    timewarp_budget: int = TIMEWARP_BUDGET,
     layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
@@ -435,7 +440,8 @@ def run_script(
     ]
     if timewarp:
         lines.append(
-            f"exec python3 {d}/guest.py {d}/run.sh env " + " ".join(run)
+            f"exec python3 {d}/guest.py --budget {int(timewarp_budget)} "
+            f"{d}/run.sh env " + " ".join(run)
         )
         return "\n".join(lines) + "\n"
     if census:
@@ -875,6 +881,23 @@ def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
     return {"incomplete": True}
 
 
+def guard_tripped(stats: dict[str, Any]) -> str | None:
+    """What the timewarp guard did, when it returned the run to
+    ordinary time; None when it did not."""
+    guard = stats.get("guard")
+    if not isinstance(guard, dict) or not isinstance(
+        guard.get("tripped"), dict
+    ):
+        return None
+    tripped = guard["tripped"]
+    return (
+        f"timewarp stopped in {tripped.get('phase')}: it skipped "
+        f"{tripped.get('skipped_ns', 0) / 1e9:.0f}s of guest time without "
+        f"test-framework progress (budget {guard.get('budget_ns', 0) / 1e9:.0f}s)"
+        "; the rest ran on ordinary time"
+    )
+
+
 def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
     """Counts by status, the failures, and the subtests that never got
     a status (the suite stopped during them), from every results.yml
@@ -1284,6 +1307,8 @@ def print_summary(
                 print(
                     "  warning: clock stopped skipping after an I/O tracking allocation failed"
                 )
+            if tripped := guard_tripped(clock):
+                print(f"  warning: {tripped}")
         else:
             print("  timewarp statistics incomplete")
     c = summary["counts"]
@@ -1464,6 +1489,7 @@ def start(
     slow: bool = False,
     short_timeouts: bool = False,
     timewarp: bool = False,
+    timewarp_budget: int | None = None,
     keep_mounted: bool = False,
     reuse: bool = False,
     stop_on_error: str | None = None,
@@ -1533,6 +1559,9 @@ def start(
         slow=slow,
         short_timeouts=short_timeouts,
         timewarp=timewarp,
+        timewarp_budget=(
+            TIMEWARP_BUDGET if timewarp_budget is None else timewarp_budget
+        ),
         layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
@@ -1838,6 +1867,9 @@ def _run_suite(args: argparse.Namespace) -> int:
 
     t = resolve_target(args.target)
     timewarp = getattr(args, "timewarp", False)
+    budget = getattr(args, "timewarp_budget", None)
+    if budget is not None and not timewarp:
+        die("--timewarp-budget needs --timewarp")
     if timewarp and t.kind != "vm":
         die("--timewarp requires a single VM, not a cluster")
     census = getattr(args, "wait_census", False)
@@ -1910,6 +1942,7 @@ def _run_suite(args: argparse.Namespace) -> int:
             slow=args.slow,
             short_timeouts=getattr(args, "short_timeouts", False),
             timewarp=timewarp,
+            timewarp_budget=budget,
             random_seed=seed,
             random_record=order_rec,
             census=census,

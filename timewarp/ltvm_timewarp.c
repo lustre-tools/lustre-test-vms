@@ -105,6 +105,30 @@ static int grant(const char *val, const struct kernel_param *kp)
 static const struct kernel_param_ops grant_ops = { .set = grant };
 module_param_cb(grant, &grant_ops, NULL, 0200);
 
+/* Jumps stop once skipped_ns reaches skip_limit_ns. */
+static unsigned long skip_limit_ns = ULONG_MAX;
+module_param(skip_limit_ns, ulong, 0444);
+
+/* Allow this many more skipped nanoseconds from now; 0 removes the limit. */
+static int budget(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags, ns;
+	int rc = kstrtoul(val, 10, &ns);
+
+	if (rc)
+		return rc;
+	raw_spin_lock_irqsave(&idle_lock, flags);
+	if (!ns || ns > ULONG_MAX - skipped_ns)
+		skip_limit_ns = ULONG_MAX;
+	else
+		skip_limit_ns = skipped_ns + ns;
+	raw_spin_unlock_irqrestore(&idle_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops budget_ops = { .set = budget };
+module_param_cb(budget, &budget_ops, NULL, 0200);
+
 static bool overflow;
 module_param(overflow, bool, 0444);
 
@@ -298,7 +322,8 @@ static bool advance(unsigned int cpu, struct cpumask *stale)
 	s64 delta;
 	int c;
 
-	if (!lease_end || allowed != packets || real_ns() >= lease_end ||
+	if (skipped_ns >= skip_limit_ns ||
+	    !lease_end || allowed != packets || real_ns() >= lease_end ||
 	    READ_ONCE(overflow) || external_connects ||
 	    !cpumask_equal(&halted, cpu_online_mask) ||
 	    need_resched() || running() || iowait() || atomic_read(&inflight))
@@ -332,6 +357,7 @@ static bool advance(unsigned int cpu, struct cpumask *stale)
 	if (delta < 100 * NSEC_PER_USEC)
 		return false;
 	delta = min_t(s64, delta, NSEC_PER_SEC);
+	delta = min_t(u64, delta, skip_limit_ns - skipped_ns);
 	smp_store_release(&skipped_ns, skipped_ns + delta);
 	longest_ns = max_t(unsigned long, longest_ns, delta);
 	jumps++;
