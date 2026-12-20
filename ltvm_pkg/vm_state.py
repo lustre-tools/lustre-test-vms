@@ -1080,16 +1080,33 @@ class VMInfo:
         self.backend_pid = pid
         self._update_field("BACKEND_PID", pid)
 
-    def save_backend_qmp(self) -> None:
+    def record_whpx_launch(
+        self,
+        pid: int,
+        windows_pid: int,
+        epoch: int,
+        port: int,
+        client: str,
+        pipe: str,
+    ) -> None:
+        store = str(self.overlay_path.parent.parent)
         self._update_fields(
             {
-                "BACKEND_QMP_PORT": self.backend_qmp_port,
+                "PID": pid,
+                "BACKEND_PID": windows_pid,
+                "LAST_BOOT": epoch,
+                "BACKEND_STORE": store,
+                "BACKEND_QMP_PORT": port,
                 "BACKEND_QMP_TLS": self.backend_qmp_tls,
+                "WHPX_SHM_CLIENT": client,
+                "WHPX_SHM_PIPE": pipe,
             }
         )
-
-    def update_whpx_shm_control(self, client: str, pipe: str) -> None:
-        self._update_fields({"WHPX_SHM_CLIENT": client, "WHPX_SHM_PIPE": pipe})
+        self.pid = pid
+        self.backend_pid = windows_pid
+        self.last_boot = epoch
+        self.backend_store = store
+        self.backend_qmp_port = port
         self.whpx_shm_client = client
         self.whpx_shm_pipe = pipe
 

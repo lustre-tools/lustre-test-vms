@@ -326,7 +326,7 @@ class TestVmProblem:
         )
         vm.save()
         exe = Path("/mnt/c/windows-bundle-at-launch/shmrdmad.exe")
-        vm.update_whpx_shm_control(str(exe), r"\\.\pipe\rdma")
+        vm.record_whpx_launch(100, 200, 300, 44050, str(exe), r"\\.\pipe\rdma")
         monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/different-bundle")
         vm = VMInfo.load(vm.name)
         eth1 = shmlink.link_of(vm, "eth1")
@@ -639,7 +639,9 @@ def test_switch_upgrade_waits_for_guests(
     monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
     monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
     monkeypatch.setattr(whpx, "_previous_uplink", _returns(True))
-    monkeypatch.setattr(whpx, "network_busy", _returns(busy))
+    monkeypatch.setattr(
+        whpx, "_network_guests", _returns((["legacy"] if busy else [], [], []))
+    )
     monkeypatch.setattr(
         whpx, "_stop_previous_network", lambda *a: stopped.append(a)
     )
@@ -647,6 +649,7 @@ def test_switch_upgrade_waits_for_guests(
     monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("key"))
     monkeypatch.setattr(whpx, "_relay_running", _returns(True))
     monkeypatch.setattr(whpx, "build_switch", _returns(store / "switch.exe"))
+    monkeypatch.setattr(whpx, "build_relay", _returns(store / "relay"))
     monkeypatch.setattr(whpx, "_detached", _returns(None))
     monkeypatch.setattr(whpx, "pin_switch", _returns(None))
     monkeypatch.setattr(whpx, "sudo_run", _returns(None))
@@ -658,21 +661,96 @@ def test_switch_upgrade_waits_for_guests(
         assert stopped == [(44900, switch, relay)]
 
 
-def test_busy_legacy_switch_can_recover_without_changing_guest_transport(
-    store: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("switch_lost", "relay_lost"), [(True, False), (False, True), (True, True)]
+)
+def test_legacy_network_recovers_each_lost_helper(
+    store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch_lost: bool,
+    relay_lost: bool,
 ) -> None:
+    switch = (123, "ltvm-vswitch.exe 44900")
     relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
-    restored: list[object] = []
+    bin_dir = store / "bin"
+    bin_dir.mkdir()
+    for helper in ("ltvm-vswitch.exe", "ltvm-taprelay"):
+        (bin_dir / helper).touch()
+    started: list[list[str]] = []
     monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
     monkeypatch.setattr(whpx, "_uplink_up", _returns(False))
-    monkeypatch.setattr(whpx, "_listening", _returns(False))
-    monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
-    monkeypatch.setattr(whpx, "network_busy", _returns(True))
+    monkeypatch.setattr(whpx, "_listening", _returns(not switch_lost))
+    monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
     monkeypatch.setattr(
-        whpx, "_restore_legacy_switch", lambda *a: restored.append(a)
+        whpx, "_relay_process", _returns(None if relay_lost else relay)
     )
+    monkeypatch.setattr(whpx, "_network_guests", _returns((["co-old"], [], [])))
+    monkeypatch.setattr(whpx, "_set_uplink_tap", _returns())
+    monkeypatch.setattr(whpx, "_previous_uplink", _returns(True))
+
+    class Process:
+        pid = 444
+
+    def detach(args: list[str], _log: Path) -> Process:
+        started.append(args)
+        return Process()
+
+    monkeypatch.setattr(whpx, "_detached", detach)
     assert whpx.ensure_network() is None
-    assert restored == [(44900, relay)]
+    expected = []
+    if switch_lost:
+        expected.append([str(bin_dir / "ltvm-vswitch.exe"), "44900"])
+    if relay_lost:
+        expected.append(
+            [str(bin_dir / "ltvm-taprelay"), "ltvm-whpx44900", "44900"]
+        )
+    assert started == expected
+
+
+def test_unreadable_live_guest_preserves_transport(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vm = _vm(pid=4213)
+    vm.save()
+    monkeypatch.setattr(qemu_run, "is_running", _returns(True))
+    read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == Path("/proc/4213/cmdline"):
+            raise PermissionError("another user owns QEMU")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
+    monkeypatch.setattr(whpx, "_listening", _returns(False))
+    monkeypatch.setattr(whpx, "_relay_process", _returns(None))
+    with pytest.raises(
+        whpx.WhpxError, match="while co1-single may need its old transport"
+    ):
+        whpx.ensure_network()
+
+
+def test_failed_legacy_recovery_reaps_only_new_helpers(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = store / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "ltvm-vswitch.exe").touch()
+    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
+    reaped: list[int] = []
+
+    class Process:
+        pid = 444
+        poll = _returns(1)
+
+        def wait(self) -> None:
+            reaped.append(self.pid)
+
+    monkeypatch.setattr(whpx, "_detached", _returns(Process()))
+    monkeypatch.setattr(whpx, "_previous_uplink", _returns(False))
+    with pytest.raises(whpx.WhpxError, match="did not recover"):
+        whpx._restore_legacy_network(44900, None, relay, Path("tap"))
+    assert reaped == [444]
 
 
 class TestPruneStore:
@@ -1049,6 +1127,19 @@ class TestFeatureGates:
 
 
 class TestLaunch:
+    @pytest.mark.parametrize("port", [-1, 65236, 65536])
+    def test_invalid_saved_port_precedes_credentials(
+        self, monkeypatch: pytest.MonkeyPatch, port: int
+    ) -> None:
+        def create(_socket: Path) -> Path:
+            pytest.fail("credentials created for an invalid port")
+
+        monkeypatch.setattr(whpx_qmp, "create_credentials", create)
+        vm = _vm(backend_qmp_port=port)
+        with pytest.raises(whpx.WhpxError, match="port out of range"):
+            with whpx.qmp_credentials(vm):
+                pytest.fail("invalid QMP port")
+
     def test_launch_requires_credentials(self, store: Path) -> None:
         with (store / "qemu.log").open("w") as log:
             with pytest.raises(whpx.WhpxError, match="fresh QMP credentials"):
@@ -1066,8 +1157,9 @@ class TestLaunch:
             with pytest.raises(whpx.WhpxError, match="44350 is already in use"):
                 whpx.start(vm, ["not-spawned"], log)
 
+    @pytest.mark.parametrize("write_fails", [False, True])
     def test_authenticates_main_and_watch_before_saving(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
+        self, store: Path, monkeypatch: pytest.MonkeyPatch, write_fails: bool
     ) -> None:
         vm = _vm(
             backend_qmp_port=44050,
@@ -1080,6 +1172,12 @@ class TestLaunch:
         class Process:
             pid = 442
             poll = _returns(None)
+
+            def kill(self) -> None:
+                operations.append("kill")
+
+            def wait(self) -> None:
+                operations.append("wait")
 
         class Monitor:
             def __init__(self, addr: whpx_qmp.Address, timeout: float) -> None:
@@ -1102,11 +1200,38 @@ class TestLaunch:
         monkeypatch.setattr(whpx, "win_path", str)
         monkeypatch.setattr(whpx.subprocess, "Popen", popen)
         monkeypatch.setattr(host_dump, "Qmp", Monitor)
+        if write_fails:
+
+            def reject(_vm: VMInfo, fields: dict[str, Any]) -> None:
+                assert fields["PID"] == 442
+                raise OSError("disk full")
+
+            monkeypatch.setattr(VMInfo, "_update_fields", reject)
         with (store / "qemu.log").open("w") as log:
-            assert whpx.start(vm, ["fake-qemu"], log) == (442, 27608)
+            if write_fails:
+                with pytest.raises(OSError, match="disk full"):
+                    whpx.start(vm, ["fake-qemu"], log)
+            else:
+                assert whpx.start(
+                    vm, ["fake-qemu"], log, shm_control=("daemon.exe", "pipe")
+                ) == (442, 27608)
         assert len(pidfiles) == 1 and not pidfiles[0].exists()
-        assert operations == [44050, "close", 44350, "close"]
-        assert VMInfo.load(vm.name).backend_qmp_port == 44050
+        assert operations[:4] == [44050, "close", 44350, "close"]
+        saved = VMInfo.load(vm.name)
+        if write_fails:
+            assert operations[4:] == ["kill", "wait"]
+            assert saved.pid == vm.pid == 0
+            assert saved.backend_pid == 0
+            assert not saved.backend_store
+        else:
+            assert operations[4:] == []
+            assert saved.pid == vm.pid == 442
+            assert saved.backend_pid == 27608
+            assert saved.last_boot > 0
+            assert saved.backend_store == str(store)
+            assert saved.backend_qmp_port == 44050
+            assert saved.whpx_shm_client == "daemon.exe"
+            assert saved.whpx_shm_pipe == "pipe"
 
     def test_authentication_failure_kills_and_reaps_qemu(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -1160,8 +1285,17 @@ class TestLaunch:
         )
         monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
 
-        def start(vm: Any, argv: list[str], log: Any) -> tuple[int, int]:
+        def start(
+            vm: VMInfo,
+            argv: list[str],
+            log: Any,
+            *,
+            shm_control: tuple[str, str],
+        ) -> tuple[int, int]:
             seen.extend(argv)
+            vm.record_whpx_launch(
+                4242, 27608, 1, whpx.qmp_port(vm), *shm_control
+            )
             return 4242, 27608
 
         @contextmanager

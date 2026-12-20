@@ -2796,27 +2796,26 @@ def _start_qemu_whpx(
     if incoming:
         qemu_args += ["-incoming", "defer"]
     _prepare_log(vm)
+    shm_control = ("", "")
+    if shm_endpoints and "shmrdma-control" in features:
+        shm_control = (
+            str((whpx.qemu_dir() / "shmrdmad.exe").resolve()),
+            shm_endpoints.get("", ("", 0))[0],
+        )
     try:
         with whpx.qmp_credentials(vm) as tls:
             qemu_args += ["-object", tls, "-qmp", whpx.monitor_arg(vm)]
             qemu_args += host_dump.qemu_args(vm)
             with open(vm.log_path, "w") as log:
-                pid, windows_pid = whpx.start(
-                    vm, whpx.windows_args(qemu_args), log
+                whpx.start(
+                    vm,
+                    whpx.windows_args(qemu_args),
+                    log,
+                    shm_control=shm_control,
                 )
     except (OSError, whpx.WhpxError) as e:
         die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
 
-    if shm_endpoints and "shmrdma-control" in features:
-        vm.update_whpx_shm_control(
-            str((whpx.qemu_dir() / "shmrdmad.exe").resolve()),
-            shm_endpoints.get("", ("", 0))[0],
-        )
-    elif vm.whpx_shm_client:
-        vm.update_whpx_shm_control("", "")
-    vm.update_pid(pid)
-    vm.update_last_boot(int(time.time()))
-    vm.update_backend_pid(windows_pid)
     if placement is None:
         whpx.pin_vm(vm)
     else:

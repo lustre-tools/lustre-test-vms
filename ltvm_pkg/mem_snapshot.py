@@ -345,12 +345,15 @@ def _put_back(copy: Path, disk: Path, *, sparse: bool) -> None:
     except FileNotFoundError:
         st = None
     tmp.unlink(missing_ok=True)
-    _copy(copy, tmp, sparse=sparse)
-    if st is not None:
-        os.chmod(tmp, st.st_mode & 0o7777)
-        if os.geteuid() == 0:
-            os.chown(tmp, st.st_uid, st.st_gid)
-    os.replace(tmp, disk)
+    try:
+        _copy(copy, tmp, sparse=sparse)
+        if st is not None:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            if os.geteuid() == 0:
+                os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, disk)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _qemu_img(args: list[str]) -> subprocess.CompletedProcess[str]:

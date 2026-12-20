@@ -48,13 +48,13 @@ if os.environ.get("NESTED_PCI_NEEDS_MMIO") == "1":
         sys.exit("the WHPX outer VM needs a QEMU build with nested-mmio")
 start = whpx.start
 
-def start_with_pci(vm, argv, log):
+def start_with_pci(vm, argv, log, **kwargs):
     return start(vm, [
         *argv,
         "-device", "intel-iommu,caching-mode=on,intremap=on,eim=on",
         "-device", "pcie-root-port,id=rp1,chassis=1",
         "-device", "igb,bus=rp1,id=igb0",
-    ], log)
+    ], log, **kwargs)
 
 whpx.start = start_with_pci
 entry = str(Path("ltvm").resolve())
