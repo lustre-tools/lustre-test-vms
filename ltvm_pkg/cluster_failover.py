@@ -39,7 +39,7 @@ HOWS = {
     "kill": "SIGKILL the QEMU process (power loss)",
     "panic": "crash the kernel; a vmcore is saved, then the node reboots",
     "freeze": "SIGSTOP the QEMU process (a hung node); resumed after the "
-    "takeover.  Linux hosts only",
+    "takeover. Native Linux guests only",
     "split-brain": "take the link down while the node runs, then try the "
     "takeover: MMP must refuse it.  Exit 0 when it did",
 }
@@ -331,6 +331,13 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     cluster = ClusterInfo.load(args.name)
     _require(cluster)
     pair = _Pair(cluster, args.node)
+    if args.how == "freeze" and pair.primary.backend:
+        die(
+            "--how freeze requires stopping the QEMU process while guest time "
+            "continues. SIGSTOP cannot suspend the Windows QEMU through its "
+            "WSL stub, and QMP stop with the WHPX clock fix freezes guest "
+            "time, which hides the takeover from MMP"
+        )
     for vm in (pair.primary, pair.partner, pair.client):
         if not is_running(vm):
             die(f"{vm.name} is not running")
@@ -398,6 +405,8 @@ def _unfault(vm: VMInfo, timeout: int) -> None:
         )
         if r.returncode != 0:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
+    elif vm.backend:
+        _qmp(vm, "set_link", name=_NETDEV, up=True)
     else:
         _resume(vm, "freeze")
     _wait_ssh(vm, timeout)

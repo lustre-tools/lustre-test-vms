@@ -33,6 +33,8 @@ static unsigned long jumps, skipped_ns, longest_ns, packets;
 static unsigned long allowed, lease_end;
 static unsigned int external_connects;
 static bool selected;
+static char *base_clock = "kvm-clock";
+static unsigned int ns_per_cycle = 1;
 
 module_param(jumps, ulong, 0444);
 module_param(skipped_ns, ulong, 0444);
@@ -40,10 +42,11 @@ module_param(longest_ns, ulong, 0444);
 module_param(packets, ulong, 0444);
 module_param(vetoes, ulong, 0444);
 module_param(nudges, ulong, 0444);
+module_param(base_clock, charp, 0);
 
 static u64 real_ns(void)
 {
-	return base->read(base);
+	return base->read(base) * ns_per_cycle;
 }
 
 static u64 clock_read(struct clocksource *cs)
@@ -471,13 +474,18 @@ static int __init clock_init(void)
 		return rc;
 	lookup = (void *)kp.addr;
 	unregister_kprobe(&kp);
-	base = (void *)lookup("kvm_clock");
+	if (!strcmp(base_clock, "kvm-clock")) {
+		base = (void *)lookup("kvm_clock");
+	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
+		base = (void *)lookup("hyperv_cs_tsc");
+		ns_per_cycle = 100;
+	}
 	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
 	iowait = (void *)lookup("nr_iowait");
 	running = (void *)lookup("nr_running");
 	call_queue = (void *)lookup("call_single_queue");
 	irq_work_queue = (void *)lookup("raised_list");
-	if (!base || strcmp(base->name, "kvm-clock") || !next_event ||
+	if (!base || strcmp(base->name, base_clock) || !next_event ||
 	    !iowait || !running || !call_queue || !irq_work_queue)
 		return -ENODEV;
 

@@ -49,7 +49,7 @@ def check_platform(target: str, arch: str) -> None:
         or platform.system() != "Linux"
     ):
         raise RuntimeError(
-            "--timewarp requires an x86_64 Rocky 9 or 10 KVM guest"
+            "--timewarp requires an x86_64 Rocky 9 or 10 KVM or WHPX guest"
         )
 
 

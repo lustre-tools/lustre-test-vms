@@ -364,7 +364,8 @@ def test_active_masked_sync_refused_before_suspend(
     state = tmp_path / "state"
     monkeypatch.setattr(guest, "STATE", state)
     monkeypatch.setattr(guest, "check_cmdline", lambda: None)
-    monkeypatch.setattr(guest, "check_timers", lambda: None)
+    monkeypatch.setattr(guest, "check_source", lambda: "kvm-clock")
+    monkeypatch.setattr(guest, "check_timers", lambda source: None)
     suspend = Mock()
     monkeypatch.setattr(guest, "suspend_sync", suspend)
     for mask in ("masked", "masked-runtime"):
@@ -835,7 +836,7 @@ def test_timer_device(
     timers.write_text(data)
     guest.check_timers()
     timers.write_text(data.replace(bad, "broken", 1))
-    with pytest.raises(RuntimeError, match="local APIC"):
+    with pytest.raises(RuntimeError, match="local timer"):
         guest.check_timers()
 
 

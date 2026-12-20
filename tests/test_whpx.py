@@ -196,7 +196,10 @@ class TestVmProblem:
             ({"arch": "aarch64"}, "x86_64 guests only"),
             ({"shmrdma": "x"}, "no shmrdma"),
             ({"disk_dir": "/home/me/disks"}, "not on a Windows drive"),
-            ({"disk_prealloc": "falloc"}, "preallocate"),
+            (
+                {"disk_prealloc": "falloc", "ost_pi": "512"},
+                "needs sparse disks",
+            ),
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
             (
                 {"nics": [NicSpec.parse("passthrough:0000:04:00.0")]},
@@ -402,33 +405,67 @@ class TestQemuChoice:
         _bundle(store)
         assert page_reporting.wanted(_vm())
         assert not page_reporting.wanted(_vm(shmrdma="auto"))
-        assert not guest_reclaim.wanted(_vm(guest_reclaim=True))
+        vm = _vm(guest_reclaim=True)
+        assert guest_reclaim.wanted(vm)
+        assert (
+            guest_reclaim.kernel_args(vm) == f" {guest_reclaim.REPORTING_ORDER}"
+        )
+        assert not guest_reclaim.kernel_args(_vm(page_reporting=False))
 
 
 class TestWindowsMemory:
     def test_refuses_past_the_commit_limit(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(whpx, "commit_mb", _returns((4000, 50000)))
-        problem = whpx.memory_problem(_vm(mem=2048))
+        monkeypatch.setattr(
+            whpx,
+            "windows_memory",
+            _returns(whpx.WindowsMemory(4000, 50000, 10000, 32000)),
+        )
+        verdict = whpx.memory_shortfall([2048])
+        assert verdict is not None
+        problem, fits_when_idle = verdict
         assert problem and "4000 MiB of commit free of 50000" in problem
-        assert whpx.memory_problem(_vm(mem=1024)) is None
-        assert whpx.memory_problem(_vm(mem=1024, p2pmem="1G"))
+        assert fits_when_idle
+        assert whpx.memory_shortfall([1024]) is None
+        assert whpx.memory_shortfall([1024, 1024]) is not None
+        assert whpx.memory_shortfall([whpx.guest_memory_mb(1024, "1G")])
+
+    def test_refuses_under_physical_pressure(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "windows_memory",
+            _returns(whpx.WindowsMemory(20000, 50000, 1200, 32000)),
+        )
+        verdict = whpx.memory_shortfall([1024])
+        assert verdict is not None and "1200 MiB of RAM available" in verdict[0]
+        monkeypatch.setenv("LTVM_WHPX_AVAILABLE_RESERVE_MB", "800")
+        assert whpx.memory_shortfall([1024]) is None
 
     def test_unknown_or_off_admits(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(whpx, "commit_mb", _returns(None))
-        assert whpx.memory_problem(_vm(mem=2048)) is None
-        monkeypatch.setattr(whpx, "commit_mb", _returns((10, 50000)))
+        monkeypatch.setattr(whpx, "windows_memory", _returns(None))
+        assert whpx.memory_shortfall([2048]) is None
+        monkeypatch.setattr(
+            whpx,
+            "windows_memory",
+            _returns(whpx.WindowsMemory(10, 50000, 500, 32000)),
+        )
         monkeypatch.setenv("LTVM_WHPX_COMMIT_CHECK", "off")
-        assert whpx.memory_problem(_vm(mem=2048)) is None
+        assert whpx.memory_shortfall([2048]) is None
 
     def test_commit_from_powershell(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(whpx, "powershell", _returns("2048000 4096000\n"))
-        assert whpx.commit_mb() == (2000, 4000)
+        monkeypatch.setattr(
+            whpx, "powershell", _returns("2048000 4096000 512000 2048000\n")
+        )
+        assert whpx.windows_memory() == whpx.WindowsMemory(
+            2000, 4000, 500, 2000
+        )
 
     def test_working_set_by_windows_pid(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -483,10 +520,14 @@ class TestPruneStore:
         mtime = used.stat().st_mtime_ns
         whpx._touch(used)
         assert used.stat().st_mtime_ns == mtime
-        removed = whpx.prune_store(now + 10)
-        assert removed == [old_qemu]
+        assert whpx.prune_store(now + 10) == []
+        preview = whpx.clean_store(
+            apply=False, now=now + 2 * whpx._PRUNE_GRACE_S
+        )
+        assert {entry.path for entry in preview} == {old, fresh, gone, old_qemu}
+        assert old.exists() and old_qemu.exists()
         removed = whpx.prune_store(now + 2 * whpx._PRUNE_GRACE_S)
-        assert sorted(removed) == sorted([old, fresh, gone])
+        assert sorted(removed) == sorted([old, fresh, gone, old_qemu])
         assert used.exists() and mine.exists()
         whpx._touch(old)
         old.write_text("")
@@ -525,6 +566,18 @@ class TestBackendChoice:
         vm.save()
         assert VMInfo.load("co1-single").backend == "whpx"
 
+    def test_saved_store_and_port_take_priority_over_caller_settings(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(backend_store=str(store), backend_qmp_port=44123)
+        vm.save()
+        monkeypatch.setenv("LTVM_WHPX_STORE", str(store / "different"))
+        monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "55000")
+        vm = VMInfo.load(vm.name)
+        assert vm.overlay_path == store / "overlays" / "co1-single.qcow2"
+        assert whpx.qmp_port(vm) == 44123
+        assert whpx.qmp_endpoint(vm.socket_path) == ("127.0.0.1", 44123)
+
 
 class TestFeatureGates:
     def test_dumps_from_the_host_over_tcp(self, store: Path) -> None:
@@ -535,6 +588,21 @@ class TestFeatureGates:
         port = whpx.qmp_port(vm) + 300
         assert f"tcp:127.0.0.1:{port},server=on,wait=off" in args
         assert "pvpanic" in args
+
+    def test_pi_drives_use_qcow2_and_normal_nvme_stays_raw(
+        self, store: Path
+    ) -> None:
+        vm = _vm(
+            mdt_disks=1, ost_disks=2, ost_pi="mixed", nvme_sizes=[64 << 20]
+        )
+        for disk in vm.disk_paths()[1:]:
+            disk.write_bytes(b"QFI\xfb")
+        vm.nvme_paths()[0].touch()
+        args = qemu_run.nvme_disk_args(vm)
+        assert "format=raw" in args[args.index("-drive") + 1]
+        assert sum("format=qcow2" in arg for arg in args) == 2
+        assert any("logical_block_size=4096" in arg for arg in args)
+        assert any("logical_block_size=512" in arg for arg in args)
 
     def test_dump_is_written_on_windows_and_moved(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -655,7 +723,6 @@ class TestLaunch:
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
-        monkeypatch.setattr(whpx, "memory_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_network", _returns(None))
         monkeypatch.setattr(
             whpx, "cached_kernel", _returns(Path("/mnt/c/s/kernels/vmlinuz-1"))

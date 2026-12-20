@@ -806,6 +806,32 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 removed.append(c)
             except OSError as e:
                 apply_errors.append((c.path, str(e)))
+    if full_scan:
+        from ltvm_pkg import whpx
+
+        try:
+            copies = whpx.clean_store(
+                apply=apply, older_than_days=older_than_days or 0
+            )
+        except OSError as exc:
+            apply_errors.append((whpx.store(), str(exc)))
+            copies = []
+        for entry in copies:
+            candidate = _Candidate(
+                "whpx",
+                "x86_64",
+                "whpx-store",
+                entry.path,
+                entry.bytes,
+                "unused Windows store copy",
+                entry.age_days,
+            )
+            all_candidates.append(candidate)
+            total_bytes += entry.bytes
+            if entry.error:
+                apply_errors.append((entry.path, entry.error))
+            elif apply:
+                removed.append(candidate)
     removed_podman: list[str] = []
     removed_volumes: list[str] = []
     if apply:
@@ -883,6 +909,10 @@ def cmd_prune(args: argparse.Namespace) -> int:
     _print_volumes(volumes)
 
     if not all_candidates:
+        if apply_errors:
+            for p, msg in apply_errors:
+                print(f"  {p}: {msg}", file=sys.stderr)
+            return EXIT_ERROR
         if not podman_dead and not volumes.prune:
             print("Nothing to prune.")
         elif apply:

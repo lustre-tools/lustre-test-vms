@@ -1,0 +1,140 @@
+From bf52a88e7600d7fea72cdb4f31ad6778b77f5f90 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:20:44 -0600
+Subject: [PATCH] block/file-win32: bounce unaligned buffers for unbuffered I/O
+
+---
+ block/file-win32.c | 68 ++++++++++++++++++++++++++++++++++++++++------
+ block/win32-aio.c  |  5 +++-
+ 2 files changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/block/file-win32.c b/block/file-win32.c
+index b63ce1c..cb98462 100644
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -27,6 +27,7 @@
+ #include "qemu/cutils.h"
+ #include "block/block-io.h"
+ #include "block/block_int.h"
++#include "qemu/memalign.h"
+ #include "qemu/module.h"
+ #include "qemu/option.h"
+ #include "block/raw-aio.h"
+@@ -69,7 +70,7 @@ typedef struct BDRVRawReopenState {
+  * Returns the number of bytes handles or -errno in case of an error. Short
+  * reads are only returned if the end of the file is reached.
+  */
+-static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
++static ssize_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+ {
+     size_t offset = 0;
+     int i;
+@@ -90,7 +91,11 @@ static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+                            len, &ret_count, &ov);
+         }
+         if (!ret) {
+-            ret_count = 0;
++            if (!(aiocb->aio_type & QEMU_AIO_WRITE) &&
++                GetLastError() == ERROR_HANDLE_EOF) {
++                break;
++            }
++            return -EIO;
+         }
+         if (ret_count != len) {
+             offset += ret_count;
+@@ -102,15 +107,60 @@ static size_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+     return offset;
+ }
+
++static ssize_t handle_aiocb_aligned(RawWin32AIOData *aiocb)
++{
++    BlockDriverState *bs = aiocb->bs;
++    size_t alignment = bdrv_min_mem_align(bs);
++    bool write = aiocb->aio_type & QEMU_AIO_WRITE;
++    RawWin32AIOData request = *aiocb;
++    struct iovec iov;
++    ssize_t ret;
++    int i;
++
++    if (!(bs->open_flags & BDRV_O_NOCACHE)) {
++        return handle_aiocb_rw(aiocb);
++    }
++    for (i = 0; i < aiocb->aio_niov; i++) {
++        if (!QEMU_IS_ALIGNED((uintptr_t)aiocb->aio_iov[i].iov_base, alignment) ||
++            !QEMU_IS_ALIGNED(aiocb->aio_iov[i].iov_len,
++                             bs->bl.request_alignment)) {
++            break;
++        }
++    }
++    if (i == aiocb->aio_niov) {
++        return handle_aiocb_rw(aiocb);
++    }
++    iov.iov_len = aiocb->aio_nbytes;
++    iov.iov_base = qemu_try_blockalign(bs, iov.iov_len);
++    if (iov.iov_base == NULL) {
++        return -ENOMEM;
++    }
++    if (write) {
++        iov_to_buf(aiocb->aio_iov, aiocb->aio_niov, 0, iov.iov_base, iov.iov_len);
++    }
++    request.aio_iov = &iov;
++    request.aio_niov = 1;
++    ret = handle_aiocb_rw(&request);
++    if (!write && ret > 0) {
++        iov_from_buf(aiocb->aio_iov, aiocb->aio_niov, 0, iov.iov_base, ret);
++    }
++    qemu_vfree(iov.iov_base);
++    return ret;
++}
++
+ static int aio_worker(void *arg)
+ {
+     RawWin32AIOData *aiocb = arg;
+     ssize_t ret = 0;
+-    size_t count;
++    ssize_t count;
+
+     switch (aiocb->aio_type & QEMU_AIO_TYPE_MASK) {
+     case QEMU_AIO_READ:
+-        count = handle_aiocb_rw(aiocb);
++        count = handle_aiocb_aligned(aiocb);
++        if (count < 0) {
++            ret = count;
++            break;
++        }
+         if (count < aiocb->aio_nbytes) {
+             /* A short read means that we have reached EOF. Pad the buffer
+              * with zeros for bytes after EOF. */
+@@ -126,11 +176,11 @@ static int aio_worker(void *arg)
+         }
+         break;
+     case QEMU_AIO_WRITE:
+-        count = handle_aiocb_rw(aiocb);
+-        if (count == aiocb->aio_nbytes) {
+-            ret = 0;
+-        } else {
+-            ret = -EINVAL;
++        count = handle_aiocb_aligned(aiocb);
++        if (count < 0) {
++            ret = count;
++        } else if (count != aiocb->aio_nbytes) {
++            ret = -EIO;
+         }
+         break;
+     case QEMU_AIO_FLUSH:
+diff --git a/block/win32-aio.c b/block/win32-aio.c
+index 6e1b34f..1605cbd 100644
+--- a/block/win32-aio.c
++++ b/block/win32-aio.c
+@@ -142,7 +142,10 @@ BlockAIOCB *win32_aio_submit(BlockDriverState *bs,
+
+     aio_context_ref(waiocb->req_ctx);
+
+-    if (qiov->niov > 1) {
++    if (qiov->niov > 1 ||
++        ((bs->open_flags & BDRV_O_NOCACHE) &&
++         !QEMU_IS_ALIGNED((uintptr_t)qiov->iov[0].iov_base,
++                          bdrv_min_mem_align(bs)))) {
+         waiocb->buf = qemu_try_blockalign(bs, qiov->size);
+         if (waiocb->buf == NULL) {
+             goto out;

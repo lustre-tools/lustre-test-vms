@@ -1413,14 +1413,16 @@ def smp_args(
     return args
 
 
-def _raw_disk_arg(drive_id: str, disk: Path, cache: str, prealloc: str) -> str:
+def _disk_arg(
+    drive_id: str, disk: Path, cache: str, prealloc: str, fmt: str = "raw"
+) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
     zeroes = (
         "discard=ignore,detect-zeroes=off"
         if prealloc
         else "discard=unmap,detect-zeroes=unmap"
     )
-    drive = f"id={drive_id},file={disk},format=raw,if=none,{zeroes}"
+    drive = f"id={drive_id},file={disk},format={fmt},if=none,{zeroes}"
     return f"{drive},cache={cache}" if cache else drive
 
 
@@ -1446,6 +1448,11 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
             die(
                 f"'{vm.name}' attaches the disks of '{vm.disks_from}', "
                 f"which does not exist"
+            )
+        if vm.backend != owner.backend:
+            die(
+                f"'{vm.name}' and '{owner.name}' use different backends: "
+                "Windows and native QEMU cannot share the data disks"
             )
         if not owner.share_disks:
             die(
@@ -1473,7 +1480,7 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         device = f"{blk_driver},drive=disk{n}"
         if shared:
             device += ",share-rw=on"
-        drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
+        drive = _disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
         args += ["-device", device, "-drive", drive]
     return args
 
@@ -1492,7 +1499,7 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _raw_disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
+        drive = _disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
         args += [
             "-drive",
             drive,
@@ -1507,8 +1514,18 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
             disk = vm.disk_path(vm.mdt_disks + n)
             if not disk.exists():
                 die(f"{drive_id} missing for '{vm.name}': {disk}")
-            drive = _raw_disk_arg(
-                drive_id, disk, vm.cache_mode, vm.disk_prealloc
+            if vm.backend:
+                with disk.open("rb") as image:
+                    if image.read(4) != b"QFI\xfb":
+                        die(
+                            f"{disk}: WHPX NVMe PI requires a qcow2 disk. Recreate the VM."
+                        )
+            drive = _disk_arg(
+                drive_id,
+                disk,
+                vm.cache_mode,
+                vm.disk_prealloc,
+                "qcow2" if vm.backend else "raw",
             )
             args += [
                 "-drive",
@@ -1836,11 +1853,20 @@ def launch_qemu(
             die(str(e))
 
     if vm.backend:
-        # Its memory is Windows', which this WSL VM's budget does not
-        # describe, so nothing here is admitted or waited for.
-        with _launch_lock():
-            _start_qemu(vm, incoming=incoming)
-        return
+        deadline = time.monotonic() + wait_seconds
+        waited = False
+        while True:
+            with _launch_lock():
+                problem = whpx.memory_shortfall(
+                    [whpx.guest_memory_mb(vm.mem, vm.p2pmem)]
+                )
+                if problem is None:
+                    _start_qemu(vm, incoming=incoming)
+                    return
+            _launch_wait(
+                vm, _Shortfall(*problem), wait_seconds, deadline, waited
+            )
+            waited = True
 
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
@@ -2097,6 +2123,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
     boot_args += guest_reclaim.kernel_args(vm)
+    if vm.backend:
+        boot_args += " sysctl.net.ipv4.conf.all.arp_notify=1"
     # QEMU places the P2P BAR at the top of the 64-bit window, above the
     # direct map KASLR sizes from RAM, and the P2PDMA core then refuses it.
     if vm.p2pmem:
@@ -2637,10 +2665,17 @@ def _start_qemu_whpx(
             die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
         if incoming and "snapshot" not in whpx.qemu_features():
             die(f"{vm.name}: its Windows QEMU lacks the snapshot feature")
-        problem = whpx.vm_problem(vm) or whpx.memory_problem(vm)
+        problem = whpx.vm_problem(vm)
         if problem:
             die(f"{vm.name}: {problem}")
         _shmrdma_preflight(vm)
+        if vm.cache_mode in ("none", "directsync") and (
+            "direct-file-io" not in whpx.qemu_features()
+        ):
+            die(
+                f"{vm.name}: cache={vm.cache_mode} needs ltvm's Windows QEMU "
+                "with direct-file-io support for the qcow2 root disk"
+            )
         whpx.ensure_network()
         kernel_copy = whpx.cached_kernel(kernel)
         shm_endpoint = whpx.ensure_shmrdmad() if vm.shared_ram else None
