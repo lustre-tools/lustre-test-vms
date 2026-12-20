@@ -573,6 +573,25 @@ class TestWindowsMemory:
             False,
         )
 
+    def test_file_backed_ram_charges_resident_physical_ram(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            whpx,
+            "windows_memory",
+            _returns(whpx.WindowsMemory(20000, 50000, 2800, 32000)),
+        )
+        monkeypatch.setattr(
+            whpx.shutil,
+            "disk_usage",
+            _returns(SimpleNamespace(total=8192 << 20, free=8192 << 20)),
+        )
+        assert whpx.memory_shortfall([0], ram_files=(store, 1024)) is None
+        verdict = whpx.memory_shortfall([0, 0], ram_files=(store, 2048))
+        assert verdict is not None
+        assert "2048 MiB for resident guest RAM" in verdict[0]
+        assert verdict[1]
+
     def test_live_memory_sets_balloon_and_preserves_boot_size(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

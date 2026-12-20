@@ -776,13 +776,23 @@ def memory_shortfall(
             memory.commit_limit_mb - need >= reserve,
         )
     reserve = _reserve_mb("available_reserve_mb", AVAILABLE_RESERVE_MB)
-    if memory.ram_available_mb - overhead < reserve:
+    physical_need = (
+        max(ram_files[1] + sum(sizes), overhead)
+        if ram_files is not None
+        else overhead
+    )
+    if memory.ram_available_mb - physical_need < reserve:
+        reason = (
+            f"allow about {physical_need} MiB for resident guest RAM"
+            if ram_files is not None
+            else f"allow about {physical_need} MiB for QEMU startup"
+        )
         return (
             f"Windows has {memory.ram_available_mb} MiB of RAM available out of "
-            f"{memory.ram_total_mb} MiB; allow about {overhead} MiB for QEMU "
-            f"startup and keep {reserve} MiB available. Stop guests or close "
+            f"{memory.ram_total_mb} MiB; {reason} and keep {reserve} MiB "
+            "available. Stop guests or close "
             "programs to free Windows RAM",
-            memory.ram_total_mb - overhead >= reserve,
+            memory.ram_total_mb - physical_need >= reserve,
         )
     return None
 
