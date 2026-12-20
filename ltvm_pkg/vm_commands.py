@@ -268,6 +268,28 @@ def _console_level_script(vm: VMInfo) -> str:
     )
 
 
+JOURNALD_CONSOLE_CONF = "/run/systemd/journald.conf.d/90-ltvm-console.conf"
+
+
+def _journald_console_script() -> str:
+    """Shell that keeps journald's info messages off the serial console
+    from now until the guest reboots.
+
+    The boot's forward_to_console shows a boot's progress, which
+    wait_for_ssh watches for, but after it every ssh login put about
+    800 bytes on the console, and each byte costs the host a VM exit.
+    Notice and above still go there.  The drop-in is under /run so the
+    next boot shows its progress again; ltvm-power applies it again
+    after a power cycle.  `systemd.journald.max_level_console=` in
+    --kernel-args overrides it.  Best effort, like _nmi_panic_script.
+    """
+    return (
+        f"mkdir -p {os.path.dirname(JOURNALD_CONSOLE_CONF)} && "
+        "printf '[Journal]\\nMaxLevelConsole=notice\\n' "
+        f"> {JOURNALD_CONSOLE_CONF} && systemctl --no-block restart systemd-journald"
+    )
+
+
 # How long a crash trigger waits for the crash kernel to load.  A VM
 # just created or started loads it in the background (see
 # _seed_kdump_boot), which a nested or loaded host can stretch to a
@@ -453,7 +475,11 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         return
     setup = "".join(
         f"{{ {step}; }} >/dev/null 2>&1; "
-        for step in (_nmi_panic_script(vm), _console_level_script(vm))
+        for step in (
+            _nmi_panic_script(vm),
+            _console_level_script(vm),
+            _journald_console_script(),
+        )
         if step
     )
     if host_dump.booted_with(vm):

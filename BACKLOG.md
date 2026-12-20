@@ -104,8 +104,6 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   a periodic tick.  A tick kept for the first halt after work and
   stopped after that would take both, if the subset gain is real.
   Measure on the subset before building anything.
-- **ssh connection reuse set in the image.**  30 to 40% of a cluster
-  subtest's time on trees without Lustre change 69318.
 - **Huge pages under guests.**  78% of guest memory is on 4 KB host
   pages.  Unknown gain; measure.
 - **Strip module DWARF for queue guests**, keeping the originals on

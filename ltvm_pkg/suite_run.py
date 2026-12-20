@@ -229,6 +229,35 @@ def short_timeouts_env(env: list[str] | None) -> list[str]:
     return env
 
 
+# Subtests skipped on clusters until their Lustre fix lands.  The image's
+# ssh connection sharing makes remote commands fast enough to expose
+# them.  replay-single 20b reads the OST's free space before orphan
+# cleanup has freed it (fix under LU-14773, on top of change 69318).
+CLUSTER_RACES = {"replay-single": "20b"}
+
+
+def cluster_race_env(
+    suite: str, env: list[str] | None, only: str | None
+) -> list[str]:
+    """*env* with <SUITE>_EXCEPT for *suite*'s CLUSTER_RACES, unless *env*
+    sets that variable itself or *only* names one of the subtests."""
+    env = list(env or [])
+    tests = CLUSTER_RACES.get(suite)
+    if not tests:
+        return env
+    var = suite.upper().replace("-", "_") + "_EXCEPT"
+    if any(e.startswith(var + "=") for e in env):
+        return env
+    if only and set(tests.split()) & set(only.replace(",", " ").split()):
+        return env
+    print(
+        f"note: skipping {suite} {tests} on a cluster (known race, see "
+        f"suite_run.CLUSTER_RACES); --env {var}= runs it",
+        file=sys.stderr,
+    )
+    return [*env, f"{var}={tests}"]
+
+
 def short_timeouts_run(dest: Path) -> bool:
     """Whether the collected run in *dest* ran with --short-timeouts."""
     try:
@@ -1560,6 +1589,8 @@ def start(
         from .cluster_failover import require_no_moved_facets
 
         require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+    if t.kind == "cluster":
+        env = cluster_race_env(suite, env, only)
     script = run_script(
         run_id,
         libdir,

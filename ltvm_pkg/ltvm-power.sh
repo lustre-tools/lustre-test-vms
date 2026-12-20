@@ -21,6 +21,7 @@ node=${2:-}
 off_secs=${LTVM_POWER_OFF_SECS:-30}
 power_log=/root/ltvm-suite/power
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no)
+journald_dir=/run/systemd/journald.conf.d
 
 case $action in
 off)
@@ -33,10 +34,24 @@ off)
 		echo '<2>ltvm-power: off' > /dev/kmsg
 		nohup sh -c 'sleep 1; echo c > /proc/sysrq-trigger' \
 			> /dev/null 2>&1 < /dev/null &"
+	rc=$?
+	# The image's ssh shares one connection per node; close it now
+	# rather than leave commands to wait on it for the keepalive.
+	ssh -O exit "$node" > /dev/null 2>&1
+	exit $rc
 	;;
 on)
 	for ((i = 0; i < 180; i++)); do
-		ssh "${ssh_opts[@]}" "$node" true 2> /dev/null && exit 0
+		if ssh "${ssh_opts[@]}" "$node" true 2> /dev/null; then
+			# What `ltvm start` does after a boot: journald's info
+			# messages, every ssh login's among them, off the console.
+			ssh "${ssh_opts[@]}" "$node" "mkdir -p $journald_dir &&
+				printf '[Journal]\nMaxLevelConsole=notice\n' \
+				> $journald_dir/90-ltvm-console.conf &&
+				systemctl --no-block restart systemd-journald" \
+				> /dev/null 2>&1
+			exit 0
+		fi
 		sleep 5
 	done
 	echo "ltvm-power: $node did not come back in 900 s" >&2
