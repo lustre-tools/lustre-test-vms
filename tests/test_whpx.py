@@ -507,10 +507,15 @@ class TestFeatureGates:
 
 
 class TestLaunch:
+    def test_launch_requires_credentials(self, store: Path) -> None:
+        with (store / "qemu.log").open("w") as log:
+            with pytest.raises(whpx.WhpxError, match="fresh QMP credentials"):
+                whpx.start(_vm(), ["not-spawned"], log)
+
     def test_rejects_occupied_watch_port_before_spawn(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        vm = _vm(kdump=False)
+        vm = _vm(kdump=False, backend_qmp_tls=".co1-single.qmp-test")
         monkeypatch.setattr(
             whpx, "_listening", lambda port, **_kw: port == whpx.watch_port(vm)
         )
@@ -550,6 +555,35 @@ class TestLaunch:
             assert whpx.start(vm, ["fake-qemu"], log) == 442
         assert operations == [44050, "close", 44350, "close"]
         assert VMInfo.load(vm.name).backend_qmp_port == 44050
+
+    def test_authentication_failure_kills_and_reaps_qemu(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(backend_qmp_tls=".co1-single.qmp-test", kdump=True)
+        operations: list[str] = []
+
+        class Process:
+            poll = _returns(None)
+
+            def kill(self) -> None:
+                operations.append("kill")
+
+            def wait(self) -> None:
+                operations.append("wait")
+
+        def reject(*_a: object, **_kw: object) -> None:
+            raise OSError("authentication failed")
+
+        clock = iter((0.0, 0.0, 31.0))
+        monkeypatch.setattr(whpx.time, "monotonic", lambda: next(clock))
+        monkeypatch.setattr(whpx.time, "sleep", _returns())
+        monkeypatch.setattr(whpx, "_listening", _returns(False))
+        monkeypatch.setattr(whpx.subprocess, "Popen", _returns(Process()))
+        monkeypatch.setattr(host_dump, "Qmp", reject)
+        with (store / "qemu.log").open("w") as log:
+            with pytest.raises(whpx.WhpxError, match="did not authenticate"):
+                whpx.start(vm, ["fake-qemu"], log)
+        assert operations == ["kill", "wait"]
 
     @pytest.fixture
     def launched(
