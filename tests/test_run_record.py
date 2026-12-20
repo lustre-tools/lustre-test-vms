@@ -8,7 +8,6 @@ import gzip
 import io
 import json
 import lzma
-import os
 import re
 import shutil
 import subprocess
@@ -423,7 +422,7 @@ class TestProbeFileId:
         file_id, advised, read = _probe_file_id()
         assert file_id(str(ko)) == bytes(range(20)).hex()
         assert sum(read) <= 65536
-        assert [a[1:] for a in advised] == [(0, 0, os.POSIX_FADV_DONTNEED)]
+        assert [a[1:] for a in advised] == [(0, 0, 4)]
 
     def test_note_past_the_head_reads_the_rest(self, tmp_path: Path) -> None:
         ko = tmp_path / "late.ko"
