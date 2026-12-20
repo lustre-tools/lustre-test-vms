@@ -252,14 +252,19 @@ budgets RAM against free space on that volume and keeps the QEMU
 startup and BAR charges in commit. This works with ordinary RAM and
 the RAM sections shared with shmnet and shmrdma. The files occupy
 about the configured RAM size even for an idle guest. Windows deletes
-them after the last mapping closes. Use a directory on a fast local
-volume and account for paging I/O and guest memory data on that volume.
+them after QEMU unmaps the RAM and closes the backing file. Use a
+directory on a fast local volume and account for paging I/O and guest
+memory data on that volume.
 
 Both modes check measured free Windows commit and available physical
 RAM. A cluster checks the combined startup budget, and each node
 rechecks under the host launch lock. Use `--wait` with `create` or
 `start` when the reserve can recover. Depending on WSL and other host
 activity, the available-RAM reserve can bind first.
+With `ram_dir`, admission budgets the configured guest RAM size as
+resident physical memory in addition to the reserve. A mounted 1 GiB
+server occupied 975 MiB of working set in the measured setup. A BAR
+that uses private memory adds its size to this budget.
 
 The virtio balloon reports free pages to ltvm's QEMU, which can trim
 the working set from both the QEMU and daemon views. Pagefile-backed
