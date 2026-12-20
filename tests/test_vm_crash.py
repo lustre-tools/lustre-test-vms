@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -164,12 +165,29 @@ class TestCrashVmcoreResolution:
         tmp_path: Path,
     ) -> None:
         _seed_vm(tmp_vmdir, "no-core")
-        _build = self._build_mocks(tmp_path, vmcore_path="")
-        # Inject empty stdout so find returns nothing.
-        find_empty = MagicMock(returncode=0, stdout="", stderr="")
+        crash = tmp_path / "crash"
+        crash.mkdir()
+
+        def ssh(
+            _ip: str, cmd: str, **_kwargs: object
+        ) -> subprocess.CompletedProcess:
+            if "find /var/crash" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.run(
+                cmd.replace("/var/crash", shlex.quote(str(crash))),
+                cwd=tmp_path,
+                shell=True,
+                capture_output=True,
+                text=True,
+            )
+
+        def unexpected_copy(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("an empty crash directory should not start scp")
+
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=find_empty),
+            patch("ltvm_pkg.vm_commands.run_ssh", side_effect=ssh),
+            patch("ltvm_pkg.vm_commands.run", side_effect=unexpected_copy),
         ):
             rc = vm_commands.cmd_crash_collect(
                 _args("no-core", outdir=str(tmp_path / "out"))
@@ -864,6 +882,38 @@ class TestHostDumps:
         ids = (got / "kernel-build-id.txt").read_text()
         assert "vmcore_kernel_build_id=unknown" in ids
         assert "crash-tool recipes lustre" in capsys.readouterr().out
+
+    def test_collects_host_dump_that_finishes_during_reboot(
+        self, tmp_vmdir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        arts = self._setup(tmp_path)
+        name = "hd-after-reboot"
+        _seed_vm(tmp_vmdir, name)
+
+        def build_id(_vm: object) -> None:
+            self._dump(name)
+
+        def unexpected_ssh(*_args: object, **_kwargs: object) -> None:
+            pytest.fail(
+                "the completed host dump should not be fetched from the guest"
+            )
+
+        monkeypatch.setattr(vm_commands, "is_running", lambda _: True)
+        monkeypatch.setattr(
+            vm_commands.host_dump, "booted_with", lambda _: True
+        )
+        monkeypatch.setattr(vm_commands, "_vm_kernel_build_id", build_id)
+        monkeypatch.setattr(vm_commands, "run_ssh", unexpected_ssh)
+        monkeypatch.setattr(
+            vm_commands, "resolve_os_artifacts", lambda *_a, **_kw: arts
+        )
+        outdir = tmp_path / "out"
+        assert (
+            vm_commands.cmd_crash_collect(_args(name, outdir=str(outdir)))
+            == EXIT_OK
+        )
+        (core,) = outdir.glob(f"crash-{name}-*/vmcore")
+        assert core.read_bytes() == b"KDUMP   core"
 
     def test_trigger_waits_for_the_host_dump(
         self,
