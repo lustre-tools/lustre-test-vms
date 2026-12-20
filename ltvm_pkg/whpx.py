@@ -46,6 +46,7 @@ from typing import IO, Any
 
 from . import site_config, vm_state
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
+from .nic_spec import NicSpec
 from .priv import invoking_user, sudo_run
 
 BACKEND = "whpx"
@@ -320,15 +321,52 @@ def networking_mode() -> str:
     return r.stdout.strip().lower() if r.returncode == 0 else ""
 
 
+def shm_problem(
+    shmrdma: str, nics: list[NicSpec], numa_nodes: int
+) -> str | None:
+    """Check the shared-memory options for this Windows QEMU."""
+    shared_nics = [nic for nic in nics if nic.on_switch]
+    if not shmrdma and not shared_nics:
+        return None
+    if "shmrdma" not in qemu_features():
+        return (
+            "the whpx backend has no shmrdma or shmnet with this QEMU: "
+            "a build with the shmrdma feature is required for Windows shared RAM"
+        )
+    if shmrdma not in ("", "auto") or any(nic.socket for nic in shared_nics):
+        return (
+            "WHPX shmrdma and shmnet use the Windows daemon, not a Unix socket"
+        )
+    if any(nic.queues > 1 for nic in shared_nics):
+        return "WHPX shmnet supports one queue pair per NIC"
+    if numa_nodes > 1 or any(nic.node is not None for nic in shared_nics):
+        return "WHPX shared-memory devices need a single guest RAM section"
+    return None
+
+
+def shared_create_problem(
+    shmrdma: str, nics: list[NicSpec], numa_nodes: int, dry_run: bool
+) -> str | None:
+    if problem := host_problem():
+        return problem
+    if not dry_run:
+        try:
+            ensure_qemu()
+        except WhpxError as exc:
+            return str(exc)
+    return shm_problem(shmrdma, nics, numa_nodes)
+
+
 def vm_problem(vm: Any) -> str | None:
     """Why *vm* cannot be a WHPX guest, or None."""
     if vm.arch not in ("", "x86_64"):
         return "the whpx backend runs x86_64 guests only"
     for nic in vm.nics:
-        if nic.type not in ("tcp", "softroce"):
+        if nic.type not in ("tcp", "softroce", "shmnet", "shmrdma"):
             return f"the whpx backend has no {nic.type} NICs"
-    if vm.shmrdma or vm.shared_ram:
-        return "the whpx backend has no shmrdma"
+    problem = shm_problem(vm.shmrdma, vm.nics, vm.numa_nodes)
+    if problem:
+        return problem
     if vm.p2pmem:
         return "the whpx backend has no --p2pmem"
     if vm.host_node >= 0:
@@ -638,7 +676,8 @@ def prune_store(now: float | None = None) -> list[Path]:
         for old in root.glob("qemu-*"):
             if old.is_dir() and old != bundled_qemu_dir():
                 shutil.rmtree(old, ignore_errors=True)
-                removed.append(old)
+                if not old.exists():
+                    removed.append(old)
     return removed
 
 
@@ -868,6 +907,51 @@ def _detached(argv: list[str], log: Path) -> subprocess.Popen[bytes]:
             start_new_session=True,
             cwd=_interop_cwd(),
         )
+
+
+def ensure_shmrdmad() -> tuple[str, int]:
+    """Start or find the Windows daemon for this user and QEMU bundle."""
+    exe = qemu_dir() / "shmrdmad.exe"
+    if not exe.is_file():
+        raise WhpxError(f"the Windows QEMU bundle is missing {exe.name}")
+    owner = invoking_user()
+    user = owner[0] if owner else str(os.getuid())
+    identity = hashlib.sha256(
+        os.fsencode(f"{user}/{exe.resolve()}")
+    ).hexdigest()[:24]
+    name = f"ltvm-shmrdma-{identity}"
+    pipe = rf"\\.\pipe\{name}"
+    log = store() / "log" / f"{name}.log"
+
+    def probe() -> int:
+        result = subprocess.run(
+            [str(exe), "--probe", pipe],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=_interop_cwd(),
+        )
+        return int(result.stdout) if result.returncode == 0 else 0
+
+    try:
+        with _lock(name):
+            pid = probe()
+            if pid:
+                return pipe, pid
+            log.parent.mkdir(parents=True, exist_ok=True)
+            daemon = _detached([str(exe), pipe], log)
+            deadline = time.monotonic() + 5
+            while daemon.poll() is None and time.monotonic() < deadline:
+                pid = probe()
+                if pid:
+                    return pipe, pid
+                time.sleep(0.05)
+            if daemon.poll() is None:
+                daemon.kill()
+                daemon.wait()
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise WhpxError(f"could not start Windows shmrdmad: {exc}") from exc
+    raise WhpxError(f"Windows shmrdmad did not open its pipe; see {log}")
 
 
 def _uplink_up() -> bool:

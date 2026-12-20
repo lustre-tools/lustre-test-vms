@@ -61,6 +61,13 @@ def wanted(vm: VMInfo) -> bool:
     if vm.backend:
         from . import whpx
 
+        if vm.shared_ram:
+            if vm.page_reporting:
+                print(
+                    "note: Windows page reporting needs private guest RAM",
+                    file=sys.stderr,
+                )
+            return False
         if "ram-discard" in whpx.qemu_features():
             return True
         if vm.page_reporting:

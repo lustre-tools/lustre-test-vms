@@ -169,6 +169,43 @@ class TestVmProblem:
         problem = whpx.vm_problem(_vm(**fields))
         assert problem and why in problem
 
+    @pytest.mark.parametrize("nic_type", ["tcp", "softroce"])
+    def test_stream_nic_is_supported(self, store: Path, nic_type: str) -> None:
+        assert whpx.vm_problem(_vm(nics=[NicSpec(type=nic_type)])) is None
+
+    @pytest.mark.parametrize("nic_type", ["shmnet", "shmrdma"])
+    def test_shared_nic_needs_feature(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch, nic_type: str
+    ) -> None:
+        vm = _vm(nics=[NicSpec(type=nic_type)])
+        assert "Windows shared RAM" in (whpx.vm_problem(vm) or "")
+        monkeypatch.setattr(whpx, "qemu_features", _returns({"shmrdma"}))
+        assert whpx.vm_problem(vm) is None
+
+    @pytest.mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"shmrdma": "auto"}, None),
+            ({"shmrdma": "/tmp/rdma.sock"}, "Unix socket"),
+            ({"nics": [NicSpec.parse("shmnet:/tmp/net.sock")]}, "Unix socket"),
+            ({"nics": [NicSpec.parse("shmnet:queues=2")]}, "one queue pair"),
+            ({"shmrdma": "auto", "numa_nodes": 2}, "single guest RAM section"),
+        ],
+    )
+    def test_windows_daemon_limits(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fields: dict[str, Any],
+        message: str | None,
+    ) -> None:
+        monkeypatch.setattr(whpx, "qemu_features", _returns({"shmrdma"}))
+        why = whpx.vm_problem(_vm(**fields))
+        if message is None:
+            assert why is None
+        else:
+            assert why and message in why
+
     def test_disk_dir_on_a_windows_drive(self, store: Path) -> None:
         assert whpx.vm_problem(_vm(disk_dir="/mnt/d/disks")) is None
 
@@ -250,6 +287,7 @@ class TestQemuChoice:
         assert not page_reporting.wanted(_vm(page_reporting=True))
         _bundle(store)
         assert page_reporting.wanted(_vm())
+        assert not page_reporting.wanted(_vm(shmrdma="auto"))
         assert not guest_reclaim.wanted(_vm(guest_reclaim=True))
 
 
