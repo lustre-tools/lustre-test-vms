@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .priv import sudo_run
 
+FILES = ("ca-cert.pem", "server-cert.pem", "server-key.pem")
+
 
 @dataclass(frozen=True)
 class Address:
@@ -128,7 +130,7 @@ def create_credentials(socket_path: Path) -> Path:
             )
         for file in ("ca-key.pem", "request.pem", "leaf.cnf"):
             (root / file).unlink()
-        for file in ("server-key.pem", "server-cert.pem", "ca-cert.pem"):
+        for file in FILES:
             (root / file).chmod(0o640)
         # SOCKETS is setgid to ltvm, including for QEMU started by sudo.
         root.chmod(0o750)
@@ -164,6 +166,17 @@ def object_arg(directory: Path) -> str:
         "tls-creds-x509,id=ltvm-qmp,endpoint=server,verify-peer=on,"
         f"dir={windows_path}"
     )
+
+
+def missing_credentials(socket_path: Path, name: str) -> list[str]:
+    path = credentials_path(socket_path, name)
+    if path is None:
+        return list(FILES)
+    return [
+        file
+        for file in FILES
+        if not (path / file).is_file() or not os.access(path / file, os.R_OK)
+    ]
 
 
 def remove_credentials(socket_path: Path, name: str) -> None:

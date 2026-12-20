@@ -36,7 +36,9 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(ms, "run_state", lambda vm: "running")
-    monkeypatch.setattr(ms, "_version_problems", lambda vms, effective: [])
+    monkeypatch.setattr(
+        ms, "_version_problems", lambda vms, effective, builds=None: []
+    )
     monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
     monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
     # GNU cp's --reflink and --sparse are not on macOS; one test below
@@ -417,6 +419,48 @@ class TestRestore:
         vms[1].vcpus = 8
         manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
         with pytest.raises(ms.SnapshotError, match="co1-b: vcpus: 2 -> 8"):
+            ms.restore(manifest, vms)
+        assert host.calls == [] and fake.calls == []
+
+    def test_missing_whpx_prerequisite_preserves_guest_and_disk(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        disk = vms[0].disk_path(1)
+        disk.write_bytes(b"after snapshot")
+        vms[0].backend = "whpx"
+        monkeypatch.setattr(ms.whpx, "host_problem", lambda: "needs openssl")
+        monkeypatch.setattr(ms, "restore_problems", lambda *a, **kw: [])
+        with pytest.raises(
+            ms.SnapshotError, match="prerequisites failed: needs openssl"
+        ):
+            ms.restore(manifest, vms)
+        assert host.calls == [] and fake.calls == []
+        assert disk.read_bytes() == b"after snapshot"
+
+    def test_restore_compares_build_id_with_same_package_version(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, manifest, _host = self._setup(fake, monkeypatch)
+        manifest["whpx_build_id"] = "first"
+        monkeypatch.setattr(ms.whpx, "qemu_build_id", lambda: "second")
+        problems = ms.restore_problems(manifest, vms)
+        assert problems == [
+            "Windows QEMU build-id changed since the snapshot: first -> second"
+        ]
+
+    def test_restore_compares_effective_crash_policy(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import host_dump
+
+        monkeypatch.setattr(host_dump, "site_kdump", lambda: False)
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        assert manifest["nodes"][vms[0].name]["effective"]["kdump"] is False
+        monkeypatch.setattr(host_dump, "site_kdump", lambda: True)
+        with pytest.raises(
+            ms.SnapshotError, match="kdump is True.*False at the snapshot"
+        ):
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
 

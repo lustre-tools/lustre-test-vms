@@ -32,8 +32,10 @@ import csv
 import fcntl
 import functools
 import hashlib
+import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -184,19 +186,26 @@ def qemu_binary() -> str:
     return str(qemu_dir() / _QEMU_EXE)
 
 
-def qemu_features() -> frozenset[str]:
-    """What the QEMU in use can do beyond upstream, from its LTVM-QEMU
-    file: ``ram-discard`` (guest memory given back to Windows) and
-    ``nmi`` and ``snapshot``. A stock QEMU has no such file and none of them."""
+def _qemu_marker() -> dict[str, str]:
     try:
-        text = (qemu_dir() / "LTVM-QEMU").read_text()
-    except OSError:
-        return frozenset()
-    for line in text.splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() == "features":
-            return frozenset(value.split())
-    return frozenset()
+        lines = (qemu_dir() / "LTVM-QEMU").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return {}
+    return {
+        key.strip(): value.strip()
+        for line in lines
+        for key, sep, value in (line.partition("="),)
+        if sep
+    }
+
+
+def qemu_features() -> frozenset[str]:
+    """The ltvm features listed by the selected Windows QEMU."""
+    return frozenset(_qemu_marker().get("features", "").split())
+
+
+def qemu_build_id() -> str:
+    return _qemu_marker().get("build-id", "")
 
 
 def ensure_qemu() -> None:
@@ -245,11 +254,15 @@ def _fetch_qemu(dest: Path) -> None:
     url = _setting("LTVM_WHPX_QEMU_URL", "qemu_url", _QEMU_URL)
     print(f"Fetching ltvm's QEMU {QEMU_VERSION} for Windows (once)...")
     try:
-        r = subprocess.run(
-            ["curl", "-fsSL", url, "-o", str(archive)],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            r = subprocess.run(
+                ["curl", "-fsSL", "--max-time", "180", url, "-o", str(archive)],
+                capture_output=True,
+                text=True,
+                timeout=185,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise WhpxError(f"download of {url} timed out") from exc
         if r.returncode != 0:
             raise WhpxError(
                 f"download of {url} failed (curl rc={r.returncode})"
@@ -490,6 +503,141 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     return None
 
 
+def launch_problem(
+    vm: vm_state.VMInfo, *, incoming: bool = False
+) -> str | None:
+    features = qemu_features()
+    if vm.disable_nesting and "nested-virt" not in features:
+        return "--disable-nesting requires ltvm's Windows QEMU with nested-virt support"
+    if vm.p2pmem and "ivshmem-plain" not in features:
+        return "--p2pmem requires WHPX QEMU with ivshmem-plain"
+    if incoming and "snapshot" not in features:
+        return "its Windows QEMU lacks the snapshot feature"
+    if (
+        vm.cache_mode in ("none", "directsync")
+        and "direct-file-io" not in features
+    ):
+        return (
+            f"cache={vm.cache_mode} needs ltvm's Windows QEMU "
+            "with direct-file-io support for the qcow2 root disk"
+        )
+    return vm_problem(vm)
+
+
+def qemu_tls_problem() -> str | None:
+    """Check for functional GnuTLS support without generating credentials."""
+    try:
+        r = subprocess.run(
+            [
+                qemu_binary(),
+                "-machine",
+                "none",
+                "-nodefaults",
+                "-display",
+                "none",
+                "-object",
+                "tls-creds-x509,id=ltvm-probe,endpoint=server,dir=NUL",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            cwd=_interop_cwd(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"cannot verify Windows QEMU's QMP TLS support: {exc}"
+    if "Unable to access credentials NUL/ca-cert.pem" not in r.stderr:
+        return (
+            "Windows QEMU needs GnuTLS for authenticated QMP: "
+            f"{r.stderr.strip() or 'TLS credential probe returned no diagnostic'}"
+        )
+    return None
+
+
+def check_snapshot_mode(accel_options: str) -> None:
+    """Ask the selected QEMU about WHP capabilities using an empty partition."""
+    argv = [
+        qemu_binary(),
+        "-accel",
+        accel_options,
+        "-machine",
+        MACHINE,
+        "-m",
+        "32",
+        "-display",
+        "none",
+        "-nodefaults",
+        "-no-user-config",
+        "-S",
+        "-qmp",
+        "stdio",
+    ]
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            cwd=_interop_cwd(),
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            stdin, stdout = proc.stdin, proc.stdout
+            pending = bytearray()
+            deadline = time.monotonic() + 10
+
+            def read() -> dict[str, Any]:
+                while b"\n" not in pending:
+                    wait = max(0.0, deadline - time.monotonic())
+                    if not select.select([stdout], [], [], wait)[0]:
+                        raise WhpxError(
+                            "Windows QEMU snapshot capability probe timed out"
+                        )
+                    chunk = os.read(stdout.fileno(), 4096)
+                    if not chunk:
+                        errors.seek(0)
+                        detail = errors.read().decode(errors="replace").strip()
+                        raise WhpxError(
+                            f"Windows QEMU snapshot capability probe exited: {detail}"
+                        )
+                    pending.extend(chunk)
+                line, _, rest = pending.partition(b"\n")
+                pending[:] = rest
+                frame = json.loads(line)
+                if not isinstance(frame, dict):
+                    raise WhpxError("invalid QMP snapshot capability response")
+                return frame
+
+            def send(cmd: str, args: dict[str, str] | None = None) -> None:
+                frame: dict[str, Any] = {"execute": cmd}
+                if args is not None:
+                    frame["arguments"] = args
+                stdin.write(json.dumps(frame).encode() + b"\n")
+                stdin.flush()
+
+            if "QMP" not in read():
+                raise WhpxError("Windows QEMU did not return a QMP greeting")
+            send("qmp_capabilities")
+            if "return" not in read():
+                raise WhpxError("Windows QEMU could not negotiate QMP")
+            send("qom-get", {"path": "/machine", "property": "whpx-snapshot"})
+            if read().get("return") is not True:
+                raise WhpxError(
+                    "the selected Windows QEMU cannot enable snapshot mode on this host"
+                )
+            send("quit")
+            proc.wait(timeout=5)
+        finally:
+            _stop_started(proc)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stdin is not None:
+                proc.stdin.close()
+
+
+def network_launch() -> contextlib.AbstractContextManager[None]:
+    return _lock(f"network-launch-{switch_port()}")
+
+
 def pci_assignment_problem() -> str:
     return (
         "--nic passthrough on WHPX requires a VPCI device backend in QEMU. "
@@ -509,11 +657,11 @@ class WindowsMemory:
     ram_total_mb: int
 
 
-def windows_memory() -> WindowsMemory | None:
+def windows_memory(*, build_helper: bool = True) -> WindowsMemory | None:
     """Windows commit and physical memory in MiB."""
     try:
         try:
-            out = _host_tool("commit", timeout=20)
+            out = _host_tool("commit", timeout=20, build=build_helper)
         except (WhpxError, subprocess.TimeoutExpired, OSError):
             out = powershell(
                 "$o = Get-CimInstance Win32_OperatingSystem; "
@@ -549,18 +697,32 @@ def guest_memory_mb(mem: int, p2p: str) -> int:
     return mem + (p2pmem.parse(p2p).size_mb if p2p else 0)
 
 
-def memory_shortfall(sizes: list[int]) -> tuple[str, bool] | None:
-    """The Windows admission failure and whether it can clear."""
-    if _setting("LTVM_WHPX_COMMIT_CHECK", "commit_check", "on").lower() in (
+def _commit_check() -> bool:
+    return _setting(
+        "LTVM_WHPX_COMMIT_CHECK", "commit_check", "on"
+    ).lower() not in (
         "off",
         "0",
         "no",
         "false",
-    ):
+    )
+
+
+def prepare_memory_check() -> None:
+    if _commit_check():
+        with contextlib.suppress(WhpxError, subprocess.TimeoutExpired, OSError):
+            _host_tool_exe(build=True)
+
+
+def memory_shortfall(
+    sizes: list[int], *, build_helper: bool = True
+) -> tuple[str, bool] | None:
+    """The Windows admission failure and whether it can clear."""
+    if not _commit_check():
         return None
-    memory = windows_memory()
+    memory = windows_memory(build_helper=build_helper)
     if memory is None:
-        return None
+        return ("could not measure Windows commit or available memory", True)
     overhead = len(sizes) * GUEST_OVERHEAD_MB
     need = sum(sizes) + overhead
     reserve = _reserve_mb("commit_reserve_mb", COMMIT_RESERVE_MB)
@@ -1047,11 +1209,13 @@ def _bin() -> Path:
     return store() / "bin"
 
 
-def _host_tool(*args: str, timeout: float | None = None) -> str:
+def _host_tool_exe(*, build: bool) -> Path:
     source = (SOURCES / "ltvm-whpx-host.cs").read_bytes()
     digest = hashlib.sha256(source).hexdigest()[:16]
     exe = _bin() / f"ltvm-whpx-host-{digest}.exe"
     if not exe.exists():
+        if not build:
+            raise WhpxError("the Windows host helper is unavailable")
         with _lock("host-tool"):
             if not exe.exists():
                 exe.parent.mkdir(parents=True, exist_ok=True)
@@ -1067,6 +1231,13 @@ def _host_tool(*args: str, timeout: float | None = None) -> str:
                         timeout=120,
                     )
                     os.replace(tmp, exe)
+    return exe
+
+
+def _host_tool(
+    *args: str, timeout: float | None = None, build: bool = True
+) -> str:
+    exe = _host_tool_exe(build=build)
     result = subprocess.run(
         [str(exe), *args],
         cwd=_interop_cwd(),
@@ -1120,10 +1291,40 @@ def build_switch(port: int) -> Path:
     return exe
 
 
+def _relay_exe() -> Path:
+    version = hashlib.sha256(
+        (SOURCES / "ltvm-taprelay.c").read_bytes()
+    ).hexdigest()[:16]
+    return _bin() / f"ltvm-taprelay-{version}"
+
+
+def relay_build_problem() -> str | None:
+    if _relay_exe().is_file():
+        return None
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        return "building the WHPX relay needs a C compiler"
+    try:
+        r = subprocess.run(
+            [cc, "-x", "c", "-", "-o", os.devnull, "-lcrypto"],
+            input=(
+                "#include <openssl/crypto.h>\n"
+                "int main(void) { return OpenSSL_version_num() == 0; }\n"
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"could not check the WHPX relay compiler: {exc}"
+    if r.returncode:
+        return "building the WHPX relay needs OpenSSL development headers and libcrypto"
+    return None
+
+
 def build_relay() -> Path:
     source = SOURCES / "ltvm-taprelay.c"
-    version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    relay = _bin() / f"ltvm-taprelay-{version}"
+    relay = _relay_exe()
     if relay.exists():
         return relay
     cc = shutil.which("cc") or shutil.which("gcc")
@@ -1134,17 +1335,21 @@ def build_relay() -> Path:
         )
     _bin().mkdir(parents=True, exist_ok=True)
     tmp = relay.with_suffix(f".{os.getpid()}")
-    r = subprocess.run(
-        [cc, "-O2", "-pthread", "-o", str(tmp), str(source), "-lcrypto"],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode != 0:
-        raise WhpxError(
-            f"building ltvm-taprelay failed (it needs OpenSSL development "
-            f"headers and libcrypto): {r.stderr.strip()}"
+    try:
+        r = subprocess.run(
+            [cc, "-O2", "-pthread", "-o", str(tmp), str(source), "-lcrypto"],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
-    os.replace(tmp, relay)
+        if r.returncode != 0:
+            raise WhpxError(
+                f"building ltvm-taprelay failed (it needs OpenSSL development "
+                f"headers and libcrypto): {r.stderr.strip()}"
+            )
+        os.replace(tmp, relay)
+    finally:
+        tmp.unlink(missing_ok=True)
     return relay
 
 

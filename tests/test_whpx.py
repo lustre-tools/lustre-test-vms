@@ -5,6 +5,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import os
+import shutil
+import socket
+import ssl
+import subprocess
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -496,6 +501,23 @@ class TestQemuChoice:
         assert not whpx.bundled_qemu_dir().exists()
         assert not list(store.glob(".qemu*"))
 
+    def test_bundle_download_has_a_deadline_and_removes_partial_zip(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def curl(cmd: list[str], *, timeout: int, **_kw: Any) -> None:
+            assert 0 < timeout <= 185
+            assert cmd[cmd.index("--max-time") + 1] == "180"
+            Path(cmd[-1]).write_bytes(b"partial")
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        monkeypatch.setattr(whpx.subprocess, "run", curl)
+        monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(store / "none"))
+        with pytest.raises(whpx.WhpxError, match="download.*timed out"):
+            whpx.ensure_qemu()
+        assert not list(store.iterdir()) or list(store.iterdir()) == [
+            store / "overlays"
+        ]
+
     def test_page_reporting_follows_the_qemu(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -546,11 +568,14 @@ class TestWindowsMemory:
         monkeypatch.setenv("LTVM_WHPX_AVAILABLE_RESERVE_MB", "800")
         assert whpx.memory_shortfall([1024]) is None
 
-    def test_unknown_or_off_admits(
+    def test_unavailable_memory_is_distinct_from_disabled_admission(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(whpx, "windows_memory", _returns(None))
-        assert whpx.memory_shortfall([2048]) is None
+        assert whpx.memory_shortfall([2048]) == (
+            "could not measure Windows commit or available memory",
+            True,
+        )
         monkeypatch.setattr(
             whpx,
             "windows_memory",
@@ -1041,6 +1066,22 @@ class TestFeatureGates:
         (reason,) = mem_snapshot._version_problems([vm], {vm.name: effective})
         assert "cannot save the guest performance monitor" in reason
 
+    def test_timed_out_version_probe_refuses_whpx_snapshot(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm()
+
+        def time_out(cmd: list[str], *, timeout: int, **_kwargs: Any) -> None:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        monkeypatch.setattr(mem_snapshot.subprocess, "run", time_out)
+        monkeypatch.setattr(host_dump, "booted_with", _returns(False))
+        effective = mem_snapshot.effective_of(vm)
+        effective["kdump"] = True
+        (reason,) = mem_snapshot._version_problems([vm], {vm.name: effective})
+        assert "cannot verify the selected Windows QEMU" in reason
+        assert "timed out" in reason
+
     def test_find_snapshots_in_both_default_stores(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1316,17 +1357,31 @@ class TestLaunch:
         monkeypatch.setattr(whpx, "start", start)
         monkeypatch.setattr(whpx, "qmp_credentials", credentials)
         monkeypatch.setattr(whpx, "pin_vm", _returns(None))
-        monkeypatch.setattr(whpx_placement, "plan_for", _returns(None))
+        monkeypatch.setattr(
+            whpx_placement, "plan_for", _returns(object() if incoming else None)
+        )
+        monkeypatch.setattr(whpx_placement, "apply", _returns(True))
+        if incoming:
+
+            def premature_cont(*args: Any) -> None:
+                pytest.fail(
+                    f"QMP command during pinned incoming startup: {args}"
+                )
+
+            monkeypatch.setattr(vm_commands, "qmp_execute", premature_cont)
         monkeypatch.setattr(Path, "exists", _returns(True))
         vm = _vm(
             mdt_disks=1,
             nics=[NicSpec(type="tcp")],
             nic_ips=["10.0.0.5"],
             p2pmem="64M",
+            kernel="/k/vmlinuz",
         )
         vm.save()
+        monkeypatch.setattr(whpx, "prepare_memory_check", _returns())
+        plan = qemu_run.prepare_whpx_launch(vm, incoming=incoming)
         qemu_run._start_qemu_whpx(
-            vm, "console=ttyS0", Path("/k/vmlinuz"), incoming=incoming
+            vm, plan, "C:/store/guest/s", incoming=incoming
         )
         return vm, seen
 
@@ -1386,17 +1441,126 @@ class TestLaunch:
     def test_p2pmem_requires_build_feature(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
     ) -> None:
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
         monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
-        with pytest.raises(SystemExit):
-            qemu_run._start_qemu_whpx(_vm(p2pmem="64M"), "", Path("/k/vmlinuz"))
-        assert (
-            "--p2pmem requires WHPX QEMU with ivshmem-plain"
-            in capsys.readouterr().err
+        with pytest.raises(
+            whpx.WhpxError,
+            match="--p2pmem requires WHPX QEMU with ivshmem-plain",
+        ):
+            qemu_run.prepare_whpx_launch(_vm(p2pmem="64M"), incoming=False)
+
+    def test_shared_preparation_does_not_take_launch_lock(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import image_store, kernel_store
+
+        vm = _vm()
+        vm.overlay_path.touch()
+        held = False
+        steps = []
+
+        @contextmanager
+        def launch_lock() -> Iterator[None]:
+            nonlocal held
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+        def step(label: str, expected: bool) -> Callable[..., Any]:
+            def run(*_args: Any, **_kw: Any) -> None:
+                assert held is expected, label
+                steps.append(label)
+
+            return run
+
+        monkeypatch.setattr(qemu_run, "is_running", _returns(False))
+        monkeypatch.setattr(image_store, "check_backing", _returns(None))
+        monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
+        monkeypatch.setattr(qemu_run, "_launch_lock", launch_lock)
+        monkeypatch.setattr(
+            qemu_run, "prepare_whpx_launch", step("prepare", False)
         )
+        monkeypatch.setattr(whpx, "ensure_network", step("network", False))
+        monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
+        monkeypatch.setattr(qemu_run, "_start_qemu_whpx", step("spawn", True))
+        qemu_run.launch_qemu(vm)
+        assert steps == ["prepare", "network", "admit", "spawn"]
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires OpenSSL")
+def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("wsl"))
+    vm = _vm()
+    credentials = whpx_qmp.create_credentials(vm.socket_path)
+    wrong_ca = whpx_qmp.create_credentials(vm.socket_path)
+    assert credentials.stat().st_mode & 0o777 == 0o750
+    assert sorted(file.name for file in credentials.iterdir()) == [
+        "ca-cert.pem",
+        "server-cert.pem",
+        "server-key.pem",
+    ]
+    assert all(
+        file.stat().st_mode & 0o777 == 0o640 for file in credentials.iterdir()
+    )
+
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.verify_mode = ssl.CERT_REQUIRED
+    server_tls.load_verify_locations(str(credentials / "ca-cert.pem"))
+    server_tls.load_cert_chain(
+        str(credentials / "server-cert.pem"),
+        str(credentials / "server-key.pem"),
+    )
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(3)
+        port = server.getsockname()[1]
+        accepts: list[bool] = []
+
+        def serve() -> None:
+            for _ in range(3):
+                conn, _addr = server.accept()
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        with server_tls.wrap_socket(
+                            conn, server_side=True
+                        ) as peer:
+                            accepts.append(bool(peer.getpeercert()))
+                            peer.sendall(b"authenticated")
+                    except ssl.SSLError:
+                        accepts.append(False)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        address = whpx_qmp.Address(port, credentials)
+        with address.connect(2) as peer:
+            assert peer.recv(32) == b"authenticated"
+        with pytest.raises(ssl.SSLCertVerificationError):
+            whpx_qmp.Address(port, wrong_ca).connect(2)
+        anonymous = ssl.create_default_context(
+            cafile=str(credentials / "ca-cert.pem")
+        )
+        with pytest.raises(ssl.SSLError):
+            with socket.create_connection(
+                ("127.0.0.1", port), timeout=2
+            ) as conn:
+                with anonymous.wrap_socket(
+                    conn, server_hostname="localhost"
+                ) as peer:
+                    peer.recv(32)
+        thread.join(timeout=4)
+        assert accepts == [True, False, False]
+
+    (credentials / "server-key.pem").unlink()
+    with pytest.raises(FileNotFoundError):
+        address.connect(2)
 
 
 class TestMemoryBudget:
@@ -1454,6 +1618,46 @@ class TestDestroy:
 
 
 class TestDoctor:
+    def test_names_relay_tls_and_selected_bundle_problems(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = _vm(p2pmem="64M", backend_qmp_tls=".co1-single.qmp-missing")
+        executable = store / "qemu-system-x86_64.exe"
+        executable.touch()
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(store))
+        monkeypatch.setattr(whpx, "host_problem", _returns(None))
+        monkeypatch.setattr(whpx, "network_upgrade_pending", _returns(False))
+        monkeypatch.setattr(vm_commands, "is_running", _returns(True))
+        commands = []
+
+        def run(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            commands.append(cmd)
+            if cmd[0] == str(executable):
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "TLS credentials support requires GNUTLS"
+                )
+            assert "-lcrypto" in cmd
+            assert "openssl/crypto.h" in kwargs["input"]
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "cannot find -lcrypto"
+            )
+
+        monkeypatch.setattr(whpx.shutil, "which", _returns("/usr/bin/cc"))
+        monkeypatch.setattr(whpx.subprocess, "run", run)
+        assert vm_commands._check_whpx([vm]) == 4
+        out = capsys.readouterr().out
+        assert "OpenSSL development headers and libcrypto" in out
+        assert "needs GnuTLS" in out
+        assert "--p2pmem requires WHPX QEMU with ivshmem-plain" in out
+        assert "missing or unreadable QMP credentials" in out
+        assert "server-key.pem" in out
+        assert len(commands) == 2
+
     def test_names_a_disk_with_no_vm(
         self, store: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

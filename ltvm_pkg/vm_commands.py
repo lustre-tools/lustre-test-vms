@@ -5091,6 +5091,8 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
 
 def _check_whpx(vms: list[VMInfo]) -> int:
     """A host that has whpx VMs, or makes them by default, can run them."""
+    from . import whpx_qmp
+
     users = [vm.name for vm in vms if vm.backend]
     issues = _whpx_orphans({vm.name for vm in vms})
     if not users and not whpx.site_default():
@@ -5112,10 +5114,42 @@ def _check_whpx(vms: list[VMInfo]) -> int:
         "each other's WHPX processes and Windows disks. Windows account "
         "permissions are the isolation boundary."
     )
+    selected = Path(whpx.qemu_binary())
+    if not problem:
+        if relay_problem := whpx.relay_build_problem():
+            print(f"whpx backend: {relay_problem}")
+            issues += 1
+        if selected.is_file() and selected.parent != whpx.bundled_qemu_dir():
+            if tls_problem := whpx.qemu_tls_problem():
+                print(f"whpx backend: {tls_problem}")
+                issues += 1
     for vm in vms:
-        if vm.backend and not vm.backend_qmp_tls and is_running(vm):
+        if not vm.backend:
+            continue
+        if not problem and selected.is_file():
+            if launch_problem := whpx.launch_problem(vm):
+                print(f"whpx backend ({vm.name}): {launch_problem}")
+                issues += 1
+        if not is_running(vm):
+            continue
+        if not vm.backend_qmp_tls:
             print(f"warning: {vm.name} uses plaintext QMP; restart it for TLS")
             issues += 1
+            continue
+        try:
+            missing = whpx_qmp.missing_credentials(
+                vm.socket_path, vm.backend_qmp_tls
+            )
+        except (OSError, ValueError) as exc:
+            print(f"warning: {vm.name} has invalid QMP credentials: {exc}")
+            issues += 1
+        else:
+            if missing:
+                print(
+                    f"warning: {vm.name} has missing or unreadable QMP credentials "
+                    f"({', '.join(missing)}). Stop and restart it to repair QMP."
+                )
+                issues += 1
     if not problem and whpx.network_upgrade_pending():
         print(
             f"note: the WHPX switch and relay upgrade on port "

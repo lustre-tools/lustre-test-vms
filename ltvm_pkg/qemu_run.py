@@ -1823,7 +1823,11 @@ def _scope_refused(log_path: Path, offset: int) -> bool:
 
 
 def launch_qemu(
-    vm: VMInfo, *, wait_seconds: int = 0, incoming: bool = False
+    vm: VMInfo,
+    *,
+    wait_seconds: int = 0,
+    incoming: bool = False,
+    whpx_launch: WhpxLaunch | None = None,
 ) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
@@ -1855,16 +1859,30 @@ def launch_qemu(
             die(str(e))
 
     if vm.backend:
+        try:
+            prepared = whpx_launch or prepare_whpx_launch(vm, incoming=incoming)
+        except (OSError, whpx.WhpxError) as exc:
+            die(f"{vm.name}: {exc}")
         deadline = time.monotonic() + wait_seconds
         waited = False
         while True:
-            with _launch_lock():
-                problem = whpx.memory_shortfall(
-                    [whpx.guest_memory_mb(vm.mem, vm.p2pmem)]
-                )
-                if problem is None:
-                    _start_qemu(vm, incoming=incoming)
-                    return
+            try:
+                with whpx.network_launch():
+                    guest_socket = whpx.ensure_network()
+                    with _launch_lock():
+                        if is_running(vm):
+                            return
+                        problem = whpx.memory_shortfall(
+                            [whpx.guest_memory_mb(vm.mem, vm.p2pmem)],
+                            build_helper=False,
+                        )
+                        if problem is None:
+                            _start_qemu_whpx(
+                                vm, prepared, guest_socket, incoming=incoming
+                            )
+                            return
+            except (OSError, whpx.WhpxError) as exc:
+                die(f"{vm.name}: {exc}")
             _launch_wait(
                 vm, _Shortfall(*problem), wait_seconds, deadline, waited
             )
@@ -2033,8 +2051,7 @@ def _warn_tick(problem: str) -> None:
         )
 
 
-def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
-    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
+def _boot_args(vm: VMInfo) -> str:
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 
@@ -2148,15 +2165,16 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             "the limit is 2047 bytes"
         )
 
-    # Every refusal comes before the TAPs below: nothing removes them
-    # if launch dies before QEMU starts.
-    if not vm.kernel:
-        die(f"VM '{vm.name}' has no kernel path set — recreate with --target")
-    kernel = Path(vm.kernel)
+    return boot_args
 
-    if vm.backend:
-        _start_qemu_whpx(vm, boot_args, kernel, incoming=incoming)
-        return
+
+def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
+    """Launch native QEMU under the launch lock once memory is admitted."""
+    boot_args = _boot_args(vm)
+    extra_nics = vm.extra_nics()
+    if not vm.kernel:
+        die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
+    kernel = Path(vm.kernel)
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
     shm_daemon = shmrdma.daemon_identity(vm, shm_socks)
@@ -2646,52 +2664,63 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
 
 
-def _start_qemu_whpx(
-    vm: VMInfo, boot_args: str, kernel: Path, *, incoming: bool = False
-) -> None:
-    """Start *vm* as a Windows QEMU on WHPX (see whpx.py).
+@dataclass(frozen=True)
+class WhpxLaunch:
+    accel: str
+    features: frozenset[str]
+    boot_args: str
+    kernel: str
+    disk_args: list[str]
+    standalone_pipe: str
+    shm_endpoints: dict[str, tuple[str, int]]
 
-    Ordinary Ethernet NICs are ports on ltvm-vswitch. Shared-memory
-    devices send their queue and RAM handles to the Windows shmrdmad.
-    """
+
+def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
+    if problem := whpx.host_problem():
+        raise whpx.WhpxError(problem)
+    whpx.ensure_qemu()
+    if problem := whpx.launch_problem(vm, incoming=incoming):
+        raise whpx.WhpxError(problem)
+    if vm.shared_ram:
+        _shmrdma_preflight(vm)
+    boot_args = _boot_args(vm)
+    if not vm.kernel:
+        raise whpx.WhpxError(
+            f"VM '{vm.name}' has no kernel path set. Recreate with --target"
+        )
+    whpx.qmp_port(vm)
+    kernel = whpx.win_path(whpx.cached_kernel(vm.kernel))
+    disk_args = data_disk_args(vm) + nvme_disk_args(vm)
+    standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
+    shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
+    if vm.shmrdma:
+        shm_sockets.add(standalone_pipe)
+    shm_endpoints = {
+        sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
+    }
+    whpx.prepare_memory_check()
+    return WhpxLaunch(
+        whpx.accel(disable_nesting=vm.disable_nesting),
+        whpx.qemu_features(),
+        boot_args,
+        kernel,
+        disk_args,
+        standalone_pipe,
+        shm_endpoints,
+    )
+
+
+def _start_qemu_whpx(
+    vm: VMInfo,
+    plan: WhpxLaunch,
+    guest_socket: str | None,
+    *,
+    incoming: bool = False,
+) -> None:
     from . import p2pmem, whpx_placement
     from .vm_commands import qmp_execute
 
-    problem = whpx.host_problem()
-    if problem:
-        die(f"{vm.name}: {problem}")
-    try:
-        whpx.ensure_qemu()
-        accel = whpx.accel(disable_nesting=vm.disable_nesting)
-        features = whpx.qemu_features()
-        if vm.p2pmem and "ivshmem-plain" not in features:
-            die(f"{vm.name}: --p2pmem requires WHPX QEMU with ivshmem-plain")
-        if incoming and "snapshot" not in features:
-            die(f"{vm.name}: its Windows QEMU lacks the snapshot feature")
-        problem = whpx.vm_problem(vm)
-        if problem:
-            die(f"{vm.name}: {problem}")
-        if vm.shared_ram:
-            _shmrdma_preflight(vm)
-        if vm.cache_mode in ("none", "directsync") and (
-            "direct-file-io" not in features
-        ):
-            die(
-                f"{vm.name}: cache={vm.cache_mode} needs ltvm's Windows QEMU "
-                "with direct-file-io support for the qcow2 root disk"
-            )
-        guest_socket = whpx.ensure_network()
-        kernel_copy = whpx.cached_kernel(kernel)
-        standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
-        shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
-        if vm.shmrdma:
-            shm_sockets.add(standalone_pipe)
-        shm_endpoints = {
-            sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
-        }
-    except whpx.WhpxError as e:
-        die(f"{vm.name}: {e}")
-
+    features, shm_endpoints = plan.features, plan.shm_endpoints
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     machine = whpx.MACHINE
     backend = "memory-backend-win32-shared"
@@ -2720,7 +2749,7 @@ def _start_qemu_whpx(
         "-machine",
         machine,
         "-accel",
-        accel,
+        plan.accel,
         "-cpu",
         "host",
         *smp_args(
@@ -2733,9 +2762,9 @@ def _start_qemu_whpx(
         ),
         *(p2p.args if p2p else []),
         "-kernel",
-        whpx.win_path(kernel_copy),
+        plan.kernel,
         "-append",
-        boot_args,
+        plan.boot_args,
         "-nodefaults",
         "-no-user-config",
         "-nographic",
@@ -2785,10 +2814,10 @@ def _start_qemu_whpx(
     if vm.shmrdma:
         qemu_args += [
             "-device",
-            f"{shm_device(standalone_pipe)},tag=shmrdma" + rdma_bus("eth0"),
+            f"{shm_device(plan.standalone_pipe)},tag=shmrdma"
+            + rdma_bus("eth0"),
         ]
-    qemu_args += data_disk_args(vm)
-    qemu_args += nvme_disk_args(vm)
+    qemu_args += plan.disk_args
     qemu_args += page_reporting.qemu_args(vm)
     placement = whpx_placement.plan_for(vm)
     if incoming or placement is not None:

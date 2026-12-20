@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import disk_floor, disk_reserve, p2pmem, whpx
 from . import mem_snapshot_qmp as qmp
@@ -38,6 +38,9 @@ from .vm_state import (
     VMNotFound,
     qemu_binary_for_arch,
 )
+
+if TYPE_CHECKING:
+    from .qemu_run import WhpxLaunch
 
 FORMAT = 1
 MANIFEST = "manifest.json"
@@ -59,6 +62,9 @@ _VOLATILE = frozenset(
         "pid",
         "backend_pid",
         "backend_qmp_tls",
+        "backend_qmp_port",
+        "whpx_shm_client",
+        "whpx_shm_pipe",
         "last_boot",
         "last_deploy",
         "build_path",
@@ -145,7 +151,7 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
 def effective_of(vm: VMInfo) -> dict[str, Any]:
     """What the host's settings, not the .info, put on the QEMU command
     line in ways a migration stream depends on."""
-    from . import page_reporting
+    from . import host_dump, page_reporting
     from .vm_state import qemu_machine_for_arch
 
     windows = vm.backend == whpx.BACKEND
@@ -156,6 +162,7 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
             else qemu_machine_for_arch(vm.arch or "x86_64")
         ),
         "page_reporting": page_reporting.wanted(vm),
+        "kdump": host_dump.kdump_wanted(vm),
     }
     if windows:
         result["accel"] = whpx.accel(disable_nesting=vm.disable_nesting)
@@ -167,6 +174,13 @@ def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
     now = config_of(vm)
     changes = []
     for key in sorted((set(saved) | set(now)) - _VOLATILE):
+        if (
+            key == "backend_store"
+            and vm.backend == whpx.BACKEND
+            and not saved.get(key)
+        ):
+            # An older record obtained the overlay directory from the host.
+            continue
         if key not in saved:
             # A field newer than the snapshot: fine at its default.
             default = _field_default(key)
@@ -454,6 +468,8 @@ def qemu_build(platform: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"unknown ({e})"
+    if r.returncode != 0:
+        return f"unknown (exit status {r.returncode})"
     lines = (r.stdout or "").splitlines()
     return lines[0].strip() if lines else "unknown"
 
@@ -469,17 +485,30 @@ _VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
 
 
 def _version_problems(
-    vms: list[VMInfo], effective: dict[str, dict[str, Any]]
+    vms: list[VMInfo],
+    effective: dict[str, dict[str, Any]],
+    builds: dict[str, str] | None = None,
 ) -> list[str]:
     """A node whose QEMU is older than the installed one cannot be
     restored by the installed one: refuse it now rather than then."""
+    from . import host_dump
     from .page_reporting import DEVICE_ID
 
     out = []
+    if builds is None:
+        builds = _qemu_builds(vms)
     for vm in vms:
-        version = qemu_build(vm.backend or vm.arch)
+        if host_dump.booted_with(vm) == effective[vm.name]["kdump"]:
+            out.append(
+                f"{vm.name}: crash policy changed since QEMU started; stop and start it first"
+            )
+        version = builds[vm.backend or vm.arch]
         match = _VERSION_RE.search(version)
         if not match:
+            if vm.backend == whpx.BACKEND:
+                out.append(
+                    f"{vm.name}: cannot verify the selected Windows QEMU: {version}"
+                )
             continue
         try:
             info = qmp.default_qmp(vm, "query-version")
@@ -639,11 +668,29 @@ def create(
         if snapshot_dir(kind, name, tag).exists():
             raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
         effective = {vm.name: effective_of(vm) for vm in vms}
-        versions = _version_problems(vms, effective)
+        builds = _qemu_builds(vms)
+        build_id = whpx.qemu_build_id() if backend else ""
+        versions = _version_problems(vms, effective, builds)
+        if backend and (
+            not build_id or not builds[backend].endswith(f" {build_id})")
+        ):
+            versions.append(
+                "the Windows QEMU bundle must carry a matching build-id in LTVM-QEMU and --version"
+            )
         if versions:
             raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
         return _create(
-            kind, name, vms, tag, final, cluster, log, effective, floor
+            kind,
+            name,
+            vms,
+            tag,
+            final,
+            cluster,
+            log,
+            effective,
+            floor,
+            builds,
+            build_id,
         )
 
 
@@ -708,6 +755,8 @@ def _create(
     log: Callable[[str], None],
     effective: dict[str, dict[str, Any]],
     floor: int,
+    builds: dict[str, str],
+    build_id: str,
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -790,7 +839,8 @@ def _create(
         "tag": tag,
         "created": int(time.time()),
         "mapped_ram": mapped,
-        "qemu": _qemu_builds(vms),
+        "qemu": builds,
+        **({"whpx_build_id": build_id} if build_id else {}),
         "root_id": root_id,
         "root_snapshot": qmp.root_snapshot_name(root_id),
         "nodes": {
@@ -974,6 +1024,13 @@ def restore_problems(
                 f"disk copy {disk['copy']} is {copy.stat().st_size} bytes, "
                 f"the snapshot wrote {disk['bytes']}"
             )
+    if saved_id := manifest.get("whpx_build_id"):
+        selected_id = whpx.qemu_build_id()
+        if saved_id != selected_id:
+            out.append(
+                "Windows QEMU build-id changed since the snapshot: "
+                f"{saved_id} -> {selected_id or 'missing'}"
+            )
     for arch, built in (manifest.get("qemu") or {}).items():
         running = qemu_build(arch)
         if running != built:
@@ -982,6 +1039,74 @@ def restore_problems(
             )
     out += [f"{vm.name}: {why}" for vm in vms for why in unsupported(vm)]
     return out
+
+
+def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, WhpxLaunch]:
+    from . import host_dump, whpx_qmp
+    from .qemu_run import _prepare_log, is_running, prepare_whpx_launch
+
+    plans = {}
+    ports: set[int] = set()
+    accelerators = set()
+    for vm in vms:
+        if vm.backend != whpx.BACKEND:
+            continue
+        try:
+            plan = prepare_whpx_launch(vm, incoming=True)
+            _prepare_log(vm)
+            active = is_running(vm)
+            monitors = [False] if host_dump.kdump_wanted(vm) else [False, True]
+            for watch in monitors:
+                addr = whpx.monitor_address(vm, watch=watch)
+                if addr.port in ports:
+                    raise whpx.WhpxError(
+                        f"restore requests QMP port {addr.port} twice"
+                    )
+                ports.add(addr.port)
+                if not whpx._listening(addr.port, timeout=0.1):
+                    continue
+                if not active or (watch and not host_dump.booted_with(vm)):
+                    raise whpx.WhpxError(f"QMP port {addr.port} is occupied")
+                # The live watcher holds its connection, so query only the main monitor.
+                if not watch:
+                    with contextlib.closing(
+                        host_dump.Qmp(addr, timeout=2)
+                    ) as conn:
+                        if (
+                            conn.execute("query-name", timeout=2).get("name")
+                            != vm.name
+                        ):
+                            raise whpx.WhpxError(
+                                f"QMP port {addr.port} belongs to another guest"
+                            )
+            creds = whpx_qmp.create_credentials(vm.socket_path)
+            try:
+                whpx_qmp.object_arg(creds)
+            finally:
+                whpx_qmp.remove_credentials(vm.socket_path, creds.name)
+            plans[vm.name] = plan
+            if plan.accel not in accelerators:
+                whpx.check_snapshot_mode(plan.accel)
+                accelerators.add(plan.accel)
+        except (
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            SystemExit,
+        ) as exc:
+            raise SnapshotError(
+                f"{vm.name}: restore launch prerequisites failed: {exc}"
+            ) from exc
+    if plans:
+        try:
+            with whpx.network_launch():
+                whpx.ensure_network()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise SnapshotError(
+                f"WHPX network unavailable before restore: {exc}"
+            ) from exc
+    return plans
 
 
 def restore(
@@ -995,11 +1120,23 @@ def restore(
     """Bring *vms* back to *manifest*'s state and resume them; return
     the timings."""
     with _locked(vms, "restore"):
+        if any(vm.backend == whpx.BACKEND for vm in vms):
+            try:
+                if reason := whpx.host_problem():
+                    raise whpx.WhpxError(reason)
+                whpx.ensure_qemu()
+                if reason := whpx.qemu_tls_problem():
+                    raise whpx.WhpxError(reason)
+            except (OSError, whpx.WhpxError) as exc:
+                raise SnapshotError(
+                    f"WHPX restore launch prerequisites failed: {exc}"
+                ) from exc
         problems = restore_problems(manifest, vms, cluster=cluster)
         if problems:
             raise SnapshotError(
                 "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
             )
+        plans = _prepare_whpx_restore(vms)
         where = snapshot_dir(
             manifest["kind"], manifest["name"], manifest["tag"]
         )
@@ -1012,7 +1149,7 @@ def restore(
                 vms, paths, saving=False, floor=disk_floor.floor_of({})
             ) as ram:
                 copied = time.monotonic() - t0
-                timings = _restore(manifest, vms, wait_seconds, ram)
+                timings = _restore(manifest, vms, wait_seconds, ram, plans)
         except OSError as e:
             raise SnapshotError(f"restore failed: {e}") from e
         if ram != paths:
@@ -1031,6 +1168,7 @@ def _restore(
     vms: list[VMInfo],
     wait_seconds: int,
     ram: dict[str, Path],
+    plans: dict[str, WhpxLaunch],
 ) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
 
@@ -1065,14 +1203,23 @@ def _restore(
     errors = _parallel(vms, apply_root) + _parallel(manifest["disks"], put_disk)
     if errors:
         raise SnapshotError(
-            "restore failed, the nodes are stopped: " + "; ".join(errors)
+            "restore failed after starting disk rollback. The nodes are stopped. "
+            + "; ".join(errors)
         )
     timings["disks_s"] = round(time.monotonic() - t, 2)
 
     t = time.monotonic()
     try:
         for vm in vms:
-            launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
+            if vm.name in plans:
+                launch_qemu(
+                    vm,
+                    wait_seconds=wait_seconds,
+                    incoming=True,
+                    whpx_launch=plans[vm.name],
+                )
+            else:
+                launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
         timings["launch_s"] = round(time.monotonic() - t, 2)
         t = time.monotonic()
         qmp.load_all(
@@ -1102,12 +1249,18 @@ def _restore(
         if isinstance(e, SystemExit):
             # launch_qemu has printed why (host memory, most often).
             raise SnapshotError(
-                f"restore failed, {state} (a node's QEMU did not start; "
+                f"restore failed after applying snapshot disks, {state} "
+                f"(a node's QEMU did not start; "
                 f"--wait SECONDS waits for host memory)"
             ) from e
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
-            raise SnapshotError(f"restore failed, {state}: {e}") from e
-        print(f"error: restore interrupted, {state}", file=sys.stderr)
+            raise SnapshotError(
+                f"restore failed after applying snapshot disks, {state}: {e}"
+            ) from e
+        print(
+            f"error: restore interrupted after applying snapshot disks, {state}",
+            file=sys.stderr,
+        )
         raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
     return timings
