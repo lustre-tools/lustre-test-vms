@@ -1,7 +1,7 @@
-From 546f20fccc27000f8cf07739de8f49028144ade5 Mon Sep 17 00:00:00 2001
+From 3812bf6278e55b81649aa56763413b0ca701a192 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:47:30 -0600
-Subject: [PATCH 20/20] target/i386/whpx: preserve Hyper-V VP run time
+Subject: [PATCH 20/23] target/i386/whpx: preserve Hyper-V VP run time
 
 Working message for human revision. Preserve synthetic runtime
 accounting in the VP snapshot when Hyper-V is exposed.

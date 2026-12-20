@@ -1,7 +1,7 @@
-From 497bb230da6465ebac394d037a3653ce31a64ddd Mon Sep 17 00:00:00 2001
+From 73ac11d24900151949d0ea4cb5b626552c3486bd Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:11:04 -0600
-Subject: [PATCH 14/20] hw/misc: build ivshmem-plain on Windows
+Subject: [PATCH 14/23] hw/misc: build ivshmem-plain on Windows
 
 The plain PCI device maps a memory backend directly into BAR 2.
 Windows can supply that memory without eventfd, POSIX fd passing
@@ -11,10 +11,11 @@ on Windows.
 Reuse the non-Linux ivshmem build changes from the ltvm macOS
 QEMU patch where the platforms share a constraint.
 ---
- hw/misc/Kconfig       |  2 +-
- hw/misc/ivshmem-pci.c | 23 +++++++++++++++++++++++
- meson.build           |  5 +++--
- 3 files changed, 27 insertions(+), 3 deletions(-)
+ hw/misc/Kconfig         |  2 +-
+ hw/misc/ivshmem-pci.c   | 23 +++++++++++++++++++++++
+ meson.build             |  5 +++--
+ tests/qtest/meson.build |  3 ++-
+ 4 files changed, 29 insertions(+), 4 deletions(-)
 
 diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
 index 685b7ff..978a81a 100644
@@ -148,3 +149,17 @@ index 35e10d8..3a3c6f5 100644
      subdir('contrib/ivshmem-client')
      subdir('contrib/ivshmem-server')
    endif
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 6e2938d..2087a93 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -43,7 +43,8 @@ endif
+
+ qtests_pci = \
+   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) +                  \
+-  (config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
++  (host_os != 'windows' and
++   config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
+
+ qtests_cxl = \
+   (config_all_devices.has_key('CONFIG_CXL') ? ['cxl-test'] : [])

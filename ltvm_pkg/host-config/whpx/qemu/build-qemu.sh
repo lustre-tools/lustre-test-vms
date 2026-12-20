@@ -35,13 +35,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+mkdir -p "$work/patches"
+cp "$here"/*.patch "$work/patches/"
 git clone -q --depth 1 --branch "$QEMU_TAG" \
 	https://gitlab.com/qemu-project/qemu.git "$work/qemu"
 mkdir -p "$work/shmrdma/"{daemon,include}
 cp "$repo/shmrdma/daemon/"*.{c,h} "$work/shmrdma/daemon/"
 cp "$repo/shmrdma/include/"*.h "$work/shmrdma/include/"
 cd "$work/qemu"
-git -c user.name=ltvm -c user.email=ltvm@localhost am -q "$here"/*.patch
+git -c user.name=ltvm -c user.email=ltvm@localhost am -q "$work/patches"/*.patch
 
 cmp include/hw/virtio/win32-shm-protocol.h "$work/shmrdma/include/win32-shm-protocol.h"
 
@@ -96,7 +98,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 bundle="$work/bundle"
 printf 'version=%s\nfeatures=%s\n' "$VERSION" "$FEATURES" > "$bundle/LTVM-QEMU"
 cp COPYING "$bundle/COPYING"
-mkdir "$bundle/patches" && cp "$here"/*.patch "$bundle/patches/"
+mv "$work/patches" "$bundle/"
 
 asset="qemu-$VERSION-windows-x86_64.zip"
 rm -f "$out/$asset"

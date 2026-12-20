@@ -1,7 +1,7 @@
 From 5e786eb55b8f59057f1bd063cf84ca8b91b80870 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sat, 19 Dec 2026 23:01:42 -0600
-Subject: [PATCH 02/20] system/physmem: discard RAM on Windows
+Subject: [PATCH 02/23] system/physmem: discard RAM on Windows
 
 WORKING MESSAGE, to be rewritten by a person before this is
 sent to qemu-devel (docs/devel/llm-usage.rst).

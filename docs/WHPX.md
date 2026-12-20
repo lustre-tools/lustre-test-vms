@@ -201,15 +201,18 @@ available RAM alongside the WHPX guests' configured RAM and working
 sets. The JSON summary puts those values in `totals.windows`.
 
 Windows charges the guest's whole size plus about 300 MiB of startup
-overhead against commit. A `--p2pmem` BAR adds its size to that charge. ltvm checks that charge against available
-commit and checks that available physical RAM can cover startup
+overhead against commit. A `--p2pmem` BAR adds its size to that charge.
+ltvm checks available commit and whether physical RAM can cover startup
 overhead and the physical reserve. `create` and `start` can wait for
 memory using `--wait`. A cluster without `--wait` checks its nodes
 together before creating any of them. As on native, individual
 starts recheck under the host launch lock.
 
 The virtio balloon reports free pages to ltvm's QEMU, which returns
-resident memory to Windows while keeping its commit charge.
+resident memory to Windows while keeping its commit charge. With the
+`shmrdma-reclaim` feature the balloon can also return resident pages
+from Windows shared RAM.
+
 `--guest-reclaim` lets compatible guest kernels report blocks as small
 as 32 KiB. Every WHPX guest runs without page sharing. The KSM part of
 guest reclaim only applies to native Linux QEMU.
@@ -278,7 +281,8 @@ state APIs with the in-kernel interrupt controller enabled.
 QEMU saves the stopped guest's x2APIC, CPU registers, MTRRs, XSAVE
 state, and VP state used by nested KVM. It preserves Hyper-V partition
 reference time, VP run time, hypercall configuration, and per-vCPU
-SynIC pages and timers. Reuse the same Windows QEMU build and
+SynIC pages and timers. Snapshot mode hides PMU and last branch record
+capabilities because WHPX cannot save their state. Reuse the same Windows QEMU build and
 accelerator options when restoring. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
 covers disk and cluster consistency, restore, and cleanup.
 
@@ -331,11 +335,13 @@ The patches are meant for upstream QEMU:
 | `0005` io | Allows binary file migration on Windows. |
 | `0006` to `0012` WHPX | Track dirty RAM, save processor and Hyper-V state, and report snapshot availability. |
 | `0013`, `0019` Windows block I/O | Align unbuffered requests and preserve short-read padding. |
-| `0014` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem`. |
+| `0014` hw/misc | Builds ivshmem-plain on Windows for `--p2pmem` and keeps its POSIX test on Unix hosts. |
 | `0015` target/i386/whpx | Adds the nested-virt accelerator setting. |
 | `0016` target/i386/whpx | Uses WHP address translation for MMIO operands, including nested guests. |
 | `0017`, `0018` Windows shared memory | Share guest RAM with the Windows daemon and expose shmrdma and shmnet devices. |
 | `0020` target/i386/whpx | Saves and restores the Hyper-V VP runtime counter. |
+| `0021` target/i386/whpx | Hides the PMU and last branch records from snapshot-enabled guests. |
+| `0022`, `0023` Windows shared memory | Track discarded pages and expose shared BARs, guest NUMA RAM and multiple Ethernet queues to the daemon. |
 
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a
@@ -346,7 +352,6 @@ per-CPU synthetic timers on the supported Rocky kernels.
 ## Current limits
 
 - Host PCI passthrough.
-- Page reporting with `--nic shmnet`, `--nic shmrdma` or `--shmrdma`.
 - Memory snapshots with Windows shared-memory NICs or shmrdma.
 - KSM on Windows.
 - Sharing data disks with a native VM.
