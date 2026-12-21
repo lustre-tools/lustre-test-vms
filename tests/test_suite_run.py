@@ -81,6 +81,16 @@ log_sub_test_end PASS; echo "rc=$?"
     ]
 
 
+def _bash4() -> bool:
+    r = subprocess.run(
+        ["bash", "-c", "echo ${BASH_VERSINFO[0]}"],
+        capture_output=True,
+        text=True,
+    )
+    return r.stdout.strip().isdigit() and int(r.stdout) >= 4
+
+
+@pytest.mark.skipif(not _bash4(), reason="associative arrays need bash 4")
 def test_trim_targets_uses_one_native_trim_per_zfs_pool() -> None:
     result = subprocess.run(
         [

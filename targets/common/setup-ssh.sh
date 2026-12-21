@@ -145,3 +145,26 @@ useradd -m -s /bin/bash mpiuser    2>/dev/null || true
 install -d -m 700 -o mpiuser -g mpiuser /home/mpiuser/.ssh
 install -m 600 -o mpiuser -g mpiuser /root/.ssh/id_ed25519 \
 	/root/.ssh/authorized_keys /root/.ssh/config /home/mpiuser/.ssh/
+
+# sudo replaces PATH with secure_path, which on EL lacks /usr/local/bin
+# (mdtest, IOR, this ssh wrapper) and openmpi's bin, so under `sudo -E
+# auster` cfg/local.sh's `which mdtest` and `which mpirun` come out
+# empty and large-scale skips "mdtest not found".  Extend the distro's
+# value with what is missing; the last Defaults wins.
+sudo_path() {
+	local root=${1:-} cur d add=
+	cur=$(sed -n -E 's/^Defaults[[:space:]]+secure_path[[:space:]]*=[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' \
+		"$root/etc/sudoers" 2>/dev/null | tail -n 1)
+	[[ -n "$cur" && -d "$root/etc/sudoers.d" ]] || return 0
+	for d in /usr/local/sbin /usr/local/bin /usr/lib64/openmpi/bin \
+		/usr/lib64/mpi/gcc/openmpi4/bin; do
+		if [[ -d "$root$d" && ":$cur:" != *":$d:"* ]]; then
+			cur+=":$d"
+			add=1
+		fi
+	done
+	[[ -n "$add" ]] || return 0
+	printf 'Defaults secure_path="%s"\n' "$cur" > "$root/etc/sudoers.d/ltvm-path"
+	chmod 440 "$root/etc/sudoers.d/ltvm-path"
+}
+sudo_path
