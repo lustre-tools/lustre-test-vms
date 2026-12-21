@@ -2901,15 +2901,18 @@ def _setup_shared_vm_dirs() -> None:
     import grp
     import pwd
 
-    from ltvm_pkg import rootless
+    from ltvm_pkg import bridge_addresses, rootless
 
     _run(["groupadd", "-f", rootless.GROUP])
     gid = grp.getgrnam(rootless.GROUP).gr_gid
-    for d in (
-        VM_DIR,
-        VM_DIR / "overlays",
-        VM_DIR / "sockets",
-        VM_DIR / "hosts.d",
+    for d in dict.fromkeys(
+        (
+            bridge_addresses.HOST_STATE,
+            VM_DIR,
+            VM_DIR / "overlays",
+            VM_DIR / "sockets",
+            VM_DIR / "hosts.d",
+        )
     ):
         d.mkdir(parents=True, exist_ok=True)
         d = _admin_link_target(d)

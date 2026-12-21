@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    bridge_addresses,
     guest_reclaim,
     host_dump,
     kernel_store,
@@ -1090,20 +1091,25 @@ def _create_addresses(
     name: str, nics: list[NicSpec], explicit_ip: str | None
 ) -> Iterator[tuple[list[str], list[str]]]:
     """Keep both address families reserved until the new .info is saved."""
-    if any(n.subnet or n.subnet6 for n in nics):
-        # Explicit pools share the existing lock and peer allocation state.
-        try:
+    try:
+        if any(n.subnet or n.subnet6 for n in nics):
             with alloc_vm_addresses(name, nics, explicit_ip) as addresses:
                 yield addresses
-        except ValueError as exc:
-            # This CLI boundary owns the allocation failure message.
-            die(str(exc))
-    else:
-        # Existing tests and callers retain the original allocator interface.
-        with alloc_ip(
-            name, count=1 + len(nics), explicit_ip=explicit_ip
-        ) as ips:
-            yield ips, [nic_ip6(address) for address in ips[1:]]
+        else:
+            private_nics = tuple(
+                idx
+                for idx, nic in enumerate(nics, 1)
+                if nic.type not in bridge_addresses.NIC_TYPES
+            )
+            with alloc_ip(
+                name,
+                count=1 + len(nics),
+                explicit_ip=explicit_ip,
+                **({"private_nics": private_nics} if private_nics else {}),
+            ) as ips:
+                yield ips, [nic_ip6(address) for address in ips[1:]]
+    except (bridge_addresses.AddressError, ValueError) as exc:
+        die(str(exc))
 
 
 def _allocate_and_persist_vm(
@@ -2541,6 +2547,8 @@ def _destroy_vm_artifacts(name: str) -> None:
             check=False,
             quiet=True,
         )
+    if vm is not None:
+        bridge_addresses.release(vm.info_path, bridge_addresses.vm_ips(vm))
     from . import mem_snapshot
 
     mem_snapshot.remove_scope(mem_snapshot.VM, name)

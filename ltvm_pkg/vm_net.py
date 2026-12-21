@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import IO
 
-from . import rootless
+from . import bridge_addresses, rootless, vm_state
 from .nic_allocation import alloc_vm_addresses as alloc_vm_addresses
 from .nic_allocation import nic_network_problem as nic_network_problem
 from .priv import atomic_write as _priv_atomic_write
@@ -467,6 +467,8 @@ def alloc_ip(
     name: str,
     count: int = 1,
     explicit_ip: str | None = None,
+    *,
+    private_nics: tuple[int, ...] = (),
 ) -> Iterator[list[str]]:
     """Context manager that allocates *count* unique IPs for *name* under
     an exclusive lock held until the ``with`` block exits.
@@ -492,12 +494,17 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
-    with _ip_alloc_lock():
+    with (
+        _ip_alloc_lock(),
+        bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
+    ):
         used = _used_ips_by_net(name)
         ips: list[str] = []
         if explicit_ip:
             _validate_explicit_ip(explicit_ip)
-            if explicit_ip in used.get(_net_of(explicit_ip), set()):
+            if explicit_ip in used.get(
+                _net_of(explicit_ip), set()
+            ) or not bridge.take(explicit_ip):
                 die(f"IP {explicit_ip} already used by another VM")
             ips.append(explicit_ip)
             used.setdefault(_net_of(explicit_ip), set()).add(explicit_ip)
@@ -519,7 +526,7 @@ def alloc_ip(
             for delta in range(244):
                 octet = ((base_octet - 10 + delta) % 244) + 10
                 ip = f"{subnet}.{octet}"
-                if ip not in taken:
+                if ip not in taken and (idx in private_nics or bridge.take(ip)):
                     ips.append(ip)
                     taken.add(ip)
                     break

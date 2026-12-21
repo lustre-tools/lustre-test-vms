@@ -1097,8 +1097,8 @@ class VMInfo:
         )
 
     @staticmethod
-    def load(name: str) -> VMInfo:
-        path = SOCKETS / f"{name}.info"
+    def load(name: str, *, sockets: Path | None = None) -> VMInfo:
+        path = (sockets or SOCKETS) / f"{name}.info"
         if not path.exists():
             raise VMNotFound(name)
         vals = {}

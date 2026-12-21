@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_net
+from ltvm_pkg import bridge_addresses, vm_net, vm_state
 from ltvm_pkg.vm_state import VMInfo
 
 # ── deterministic name → tap / mac ───────────────────────
@@ -161,6 +161,73 @@ class TestAllocIp:
     alloc_ip yields a list of length ``count`` (default 1); element 0
     is the mgmt IP, remaining elements are for extra --nic NICs.
     """
+
+    def test_shared_bridge_lease_survives_until_destroy(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared = tmp_vmdir / "shared"
+        shared.mkdir()
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", shared)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda ip: False)
+
+        with vm_net.alloc_ip("alice", explicit_ip="192.168.100.77") as ips:
+            alice = VMInfo(name="alice", ip=ips[0])
+            alice.save()
+        info = alice.info_path
+        other = tmp_vmdir / "other-sockets"
+        other.mkdir()
+        monkeypatch.setattr(vm_state, "SOCKETS", other)
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("bob", explicit_ip=alice.ip),
+        ):
+            pytest.fail("separate VM directory took an occupied bridge address")
+
+        info.unlink()
+        bridge_addresses.release(info, [alice.ip])
+        assert not list((shared / ".fcbr0-addresses").iterdir())
+        with vm_net.alloc_ip("bob", explicit_ip=alice.ip) as ips:
+            assert ips == [alice.ip]
+        assert not list((shared / ".fcbr0-addresses").iterdir())
+
+    def test_bridge_skips_an_answering_legacy_address(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with vm_net.alloc_ip("alice") as ips:
+            occupied = ips[0]
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", tmp_vmdir)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda ip: ip == occupied
+        )
+        with vm_net.alloc_ip("alice") as ips:
+            assert ips != [occupied]
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("alice", explicit_ip=occupied),
+        ):
+            pytest.fail(
+                "explicit address was accepted despite a live ARP reply"
+            )
+
+    def test_start_rechecks_legacy_conflicts_and_skips_private_forks(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = VMInfo(name="alice", ip="192.168.100.77")
+        vm.save()
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", tmp_vmdir)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(
+            bridge_addresses, "_booting_addresses", lambda: {vm.ip}
+        )
+        with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
+            bridge_addresses.verify_start(vm)
+        vm.fork_ram = "private"
+        assert not bridge_addresses.vm_ips(vm)
+        bridge_addresses.verify_start(vm)
 
     def test_first_vm_gets_an_ip(self, tmp_vmdir: Path) -> None:
         """With no peers, alloc_ip picks a hash-derived IP in the subnet."""

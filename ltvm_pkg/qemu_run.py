@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import (
+    bridge_addresses,
     guest_reclaim,
     host_dump,
     host_ksm,
@@ -2063,6 +2064,10 @@ def tsc_clock() -> bool:
 
 def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
+    try:
+        bridge_addresses.verify_start(vm)
+    except bridge_addresses.AddressError as exc:
+        die(str(exc))
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 

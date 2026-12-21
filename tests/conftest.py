@@ -327,6 +327,7 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     """
     with (
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
+        patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
         # `ltvm clean` reads every overlay's backing file
         # (image_store.referenced_images); the host's VMs must not
         # decide what a test may prune.

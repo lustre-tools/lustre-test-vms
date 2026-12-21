@@ -1262,6 +1262,11 @@ directories stops one member from deleting another's VM files.  A
 passthrough VM still runs QEMU as root, so only trusted users belong in
 the group on a host that uses passthrough.
 
+Linux VMs on `fcbr0` reserve their IPv4 addresses in shared host state
+under `/opt/qemu-vms`, including when their VM directories differ. ltvm
+checks the bridge for address conflicts during creation and before a
+guest starts. A stopped guest keeps its addresses until it is destroyed.
+
 An unprivileged QEMU starts in a systemd user scope of its own,
 `ltvm-<name>-<time>-<random>.scope` in `ltvm-guests.slice`, when the
 user has a systemd manager that outlives the login: linger is on, or

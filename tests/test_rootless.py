@@ -940,10 +940,12 @@ class TestInstall:
     ) -> None:
         monkeypatch.setenv("SUDO_USER", "alice")
         vm_dir = tmp_path / "vm"
+        bridge_state = tmp_path / "bridge-state"
         group = MagicMock(gr_gid=os.getgid())
         user = MagicMock(pw_gid=os.getgid())
         with (
             patch.object(host_setup, "VM_DIR", vm_dir),
+            patch("ltvm_pkg.bridge_addresses.HOST_STATE", bridge_state),
             patch.object(host_setup, "_run") as run,
             patch("grp.getgrnam", return_value=group),
             patch("pwd.getpwnam", return_value=user),
@@ -951,7 +953,12 @@ class TestInstall:
             patch.object(host_setup.os, "getgrouplist", return_value=[]),
         ):
             host_setup._setup_shared_vm_dirs()
-        for d in (vm_dir, vm_dir / "overlays", vm_dir / "sockets"):
+        for d in (
+            bridge_state,
+            vm_dir,
+            vm_dir / "overlays",
+            vm_dir / "sockets",
+        ):
             assert stat.S_IMODE(d.stat().st_mode) == rootless.SHARED_DIR_MODE
         assert (vm_dir / "hosts.d").is_dir()
         assert ["groupadd", "-f", "ltvm"] in [c.args[0] for c in run.mock_calls]
