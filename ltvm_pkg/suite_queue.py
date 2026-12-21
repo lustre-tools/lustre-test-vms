@@ -8919,7 +8919,7 @@ def _fork_builder(lease: int) -> int:
     qdir = Path(request["queue"])
     cfg = request["config"]
     ops = Ops(cfg, qdir)
-    q = Queue(qdir, {"config": cfg, "vms": []}, ops)
+    q = Queue(qdir, {"config": cfg, "jobs": [], "vms": []}, ops)
     q.fork_cache = fork_cache.Cache(Path(request["cache"]))
     name, job, key = request["name"], request["job"], request["key"]
     cancel = threading.Event()

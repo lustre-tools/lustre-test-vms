@@ -662,6 +662,34 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
     assert q.templates[digest].references == 0
 
 
+def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    request = {
+        "queue": str(tmp_path),
+        "config": {"fork": True, "resource_target": 85},
+        "cache": str(tmp_path / "cache"),
+        "name": "vf1",
+        "job": {"suite": "sanity"},
+        "key": {},
+    }
+    built = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    monkeypatch.setattr(suite_queue.Ops, "_infos", lambda *args: [])
+    monkeypatch.setattr(
+        suite_queue.Queue,
+        "_build_template",
+        lambda self, name, *args: built.append(name),
+    )
+    reader, writer = os.pipe()
+    try:
+        assert suite_queue._fork_builder(reader) == 0
+    finally:
+        os.close(writer)
+    assert built == ["vf1"]
+
+
 def test_private_cluster_segments_forward_only_to_their_members(
     tmp_path, monkeypatch
 ):
