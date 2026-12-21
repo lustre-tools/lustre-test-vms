@@ -55,7 +55,7 @@ import textwrap
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ from typing import Any
 from . import (
     disk_floor,
     disk_reserve,
+    disk_usage,
     host_dump,
     launch_waits,
     mem_packing,
@@ -71,6 +72,7 @@ from . import (
     mount_state,
     queue_share,
     random_order,
+    resource_estimate,
     run_record,
     suite_changes,
     suite_needs,
@@ -82,6 +84,8 @@ from . import (
 )
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
+from .suite_shape import keeps_mounted
+from .suite_shape import snapshot_shape_refusal as snapshot_shape_refusal
 from .vm_state import (
     EXIT_ERROR,
     EXIT_OK,
@@ -102,6 +106,7 @@ CONTROL = "control.json"
 # How often the disk watch measures free space and asks the queue's
 # guests whether QEMU paused them on a write error.
 DISK_POLL_S = 10
+DISK_GUARD = disk_floor.GUARD
 # One blocking wait in the guest lasts this long, so the runner looks at
 # the job's time limit in between.
 WAIT_WINDOW = 120
@@ -766,7 +771,7 @@ class Ops:
         datas: list[Path] = []
         for info in self._infos(name, shape):
             roots.append(info.overlay_path)
-            datas += info.disk_paths()
+            datas += info.disk_paths() + info.nvme_paths()
         return roots, datas
 
     def run_states(self, name: str, shape: str) -> dict[str, str]:
@@ -1081,13 +1086,6 @@ def stop_child(child: dict[str, Any]) -> bool:
     return True
 
 
-def keeps_mounted(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
-    """Does a run on this shape leave Lustre mounted for the next run of
-    its suite?  Not with failover partners, whose targets may be on the
-    other node of the pair."""
-    return bool(cfg.get("keep_mounted", True)) and not spec.get("failover")
-
-
 def run_key(job: dict[str, Any]) -> list[Any]:
     """What two jobs share when one may run on the Lustre the other left
     mounted: the suite and its environment (the machine fixes the
@@ -1144,39 +1142,6 @@ SNAPSHOT_TAG = "queue-mounted"
 # The longest a mount for a snapshot may take: a format and mount, as
 # at the start of a job.
 MOUNT_TIMEOUT = 1800
-# What --snapshots cannot save (mem_snapshot.unsupported), as `ltvm
-# create` options a queue passes through --create-opt.
-_SNAPSHOT_OPTS = {
-    "shmrdma": "shmrdma devices or NICs",
-    "shmnet": "shmnet NICs",
-    "passthrough": "passthrough NICs",
-    "--p2pmem": "--p2pmem",
-    "--nvme": "local NVMe disks",
-    "--ost-pi": "NVMe PI disks",
-}
-
-
-def snapshot_shape_refusal(
-    cfg: dict[str, Any], spec: dict[str, Any]
-) -> str | None:
-    """Why machines of shape *spec* cannot run from a memory snapshot,
-    by the queue's settings alone, or None."""
-    if spec.get("ost_pi"):
-        return "NVMe PI disks"
-    if not keeps_mounted(cfg, spec):
-        if spec.get("failover"):
-            return "failover pairs (a target may be on either node)"
-        return "--no-keep-mounted"
-    opts = (
-        cfg.get("cluster_create_opts")
-        if spec["kind"] == suite_shape.CLUSTER
-        else cfg.get("create_opts")
-    ) or []
-    for opt in opts:
-        for word, what in _SNAPSHOT_OPTS.items():
-            if word in str(opt):
-                return what
-    return None
 
 
 def snapshot_key(job: dict[str, Any]) -> list[str]:
@@ -1866,6 +1831,15 @@ class Queue:
                 rec["mounted"] = None
                 rec["ran"] = True
                 rec["at_snapshot"] = False
+                if self.disk is not None:
+                    rec.update(
+                        self.disk.forecast_fields(
+                            vm,
+                            job_shape(job),
+                            [job["suite"]],
+                            kind=self.disk.job_kind(rec),
+                        )
+                    )
             if reuse:
                 att["reuse"] = True
                 if start is None and rec and rec.get("state_base"):
@@ -1879,6 +1853,8 @@ class Queue:
             "snapshot": ", on the mount its snapshot holds",
         }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
+        if rec is not None and self.disk is not None:
+            self.disk.sample_job(rec, att)
         try:
             self.ops.start(vm, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, OSError) as e:
@@ -2458,7 +2434,9 @@ class Queue:
         return self.watch is not None and vm in self.watch.paused
 
     def evicted(self, vm: str) -> bool:
-        return self.watch is not None and vm in self.watch.evicting
+        return (self.disk is not None and self.disk.evicted(vm)) or (
+            self.watch is not None and vm in self.watch.evicting
+        )
 
     def take_copy(
         self,
@@ -2500,6 +2478,8 @@ class Queue:
         att = job["attempts"][-1]
         if self.evicted(vm):
             verdict = "evicted"
+        if self.disk is not None:
+            self.disk.finish_sample(vm, att)
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
         requested = bool(att.get("timewarp_requested"))
@@ -2658,6 +2638,8 @@ class Queue:
                 x.get("status") == "SKIP" for x in summary["suites"]
             )
             verdict = "skip" if skipped else "setup-fail"
+        if self.disk is not None and verdict == "done" and not crashed:
+            self.disk.learn(job, att)
         if crashed or verdict in (
             "crash",
             "lost",
@@ -2894,6 +2876,12 @@ class Queue:
         """The watcher killed the machine under the attempt: requeue
         the attempt's subtests whole (its results died with the guest),
         neither as a failure nor as the job's one retry."""
+        disk_eviction = bool(att.get("disk_eviction"))
+        if disk_eviction and self.disk is not None:
+            if "disk_end" not in att:
+                self.disk.finish_sample(vm, att)
+            self.disk.learn(job, att)
+        exhausted = False
         t = now()
         with self.lock:
             killed = float(att.get("killed_at") or t)
@@ -2907,13 +2895,28 @@ class Queue:
             att["lost_s"] = round(max(0.0, killed - att["started"] - paused), 1)
             att["counts"] = {}
             job["evictions"] = int(job.get("evictions") or 0) + 1
-            cap = self.watch.packing.evictions if self.watch else 0
-            if job["evictions"] >= cap:
-                job["no_evict"] = True
+            if disk_eviction:
+                cap = (
+                    self.disk.eviction_limit
+                    if self.disk
+                    else mem_packing.DEFAULT_EVICTIONS
+                )
+                job["disk_evictions"] = int(job.get("disk_evictions") or 0) + 1
+                exhausted = job["disk_evictions"] >= cap
+            else:
+                cap = self.watch.packing.evictions if self.watch else 0
+                if job["evictions"] - job.get("disk_evictions", 0) >= cap:
+                    job["no_evict"] = True
             job["vm"] = None
-            job["state"] = "pending"
+            job["state"] = "failed" if exhausted else "pending"
             job["only"] = att.get("only")
             self.save()
+        if exhausted:
+            self.log(
+                f"{vm}: {job['id']} failed after reaching its disk eviction limit "
+                f"({job['disk_evictions']})"
+            )
+            return Outcome("evicted", rebuild=True)
         protect = "; not evicted again" if job.get("no_evict") else ""
         self.log(
             f"{vm}: {job['id']} evicted after {_fmt(att['lost_s'])} of "
@@ -3573,8 +3576,10 @@ class DiskWatch:
     The room is the host's, not the queue's alone: `admit` takes the
     host's admission lock, counts every other queue's and create's
     reservation, and publishes the queue's own machines as its
-    reservation (disk_reserve).  The tick refreshes it, so a machine
-    destroyed stops counting."""
+    reservation (disk_reserve).  If a measured machine outgrows its
+    reservation it owes the remaining disk capacity.  If real free
+    space approaches the floor, discard a measured machine on that
+    filesystem so its job can restart when there is room."""
 
     def __init__(
         self,
@@ -3604,6 +3609,18 @@ class DiskWatch:
         self._admit = threading.Lock()
         self.reserve_dir = disk_reserve.reserve_dir()
         self.reservation: disk_reserve.Reservation | None = None
+        self.history = disk_usage.History()
+        packing = mem_packing.settings()
+        self.eviction_limit = (
+            packing.evictions if packing else mem_packing.DEFAULT_EVICTIONS
+        )
+        self._sample_lock = threading.Lock()
+        self._cpu_last: dict[
+            str, tuple[str, float, tuple[tuple[int, str], ...], float]
+        ] = {}
+        self.suites: dict[str, set[str]] = {}
+        for job in q.jobs():
+            self.suites.setdefault(job_shape(job), set()).add(job["suite"])
         self.cond = threading.Condition()
         self.done = threading.Event()
         self.thread: threading.Thread | None = None
@@ -3629,64 +3646,463 @@ class DiskWatch:
             rec.get("up") or rec.get("booted") or rec.get("disk_admitted")
         )
 
-    def room(
-        self, shape: str | None = None, exclude: str | None = None
-    ) -> disk_floor.Room:
-        """The room for one more machine of *shape*, or with None the
-        filesystems as they stand."""
+    def _key(self, shape: str) -> str:
+        return disk_usage.profile(self.q.ops.spec(shape), self.q.cfg)
+
+    @staticmethod
+    def job_kind(rec: dict[str, Any]) -> str:
+        return (
+            disk_usage.FORK
+            if disk_reserve.SharedBase.of(rec)
+            else disk_usage.ORDINARY
+        )
+
+    def forecast(
+        self,
+        shape: str,
+        suites: list[str] | set[str] | None = None,
+        *,
+        kind: str = disk_usage.ORDINARY,
+    ) -> dict[str, resource_estimate.Estimate]:
+        return self.history.forecast(
+            self._key(shape),
+            self.suites.get(shape, ()) if suites is None else suites,
+            kind=kind,
+        )
+
+    def forecast_fields(
+        self,
+        name: str,
+        shape: str,
+        suites: list[str] | None = None,
+        *,
+        kind: str = disk_usage.ORDINARY,
+    ) -> dict[str, Any]:
+        return self._forecast_fields(
+            name, shape, self.forecast(shape, suites, kind=kind)
+        )
+
+    def _forecast_fields(
+        self,
+        name: str,
+        shape: str,
+        forecast: dict[str, resource_estimate.Estimate],
+    ) -> dict[str, Any]:
+        return {
+            "resource_nodes": self._nodes(name, shape),
+            "resource_forecast": {
+                metric: estimate.row() for metric, estimate in forecast.items()
+            },
+        }
+
+    def _budget(
+        self,
+        shape: str,
+        kind: str = disk_usage.ORDINARY,
+        *,
+        suites: list[str] | None = None,
+        forecast: dict[str, resource_estimate.Estimate] | None = None,
+    ) -> tuple[disk_floor.Growth, disk_floor.Growth | None]:
+        spec = self.q.ops.spec(shape)
+        prior = disk_floor.Growth.of(spec)
+        try:
+            limit = disk_floor.Growth.capacity(spec, self.q.cfg)
+        except (TypeError, ValueError):
+            return prior, None
+        if forecast is None:
+            forecast = self.forecast(shape, suites, kind=kind)
+        thresholds = self._thresholds(forecast, limit)
+        if thresholds is not None:
+            return thresholds, limit
+        if kind == disk_usage.ORDINARY:
+            legacy = self.history.estimate(
+                self._key(shape),
+                self.suites.get(shape, ()) if suites is None else suites,
+            )
+            if legacy is not None:
+                return disk_floor.Growth(
+                    min(legacy.root, limit.root), min(legacy.data, limit.data)
+                ), limit
+        return prior, None
+
+    @staticmethod
+    def _thresholds(
+        forecast: dict[str, resource_estimate.Estimate],
+        limit: disk_floor.Growth,
+    ) -> disk_floor.Growth | None:
+        root = forecast.get(resource_estimate.ROOT)
+        data = forecast.get(resource_estimate.DATA)
+        if root is None or data is None:
+            return None
+        k = disk_floor.packing_k()
+        return disk_floor.Growth(
+            disk_floor.outlier(root, limit.root, k),
+            disk_floor.outlier(data, limit.data, k),
+        )
+
+    def _shared_bases(self) -> set[disk_reserve.SharedBase]:
+        # A cache lease can exist before the first fork and after the last one.
+        with self.q.lock:
+            templates = getattr(self.q, "templates", {})
+            leases = getattr(self.q, "fork_leases", {})
+            return {
+                disk_reserve.SharedBase(key, template.path)
+                for key, template in templates.items()
+                if template.references or key in leases
+            }
+
+    def _machine(self, rec: dict[str, Any]) -> disk_reserve.Machine:
+        name = str(rec["name"])
+        shape = str(rec.get("shape") or "single")
+        estimate = rec.get("disk_estimate")
+        limit = None
+        forecast = {}
+        if estimate:
+            growth = disk_floor.Growth(*estimate)
+            limit = disk_floor.Growth(*rec["disk_capacity"])
+            if rec.get("disk_overrun"):
+                growth = limit
+            else:
+                forecast = rec.get("disk_forecast", {})
+        else:
+            growth = disk_floor.Growth.of(self.q.ops.spec(shape))
+        snap_dir, snap = self.snapshot_room(name, shape)
+        return disk_reserve.Machine(
+            name,
+            tuple(self._nodes(name, shape)),
+            self.root_dir,
+            growth.root,
+            self.data_dir(shape),
+            growth.data,
+            snap_dir,
+            snap,
+            limit,
+            disk_reserve.SharedBase.of(rec),
+            resource_estimate.Estimate.of(forecast.get(resource_estimate.ROOT)),
+            resource_estimate.Estimate.of(forecast.get(resource_estimate.DATA)),
+            evicted=bool(rec.get("disk_evicted")),
+        )
+
+    def _files(self, name: str, shape: str) -> tuple[list[Path], list[Path]]:
+        try:
+            return self.q.ops.disk_files(name, shape)
+        except (OSError, RuntimeError, ValueError):
+            return [], []
+
+    def _sample(
+        self, rec: dict[str, Any], att: dict[str, Any] | None
+    ) -> disk_floor.Growth | None:
+        q = self.q
+        name, shape = rec["name"], rec.get("shape") or "single"
+        roots, datas = self._files(name, shape)
+        try:
+            root = sum(p.stat().st_blocks * 512 for p in set(roots))
+            data = sum(p.stat().st_blocks * 512 for p in set(datas))
+        except OSError:
+            return None
+        if not root or len(set(roots)) != int(rec.get("nodes") or 1):
+            return None
+        with q.lock:
+            if q.live_record(name) is not rec:
+                return None
+            rec["disk_held"] = [root, data]
+            for row in (rec, att):
+                if row is not None:
+                    old_root, old_data = row.get("disk_peak", (0, 0))
+                    row["disk_peak"] = [
+                        max(old_root, root),
+                        max(old_data, data),
+                    ]
+            estimate = rec.get("disk_estimate")
+            if (
+                estimate
+                and not rec.get("disk_overrun")
+                and (root > estimate[0] or data > estimate[1])
+            ):
+                rec["disk_overrun"] = True
+                q.log(
+                    f"{name}: disk allocation exceeded its estimate, "
+                    "reserving remaining disk capacity"
+                )
+        return disk_floor.Growth(root, data)
+
+    def sample_job(
+        self, rec: dict[str, Any], att: dict[str, Any], *, final: bool = False
+    ) -> None:
+        name, shape = rec["name"], rec.get("shape") or "single"
+        with self._sample_lock:
+            if "resource_usage" in att:
+                return
+            used = self._sample(rec, att)
+            t = time.monotonic()
+            sample = {"t": t}
+            if used is not None:
+                sample.update(root=used.root, data=used.data)
+            try:
+                pids = sorted(
+                    {VMInfo.load(n).pid for n in self._nodes(name, shape)}
+                )
+            except (OSError, VMNotFound, ValueError):
+                pids = []
+            cpu = None
+            if pids and pids[0] > 0:
+                pss = [mem_packing.pss_mb(pid) for pid in pids]
+                if all(value is not None for value in pss):
+                    sample["memory"] = sum(
+                        value for value in pss if value is not None
+                    )
+                cpu = resource_estimate.process_cpu(pids)
+                if cpu is not None:
+                    identities, seconds = cpu
+                    previous = self._cpu_last.get(name)
+                    run_id = att["run_id"]
+                    self._cpu_last[name] = (run_id, t, identities, seconds)
+                    if previous is not None:
+                        run, before, old_ids, old_seconds = previous
+                        if (
+                            run == run_id
+                            and old_ids == identities
+                            and t > before
+                        ):
+                            sample["cpu"] = max(0.0, seconds - old_seconds) / (
+                                t - before
+                            )
+            if cpu is None:
+                self._cpu_last.pop(name, None)
+            with self.q.lock:
+                samples = att.setdefault("resource_samples", [])
+                samples.append(sample)
+                if final:
+                    self._cpu_last.pop(name, None)
+                    att["resource_kind"] = self.job_kind(rec)
+                    if used is not None:
+                        att["disk_end"] = [used.root, used.data]
+                    att["resource_usage"] = {
+                        metric: estimate.row()
+                        for metric, estimate in resource_estimate.summarize(
+                            samples
+                        ).items()
+                    }
+                    del att["resource_samples"]
+
+    def finish_sample(self, vm: str, att: dict[str, Any]) -> None:
+        with self.q.lock:
+            rec = self.q.live_record(vm)
+        if rec is not None:
+            self.sample_job(rec, att, final=True)
+
+    def learn(self, job: dict[str, Any], att: dict[str, Any]) -> None:
+        usage = {
+            metric: estimate
+            for metric, row in att.get("resource_usage", {}).items()
+            if (estimate := resource_estimate.Estimate.of(row)) is not None
+        }
+        kind = att.get("resource_kind", disk_usage.ORDINARY)
+        peak = None
+        if "disk_peak" in att and (
+            "disk_end" in att or att.get("disk_eviction")
+        ):
+            peak = disk_floor.Growth(*att["disk_peak"])
+        if att.get("disk_eviction") and peak is not None:
+            # Interrupted jobs contribute their observed peak to the next disk budget.
+            usage = {
+                resource_estimate.ROOT: resource_estimate.Estimate(
+                    peak.root, 0, peak.root
+                ),
+                resource_estimate.DATA: resource_estimate.Estimate(
+                    peak.data, 0, peak.data
+                ),
+            }
+        try:
+            self.history.record_job(
+                self._key(job_shape(job)),
+                job["suite"],
+                usage,
+                kind=kind,
+                legacy_peak=peak if kind == disk_usage.ORDINARY else None,
+            )
+        except OSError as e:
+            self.q.log(f"cannot save job resource usage: {e}")
+
+    def _sample_running(self) -> None:
         q = self.q
         with q.lock:
-            recs = [
-                (str(r["name"]), str(r.get("shape") or "single"))
+            recs = [r for r in q.state["vms"] if self._counted(r)]
+            attempts = {
+                j["vm"]: j["attempts"][-1]
+                for j in q.jobs()
+                if j["state"] == "running"
+            }
+        for rec in recs:
+            att = attempts.get(rec["name"])
+            if att is None:
+                self._sample(rec, None)
+            else:
+                self.sample_job(rec, att)
+
+    def evicted(self, vm: str) -> bool:
+        with self.q.lock:
+            return bool((self.q.live_record(vm) or {}).get("disk_evicted"))
+
+    def _protect(self, room: disk_floor.Room) -> bool:
+        if not self.floor:
+            return False
+        low_paths = {
+            path
+            for fs in room.filesystems
+            if fs.free < self.floor + DISK_GUARD
+            and room.evicting.isdisjoint(fs.paths)
+            for path in fs.paths
+        }
+        if not low_paths:
+            return False
+        q = self.q
+        with q.lock:
+            if q.stopping:
+                return False
+            attempts = {
+                j["vm"]: j["attempts"][-1]
+                for j in q.jobs()
+                if j["state"] == "running" and j["attempts"]
+            }
+            candidates = [
+                r
                 for r in q.state["vms"]
-                if self._counted(r) and r["name"] != exclude
+                if self._counted(r)
+                and r.get("disk_estimate")
+                and not r.get("disk_evicted")
+                and r["name"] in attempts
+                and not attempts[r["name"]].get("ending")
+                and (
+                    self.root_dir in low_paths
+                    or self.data_dir(r["shape"]) in low_paths
+                )
+            ]
+            for rec in sorted(
+                candidates,
+                key=lambda r: self._held_on(r, low_paths),
+                reverse=True,
+            ):
+                name, shape = rec["name"], rec["shape"]
+                if not q.ops.owned(name, shape) or not q.ops.kill(name, shape):
+                    continue
+                rec["disk_evicted"] = True
+                attempts[name].update(killed_at=now(), disk_eviction=True)
+                q.log(f"{name}: evicted to free disk space near the floor")
+                return True
+        return False
+
+    def _held_on(self, rec: dict[str, Any], paths: set[Path]) -> int:
+        root, data = rec.get("disk_held", rec.get("disk_peak", (0, 0)))
+        return (root if self.root_dir in paths else 0) + (
+            data if self.data_dir(rec["shape"]) in paths else 0
+        )
+
+    def room(self, new: disk_reserve.Machine | None = None) -> disk_floor.Room:
+        """The room for one more machine, or the filesystems as they stand."""
+        return self._room([new] if new is not None else [])
+
+    def planning_room(
+        self, candidates: Iterable[disk_reserve.Machine]
+    ) -> disk_floor.Room:
+        """Evaluate a cohort against the live host without reserving it."""
+        with disk_reserve.host_lock(self.reserve_dir):
+            return self._room(list(candidates), planning=True)
+
+    def planning_baseline(
+        self, candidates: Iterable[disk_reserve.Machine] = ()
+    ) -> disk_floor.Room:
+        """Plan from the room this queue would have with its own guests gone."""
+        with disk_reserve.host_lock(self.reserve_dir):
+            return self._room(
+                list(candidates), planning=True, release_ours=True
+            )
+
+    def _room(
+        self,
+        candidates: list[disk_reserve.Machine],
+        *,
+        planning: bool = False,
+        release_ours: bool = False,
+    ) -> disk_floor.Room:
+        q = self.q
+        new_names = {m.name for m in candidates}
+        with q.lock:
+            recs = [
+                r.copy()
+                for r in q.state["vms"]
+                if self._counted(r)
+                and (release_ours or r["name"] not in new_names)
             ]
         running: list[tuple[Path, int, list[Path]]] = []
+        freed: list[tuple[Path, list[Path]]] = []
         mine: set[str] = set()
-        for name, sh in recs:
-            grow = disk_floor.Growth.of(q.ops.spec(sh))
-            try:
-                roots, datas = q.ops.disk_files(name, sh)
-            except (OSError, RuntimeError, ValueError):
-                roots, datas = [], []
-            running.append((self.root_dir, grow.root, roots))
-            running.append((self.data_dir(sh), grow.data, datas))
-            snap_dir, snap = self.snapshot_room(name, sh)
-            if snap_dir is not None:
-                running.append(
-                    (snap_dir, snap, disk_reserve.snapshot_files(snap_dir))
+        evicting: set[Path] = set()
+        claims: list[disk_floor.DiskClaim] = []
+        bases = self._shared_bases()
+        bases.update(m.base for m in candidates if m.base is not None)
+        for rec in recs:
+            machine = self._machine(rec)
+            roots, datas = self._files(
+                machine.name, rec.get("shape") or "single"
+            )
+            if release_ours:
+                freed.extend(
+                    [(machine.root_dir, roots), (machine.data_dir, datas)]
                 )
-            mine.update(self._nodes(name, sh))
+                if machine.snap_dir is not None:
+                    freed.append(
+                        (
+                            machine.snap_dir,
+                            disk_reserve.snapshot_files(machine.snap_dir),
+                        )
+                    )
+            else:
+                running.extend(machine.running(roots, datas, claims=claims))
+            mine.update(machine.nodes)
+            if machine.evicted:
+                evicting.update(machine.paths())
+            if machine.base is not None:
+                bases.add(machine.base)
         # Every other admitter's on the host; a VM of the queue's own
         # that an older runner of it reserved counts once.
-        running += disk_reserve.scan(
+        other = disk_reserve.scan(
             self.reserve_dir,
             skip=self.reservation.path if self.reservation else None,
             seen_nodes=mine,
-        ).running
-        new = (
-            disk_floor.Growth.of(q.ops.spec(shape)).where(
-                self.root_dir, self.data_dir(shape)
-            )
-            if shape is not None
-            else []
         )
-        if shape is not None:
-            snap_dir, snap = self.snapshot_room(exclude or "", shape)
-            if snap_dir is not None:
-                new.append((snap_dir, snap))
+        running += other.running
+        evicting.update(other.evicting)
+        claims += other.claims
+        bases.update(other.bases)
         watch = [self.root_dir, *self.data_dirs.values()]
         if q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
             watch.append(snapshot_root())
-        return disk_floor.room(
-            self.floor,
-            new,
-            running,
-            watch=watch,
-            statvfs=self.statvfs,
+        guard = (
+            DISK_GUARD
+            if self.floor
+            and (
+                release_ours
+                or candidates
+                and (claims or any(m.capacity for m in candidates))
+            )
+            else 0
         )
+        room = disk_floor.room(
+            self.floor + guard if planning else self.floor,
+            [part for m in candidates for part in m.new(claims)],
+            running,
+            watch=[*watch, *evicting],
+            statvfs=self.statvfs,
+            guard=0 if planning else guard,
+            claims=claims,
+            freed=freed,
+        )
+        room.evicting = evicting
+        room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
+        return room
 
     def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
         """Where machine *name*'s memory snapshot goes and the most it
@@ -3723,48 +4139,87 @@ class DiskWatch:
         reservation.  Call with the host lock held."""
         q = self.q
         with q.lock:
-            recs = [
-                (str(r["name"]), str(r.get("shape") or "single"))
-                for r in q.state["vms"]
-                if self._counted(r)
-            ]
-        machines = []
-        for name, sh in recs:
-            grow = disk_floor.Growth.of(q.ops.spec(sh))
-            snap_dir, snap = self.snapshot_room(name, sh)
-            machines.append(
-                disk_reserve.Machine(
-                    name,
-                    tuple(self._nodes(name, sh)),
-                    self.root_dir,
-                    grow.root,
-                    self.data_dir(sh),
-                    grow.data,
-                    snap_dir,
-                    snap,
-                )
-            )
+            recs = [r.copy() for r in q.state["vms"] if self._counted(r)]
+        machines = [self._machine(rec) for rec in recs]
         try:
             if self.reservation is None:
                 self.reservation = disk_reserve.Reservation(
                     self.reserve_dir, str(getattr(q.ops, "owner", ""))
                 )
-            self.reservation.set(machines)
+            self.reservation.set(machines, self._shared_bases())
         except OSError as e:
             self._errors += 1
             if self._errors <= 3:
                 q.log(f"disk: cannot write the queue's reservation: {e}")
 
-    def admit(self, vm: str, shape: str) -> disk_floor.Room:
+    def candidate(
+        self,
+        shape: str,
+        suite: str | None = None,
+        kind: str = disk_usage.ORDINARY,
+        name: str | None = None,
+    ) -> disk_reserve.Machine:
+        """Build one machine's claims with the same history and fallback as admit."""
+        name = name or uuid.uuid4().hex
+        return self._machine(
+            self._candidate_fields(
+                name, shape, kind, [suite] if suite else None
+            )
+        )
+
+    def _candidate_fields(
+        self, vm: str, shape: str, kind: str, suites: list[str] | None = None
+    ) -> dict[str, Any]:
+        forecast = self.forecast(shape, suites, kind=kind)
+        growth, limit = self._budget(
+            shape, kind, suites=suites, forecast=forecast
+        )
+        fields = {
+            "name": vm,
+            "shape": shape,
+            **self._forecast_fields(vm, shape, forecast),
+        }
+        if limit is not None:
+            fields.update(
+                disk_estimate=[growth.root, growth.data],
+                disk_capacity=[limit.root, limit.data],
+            )
+            if all(
+                metric in forecast
+                for metric in (resource_estimate.ROOT, resource_estimate.DATA)
+            ):
+                fields["disk_forecast"] = {
+                    metric: forecast[metric].row()
+                    for metric in (
+                        resource_estimate.ROOT,
+                        resource_estimate.DATA,
+                    )
+                }
+        return fields
+
+    def admit(
+        self, vm: str, shape: str, suite: str | None = None
+    ) -> disk_floor.Room:
         """Room for machine *vm*; when there is, it counts from now,
         for every admitter on the host."""
+        with self.q.lock:
+            current = self.q.live_record(vm) or {}
+            base = disk_reserve.SharedBase.of(current)
+        fields = self._candidate_fields(
+            vm, shape, self.job_kind(current), [suite] if suite else None
+        )
+        if base is not None:
+            fields.update(base.as_dict())
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
-            r = self.room(shape, exclude=vm)
+            r = self.room(self._machine(fields))
             if r.ok:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
                     if rec is not None:
+                        rec.update(fields)
                         rec["disk_admitted"] = True
+                        if fields["resource_forecast"] or base is not None:
+                            self.q.save()
                 self.publish()
             return r
 
@@ -3808,9 +4263,13 @@ class DiskWatch:
 
     def tick(self) -> None:
         q = self.q
+        self._sample_running()
         with disk_reserve.host_lock(self.reserve_dir):
             r = self.room()
+            evicted = self._protect(r)
             self.publish()
+        if evicted:
+            q.save()
         self.last = r
         low = bool(r.low)
         if low and not self.low:
@@ -3833,6 +4292,8 @@ class DiskWatch:
                 "low": low,
                 "io_error": {k: list(v) for k, v in self.io_error.items()},
             }
+            if r.shared_bases:
+                disk["shared_bases"] = r.shared_bases
             if q.state.get("disk") != disk:
                 q.state["disk"] = disk
                 q.save()

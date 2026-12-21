@@ -125,7 +125,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import host_ksm
+from . import host_ksm, resource_estimate
 from .mem_packing import Packing
 
 SINGLE = "single"
@@ -190,6 +190,9 @@ class Guest:
     owner: str = ""  # its owner id (a suite queue's: suite-queue:<dir>)
     # Booted with guest reclaim's arguments (guest_reclaim.booted_with).
     reclaim: bool = False
+    memory: resource_estimate.Estimate | None = None
+    cpu: resource_estimate.Estimate | None = None
+    forked: bool = False
 
 
 @dataclass(frozen=True)
@@ -314,11 +317,46 @@ def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
     reclaim), where at least three have settled."""
     by: dict[str, list[float]] = {}
     for g in guests:
-        if g.evictable and not g.unmerged and g.age >= SETTLED_S and g.mem:
+        if (
+            g.evictable
+            and not g.forked
+            and g.memory is None
+            and not g.unmerged
+            and g.age >= SETTLED_S
+            and g.mem
+        ):
             by.setdefault(_label(g.kind, g.reclaim), []).append(
                 g.held / basis(g.mem)
             )
     return {k: statistics.mean(v) for k, v in by.items() if len(v) >= 3}
+
+
+def guest_estimate(
+    mem: int,
+    kind: str,
+    ksm: bool,
+    reclaim: bool = False,
+    *,
+    history: resource_estimate.Estimate | None = None,
+    share: float | None = None,
+) -> resource_estimate.Estimate:
+    """One evictable guest's expected held memory, in MiB."""
+    if history is not None:
+        return resource_estimate.Estimate(
+            min(history.mean, mem),
+            min(history.spread, mem),
+            min(history.peak, mem),
+        )
+    mean, spread = prior(kind, ksm, reclaim)
+    held = expected_share(mean if share is None else share, mem) * mem
+    return resource_estimate.Estimate(held, spread * basis(mem), mem)
+
+
+def margin(spreads: Iterable[float], packing: Packing) -> int:
+    spreads = list(spreads)
+    sigma = resource_estimate.pool_margin((s**2 for s in spreads), packing.k)
+    rise = RISE_MB_S * packing.react * math.sqrt(len(spreads))
+    return math.ceil(math.nextafter(sigma + rise, 0))
 
 
 def plan(
@@ -330,6 +368,7 @@ def plan(
     packing: Packing,
     ksm: bool,
     reclaim: bool = False,
+    new_memory: resource_estimate.Estimate | None = None,
 ) -> Room:
     """The pooled count for guests *new* ((MiB, kind, unmerged,
     evictable) each, booted with guest reclaim when *reclaim*) on a
@@ -353,7 +392,7 @@ def plan(
         kind = kind if kind in (SINGLE, NODE) else SINGLE
         return shares[_label(kind, r and ksm)]
 
-    var = 0.0
+    spreads = []
     growth = 0
     pooled = 0
     breakdown = {
@@ -362,18 +401,25 @@ def plan(
     }
     owners: dict[str, Usage] = {}
     for g in guests:
-        mean, sd = prior(g.kind, ksm, g.reclaim)
-        share = expected_share(share_of(g.kind, g.reclaim), g.mem)
+        share = share_of(g.kind, g.reclaim)
         if g.unmerged:
             expect = g.mem
         elif g.evictable:
-            expect = max(g.held, math.ceil(share * g.mem))
-            var += (sd * basis(g.mem)) ** 2
+            use = guest_estimate(
+                g.mem, g.kind, ksm, g.reclaim, history=g.memory, share=share
+            )
+            expect = max(g.held, math.ceil(use.mean))
+            spreads.append(use.spread)
             pooled += 1
         else:
             peak = packing.others
             if peak is None:
-                peak = fixed_share(g.kind, ksm, share, packing.overcommit)
+                peak = fixed_share(
+                    g.kind,
+                    ksm,
+                    expected_share(share, g.mem),
+                    packing.overcommit,
+                )
             expect = max(g.held, math.ceil(peak * g.mem))
         growth += max(0, expect - g.held)
         b = breakdown["evictable" if g.evictable else "fixed"]
@@ -384,7 +430,11 @@ def plan(
             u = owners.setdefault(g.owner, Usage())
             u.guests += 1
             u.mem_mb += expect
-            u.cpus += CPU_PRIORS.get(g.kind, CPU_PRIORS[SINGLE])
+            u.cpus += (
+                g.cpu.mean
+                if g.cpu is not None
+                else CPU_PRIORS.get(g.kind, CPU_PRIORS[SINGLE])
+            )
     for t in tenants:
         b = breakdown["build" if t.kind == "build" else "qemu"]
         b["count"] += 1
@@ -395,31 +445,31 @@ def plan(
     need = 0
     fixed = 0
     for mem, kind, unmerged, evict in new:
-        _, sd = prior(kind, ksm, reclaim)
         if unmerged:
             need += mem
             fixed += 0 if evict else mem
             continue
-        mean = expected_share(share_of(kind, reclaim), mem)
+        share = share_of(kind, reclaim)
         if not evict:
-            share = fixed_share(kind, ksm, mean, packing.overcommit)
-            worst = math.ceil(share * mem)
+            mean = expected_share(share, mem)
+            worst = math.ceil(
+                fixed_share(kind, ksm, mean, packing.overcommit) * mem
+            )
             need += worst
             fixed += worst
             continue
-        need += math.ceil(mean * mem)
-        var += (sd * basis(mem)) ** 2
-        pooled += 1
-    margin = packing.k * math.sqrt(var) + RISE_MB_S * packing.react * (
-        math.sqrt(pooled)
-    )
+        use = guest_estimate(
+            mem, kind, ksm, reclaim, history=new_memory, share=share
+        )
+        need += math.ceil(use.mean)
+        spreads.append(use.spread)
     return Room(
         available=available,
         reserve=reserve,
         growth=growth + others,
         tenants=others,
         need=need,
-        margin=math.ceil(margin),
+        margin=margin(spreads, packing),
         ksm=ksm,
         shares={k: round(v, 3) for k, v in shares.items()},
         fixed=fixed,

@@ -1,0 +1,217 @@
+"""Recent resource usage alongside the suite queue timing history."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Any
+
+from . import disk_floor, resource_estimate, suite_plan, suite_shape
+from .disk_floor import Growth
+
+KEEP = 64
+JOB_SAMPLES = "resource_samples"
+ORDINARY = "ordinary"
+FORK = "fork"
+
+
+def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
+    """Use the actual shape settings so two queue defaults do not mix."""
+    shape = {k: v for k, v in spec.items() if k != "lustre_tree"}
+    if suite_shape.uses_snapshots(cfg, spec):
+        shape["snapshots"] = True
+    cluster = shape["kind"] == suite_shape.CLUSTER
+    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    return json.dumps(
+        [
+            shape,
+            cfg.get("target"),
+            cfg.get("root_size"),
+            cfg.get("disk_size"),
+            bool(cfg.get("zfs")),
+            bool(cfg.get("image_lustre")),
+            opts,
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _budget(values: Iterable[int], margin: int) -> int:
+    ordered = sorted(values)
+    p95 = ordered[math.ceil(0.95 * len(ordered)) - 1]
+    return p95 + max((p95 + 3) // 4, margin)
+
+
+class History:
+    """Bounded shape and suite samples beside the queue's timing store."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or suite_plan.timings_path().with_suffix(".disk.json")
+        self.samples: dict[str, Any] = {}
+        self._stamp: tuple[int, int] | None = None
+        self._refresh()
+
+    def _refresh(self) -> None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            self.samples = {}
+            self._stamp = None
+            return
+        stamp = (st.st_ino, st.st_mtime_ns)
+        if stamp != self._stamp:
+            self.samples = self._load()
+            self._stamp = stamp
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def estimate(self, key: str, suites: Iterable[str]) -> Growth | None:
+        self._refresh()
+        groups = self.samples.get(key, {})
+        if not isinstance(groups, dict):
+            return None
+        budgets = []
+        for suite in ("", *suites):
+            rows = groups.get(suite, [])
+            if not isinstance(rows, list):
+                continue
+            good = [
+                row
+                for row in rows
+                if isinstance(row, list)
+                and len(row) == 2
+                and all(type(n) is int and n >= 0 for n in row)
+                and row[0] > 0
+            ]
+            if good:
+                budgets.append(
+                    Growth(
+                        _budget((row[0] for row in good), 256 * disk_floor.MIB),
+                        _budget((row[1] for row in good), 128 * disk_floor.MIB),
+                    )
+                )
+        if not budgets:
+            return None
+        return Growth(
+            max(b.root for b in budgets), max(b.data for b in budgets)
+        )
+
+    def forecast(
+        self, key: str, suites: Iterable[str], *, kind: str = ORDINARY
+    ) -> dict[str, resource_estimate.Estimate]:
+        """Read usage by suite, falling back to the shape in the same kind."""
+        self._refresh()
+        shapes = self.samples.get(JOB_SAMPLES, {})
+        shape = shapes.get(key, {}) if isinstance(shapes, dict) else {}
+        groups = shape.get(kind, {}) if isinstance(shape, dict) else {}
+        if not isinstance(groups, dict):
+            return {}
+        suites = tuple(suites) or ("",)
+        out = {}
+        for resource in resource_estimate.RESOURCES:
+
+            def jobs(suite: str) -> list[resource_estimate.Estimate]:
+                rows = groups.get(suite, [])
+                return (
+                    [
+                        estimate
+                        for row in rows
+                        if isinstance(row, dict)
+                        and (
+                            estimate := resource_estimate.Estimate.of(
+                                row.get(resource)
+                            )
+                        )
+                        is not None
+                    ]
+                    if isinstance(rows, list)
+                    else []
+                )
+
+            fallback = jobs("")
+            estimates = [
+                resource_estimate.combined(samples)
+                for suite in suites
+                if (samples := jobs(suite) or fallback)
+            ]
+            if estimates:
+                out[resource] = resource_estimate.Estimate(
+                    max(e.mean for e in estimates),
+                    max(e.spread for e in estimates),
+                    max(e.peak for e in estimates),
+                )
+        return out
+
+    def record_job(
+        self,
+        key: str,
+        suite: str,
+        usage: dict[str, resource_estimate.Estimate],
+        *,
+        kind: str = ORDINARY,
+        legacy_peak: Growth | None = None,
+    ) -> None:
+        if not usage and legacy_peak is None:
+            return
+
+        def update(data: dict[str, Any]) -> None:
+            if usage:
+                row = {
+                    metric: estimate.row() for metric, estimate in usage.items()
+                }
+                groups = self._group(self._group(data, JOB_SAMPLES), key)
+                self._append(self._group(groups, kind), suite, row)
+            if legacy_peak is not None:
+                self._append(
+                    self._group(data, key),
+                    suite,
+                    [legacy_peak.root, legacy_peak.data],
+                )
+
+        self._save(update)
+
+    def record(self, key: str, suite: str, peak: Growth) -> None:
+        def update(data: dict[str, Any]) -> None:
+            self._append(self._group(data, key), suite, [peak.root, peak.data])
+
+        self._save(update)
+
+    @staticmethod
+    def _group(data: dict[str, Any], key: str) -> dict[str, Any]:
+        group = data.get(key)
+        if not isinstance(group, dict):
+            group = data[key] = {}
+        return group
+
+    @staticmethod
+    def _append(groups: dict[str, Any], suite: str, row: Any) -> None:
+        for name in {"", suite}:
+            rows = groups.get(name)
+            if not isinstance(rows, list):
+                rows = []
+            groups[name] = (rows + [row])[-KEEP:]
+
+    def _save(self, update: Callable[[dict[str, Any]], None]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._load()
+            update(data)
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
+            try:
+                tmp.write_text(json.dumps(data, separators=(",", ":")))
+                tmp.replace(self.path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self.samples = data
+            self._stamp = None

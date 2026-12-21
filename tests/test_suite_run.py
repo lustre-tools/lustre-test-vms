@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_run
+from ltvm_pkg import suite_run, suite_trim
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNotFound, VMNotFound
 from tests.host_marks import needs_gnu_sed
 
@@ -26,6 +26,95 @@ RID = "sanity-20261008-120000"
 
 def _auster_line(script: str) -> str:
     return next(x for x in script.splitlines() if "/auster -k" in x)
+
+
+def test_trim_hook_preserves_the_logger_and_only_trims_after_fill(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "cfg").mkdir()
+    local = tmp_path / "cfg/local.sh"
+    local.write_text("# layout remains here\n")
+    assert suite_trim.enabled("sanity", "51")
+    assert not suite_trim.enabled("sanity", "1 2 3")
+    assert suite_trim.enabled("sanity-quota", "96")
+    assert not suite_trim.enabled("quota", "96")
+    for _ in range(2):
+        subprocess.run(
+            ["bash", "-ec", "\n".join(suite_trim.install_lines())],
+            cwd=tmp_path,
+            check=True,
+        )
+    assert local.read_text().count(suite_trim.MARK) == 1
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+LTVM_TRIM_TARGETS=1
+log_sub_test_end() { return 7; }
+comma_list() { echo "$1"; }
+all_server_nodes() { echo server; }
+findmnt() { echo '/dev/vdb /mnt/mdt rw,osd=osd-ldiskfs'; }
+timeout() { shift; printf '%s\\n' "$*"; }
+export -f findmnt timeout
+do_nodes() { printf '%s %s\\n' "$1" "$2"; eval "$3"; }
+. cfg/local.sh
+. cfg/local.sh
+TESTSUITE=sanity TESTNAME=test_1
+log_sub_test_end PASS; echo "rc=$?"
+TESTNAME=test_51b
+log_sub_test_end SKIP; echo "rc=$?"
+log_sub_test_end PASS; echo "rc=$?"
+""",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "rc=7",
+        "rc=7",
+        "--quiet server",
+        "fstrim /mnt/mdt",
+        "rc=7",
+    ]
+
+
+def _bash4() -> bool:
+    r = subprocess.run(
+        ["bash", "-c", "echo ${BASH_VERSINFO[0]}"],
+        capture_output=True,
+        text=True,
+    )
+    return r.stdout.strip().isdigit() and int(r.stdout) >= 4
+
+
+@pytest.mark.skipif(not _bash4(), reason="associative arrays need bash 4")
+def test_trim_targets_uses_one_native_trim_per_zfs_pool() -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+findmnt() {
+	printf '%s\\n' 'n@tcp:/lustre /mnt/lustre rw' \\
+		'/dev/vdb /mnt/mdt rw,osd=osd-ldiskfs' \\
+		'pool/ost0 /mnt/ost0 rw,osd=osd-zfs' \\
+		'pool/ost1 /mnt/ost1 rw,osd=osd-zfs'
+}
+timeout() { shift; printf '%s\\n' "$*"; }
+"""
+            + suite_trim.TARGETS,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "fstrim /mnt/mdt",
+        "zpool trim -w pool",
+    ]
 
 
 # -- run.sh ---------------------------------------------------------------
@@ -44,6 +133,21 @@ class TestRunScript:
             f"bash {d}/auster -k -v -r -H -d {d}/logs sanity"
         )
         assert lines[-1] == f"echo rc=$? > {d}/done"
+
+    def test_disk_trim_leaves_config_owned_by_the_suite(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            trim_targets=True,
+            env=["CONFIG=cfg/site.sh"],
+        )
+        assert _auster_line(s).startswith(
+            "CONFIG=cfg/site.sh LTVM_TRIM_TARGETS=1 bash "
+        )
+        assert "cat >> cfg/local.sh" in s
+        assert "export CONFIG=" not in s
+        assert "timeout 10 fstrim /" in s
 
     def test_unmounts_and_clears_cleanup_dm_dev_before_auster(self) -> None:
         lines = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
@@ -159,10 +263,11 @@ class TestRunScript:
             ["bash", "-c", script], capture_output=True, text=True, timeout=30
         )
         assert r.returncode == 0 and r.stdout == "after\n"
-        assert (tmp_path / "args").read_text().splitlines() == [
-            "n1,n2",
-            "sync -f /; echo 1 > /proc/sys/vm/drop_caches",
-        ]
+        nodes, command = (tmp_path / "args").read_text().split("\n", 1)
+        assert nodes == "n1,n2"
+        assert "[[ ! -e /run/ltvm-root-trimmed ]]" in command
+        assert "timeout 10 fstrim /" in command
+        assert "sync -f /; echo 1 > /proc/sys/vm/drop_caches" in command
         assert re.fullmatch(
             rf"rc={rc} ms=\d+\n", (tmp_path / "result").read_text()
         )
@@ -936,6 +1041,7 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
             mdt_disks=2,
             ost_disks=4,
             ost_pi="",
+            disk_prealloc="",
             disk_size=3 << 30,
         ),
     )
@@ -1019,6 +1125,82 @@ class TestCmdRun:
         assert vm_target.disks == [  # type: ignore[attr-defined]
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
+
+    def test_cluster_trim_keeps_rpc_config_available_on_each_node(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import cluster_failover, vm_commands
+
+        nodes = ["co2-c1", "co2-mds", "co2-oss"]
+        target = suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes)
+        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda _: object())
+        monkeypatch.setattr(
+            cluster_failover, "require_no_moved_facets", lambda *_: None
+        )
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, ost_pi="", disk_prealloc=""
+            ),
+        )
+        monkeypatch.setattr(
+            vm_commands, "_os_family_for_vm", lambda vm, _: vm.name
+        )
+        monkeypatch.setattr(
+            suite_run, "lustre_libdir", lambda name: str(tmp_path / name)
+        )
+        hook = "\n".join(suite_trim.install_lines())
+        for node in nodes:
+            cfg = tmp_path / node / "tests/cfg"
+            cfg.mkdir(parents=True)
+            (cfg / "site.sh").write_text(". cfg/local.sh\n")
+            (cfg / "local.sh").write_text(f"NODE_ROLE={node}\n")
+
+        def ssh(
+            node: str,
+            command: str,
+            *,
+            stdin: str | None = None,
+            timeout: int = 60,
+        ) -> subprocess.CompletedProcess:
+            if stdin is not None:
+                assert node == target.exec_node
+                assert hook in stdin
+                assert _auster_line(stdin).startswith(
+                    "CONFIG=cfg/site.sh LTVM_TRIM_TARGETS=1 bash "
+                )
+                assert "export CONFIG=" not in stdin
+                command = hook
+            if hook in command:
+                return subprocess.run(
+                    ["bash", "-ec", command],
+                    cwd=tmp_path / node / "tests",
+                    capture_output=True,
+                    text=True,
+                )
+            return subprocess.CompletedProcess([], 0, "boot-id\n", "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        suite_run.start(
+            target, RID, "sanity", only="51b", env=["CONFIG=cfg/site.sh"]
+        )
+
+        for node in nodes:
+            tests = tmp_path / node / "tests"
+            assert suite_trim.MARK in (tests / "cfg/local.sh").read_text()
+            rpc = subprocess.run(
+                [
+                    "bash",
+                    "-ec",
+                    'CONFIG=cfg/site.sh; . "$CONFIG"; printf "%s\n" "$NODE_ROLE"',
+                ],
+                cwd=tests,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert rpc.stdout.strip() == node
 
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch

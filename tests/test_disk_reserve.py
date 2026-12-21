@@ -17,9 +17,9 @@ import pytest
 
 from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
+from ltvm_pkg import disk_usage, suite_shape
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_shape
-from tests.test_suite_queue import _queue
+from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
 G = qd.GIB
@@ -210,6 +210,293 @@ def _write(path: Path, nbytes: int) -> Path:
     return path
 
 
+def test_disk_history_uses_shape_and_suite_quantiles(tmp_path: Path) -> None:
+    path = tmp_path / "history.json"
+    history = disk_usage.History(path)
+    single = suite_shape.single_default({})
+    shape = disk_usage.profile(single, {})
+    for _ in range(19):
+        history.record(shape, "sanity", qd.Growth(512 * M, 128 * M))
+    history.record(shape, "conf-sanity", qd.Growth(2 * G, G))
+    history = disk_usage.History(path)
+
+    assert history.estimate(shape, ["sanity"]) == qd.Growth(768 * M, 256 * M)
+    assert history.estimate(shape, ["conf-sanity"]) == qd.Growth(
+        2560 * M, 1280 * M
+    )
+    assert (
+        history.estimate(disk_usage.profile({**single, "fs2": 1}, {}), [])
+        is None
+    )
+    assert (
+        history.estimate(disk_usage.profile(single, {"snapshots": True}), [])
+        is None
+    )
+    assert (
+        qd.Growth.capacity(single, {"snapshots": True}).root
+        == 2 * qd.Growth.capacity(single, {}).root
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg, shape_options",
+    [
+        ({"keep_mounted": False}, {}),
+        ({"create_opts": ["--nvme", "1G"]}, {}),
+        ({}, {"ost_pi": "type1"}),
+        ({}, {"failover": True}),
+    ],
+)
+def test_refused_snapshot_preserves_capacity_and_history_key(
+    cfg: dict[str, Any], shape_options: dict[str, Any]
+) -> None:
+    shape = {**suite_shape.single_default(cfg), **shape_options}
+    requested = {**cfg, "snapshots": True}
+
+    assert qd.Growth.capacity(shape, requested) == qd.Growth.capacity(
+        shape, cfg
+    )
+    assert disk_usage.profile(shape, requested) == disk_usage.profile(
+        shape, cfg
+    )
+
+
+def test_queue_records_disk_end_and_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    job = _job("sanity", ["1"], 60)
+    ops = HookOps({"sanity": [_pass(["1"])]})
+    q = _queue(tmp_path, [job], ops, max_vms=1)
+    root = _write(tmp_path / "root", 4 * M)
+    data = _write(tmp_path / "data", 3 * M)
+    ops.disk_files = lambda vm, shape: ([root], [data, data])  # type: ignore[method-assign]
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.run()
+
+    att = job["attempts"][0]
+    assert "resource_samples" not in att
+    held = qd.allocated([root])
+    assert att["resource_usage"]["root"] == [held, 0, held]
+
+    assert (
+        att["disk_end"]
+        == att["disk_peak"]
+        == [qd.allocated([root]), qd.allocated([data])]
+    )
+    assert (
+        q.disk.history.estimate(q.disk._key("single"), [job["suite"]])
+        is not None
+    )
+
+
+def test_learned_admission_and_an_overrun_on_the_host(
+    tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    q = _queue(tmp_path, [], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(22 * G))
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.disk.history.record(
+        q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
+    )
+    names = ["tt-q1", "tt-q2"]
+    for index, vm in enumerate(names, 1):
+        q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+    overlay = _write(tmp_path / "root", M)
+    root_bytes = 900 * M
+    capacity = qd.Growth.capacity(q.ops.spec("single"), q.cfg)
+
+    # Model a larger allocated file without actually writing a gigabyte.
+    original = qd.allocated
+    monkeypatch.setattr(
+        qd,
+        "allocated",
+        lambda paths: root_bytes if overlay in paths else original(paths),
+    )
+    scan = dr.scan(
+        rdir,
+        nodes_of=lambda n: dr.NodeDisks(
+            True, [overlay] if n == names[0] else [], []
+        ),
+    )
+    assert (q.disk.root_dir, capacity.root, [overlay]) in scan.running
+    room = qd.room(15 * G, [], scan.running, statvfs=_statvfs(22 * G))
+    assert not room.ok
+
+
+def _start_attempt(
+    job: dict[str, Any], vm: str, **fields: Any
+) -> dict[str, Any]:
+    attempt = {"started": sq.now(), "only": job["only"], **fields}
+    job["attempts"].append(attempt)
+    job.update(state="running", vm=vm)
+    return attempt
+
+
+def test_near_floor_evicts_only_a_measured_running_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ltvm_pkg.resource_estimate import Estimate
+
+    ops = HookOps({})
+    job = _job("sanity", ["1"], 1)
+    q = _queue(tmp_path, [job], ops)
+    free = 100 * G
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=lambda path: _statvfs(free)(path))
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.vm_record("tt-q1", 1)
+    assert q.disk.admit("tt-q1", "single").ok
+    q.disk.history.record_job(
+        q.disk._key("single"),
+        "sanity",
+        {
+            "root": Estimate(400 * M, 50 * M, 512 * M),
+            "data": Estimate(100 * M, 20 * M, 128 * M),
+        },
+    )
+    for index in (2, 3):
+        vm = f"tt-q{index}"
+        rec = q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+        assert rec["disk_forecast"]
+        rec["disk_peak"] = [index * M, 0]
+    ops.vms.update(("tt-q1", "tt-q2", "tt-q3"))
+    killed: list[str] = []
+
+    def kill(name: str, shape: str) -> bool:
+        killed.append(name)
+        return True
+
+    monkeypatch.setattr(ops, "kill", kill, raising=False)
+    free = 15 * G + 512 * M
+    q.disk.tick()
+    assert not q.disk.low
+    assert not killed
+    assert not q.evicted("tt-q3")
+
+    attempt = _start_attempt(job, "tt-q2")
+    q.disk.tick()
+    assert killed == ["tt-q2"]
+    assert q.evicted("tt-q2")
+    assert attempt["disk_eviction"]
+    assert not q.evicted("tt-q3")
+
+
+def test_disk_eviction_waits_for_the_other_queues_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    free = 100 * G
+    queues = []
+    killed = []
+
+    def kill(name: str, shape: str) -> bool:
+        killed.append(name)
+        return True
+
+    for index in (1, 2):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        job = _job("sanity", ["1"], 1)
+        ops = HookOps({})
+        q = _queue(folder, [job], ops)
+        q.disk = sq.DiskWatch(
+            q, 15 * G, statvfs=lambda path: _statvfs(free)(path)
+        )
+        q.disk.history = disk_usage.History(folder / "usage.json")
+        q.disk.history.record(
+            q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
+        )
+        vm = f"tt-q{index}"
+        rec = q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+        _start_attempt(job, vm)
+        ops.vms.add(vm)
+        monkeypatch.setattr(ops, "kill", kill, raising=False)
+        queues.append((q.disk, rec))
+
+    (first, victim), (second, _) = queues
+    free = 15 * G + 512 * M
+    first.tick()
+    first.tick()
+    second.tick()
+    assert killed == ["tt-q1"]
+
+    victim["destroyed"] = sq.now()
+    first.tick()
+    second.tick()
+    assert killed == ["tt-q1", "tt-q2"]
+
+
+def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
+    tmp_path: Path,
+) -> None:
+    job = _job("sanity", ["1"], 1)
+    q = _queue(tmp_path, [job], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G)
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.disk.eviction_limit = 2
+    key = q.disk._key("single")
+
+    for index, state in enumerate(("pending", "failed"), 1):
+        vm = f"tt-q{index}"
+        q.vm_record(vm, index)
+        att = _start_attempt(
+            job, vm, disk_eviction=True, disk_peak=[512 * M, index * G]
+        )
+        outcome = q.finish_attempt(vm, job, "evicted", None, None)
+        assert outcome.rebuild
+        assert job["state"] == state
+        assert job["disk_evictions"] == job["evictions"] == index
+        assert not job.get("no_evict")
+        assert (
+            q.disk.history.estimate(key, ["sanity"]).data == index * 5 * G // 4
+        )
+        data = q.disk.history.forecast(key, ["sanity"])["data"]
+        assert data.peak == index * G
+        assert data.mean == (index + 1) * G / 2
+        assert "disk_end" not in att
+
+
+def test_old_single_record_is_sampled_without_nodes_field(
+    tmp_path: Path,
+) -> None:
+    job = _job("sanity", ["1"], 1)
+    ops = HookOps({})
+    q = _queue(tmp_path, [job], ops)
+    root = _write(tmp_path / "root", 4 * M)
+    ops.disk_files = lambda vm, shape: ([root], [])  # type: ignore[method-assign]
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    vm = "tt-q1"
+    rec = q.vm_record(vm, 1)
+    rec.update(up=sq.now())
+    rec.pop("nodes")
+    att = _start_attempt(job, vm)
+
+    q.disk.tick()
+
+    assert att["disk_peak"] == [qd.allocated([root]), 0]
+    assert q.disk.reservation is not None
+
+
+def test_admission_guard_does_not_change_the_reported_floor(
+    tmp_path: Path,
+) -> None:
+    room = qd.room(
+        15 * G,
+        [(tmp_path, M)],
+        [],
+        statvfs=_statvfs(16 * G),
+        guard=G,
+    )
+
+    assert not room.ok
+    assert room.floor == 15 * G
+    assert room.guard == G
+    assert not room.low
+    assert "floor 15.0G, guard 1.0G" in room.reason
+
+
 class TestNoDoubleCount:
     def test_grown_disk_is_subtracted(self, tmp_path: Path, rdir: Path) -> None:
         """A VM that has written part of what it is expected to is owed
@@ -314,3 +601,201 @@ class TestLock:
         )
         s = dr.scan(rdir, nodes_of=lambda n: None)
         assert s.live_nodes == {"v"}
+
+
+def test_shared_template_charged_once_across_reservations(
+    tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = dr.SharedBase("digest", tmp_path / "digest")
+    base.path.mkdir()
+    image = _write(base.path / "root.qcow2", 8 * M)
+    os.link(image, base.path / "duplicate")
+    held = image.stat().st_blocks * 512
+    assert held > 0
+    read_space = dr.shared_space
+    walks = []
+
+    def shared_space(bases):
+        with (rdir / dr.ADMIT_LOCK).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        walks.append(True)
+        return read_space(bases)
+
+    monkeypatch.setattr(dr, "shared_space", shared_space)
+    qa = dr.Reservation(rdir, "first")
+    qb = dr.Reservation(rdir, "second")
+    m = dr.Machine("fork", ("fork",), tmp_path, M, tmp_path, M, base=base)
+    candidate = dr.Machine("new", ("new",), tmp_path, M, tmp_path, M)
+    try:
+        qa.set([], [base])
+        qb.set([m], [base])
+        assert dr.Machine.of(m.as_dict()) == m
+        for index, resources in enumerate(([m], [])):
+            qb.set(resources)
+            room = dr.admit(15 * G, candidate, _statvfs(16 * G), directory=rdir)
+            assert room is not None and room.ok
+            assert len(walks) == index
+            assert room.shared_bases == {str(base.path): held}
+            assert room.as_dict()["shared_bases"] == room.shared_bases
+            assert len(walks) == index + 1
+            assert room.filesystems[0].free == 16 * G
+            dr._mine.pop(rdir).release()
+        q = _queue(tmp_path, [], HookOps({}))
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+        q.disk.tick()
+        assert q.state["disk"]["shared_bases"] == {str(base.path): held}
+        assert len(walks) == 3
+        assert q.disk.reservation is not None
+        q.disk.reservation.release()
+    finally:
+        qa.release()
+        qb.release()
+    assert not dr.scan(rdir).bases
+
+
+def test_measured_growth_pools_across_queue_reservations(
+    tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ltvm_pkg.resource_estimate import Estimate
+
+    monkeypatch.setattr(qd, "packing_k", lambda: 3.0)
+    estimate = Estimate(100 * M, 50 * M, 180 * M)
+    capacity = qd.Growth(512 * M, 0)
+    first = dr.Machine(
+        "one",
+        ("one",),
+        tmp_path,
+        310 * M,
+        tmp_path,
+        0,
+        capacity=capacity,
+        root_estimate=estimate,
+    )
+    second = dr.Machine(
+        "two",
+        ("two",),
+        tmp_path,
+        310 * M,
+        tmp_path,
+        0,
+        capacity=capacity,
+        root_estimate=estimate,
+    )
+    a = dr.Reservation(rdir, "queue one")
+    b = dr.Reservation(rdir, "queue two")
+    try:
+        a.set([first])
+        b.set([second])
+        scan = dr.scan(rdir, nodes_of=lambda _: None)
+        room = qd.room(
+            15 * G,
+            [],
+            scan.running,
+            statvfs=_statvfs(15 * G + 420 * M),
+            claims=scan.claims,
+        )
+        assert room.ok
+        assert room.filesystems[0].owed == 200 * M + sq.math.ceil(
+            150 * M * 2**0.5
+        )
+        old = qd.room(
+            15 * G,
+            first.new() + second.new(),
+            [],
+            statvfs=_statvfs(15 * G + 420 * M),
+        )
+        assert not old.ok
+    finally:
+        a.release()
+        b.release()
+
+
+def test_pooled_growth_on_two_filesystems(tmp_path: Path) -> None:
+    from ltvm_pkg.resource_estimate import Estimate
+
+    root = tmp_path / "root"
+    data = tmp_path / "data"
+    estimate = Estimate(100 * M, 20 * M, 130 * M)
+    held = _write(tmp_path / "disk.qcow2", 120 * M)
+    claims = [
+        qd.DiskClaim("same", root, estimate, 1 * G),
+        qd.DiskClaim("same", data, estimate, 1 * G, [held]),
+    ]
+    room = qd.room(
+        15 * G,
+        [],
+        [],
+        statvfs=_statvfs(15 * G + 200 * M),
+        device=lambda path: 1 if path == root else 2,
+        claims=claims,
+    )
+    by_path = {f.path: f for f in room.filesystems}
+    k = qd.packing_k()
+    assert room.need[str(root)] == (100 + k * 20) * M
+    assert by_path[data].owed == k * 20 * M
+    assert room.ok
+
+
+def test_planning_room_uses_same_claims_without_reserving(
+    tmp_path: Path, rdir: Path
+) -> None:
+    from ltvm_pkg.resource_estimate import Estimate
+
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(18 * G))
+    watch.history = disk_usage.History(tmp_path / "usage.json")
+    watch.history.record_job(
+        watch._key("single"),
+        "sanity",
+        {
+            "root": Estimate(400 * M, 40 * M, 460 * M),
+            "data": Estimate(300 * M, 60 * M, 420 * M),
+        },
+    )
+    watch.history.record_job(
+        watch._key("single"),
+        "quota",
+        {
+            "root": Estimate(1200 * M, 40 * M, 1260 * M),
+            "data": Estimate(1500 * M, 60 * M, 1620 * M),
+        },
+    )
+    a = watch.candidate("single", "sanity")
+    b = watch.candidate("single", "sanity")
+    assert a.name != b.name
+    room = watch.planning_room([a, b])
+    assert room.ok
+    assert not _files(rdir)
+    assert not watch.planning_room(
+        [watch.candidate("single", "sanity", "fork")]
+    ).ok
+    before = watch.planning_room([a])
+    q.vm_record("tt-q1", 1)
+    q.disk = watch
+    admitted = watch.admit("tt-q1", "single", "sanity")
+    assert admitted.ok
+    assert admitted.need == before.need
+    watch.stop()
+
+
+def test_planning_baseline_credits_only_this_queues_files(
+    tmp_path: Path, rdir: Path
+) -> None:
+    q = _queue(tmp_path, [], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    path = _write(tmp_path / "own-disk", 8 * M)
+    q.ops.disk_files = lambda vm, shape: ([path], [path])  # type: ignore[method-assign]
+    own = q.vm_record("tt-q1", 1)
+    own["up"] = sq.now()
+    other = dr.Reservation(rdir, "other")
+    try:
+        other.set([_machine("other", q.disk.root_dir, 80 * M)])
+        [now] = q.disk.planning_room([]).filesystems
+        planned = q.disk.planning_baseline()
+        [baseline] = planned.filesystems
+        assert now.owed > baseline.owed == 80 * M
+        assert baseline.free == now.free + qd.allocated([path])
+        assert planned.floor == 15 * G + qd.GUARD
+        assert not own.get("disk_admitted")
+    finally:
+        other.release()
