@@ -56,6 +56,7 @@ import textwrap
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -120,6 +121,7 @@ TERMINAL_RECOVERY_SECONDS = 60
 MAX_ATTEMPTS = 2
 # A worker whose VM cannot be made this many times in a row stops.
 MAX_SETUP_FAILURES = 2
+SHAPE_RETRY_SECONDS = 15.0
 DEFAULT_PREFIX = "ltvmq"
 DEFAULT_MAX_VMS = 4
 DEFAULT_MAX_CLUSTERS = 1
@@ -1213,7 +1215,7 @@ class Queue:
         self.slots: dict[str, set[int]] = {}
         self.threads: list[threading.Thread] = []
         self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
-        self.unavailable: set[str] = set()
+        self.unavailable: dict[str, tuple[float, str]] = {}
         self.resource_scheduling = "resource_target" in self.cfg
         self.capacity: suite_schedule.Host | None = None
         self.resource_jobs: dict[
@@ -1805,6 +1807,10 @@ class Queue:
     def launch(self, vm: str, job: dict[str, Any]) -> Outcome | None:
         """Start the job's next attempt on *vm*; an Outcome when it could
         not start."""
+        with self.lock:
+            if job["state"] in ("done", "failed"):
+                self.log(f"{vm}: {job['id']} is already {job['state']}")
+                return Outcome(job["state"], rebuild=False)
         n = len(job["attempts"]) + 1
         run_id = f"{job['id']}.{time.strftime('%Y%m%d-%H%M%S')}"
         shape = job_shape(job)
@@ -2717,8 +2723,6 @@ class Queue:
             self.log(f"{vm}: {job['id']} skipped itself after {took}")
             self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
-        if self.dynamic() and verdict == "done" and not crashed and requested:
-            self.record_timewarp(vm, job, att)
         if verdict == "done":
             fails = len(summary["failures"]) + len(summary["unfinished"])
             kept = (
@@ -2746,6 +2750,11 @@ class Queue:
                     rec["mounted"] = run_key(job)
                     rec["state_base"] = (state or {}).get("base")
                 self.save()
+            if self.dynamic() and not crashed and requested:
+                try:
+                    self.record_timewarp(job, att)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"{vm}: cannot record timewarp wall time: {e!r}")
             if state and state.get("changed"):
                 after = (
                     "the next job restores the snapshot"
@@ -3035,7 +3044,7 @@ class Queue:
         vm = self.machine_name(kind, idx)
         up = adopt is not None
         allocation = self.allocations.get(vm)
-        planned = allocation[0] if allocation is not None else None
+        planned = allocation[0] if not up and allocation is not None else None
         starting = adopt if adopt is not None else planned
         shape = job_shape(starting) if starting is not None else ""
         job = adopt
@@ -3105,7 +3114,7 @@ class Queue:
                     if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
-                            self.block_shape(shape)
+                            self.block_shape(shape, "create or deploy failed")
                             self.log(
                                 f"{vm}: could not make the VM "
                                 f"{failures} times; this worker stops"
@@ -3113,6 +3122,9 @@ class Queue:
                             break
                         continue
                     failures = 0
+                    if self.dynamic():
+                        with self.lock:
+                            self.unavailable.pop(shape, None)
                 # Taken only now the machine is up, so the longest job
                 # goes to the first one ready, not to one still waiting
                 # for memory.
@@ -3173,7 +3185,6 @@ class Queue:
                         return
                 up = False
                 if errors >= MAX_SETUP_FAILURES:
-                    self.block_shape(shape)
                     self.log(f"{vm}: {errors} errors; this worker stops")
                     break
         if self.stopping:
@@ -3290,9 +3301,7 @@ class Queue:
             )
         )
 
-    def record_timewarp(
-        self, vm: str, j: dict[str, Any], att: dict[str, Any]
-    ) -> None:
+    def record_timewarp(self, j: dict[str, Any], att: dict[str, Any]) -> None:
         stats = att.get("timewarp") or {}
         if (
             not att.get("collected")
@@ -3305,25 +3314,17 @@ class Queue:
         elapsed = (
             att["ended"] - att["started"] - paused_seconds(att, att["ended"])
         )
-        mount = (
-            suite_plan.KEPT_MOUNT_JOB_SECONDS
-            if att.get("reuse")
-            else suite_plan.MOUNT_JOB_SECONDS
-        )
+        setup = float(j.get("setup", suite_plan.MOUNT_JOB_SECONDS))
         body = sum((j.get("weights") or {}).values())
         if not j.get("tests"):
-            body = j["est"] - j.get("setup", suite_plan.MOUNT_JOB_SECONDS)
+            body = j["est"] - setup
         body /= float(j.get("wall_factor") or 1)
-        if body < 60 or elapsed <= mount:
+        if body < 60 or elapsed <= setup:
             return
-        factor = min(4.0, max(0.05, (elapsed - mount) / body))
-        try:
-            self.timing.record_timewarp_rate(
-                self.timewarp_key(j, self.planned_vcpus(job_shape(j))),
-                factor,
-            )
-        except OSError as e:
-            self.log(f"{vm}: cannot record timewarp wall time: {e}")
+        factor = min(4.0, max(0.05, (elapsed - setup) / body))
+        self.timing.record_timewarp_rate(
+            self.timewarp_key(j, self.planned_vcpus(job_shape(j))), factor
+        )
 
     def planned_vcpus(self, shape: str) -> int:
         _, vcpus, _ = suite_shape.size(self.ops.spec(shape))
@@ -3331,10 +3332,19 @@ class Queue:
             return int(self.cfg.get("timewarp_vcpus") or vcpus)
         return vcpus
 
-    def block_shape(self, shape: str) -> None:
-        if self.dynamic():
-            with self.lock:
-                self.unavailable.add(shape)
+    def block_shape(self, shape: str, reason: str) -> None:
+        if not self.dynamic():
+            return
+        with self.lock:
+            t = time.monotonic()
+            if previous := self.unavailable.get(shape):
+                if previous[0] <= t:
+                    self.unavailable[shape] = (math.inf, reason)
+                return
+            self.unavailable[shape] = (t + SHAPE_RETRY_SECONDS, reason)
+            self.log(
+                f"{shape}: {reason}, retrying in {_fmt(SHAPE_RETRY_SECONDS)}"
+            )
 
     def resource_key(
         self, job: dict[str, Any], vm: str | None = None
@@ -3468,14 +3478,20 @@ class Queue:
             if vm
             else set()
         )
+        retry_at = time.monotonic()
         pending = [
             self.scheduled_job(j, vm if id(j) in usable else None)
             for j in self.jobs()
             if j["state"] == "pending"
-            and (job_shape(j) not in self.unavailable or id(j) in usable)
+            and (
+                id(j) in usable
+                or self.unavailable.get(job_shape(j), (0.0, ""))[0] <= retry_at
+            )
             and self.max_of(self.kind_of(job_shape(j))) > 0
         ]
-        return suite_schedule.choose(pending, active, self.capacity)
+        return suite_schedule.choose(
+            pending, active, self.capacity, reusable=usable
+        )
 
     def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
         job["state"] = "assigned"
@@ -3518,14 +3534,34 @@ class Queue:
                         ):
                             break
                     else:
-                        self.log(f"{selected.shape}: no unused machine name")
-                        self.unavailable.add(selected.shape)
+                        self.block_shape(
+                            selected.shape, "no unused machine name"
+                        )
                         continue
                     self.reserve_job(vm, selected.entry)
                     self.spawn(kind, idx, None)
                 self.threads = [t for t in self.threads if t.is_alive()]
                 if not self.threads:
-                    break
+                    pending = Counter(
+                        job_shape(j)
+                        for j in self.jobs()
+                        if j["state"] == "pending"
+                    )
+                    blocked = {
+                        s: self.unavailable[s]
+                        for s in pending
+                        if s in self.unavailable
+                    }
+                    if not any(
+                        retry < math.inf
+                        and self.max_of(self.kind_of(shape)) > 0
+                        for shape, (retry, _) in blocked.items()
+                    ):
+                        for shape, (_, reason) in blocked.items():
+                            self.log(
+                                f"{shape}: {pending[shape]} pending jobs left after {reason}"
+                            )
+                        break
             self.changed.wait(1)
             self.changed.clear()
 
@@ -6990,8 +7026,8 @@ def cut_for_resources(
     for i, limits in enumerate(proposals[1:], 1):
         trial = project_queue(q, cut(limits))
         trials.append((trial["finish_s"], i))
-    best = min(finish for finish, _ in trials)
-    _, i = next(trial for trial in trials if trial[0] <= max(best + 60, target))
+    best = min(trials)
+    _, i = next((trial for trial in trials if trial[0] <= target), best)
     limits = proposals[i]
     if limits:
         cfg["chunk_by_kind"] = {k: round(v / 60, 1) for k, v in limits.items()}

@@ -926,13 +926,17 @@ VM.  `run` now turns them into the options, with a note.
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
 suites into jobs using local timings and the host's expected capacity.
-`--chunk-minutes` fixes the slice length, and `--target-minutes M` gives the
-planner a wall time to aim for. The queue targets 85% of the memory and CPU
-room left by host admission, with the disk floor still in force.
+The planner compares cuts up to the default 40-minute chunk length and
+normally picks the earliest projected finish. `--target-minutes M` picks the
+first cut projected to finish within M minutes, starting with the coarsest.
+If none meets M, it picks the fastest cut. Use `--chunk-minutes` on its own
+to fix the nominal chunk length. The queue targets 85% of the memory and
+CPU room left by host admission, with the disk floor still in force.
 Resource estimates use the queue's suite and shape history where available.
 Host admission supplies the fallback estimates.
 `--resource-target PERCENT` changes that share. `--max-vms` and
-`--max-clusters` are optional caps. Long jobs go first, and a blocked cluster
+`--max-clusters` are optional caps with no default count for new queues.
+Long jobs go first, and a blocked cluster
 gets an estimated reservation. Other jobs can fill spare room while preserving
 that start. Workers reuse the machines that fit their next job and destroy
 machines whose room the rest of the queue can use. A dry run shows the

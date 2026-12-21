@@ -106,6 +106,22 @@ def test_projection_reuses_machines_and_shifts_room_to_clusters() -> None:
     }
 
 
+def test_projection_keeps_an_idle_machine_until_another_job_finishes() -> None:
+    host = sched.Host(12, 12, 12, {}, {})
+    resident = _job("resident", 60, 2)
+    blocker = _job("blocker", 100, 8, "cluster")
+    tail = _job("tail", 15, 8)
+    tail.setup = 100
+    assert sched.project([resident, blocker, tail], host, 0) == {
+        "finish_s": 115,
+        "timeline": [
+            {"at_s": 0, "shapes": {"cluster": 1, "single": 1}},
+            {"at_s": 100, "shapes": {"single": 1}},
+            {"at_s": 115, "shapes": {}},
+        ],
+    }
+
+
 def test_timewarp_rates_survive_timing_updates(tmp_path: Path) -> None:
     path = tmp_path / "timings.json"
     store = suite_plan.TimingStore(path)

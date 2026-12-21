@@ -1032,6 +1032,7 @@ def _resolve_specs(
             else list(local) or list(ci_s) or list(single)
         )
         secs, src = estimate(names, local, ci_s, single)
+        # Approximate job spread by treating available per-subtest variances as independent.
         variances = {
             t: statistics.variance(values)
             for t in names

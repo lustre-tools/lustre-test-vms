@@ -229,7 +229,11 @@ class Allocation:
 
 
 def choose(
-    pending: list[Job], active: list[Allocation], host: Host
+    pending: list[Job],
+    active: list[Allocation],
+    host: Host,
+    *,
+    reusable: set[int] | None = None,
 ) -> Job | None:
     """LPT with one EASY reservation when the head is a cluster.
 
@@ -243,6 +247,16 @@ def choose(
     head = ordered[0]
     current = [a.demand for a in active]
     if host.fits([*current, head.demand]):
+        if reusable and id(head.entry) not in reusable:
+            return next(
+                (
+                    j
+                    for j in ordered[1:]
+                    if id(j.entry) in reusable
+                    and host.fits([*current, head.demand, j.demand])
+                ),
+                head,
+            )
         return head
     if not active:
         # A shape can exceed a soft target. Try it alone through admission.
@@ -273,9 +287,10 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
     time = next_create = next_cluster = 0.0
     waiting = list(jobs)
     active: list[tuple[float, Job]] = []
+    idle: list[Job] = []
     timeline: list[dict[str, Any]] = []
     while waiting or active:
-        idle = [j for end, j in active if end <= time]
+        idle.extend(j for end, j in active if end <= time)
         active = [(end, j) for end, j in active if end > time]
         while waiting:
             reusable = {}
@@ -307,6 +322,7 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
                 choices,
                 [Allocation(j.demand, end - time) for end, j in active],
                 capacity,
+                reusable=set(reusable),
             )
             if chosen is None:
                 break
@@ -323,7 +339,22 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
                     start = max(start, next_cluster)
                     next_cluster = start + CLUSTER_CREATE_SECONDS
             active.append((start + max(1.0, chosen.estimate), j))
-        shapes = dict(sorted(Counter(j.shape for _, j in active).items()))
+            wanted = {j.shape for j in waiting if not j.entry.get("fresh")}
+            idle = [j for j in idle if j.shape in wanted]
+            running = [j.demand for _, j in active]
+            while idle and not capacity.fits(
+                [*running, *(j.demand for j in idle)]
+            ):
+                idle.pop()
+        reusable_shapes = {j.shape for j in waiting if not j.entry.get("fresh")}
+        idle = [j for j in idle if j.shape in reusable_shapes]
+        shapes = dict(
+            sorted(
+                Counter(
+                    [*(j.shape for _, j in active), *(j.shape for j in idle)]
+                ).items()
+            )
+        )
         if not timeline or shapes != timeline[-1]["shapes"]:
             timeline.append({"at_s": round(time), "shapes": shapes})
         if not active:

@@ -4347,8 +4347,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="M",
-        help="Choose slice lengths to aim for M minutes under the resource target "
-        "(instead of --chunk-minutes)",
+        help="Try cuts up to the default chunk length (40 minutes). Choose "
+        "the first projected to finish within M minutes, or the fastest cut "
+        "if none meets M. Use separately from --chunk-minutes.",
     )
     sqp.add_argument(
         "--prefix",
