@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -739,8 +740,13 @@ def cross_sysroot_dir(container_tag: str, host_machine: str) -> Path:
     root = cache_dir() / "cross-sysroot"
     path = root / f"{container_tag}-{image_id[:12] or 'unknown'}-{host_machine}"
     if root.is_dir():
-        for old in root.glob(f"{container_tag}-*-{host_machine}"):
-            if old != path and old.is_dir():
+        # Exactly an image id: other containers' tags start with this one.
+        mine = re.compile(
+            f"{re.escape(container_tag)}-([0-9a-f]{{12}}|unknown)-"
+            f"{re.escape(host_machine)}"
+        )
+        for old in root.iterdir():
+            if old != path and mine.fullmatch(old.name) and old.is_dir():
                 rmtree(old)
     path.mkdir(parents=True, exist_ok=True)
     return path

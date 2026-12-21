@@ -385,3 +385,25 @@ def test_a_rebuilt_container_gets_a_new_sysroot(tmp_path, monkeypatch) -> None:
         second = lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
     assert first.name == "ltvm-build-rocky9-aarch64-aaaaaaaaaaaa-x86_64"
     assert second.is_dir() and not first.exists()
+
+
+def test_a_new_sysroot_leaves_other_containers_alone(
+    tmp_path, monkeypatch
+) -> None:
+    """One container's tag can be the start of another's."""
+    from ltvm_pkg import lustre_build as lb
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "a" * 64,
+    ):
+        mofed = lb.cross_sysroot_dir(
+            "ltvm-build-rocky9-aarch64-mofed-24", "x86_64"
+        )
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "b" * 64,
+    ):
+        lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
+    assert mofed.is_dir()
