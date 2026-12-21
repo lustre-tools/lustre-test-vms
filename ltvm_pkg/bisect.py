@@ -127,15 +127,11 @@ def short(sha: str) -> str:
 
 def matches(name: str, word: str, exact: bool = False) -> bool:
     """Whether result row *name* is subtest *word*: the name itself, or
-    (unless *exact*) a lettered subtest of a bare number, as ONLY
-    selects them."""
+    (unless *exact*) a lettered subtest of a bare number or one within a
+    span (60-70), as ONLY selects them."""
     if exact:
         return name == word
-    return name == word or (
-        word[:1].isdigit()
-        and word == suite_plan.basetest(word)
-        and suite_plan.basetest(name) == word
-    )
+    return bool(suite_plan.framework_only([name], word))
 
 
 def suite_blocks(dest: Path, suite: str | None) -> list[dict[str, Any]]:
@@ -205,9 +201,9 @@ def judge_attempt(
     exact: bool = False,
 ) -> dict[str, Any]:
     """One attempt of a job, judged on the *decisive* subtests (a bare
-    number stands for each of its lettered subtests): its outcome and
-    why.  A pass needs every one of them passed in each of *iterations*
-    and the suite to have ended."""
+    number stands for each of its lettered subtests, a span for each
+    subtest in it): its outcome and why.  A pass needs every one of them
+    passed in each of *iterations* and the suite to have ended."""
     verdict = str(att.get("verdict") or "")
     dest = qdir / str(att.get("dest") or "")
     out: dict[str, Any] = {"verdict": verdict, "dest": str(dest)}
