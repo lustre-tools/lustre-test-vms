@@ -32,7 +32,7 @@ RAM = "guest.ram"
 STATE = "devices.state"
 ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
-TEMPLATE_VERSION = 7
+TEMPLATE_VERSION = 8
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
 _GUEST = r"""
@@ -90,6 +90,10 @@ if [[ $name != - ]]; then
 		ip link set dev eth0 address "$mac"
 		ip link set dev eth0 up
 	fi
+	# Refresh the Slirp ARP entry restored with the template MAC.
+	ip neigh flush to 10.77.0.2 dev eth0
+	ping -c 1 -W 1 -I eth0 10.77.0.2 >/dev/null || true
+	ip neigh show to 10.77.0.2 dev eth0 | grep -q ' lladdr '
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
