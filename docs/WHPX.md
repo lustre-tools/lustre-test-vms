@@ -126,12 +126,9 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
 - **QMP** uses mutual TLS on 127.0.0.1 for both the main monitor and
   the crash dump watcher. Every launch creates fresh credentials in
   the WSL filesystem, readable by the ltvm group. The clients read
-  the saved port and credentials from the VM's `.info`. Restart VMs
-  launched with an older ltvm to enable TLS. If a live guest loses its
-  credential files, stop and start it to generate a fresh set. Doctor
-  identifies missing credentials. Keep a legacy guest's original
-  WHPX store configured until it starts once with this release. The
-  successful start records its overlay store and monitor port.
+  the saved port and credentials from the VM's `.info`. If a live guest
+  loses its credential files, stop and start it to generate a fresh set.
+  Doctor identifies missing credentials.
 - **Network.** Management, TCP and SoftRoCE NICs use a Windows Unix socket
   (QEMU's `-netdev stream`) to `ltvm-vswitch`. The socket ACL grants
   access to the Windows account that starts ltvm. Traffic between
@@ -148,16 +145,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   per-switch key kept in WSL. The relay uses Windows interop pipes to
   a helper that connects to the switch over Windows loopback. This
   avoids the throughput limit in the Windows to WSL direction of
-  mirrored TCP loopback. The guest sockets and relay authentication
-  are the same for both transports.
-  Starting a WHPX VM checks the switch and relay on its configured
-  port. If TCP guests are still running, ltvm recovers missing TCP
-  helpers using the original binaries in the store. These guests can
-  reconnect once that switch and relay are ready. If ltvm cannot
-  identify the transport or recover a required helper, it reports
-  the blocked start. Stop the affected guests before upgrading the
-  helpers. Doctor reports a pending upgrade while the older switch
-  is still serving guests.
+  mirrored TCP loopback. If ltvm reports an incompatible helper or old
+  guest record, stop the affected guests using the previous ltvm and
+  their original store. Stop and remove the obsolete switch and relay
+  for their port. Start the guests with this ltvm to build current
+  helpers and record the monitor address and credentials.
   The guest announces its IPv4 address at link-up so SSH can proceed
   before the host's next ARP retry.
 - **MTU.**  The links have no segmentation offload, so the guests'

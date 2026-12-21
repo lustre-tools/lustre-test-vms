@@ -345,15 +345,6 @@ public static class LtvmVswitch
                 return 1;
             }
         }
-#if LTVM_TEST_TCP
-        if (args.Length == 1 && int.TryParse(args[0], out port))
-        {
-            TcpListener test = new TcpListener(IPAddress.Loopback, port);
-            test.Start(64);
-            Console.WriteLine("listening on " + test.LocalEndpoint);
-            for (;;) AddPort(test.AcceptSocket());
-        }
-#endif
         if (args.Length != 4 || !int.TryParse(args[0], out port) || args[3].Length != 16)
         {
             Console.Error.WriteLine("usage: ltvm-vswitch PORT GUEST_SOCKET RELAY_KEY_FILE REVISION");

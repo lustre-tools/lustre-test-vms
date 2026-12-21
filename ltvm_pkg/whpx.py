@@ -874,18 +874,13 @@ def qmp_address(path: Path) -> whpx_qmp.Address | None:
     except OSError:
         return None
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    if vals.get("BACKEND") != BACKEND or "IP" not in vals:
+    if vals.get("BACKEND") != BACKEND:
         return None
-    try:
-        port = int(vals.get("BACKEND_QMP_PORT") or 0)
-        if not port:
-            base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
-            port = base + int(vals["IP"].rsplit(".", 1)[1])
-    except (ValueError, IndexError):
-        return None
-    if not 0 < port <= 65535:
-        return None
+    saved_port = vals.get("BACKEND_QMP_PORT", "")
+    port = int(saved_port) if saved_port.isdecimal() else 0
     creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
+    if not 0 < port <= 65535 or creds is None:
+        raise old_network(f"Old WHPX launch record for {path.stem}")
     return whpx_qmp.Address(port, creds)
 
 
@@ -899,13 +894,14 @@ def monitor_address(
 ) -> whpx_qmp.Address:
     port = watch_port(vm) if watch else qmp_port(vm)
     creds = whpx_qmp.credentials_path(vm.socket_path, vm.backend_qmp_tls)
+    if creds is None:
+        raise old_network(f"Old WHPX launch record for {vm.name}")
     return whpx_qmp.Address(port, creds)
 
 
 def monitor_arg(vm: vm_state.VMInfo, *, watch: bool = False) -> str:
     addr = monitor_address(vm, watch=watch)
-    secure = ",tls-creds=ltvm-qmp" if addr.credentials is not None else ""
-    return f"tcp:127.0.0.1:{addr.port},server=on,wait=off{secure}"
+    return f"tcp:127.0.0.1:{addr.port},server=on,wait=off,tls-creds=ltvm-qmp"
 
 
 @contextlib.contextmanager
@@ -1655,68 +1651,42 @@ def _relay_is_privileged(pid: int) -> bool:
     raise WhpxError(f"cannot read the uid of WHPX relay process {pid}")
 
 
-def _network_guests(port: int) -> tuple[list[str], list[str], list[str]]:
-    """Running guests with TCP, Unix sockets or an unknown transport."""
+def _network_guests(port: int) -> tuple[list[str], list[str]]:
+    """Running guests on this port and records whose transport is unknown."""
     from .qemu_run import is_running
 
-    tcp: list[str] = []
-    unix: list[str] = []
+    guests: list[str] = []
     unknown: list[str] = []
     for name in vm_state.VMInfo.all_names():
         try:
             vm = vm_state.VMInfo.load(name)
-        except PermissionError:
-            unknown.append(name)
+        except (vm_state.VMNotFound, FileNotFoundError):
             continue
-        except (vm_state.VMNotFound, OSError, ValueError):
+        except (OSError, ValueError):
+            unknown.append(name)
             continue
         if vm.backend != BACKEND or not is_running(vm):
             continue
         try:
-            argv = os.fsdecode(Path(f"/proc/{vm.pid}/cmdline").read_bytes())
+            argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes()
         except OSError:
             unknown.append(name)
             continue
-        tcp_ports = re.findall(r"addr\.port=(\d+),", argv)
-        unix_ports = re.findall(r"/switch-(\d+)/", argv)
-        if str(port) in tcp_ports:
-            tcp.append(name)
-        elif str(port) in unix_ports:
-            unix.append(name)
-        elif not (tcp_ports or unix_ports):
+        ports = re.findall(rb"/switch-(\d+)/s", argv)
+        if not ports or (
+            str(port).encode() in ports and not vm.backend_qmp_tls
+        ):
             unknown.append(name)
-    return tcp, unix, unknown
+        elif str(port).encode() in ports:
+            guests.append(name)
+    return guests, unknown
 
 
-def network_busy(port: int) -> bool:
-    return any(_network_guests(port))
-
-
-def _previous_uplink(port: int, relay: tuple[int, list[str]] | None) -> bool:
-    if relay is None:
-        return False
-    pid, args = relay
-    tap = Path("/sys/class/net") / args[1]
-    if len(args) >= 5:
-        return _uplink_up(port, tap, args[-1])
-    try:
-        if (tap / "carrier").read_text().strip() != "1":
-            return False
-        links = Path(f"/proc/{pid}/fd").iterdir()
-        inodes = set()
-        for fd in links:
-            with contextlib.suppress(FileNotFoundError):
-                link = os.readlink(fd)
-                if link.startswith("socket:["):
-                    inodes.add(link[8:-1])
-        peer = f"0100007F:{port:04X}"
-        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-            fields = line.split()
-            if fields[2] == peer and fields[3] == "01" and fields[9] in inodes:
-                return True
-    except OSError:
-        return False
-    return False
+def old_network(detail: str) -> WhpxError:
+    return WhpxError(
+        f"{detail}. Stop the affected WHPX guests and remove the old helper, "
+        "then start the guests again."
+    )
 
 
 def _stop_previous_network(
@@ -1730,8 +1700,6 @@ def _stop_previous_network(
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        except PermissionError:
-            sudo_run(["kill", "-TERM", str(pid)], quiet=True)
     if switch is not None:
         pid, _command = switch
         powershell(f"Stop-Process -Id {pid} -Force -ErrorAction Stop")
@@ -1783,47 +1751,6 @@ def _stop_started(proc: subprocess.Popen[bytes]) -> None:
     proc.wait()
 
 
-def _restore_legacy_network(
-    port: int,
-    switch: tuple[int, str] | None,
-    relay: tuple[int, list[str]] | None,
-    tap: Path,
-) -> None:
-    exe = _bin() / "ltvm-vswitch.exe"
-    helper = _bin() / "ltvm-taprelay"
-    for existing, path in ((switch, exe), (relay, helper)):
-        if existing is None and not path.is_file():
-            raise WhpxError(f"the original helper {path} is missing")
-    logs = store() / "log"
-    logs.mkdir(parents=True, exist_ok=True)
-    started = []
-    try:
-        if switch is None:
-            started.append(
-                _detached([str(exe), str(port)], logs / f"vswitch-{port}.log")
-            )
-        if relay is None:
-            _set_uplink_tap(tap)
-            args = [str(helper), tap.name, str(port)]
-            child = _detached(args, logs / f"taprelay-{port}.log")
-            started.append(child)
-            relay = (child.pid, args)
-        deadline = time.monotonic() + 5
-        while not _previous_uplink(port, relay):
-            if (
-                any(proc.poll() is not None for proc in started)
-                or time.monotonic() >= deadline
-            ):
-                raise WhpxError(
-                    f"the old switch or relay on port {port} did not recover; see {logs}"
-                )
-            time.sleep(0.1)
-    except BaseException:
-        for proc in reversed(started):
-            _stop_started(proc)
-        raise
-
-
 def _relay_key(port: int) -> Path:
     path = vm_state.VM_DIR / f".whpx-uplink-{port}.key"
     try:
@@ -1841,22 +1768,7 @@ def _relay_key(port: int) -> Path:
     return path
 
 
-def network_upgrade_pending() -> bool:
-    port = switch_port()
-    revision = _network_revision()
-    tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
-    if not network_busy(port) or _uplink_up(port, tap, revision):
-        return False
-    try:
-        existing = _switch_process(port) if _listening(port) else None
-    except (OSError, subprocess.SubprocessError, WhpxError):
-        return False
-    return existing is not None and not existing[1].rstrip('"').endswith(
-        f" {revision}"
-    )
-
-
-def ensure_network() -> str | None:
+def ensure_network() -> str:
     """Start the switch and its uplink to ltvm's bridge, if not running."""
     _store_helper_user()
     port = switch_port()
@@ -1870,67 +1782,39 @@ def ensure_network() -> str | None:
                 f"Windows guest socket path is too long: {guest_win}"
             )
         relay = _relay_process(port)
-        if relay is not None and _relay_is_privileged(relay[0]):
-            raise WhpxError(
-                f"stop the existing root-run WHPX relay on port {port} "
-                "before starting guests with an unprivileged relay"
-            )
-        if guest.exists() and _uplink_up(port, tap, revision):
-            if relay is None:
-                raise WhpxError(
-                    f"cannot identify the WHPX relay on port {port}"
-                )
-            return guest_win
+        if relay is not None and (
+            len(relay[1]) != 6 or _relay_is_privileged(relay[0])
+        ):
+            raise old_network(f"Incompatible WHPX relay on port {port}")
         listening = _listening(port)
         existing = _switch_process(port) if listening else None
         if listening and existing is None:
             raise WhpxError(
                 f"another service owns switch port 127.0.0.1:{port}"
             )
-        tcp, unix, unknown = _network_guests(port)
-        if existing is None or not existing[1].rstrip('"').endswith(
-            f" {revision}"
-        ):
-            legacy_switch = existing is not None and guest_win not in existing[
-                1
-            ].replace("\\", "/")
-            legacy_relay = relay is not None and len(relay[1]) == 3
-            if tcp and not (unix or unknown):
-                if (existing is not None and not legacy_switch) or (
-                    relay is not None and not legacy_relay
-                ):
-                    raise WhpxError(
-                        f"running guests {', '.join(tcp)} need their old TCP switch "
-                        f"on port {port}, which now has an incompatible helper"
-                    )
-                try:
-                    _restore_legacy_network(port, existing, relay, tap)
-                except (WhpxError, OSError, subprocess.SubprocessError) as exc:
-                    raise WhpxError(
-                        f"cannot recover the old TCP switch for {', '.join(tcp)}: {exc}"
-                    ) from exc
-                return None
-            if tcp or unknown or (unix and legacy_switch):
-                if existing is not None and _previous_uplink(port, relay):
-                    return None if legacy_switch else guest_win
-                raise WhpxError(
-                    f"cannot replace the switch on port {port} while "
-                    f"{', '.join(tcp + unknown + unix)} may need its old transport"
-                )
-            if unix and existing is not None:
-                if not _previous_uplink(port, relay):
-                    raise WhpxError(
-                        f"the running switch on port {port} has no connected relay"
-                    )
+        if existing and guest_win not in existing[1].replace("\\", "/"):
+            raise old_network(f"Incompatible WHPX switch on port {port}")
+        guests, unknown = _network_guests(port)
+        if unknown:
+            raise old_network(
+                f"Cannot identify the WHPX network for {', '.join(unknown)}"
+            )
+        outdated = (
+            existing and not existing[1].rstrip('"').endswith(f" {revision}")
+        ) or (relay and relay[1][-1] != revision)
+        if outdated and guests:
+            if existing and relay and _uplink_up(port, tap, relay[1][-1]):
                 return guest_win
-            if existing is not None or (
-                relay is not None and relay[1][-1] != revision
-            ):
-                previous = (existing, relay)
-            else:
-                previous = None
-        else:
-            previous = None
+            raise WhpxError(
+                f"cannot replace the WHPX network on port {port} while "
+                f"{', '.join(guests)} is running"
+            )
+        if existing and guest.exists() and _uplink_up(port, tap, revision):
+            if relay is None:
+                raise WhpxError(
+                    f"cannot identify the WHPX relay on port {port}"
+                )
+            return guest_win
         try:
             key = _relay_key(port)
             key_win = whpx_qmp.wsl_unc_path(key)
@@ -1940,14 +1824,14 @@ def ensure_network() -> str | None:
         logs.mkdir(parents=True, exist_ok=True)
         switch_log = logs / f"vswitch-{port}.log"
         relay_log = logs / f"taprelay-{port}.log"
-        switch_exe = build_switch(port) if not listening or previous else None
+        switch_exe = build_switch(port) if not listening or outdated else None
         relay_exe = (
-            build_relay() if previous or not _relay_running(port) else None
+            build_relay() if outdated or not _relay_running(port) else None
         )
         if relay_exe is None and relay is None:
             raise WhpxError(f"cannot identify the WHPX relay on port {port}")
-        if previous:
-            _stop_previous_network(port, *previous)
+        if outdated:
+            _stop_previous_network(port, existing, relay)
         started = []
         try:
             if switch_exe is not None:
@@ -2003,17 +1887,12 @@ def ensure_network() -> str | None:
         return guest_win
 
 
-def netdev(netdev_id: str, guest_socket: str | None = None) -> str:
+def netdev(netdev_id: str, guest_socket: str) -> str:
     """The -netdev for one guest NIC: a port on the switch.
 
     QEMU dials the switch and redials if it restarts.
     """
-    if guest_socket is None:
-        address = (
-            f"addr.type=inet,addr.host=127.0.0.1,addr.port={switch_port()}"
-        )
-    else:
-        address = "addr.type=unix,addr.path=" + guest_socket.replace(",", ",,")
+    address = "addr.type=unix,addr.path=" + guest_socket.replace(",", ",,")
     return f"stream,id={netdev_id},server=off,{address},reconnect-ms=500"
 
 

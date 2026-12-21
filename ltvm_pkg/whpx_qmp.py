@@ -19,12 +19,10 @@ FILES = ("ca-cert.pem", "server-cert.pem", "server-key.pem")
 @dataclass(frozen=True)
 class Address:
     port: int
-    credentials: Path | None
+    credentials: Path
 
     def connect(self, timeout: float) -> socket.socket:
         addr = ("127.0.0.1", self.port)
-        if self.credentials is None:
-            return socket.create_connection(addr, timeout=timeout)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_verify_locations(str(self.credentials / "ca-cert.pem"))
         tls.load_cert_chain(

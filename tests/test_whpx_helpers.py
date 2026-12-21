@@ -44,9 +44,7 @@ def _receive_frame(conn, expected):
 
 
 @pytest.fixture
-def switch_port(request, tmp_path):
-    mode = getattr(request, "param", False)
-    secure = mode is True
+def switch_port(tmp_path):
     windows_dir = os.environ.get("LTVM_TEST_WHPX_WINDOWS_DIR")
     if not windows_dir:
         pytest.skip("set LTVM_TEST_WHPX_WINDOWS_DIR to a Windows scratch path")
@@ -57,13 +55,11 @@ def switch_port(request, tmp_path):
         scratch = Path(temp)
         exe = f"ltvm-test-switch-{scratch.name}.exe"
         shutil.copy(whpx.SOURCES / "ltvm-vswitch.cs", scratch / "switch.cs")
-        flags = [] if secure else ["/define:LTVM_TEST_TCP"]
         subprocess.run(
             [
                 str(compiler),
                 "/nologo",
                 "/optimize+",
-                *flags,
                 f"/out:{exe}",
                 "switch.cs",
             ],
@@ -71,15 +67,15 @@ def switch_port(request, tmp_path):
             check=True,
             capture_output=True,
         )
-        args = [str(scratch / exe), "0"]
-        if secure:
-            key = tmp_path / "uplink.key"
-            key.write_bytes(b"k" * 32)
-            args += [
-                whpx.win_path(scratch / "guest" / "s"),
-                whpx_qmp.wsl_unc_path(key),
-                "0123456789abcdef",
-            ]
+        key = tmp_path / "uplink.key"
+        key.write_bytes(b"k" * 32)
+        args = [
+            str(scratch / exe),
+            "0",
+            whpx.win_path(scratch / "guest" / "s"),
+            whpx_qmp.wsl_unc_path(key),
+            "0123456789abcdef",
+        ]
         with subprocess.Popen(
             args,
             cwd=scratch,
@@ -92,7 +88,7 @@ def switch_port(request, tmp_path):
                 line = switch.stdout.readline().strip()
                 assert line.startswith("listening on 127.0.0.1:"), line
                 port = int(line.rsplit(":", 1)[1])
-                yield (port, scratch / exe) if mode == "stdio" else port
+                yield port, scratch / exe
             finally:
                 if switch.poll() is None:
                     subprocess.run(
@@ -104,13 +100,12 @@ def switch_port(request, tmp_path):
                 switch.wait(timeout=5)
 
 
-@pytest.mark.parametrize("switch_port", ["stdio"], indirect=True)
 def test_switch_stdio_uplink_transfers_frames_in_both_directions(switch_port):
     port, exe = switch_port
     a = bytes.fromhex("020000000001")
     b = bytes.fromhex("020000000002")
     with (
-        _connect(port) as peer,
+        _relay(port) as peer,
         subprocess.Popen(
             [str(exe), "--stdio-uplink", str(port)],
             cwd=exe.parent,
@@ -120,9 +115,15 @@ def test_switch_stdio_uplink_transfers_frames_in_both_directions(switch_port):
         ) as uplink,
     ):
         try:
+
+            def send(data):
+                uplink.stdin.write(data)
+                uplink.stdin.flush()
+
+            _authenticate(send, uplink.stdout.read)
+            assert uplink.stdout.read(4) == b"LTVA"
             outbound = _frame(b, a, 65000)
-            uplink.stdin.write(outbound)
-            uplink.stdin.flush()
+            send(outbound)
             _receive_frame(peer, outbound)
 
             expected = _frame(a, b, 65000)
@@ -148,11 +149,11 @@ def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
     b = bytes.fromhex("020000000002")
     slow = bytes.fromhex("020000000003")
     broadcast = b"\xff" * 6
-    port = switch_port
+    port, _exe = switch_port
     with ExitStack() as stack:
-        sender = stack.enter_context(_connect(port))
-        healthy = stack.enter_context(_connect(port))
-        stalled = stack.enter_context(_connect(port, receive_buffer=4096))
+        sender = stack.enter_context(_relay(port))
+        healthy = stack.enter_context(_relay(port))
+        stalled = stack.enter_context(_relay(port, receive_buffer=4096))
         for conn, mac in ((stalled, slow), (healthy, b), (sender, a)):
             conn.sendall(_frame(broadcast, mac))
             others = {sender, healthy, stalled} - {conn}
@@ -178,24 +179,35 @@ def test_slow_switch_port_drops_frames_without_blocking_others(switch_port):
         _receive_frame(healthy, expected)
 
 
-@pytest.mark.parametrize("switch_port", [True], indirect=True)
-def test_switch_authenticates_relay_before_admission(switch_port):
+def _authenticate(send, receive, valid=True):
     key = b"k" * 32
     client = os.urandom(32)
-    revision = b"0123456789abcdef"
-    for valid in (False, True):
-        with _connect(switch_port) as relay:
-            relay.sendall(client)
-            with relay.makefile("rb") as lines:
-                response = lines.read(64)
-            challenge = client + response[:32] + revision
-            assert response[32:] == hmac.digest(key, b"S" + challenge, "sha256")
-            if valid:
-                relay.sendall(hmac.digest(key, b"R" + challenge, "sha256"))
-                _receive_frame(relay, b"LTVA")
-            else:
-                relay.sendall(bytes(32))
-                assert not relay.recv(1)
+    send(client)
+    response = receive(64)
+    challenge = client + response[:32] + b"0123456789abcdef"
+    assert response[32:] == hmac.digest(key, b"S" + challenge, "sha256")
+    send(hmac.digest(key, b"R" + challenge, "sha256") if valid else bytes(32))
+
+
+def _relay(port, receive_buffer=None):
+    conn = _connect(port, receive_buffer)
+    try:
+        with conn.makefile("rb") as stream:
+            _authenticate(conn.sendall, stream.read)
+        _receive_frame(conn, b"LTVA")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def test_switch_authenticates_relay_before_admission(switch_port):
+    port, _exe = switch_port
+    with _connect(port) as relay, relay.makefile("rb") as stream:
+        _authenticate(relay.sendall, stream.read, valid=False)
+        assert not stream.read(1)
+    with _relay(port):
+        pass
 
 
 def test_relay_completes_frames_and_shuts_down_on_tap_eof(tmp_path):
@@ -269,13 +281,17 @@ int main(void)
     assert(pipe(tap) == 0);
     tapfd = tap[0];
     close(tap[1]);
-    struct uplink link = {
-        .input = peers[1],
-        .output = peers[1],
-        .child = -1,
-    };
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        for (;;)
+            pause();
+    }
+    struct uplink link = { .output = peers[1], .child = child };
     tap_to_sock(&link);
-    assert(read(peers[0], got, sizeof(got)) == 0);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
     return 0;
 }
 """,

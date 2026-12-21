@@ -2794,7 +2794,7 @@ def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
 def _start_qemu_whpx(
     vm: VMInfo,
     plan: WhpxLaunch,
-    guest_socket: str | None,
+    guest_socket: str,
     *,
     incoming: bool = False,
 ) -> None:

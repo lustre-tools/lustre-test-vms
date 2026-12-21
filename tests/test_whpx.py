@@ -230,11 +230,13 @@ class TestQmpEndpoint:
         )
         assert VMInfo.load(vm.name).backend_qmp_tls == vm.backend_qmp_tls
 
-    def test_whpx_vm(self, store: Path) -> None:
+    def test_refuses_old_launch_record(self, store: Path) -> None:
         vm = _vm()
         vm.info_path.write_text("IP=192.168.100.50\nBACKEND=whpx\n")
-        assert whpx.qmp_endpoint(vm.socket_path) == ("127.0.0.1", 44050)
-        assert whpx.qmp_port(vm) == 44050
+        with pytest.raises(
+            whpx.WhpxError, match="Stop the affected WHPX guests"
+        ):
+            whpx.qmp_address(vm.socket_path)
 
     def test_native_vm_keeps_its_socket(self, store: Path) -> None:
         vm = _vm(backend="")
@@ -249,9 +251,7 @@ class TestQmpEndpoint:
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "50000")
-        vm = _vm()
-        vm.info_path.write_text("IP=192.168.100.7\nBACKEND=whpx\n")
-        assert whpx.qmp_endpoint(vm.socket_path) == ("127.0.0.1", 50007)
+        assert whpx.qmp_port(_vm(ip="192.168.100.7")) == 50007
 
 
 class TestVmProblem:
@@ -903,18 +903,30 @@ def test_uplink_requires_relay_for_that_port(
     assert not whpx._uplink_up(44901, tap, "new")
 
 
-def test_previous_uplink_accepts_authenticated_pipe_relay(
-    monkeypatch: pytest.MonkeyPatch,
+def test_busy_switch_keeps_its_authenticated_relay(
+    monkeypatch: pytest.MonkeyPatch, unprivileged_network: None
 ) -> None:
-    args = ["relay", "ltvm-whpx44901", "44901", "key", "switch.exe", "old"]
+    guest_socket = "C:/store/guest/s"
+    args = ["relay", "ltvm-whpx44900", "44900", "key", "switch.exe", "old"]
+    monkeypatch.setattr(whpx, "win_path", _returns(guest_socket))
+    monkeypatch.setattr(whpx, "_relay_process", _returns((456, args)))
+    monkeypatch.setattr(whpx, "_listening", _returns(True))
+    monkeypatch.setattr(
+        whpx,
+        "_switch_process",
+        _returns((123, f"switch 44900 {guest_socket} key old")),
+    )
+    monkeypatch.setattr(
+        whpx, "_network_guests", _returns((["current-guest"], []))
+    )
     monkeypatch.setattr(
         whpx,
         "_uplink_up",
         lambda port, tap, rev: (
-            (port, tap.name, rev) == (44901, "ltvm-whpx44901", "old")
+            (port, tap.name, rev) == (44900, "ltvm-whpx44900", "old")
         ),
     )
-    assert whpx._previous_uplink(44901, (123, args))
+    assert whpx.ensure_network() == guest_socket
 
 
 @pytest.mark.parametrize("mode", ["plain", "sudo", "root"])
@@ -969,7 +981,8 @@ def test_network_refuses_an_existing_root_relay(
     monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
     monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
     monkeypatch.setattr(whpx, "_uplink_up", _returns(True))
-    monkeypatch.setattr(whpx, "_relay_process", _returns((456, ["relay"])))
+    args = ["relay", "ltvm-whpx44900", "44900", "key", "switch.exe", "revision"]
+    monkeypatch.setattr(whpx, "_relay_process", _returns((456, args)))
     monkeypatch.setattr(
         Path,
         "read_text",
@@ -977,97 +990,25 @@ def test_network_refuses_an_existing_root_relay(
             "Uid:\t0\t0\t0\t0\n" if path == Path("/proc/456/status") else ""
         ),
     )
-    with pytest.raises(whpx.WhpxError, match="root-run WHPX relay"):
+    with pytest.raises(
+        whpx.WhpxError, match="Incompatible WHPX relay.*remove the old helper"
+    ):
         whpx.ensure_network()
 
 
-@pytest.mark.parametrize("busy", [True, False])
-def test_switch_upgrade_waits_for_guests(
-    store: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    busy: bool,
-    unprivileged_network: None,
+def test_network_refuses_an_existing_tcp_switch(
+    monkeypatch: pytest.MonkeyPatch, unprivileged_network: None
 ) -> None:
-    switch = (123, "ltvm-vswitch.exe 44900")
-    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
-    stopped: list[object] = []
-    now = iter((False, True))
-    guest = store / "guest-socket"
-    guest.touch()
-    monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
     monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
-    monkeypatch.setattr(whpx, "_uplink_up", lambda *_: next(now))
+    monkeypatch.setattr(whpx, "_relay_process", _returns(None))
     monkeypatch.setattr(whpx, "_listening", _returns(True))
-    monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
-    monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
-    monkeypatch.setattr(whpx, "_previous_uplink", _returns(True))
     monkeypatch.setattr(
-        whpx, "_network_guests", _returns((["legacy"] if busy else [], [], []))
+        whpx, "_switch_process", _returns((123, "ltvm-vswitch.exe 44900"))
     )
-    monkeypatch.setattr(
-        whpx, "_stop_previous_network", lambda *a: stopped.append(a)
-    )
-    monkeypatch.setattr(whpx, "_relay_key", _returns(store / "key"))
-    monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("key"))
-    monkeypatch.setattr(whpx, "_relay_running", _returns(True))
-    monkeypatch.setattr(whpx, "build_switch", _returns(store / "switch.exe"))
-    monkeypatch.setattr(whpx, "build_relay", _returns(store / "relay"))
-    monkeypatch.setattr(whpx, "_detached", _returns(None))
-    monkeypatch.setattr(whpx, "pin_switch", _returns(None))
-    monkeypatch.setattr(whpx, "sudo_run", _returns(None))
-    if busy:
-        assert whpx.ensure_network() is None
-        assert not stopped
-    else:
-        assert whpx.ensure_network() == "C:/store/guest/s"
-        assert stopped == [(44900, switch, relay)]
-
-
-@pytest.mark.parametrize(
-    ("switch_lost", "relay_lost"), [(True, False), (False, True), (True, True)]
-)
-def test_legacy_network_recovers_each_lost_helper(
-    store: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    switch_lost: bool,
-    relay_lost: bool,
-    unprivileged_network: None,
-) -> None:
-    switch = (123, "ltvm-vswitch.exe 44900")
-    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
-    bin_dir = store / "bin"
-    bin_dir.mkdir()
-    for helper in ("ltvm-vswitch.exe", "ltvm-taprelay"):
-        (bin_dir / helper).touch()
-    started: list[list[str]] = []
-    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
-    monkeypatch.setattr(whpx, "_uplink_up", _returns(False))
-    monkeypatch.setattr(whpx, "_listening", _returns(not switch_lost))
-    monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
-    monkeypatch.setattr(
-        whpx, "_relay_process", _returns(None if relay_lost else relay)
-    )
-    monkeypatch.setattr(whpx, "_network_guests", _returns((["co-old"], [], [])))
-    monkeypatch.setattr(whpx, "_set_uplink_tap", _returns())
-    monkeypatch.setattr(whpx, "_previous_uplink", _returns(True))
-
-    class Process:
-        pid = 444
-
-    def detach(args: list[str], _log: Path) -> Process:
-        started.append(args)
-        return Process()
-
-    monkeypatch.setattr(whpx, "_detached", detach)
-    assert whpx.ensure_network() is None
-    expected = []
-    if switch_lost:
-        expected.append([str(bin_dir / "ltvm-vswitch.exe"), "44900"])
-    if relay_lost:
-        expected.append(
-            [str(bin_dir / "ltvm-taprelay"), "ltvm-whpx44900", "44900"]
-        )
-    assert started == expected
+    with pytest.raises(
+        whpx.WhpxError, match="Incompatible WHPX switch.*remove the old helper"
+    ):
+        whpx.ensure_network()
 
 
 def test_unreadable_live_guest_preserves_transport(
@@ -1088,39 +1029,27 @@ def test_unreadable_live_guest_preserves_transport(
     monkeypatch.setattr(whpx, "_listening", _returns(False))
     monkeypatch.setattr(whpx, "_relay_process", _returns(None))
     with pytest.raises(
-        whpx.WhpxError, match="while co1-single may need its old transport"
+        whpx.WhpxError, match="Cannot identify the WHPX network for co1-single"
     ):
         whpx.ensure_network()
-
-
-def test_failed_legacy_recovery_reaps_only_new_helpers(
-    store: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bin_dir = store / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "ltvm-vswitch.exe").touch()
-    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
-    reaped: list[int] = []
-
-    class Process:
-        pid = 444
-        poll = _returns(1)
-
-        def wait(self) -> None:
-            reaped.append(self.pid)
-
-    monkeypatch.setattr(whpx, "_detached", _returns(Process()))
-    monkeypatch.setattr(whpx, "_previous_uplink", _returns(False))
-    with pytest.raises(whpx.WhpxError, match="did not recover"):
-        whpx._restore_legacy_network(44900, None, relay, Path("tap"))
-    assert reaped == [444]
 
 
 def test_failed_switch_upgrade_cleans_up_partial_replacement(
     store: Path, monkeypatch: pytest.MonkeyPatch, unprivileged_network: None
 ) -> None:
-    switch = (123, "ltvm-vswitch.exe 44900")
-    relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
+    switch = (123, "ltvm-vswitch.exe 44900 C:/store/guest key 0123456789abcdef")
+    relay = (
+        456,
+        [
+            "relay",
+            "ltvm-whpx44900",
+            "44900",
+            "key",
+            "switch.exe",
+            "0123456789abcdef",
+        ],
+    )
+    monkeypatch.setattr(whpx, "_network_revision", _returns("fedcba9876543210"))
     guest = store / "guest"
     operations = []
     listening = iter((True, True))
@@ -1148,7 +1077,7 @@ def test_failed_switch_upgrade_cleans_up_partial_replacement(
     monkeypatch.setattr(whpx, "_listening", lambda *_a, **_kw: next(listening))
     monkeypatch.setattr(whpx, "_switch_process", _returns(switch))
     monkeypatch.setattr(whpx, "_relay_process", _returns(relay))
-    monkeypatch.setattr(whpx, "_network_guests", _returns(([], [], [])))
+    monkeypatch.setattr(whpx, "_network_guests", _returns(([], [])))
     monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
     monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest"))
     monkeypatch.setattr(whpx, "_relay_key", _returns(store / "key"))
@@ -1287,7 +1216,11 @@ class TestBackendChoice:
     def test_saved_store_and_port_take_priority_over_caller_settings(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        vm = _vm(backend_store=str(store), backend_qmp_port=44123)
+        vm = _vm(
+            backend_store=str(store),
+            backend_qmp_port=44123,
+            backend_qmp_tls=".co1-single.qmp-test",
+        )
         vm.save()
         monkeypatch.setenv("LTVM_WHPX_STORE", str(store / "different"))
         monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "55000")
@@ -1299,12 +1232,15 @@ class TestBackendChoice:
 
 class TestFeatureGates:
     def test_dumps_from_the_host_over_tcp(self, store: Path) -> None:
-        vm = _vm(kdump=False)
+        vm = _vm(kdump=False, backend_qmp_tls=".co1-single.qmp-test")
         assert not host_dump.kdump_wanted(vm)
         assert host_dump.kdump_wanted(_vm(kdump=True))
         args = host_dump.qemu_args(vm)
         port = whpx.qmp_port(vm) + 300
-        assert f"tcp:127.0.0.1:{port},server=on,wait=off" in args
+        assert (
+            f"tcp:127.0.0.1:{port},server=on,wait=off,tls-creds=ltvm-qmp"
+            in args
+        )
         assert "pvpanic" in args
 
     def test_pi_drives_use_qcow2_and_normal_nvme_stays_raw(
@@ -2086,7 +2022,6 @@ class TestDoctor:
         executable.touch()
         monkeypatch.setenv("LTVM_WHPX_QEMU", str(store))
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
-        monkeypatch.setattr(whpx, "network_upgrade_pending", _returns(False))
         monkeypatch.setattr(vm_commands, "is_running", _returns(True))
         commands = []
 

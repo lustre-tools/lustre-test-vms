@@ -1,5 +1,5 @@
 // ltvm-taprelay: join a tap device to ltvm-vswitch as one of its ports.
-// usage: ltvm-taprelay TAP PORT KEY_FILE [WINDOWS_SWITCH_EXE] REVISION
+// usage: ltvm-taprelay TAP PORT KEY_FILE WINDOWS_SWITCH_EXE REVISION
 // Frames on the TCP side are QEMU's: 4-byte big-endian length, then the frame.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -8,7 +8,6 @@
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -191,21 +190,16 @@ static int open_pipe_uplink(struct uplink *link, const char *exe, const char *po
 
 static void shutdown_uplink(const struct uplink *link)
 {
-	if (link->child > 0)
-		kill(link->child, SIGTERM);
-	else
-		shutdown(link->input, SHUT_RDWR);
+	kill(link->child, SIGTERM);
 }
 
 static void close_uplink(const struct uplink *link)
 {
 	shutdown_uplink(link);
 	close(link->input);
-	if (link->child > 0) {
-		close(link->output);
-		while (waitpid(link->child, NULL, 0) < 0 && errno == EINTR)
-			;
-	}
+	close(link->output);
+	while (waitpid(link->child, NULL, 0) < 0 && errno == EINTR)
+		;
 }
 
 static int open_tap(const char *name)
@@ -296,8 +290,6 @@ static void sock_to_tap(int fd)
 
 int main(int argc, char **argv)
 {
-	struct sockaddr_in sa = { .sin_family = AF_INET };
-	int one = 1;
 	unsigned char key[NONCE_SIZE];
 	FILE *file;
 	unsigned long port;
@@ -305,11 +297,11 @@ int main(int argc, char **argv)
 	int lease;
 	const char *revision;
 
-	if ((argc != 5 && argc != 6) || strlen(argv[argc - 1]) != REVISION_SIZE) {
-		fprintf(stderr, "usage: %s TAP PORT KEY_FILE [WINDOWS_SWITCH_EXE] REVISION\n", argv[0]);
+	if (argc != 6 || strlen(argv[5]) != REVISION_SIZE) {
+		fprintf(stderr, "usage: %s TAP PORT KEY_FILE WINDOWS_SWITCH_EXE REVISION\n", argv[0]);
 		return 2;
 	}
-	revision = argv[argc - 1];
+	revision = argv[5];
 	port = strtoul(argv[2], &end, 10);
 	if (!port || port > UINT16_MAX || *end || strlen(argv[1]) >= IFNAMSIZ) {
 		fprintf(stderr, "invalid tap name or port\n");
@@ -328,30 +320,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	signal(SIGPIPE, SIG_IGN);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	sa.sin_port = htons(port);
 	for (;;) {
 		pthread_t t;
 		struct uplink link = { .child = -1 };
 		int ready;
 		int rc;
 
-		if (argc == 6) {
-			rc = open_pipe_uplink(&link, argv[4], argv[2]);
-		} else {
-			int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-
-			rc = fd;
-			if (fd >= 0) {
-				setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
-					   sizeof(one));
-				rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-				if (rc < 0)
-					close(fd);
-				link.input = fd;
-				link.output = fd;
-			}
-		}
+		rc = open_pipe_uplink(&link, argv[4], argv[2]);
 		if (rc < 0 || authenticate_switch(&link, key, revision) < 0) {
 			if (rc >= 0)
 				close_uplink(&link);
