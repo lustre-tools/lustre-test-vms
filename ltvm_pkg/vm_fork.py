@@ -229,7 +229,8 @@ def _freeze_disks(vm: VMInfo, partial: Path, base: Path) -> None:
         str(partial / ROOT),
     )
     for i, disk in enumerate(vm.disk_paths(), 1):
-        _copy_disk(disk, partial / _disk(i), reflink="auto")
+        # A reflink would preserve the zero blocks allocated by formatting.
+        _copy_disk(disk, partial / _disk(i), reflink="never")
     for path in partial.iterdir():
         path.chmod(0o400)
 
