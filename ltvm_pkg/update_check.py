@@ -127,7 +127,9 @@ def _load_config() -> dict[str, Any]:
 
 
 def _save_config(cfg: dict[str, Any]) -> None:
-    """Persist the config, keeping it owned by the human.
+    """Merge *cfg* into config.json, keeping it owned by the human.
+
+    telemetry keeps its own block, the opt-out included, in this file.
 
     maybe_check_for_updates() runs on invocations that need root
     (`sudo ltvm cluster create`).  On a distro that preserves HOME
@@ -139,9 +141,15 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
+    data: dict[str, Any] = {}
+    with contextlib.suppress(OSError, ValueError):
+        loaded = json.loads(_CONFIG_FILE.read_text())
+        if isinstance(loaded, dict):
+            data = loaded
+    data.update(cfg)
     _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        _CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+        _CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n")
     except PermissionError:
         log.debug("cannot write %s (owned by another user?)", _CONFIG_FILE)
         return
@@ -609,7 +617,8 @@ def _handle_interactive(
         _save_config(cfg)
         print(
             "  ltvm will not check for updates again.  "
-            "Re-enable with: rm ~/.config/ltvm/config.json",
+            'Re-enable by setting the update_check mode to "prompt" in '
+            f"{_CONFIG_FILE}",
             file=sys.stderr,
         )
     # choice == "n" (or unrecognized): nothing further.
