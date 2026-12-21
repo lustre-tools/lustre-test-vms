@@ -2121,12 +2121,16 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 for (_i, nic, _t, _m) in extra_nics
             )
     gateway = "10.77.0.2" if vm.fork_ram else GATEWAY
+    if vm.fork_network:
+        fc_nics_fragment = " fc_nics=tcp"
+        fc_nic_ips_fragment = " fc_nic_ips=10.78.0.15"
+        fc_nic_prefixes_fragment = " fc_nic_prefixes=24"
     boot_args = (
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
         f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={gateway} "
-        f"fc_name={vm.name}"
+        f"fc_name={vm.fork_hostname or vm.name}"
         f"{fc_nics_fragment}"
         f"{fc_nic_ips_fragment}"
         f"{fc_nic_prefixes_fragment}"
@@ -2380,10 +2384,23 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         # ksmtuned starts KSM only for processes whose command line
         # starts with "qemu-system" and holds -enable-kvm.
         accel_args = ["-enable-kvm", *accel_args]
-    if vm.fork_ram:
+    network_args = []
+    if vm.fork_network:
         netdev = (
-            "user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,"
-            "ipv6=off,dhcpstart=10.77.0.15,"
+            "stream,id=net0,addr.type=unix,server=off,addr.path="
+            + vm.fork_network.replace(",", ",,")
+        )
+        network_args = [
+            "-netdev",
+            "user,id=forkssh,restrict=on,net=10.78.0.0/24,ipv6=off,"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-10.78.0.15:22",
+            "-device",
+            f"{net_driver},netdev=forkssh,mac=52:54:00:78:00:15",
+        ]
+    elif vm.fork_ram:
+        netdev = (
+            f"user,id=net0,restrict=on,net=10.77.0.0/24,host={gateway},"
+            f"ipv6=off,dhcpstart={vm.ip},"
             f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{vm.ip}:22"
         )
     elif macos:
@@ -2438,6 +2455,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         "-device",
         f"{net_driver},netdev=net0,mac={vm.mac}"
         + speed_device_opts(vm.eth0_speed),
+        *network_args,
         "-daemonize",
         "-pidfile",
         str(vm.pid_path),

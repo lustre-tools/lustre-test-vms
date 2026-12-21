@@ -790,6 +790,8 @@ class VMInfo:
     eth0_speed: int | None = None
 
     fork_ram: str = ""
+    fork_network: str = ""
+    fork_hostname: str = ""
     fork_mb: int = 0
     ssh_port: int = 0
 
@@ -906,6 +908,7 @@ class VMInfo:
             + (
                 f"FORK_RAM={self.fork_ram}\nFORK_MB={self.fork_mb}\n"
                 f"SSH_PORT={self.ssh_port}\n"
+                f"FORK_NETWORK={self.fork_network}\nFORK_HOSTNAME={self.fork_hostname}\n"
                 if self.fork_ram
                 else ""
             )
@@ -1136,6 +1139,8 @@ class VMInfo:
             name=vals.get("NAME", name),
             ip=vals.get("IP", ""),
             fork_ram=vals.get("FORK_RAM", ""),
+            fork_network=vals.get("FORK_NETWORK", ""),
+            fork_hostname=vals.get("FORK_HOSTNAME", ""),
             fork_mb=_int("FORK_MB", 0),
             ssh_port=_int("SSH_PORT", 0),
             pid=_int("PID", 0),

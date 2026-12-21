@@ -13,7 +13,7 @@ import pytest
 
 from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
+from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 from tests.host_marks import needs_gnu_sed
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 
@@ -1175,7 +1175,9 @@ class TestDeployedFstype:
         )
         with (
             patch.object(
-                vm_cluster.VMInfo, "load", return_value=MagicMock(ip="10.0.0.9")
+                vm_cluster.VMInfo,
+                "load",
+                return_value=VMInfo("co3-c1", "10.0.0.9"),
             ),
             patch(
                 "ltvm_pkg.deploy.run_ssh",

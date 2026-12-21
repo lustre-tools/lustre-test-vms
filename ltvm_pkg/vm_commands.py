@@ -1129,6 +1129,14 @@ def _allocate_and_persist_vm(
     """
     name = args.name
     fork_ram = os.environ.get("LTVM_FORK_SOURCE_RAM", "")
+    private = os.environ.get("LTVM_FORK_SOURCE_NODES")
+    fork_network = ""
+    fork_ip = "10.77.0.15"
+    if private:
+        source = json.loads(Path(private).read_text())
+        fork_ram = source["nodes"][name]["ram"]
+        fork_ip = source["nodes"][name]["ip"]
+        fork_network = source["network"]
     # Allocate IPs for the mgmt NIC + every extra --nic under a file
     # lock so that concurrent creates cannot race and claim the same
     # addresses.  The lock is held until vm.save() commits the .info
@@ -1136,7 +1144,7 @@ def _allocate_and_persist_vm(
     with ExitStack() as stack:
         if fork_ram:
             stack.enter_context(_ip_alloc_lock())
-            ip = "10.77.0.15"
+            ip = fork_ip
             nic_ips: list[str] = []
             nic_ip6s: list[str] = []
         else:
@@ -1158,6 +1166,7 @@ def _allocate_and_persist_vm(
             ip=ip,
             tap="" if fork_ram else tap,
             fork_ram=fork_ram,
+            fork_network=fork_network,
             mac=mac,
             vcpus=args.vcpus,
             mem=args.mem,
