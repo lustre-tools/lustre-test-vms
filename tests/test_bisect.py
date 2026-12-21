@@ -326,6 +326,24 @@ class TestJudge:
         assert bi.matches("64b", "64") and not bi.matches("640", "64")
         assert not bi.matches("64b", "64a")
 
+    def test_a_span_takes_the_subtests_in_it(self, tmp_path: Path) -> None:
+        a = _att(
+            tmp_path,
+            "done",
+            [("60a", "PASS", 3), ("65", "FAIL", 2)],
+            suite_status="FAIL",
+        )
+        assert bi.judge_attempt(tmp_path, a, ["60-70"])["outcome"] == FAIL
+        b = _att(
+            tmp_path, "done", [("60a", "PASS", 3), ("70", "PASS", 2)], name="b"
+        )
+        assert bi.judge_attempt(tmp_path, b, ["60-70"])["outcome"] == PASS
+        assert bi.judge_attempt(tmp_path, b, ["80-90"])["outcome"] == MISSING
+
+    def test_exact_is_the_name_alone(self) -> None:
+        assert bi.matches("64", "64", exact=True)
+        assert not bi.matches("64b", "64", exact=True)
+
     def test_judge_queue(self, tmp_path: Path) -> None:
         a = _att(tmp_path, "done", [("1", "PASS", 1)])
         state = {
@@ -907,6 +925,19 @@ class TestArgs:
         ):
             with pytest.raises(SystemExit):
                 bi.config_from_args(_args(tmp_path, r, **kw))
+
+    def test_judge_may_name_part_of_a_span(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        cfg = bi.config_from_args(
+            _args(tmp_path, r, only=["60-70"], judge=["65 66a"])
+        )
+        assert cfg["judge"] == ["65", "66a"]
+        with pytest.raises(SystemExit):
+            bi.config_from_args(
+                _args(tmp_path, r, only=["60-70"], judge=["71"])
+            )
 
     def test_range_must_be_a_line(self, repo: Any) -> None:
         r, shas = repo
