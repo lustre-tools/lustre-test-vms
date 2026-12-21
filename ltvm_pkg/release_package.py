@@ -1125,6 +1125,8 @@ def package_target(
             # vmlinuz, as it always has, and fetch versions it.
             "--exclude",
             f"{kernel_rel}/vmlinuz-*",
+            "--exclude",
+            f"{kernel_rel}/vmlinux-*",
             "-cf",
             str(kern_asset),
             "-C",

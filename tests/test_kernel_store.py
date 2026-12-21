@@ -585,6 +585,8 @@ class TestPublish:
             )
         (kern,) = [c for c in cmds if any("kernel-" in a for a in c)]
         assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz-*" in kern
+        # what kernel_build keeps for crash dumps on this host
+        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinux-*" in kern
 
 
 @needs_host_tools
