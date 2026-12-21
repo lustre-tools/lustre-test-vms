@@ -55,6 +55,10 @@ the search goes on.  Without P (a number of repeats instead), the
 report gives the failure rate p with K (1 - p)^n = 1 - C: a last good
 commit failing more often than that would have shown, at C, whichever
 commit it turned out to be.
+
+A bad commit above the first bad one can pass its first runs by chance
+as well.  With P, such a commit is run until it fails or has the n passes
+too, and only then does it contradict the answer (``inconsistent``).
 """
 
 from __future__ import annotations
@@ -420,7 +424,9 @@ class CommitSearch:
         for i in split_points(untested, room):
             plan[i] = self.policy.repeats
         if not plan:
-            plan = self.confirm(b.lo)
+            for i in (b.lo, *b.conflicts):
+                if len(plan) < ways:
+                    plan.update(self.confirm(i))
         return dict(sorted(plan.items()))
 
     def could_end_good(self) -> int:
@@ -438,30 +444,32 @@ class CommitSearch:
         target = (1 - p.confidence) / self.could_end_good()
         return max(p.needed, passes_for(p.fail_rate, target))
 
-    def confirm_stuck(self, lo: int) -> bool:
-        """Whether the last good commit has had more runs that told
+    def confirm_stuck(self, i: int) -> bool:
+        """Whether the good commit *i* has had more runs that told
         nothing (lost, skipped, missing) than the retries allow while it
         is short of final_needed."""
         need = self.final_needed()
-        t = self.tally(lo)
-        if need is None or t.passes >= need or self.verdict_of(lo) != GOOD:
+        t = self.tally(i)
+        if need is None or t.passes >= need or self.verdict_of(i) != GOOD:
             return False
         return t.runs - t.passes - t.failures > self.policy.infra_retries
 
-    def confirm(self, lo: int) -> dict[int, int]:
-        """More runs of the last good commit, when it has fewer passes
-        than final_needed: a bad commit that passed its first runs is
-        the one way the answer goes wrong, and it ends as the last good
-        commit.  A failure there moves the boundary down."""
+    def confirm(self, i: int) -> dict[int, int]:
+        """More runs of the good commit *i*, when it has fewer passes
+        than final_needed.  For the last good commit: a bad commit that
+        passed its first runs is the one way the answer goes wrong, and
+        it ends as the last good commit.  A failure there moves the
+        boundary down.  For a good commit above the first bad one: a
+        failure shows that it only passed by chance."""
         need = self.final_needed()
-        t = self.tally(lo)
-        if need is None or (lo == 0 and not self.check_ends and not t.runs):
+        t = self.tally(i)
+        if need is None or (i == 0 and not self.check_ends and not t.runs):
             return {}
-        if self.verdict_of(lo) != GOOD or t.passes >= need:
+        if self.verdict_of(i) != GOOD or t.passes >= need:
             return {}
-        if self.confirm_stuck(lo):
+        if self.confirm_stuck(i):
             return {}
-        return {lo: need - t.passes}
+        return {i: need - t.passes}
 
     def done(self) -> bool:
         return not self.next_round(1)
