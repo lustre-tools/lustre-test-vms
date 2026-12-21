@@ -464,6 +464,46 @@ class TestRestore:
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
 
+    @pytest.mark.parametrize(
+        ("saved", "current", "compatible"),
+        [
+            ("q35,memory-backend=pc.ram", "q35", True),
+            ("q35", "q35,memory-backend=pc.ram", True),
+            ("q35,accel=kvm", "q35,memory-backend=pc.ram", True),
+            ("q35,memory-backend=ram0", "q35", False),
+            ("q35", "virt,gic-version=max,memory-backend=mach-virt.ram", False),
+            (
+                "virt,gic-version=max,memory-backend=mach-virt.ram",
+                "virt,gic-version=max",
+                True,
+            ),
+        ],
+    )
+    def test_restore_compares_effective_whpx_ram_block(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        saved: str,
+        current: str,
+        compatible: bool,
+    ) -> None:
+        vms, manifest, _host = self._setup(fake, monkeypatch)
+        vms[0].backend = "whpx"
+        node = manifest["nodes"][vms[0].name]
+        node["config"]["backend"] = "whpx"
+        node["effective"] = {"machine": saved}
+        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
+        monkeypatch.setattr(
+            ms.whpx, "qemu_features", lambda: frozenset({"snapshot"})
+        )
+        monkeypatch.setattr(ms.whpx, "machine", lambda *args: current)
+        problems = ms.restore_problems(manifest, vms)
+        if compatible:
+            assert problems == []
+        else:
+            assert len(problems) == 1
+            assert "machine" in problems[0]
+
     def test_problems_are_all_named(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
     ) -> None:
