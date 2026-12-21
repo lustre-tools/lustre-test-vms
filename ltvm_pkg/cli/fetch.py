@@ -834,6 +834,69 @@ def _replace_scope(
     return victims
 
 
+def _missing_fetched_files(
+    target: str, arch: str, kver: str, variant: str
+) -> list[str]:
+    """Which of the kernel, image and container a release tag file
+    stands for are not on disk: --replace, ``ltvm clean`` or a failed
+    fetch can take them and leave the tag."""
+    from ltvm_pkg.image_store import current_image
+    from ltvm_pkg.paths import load_meta_safe
+    from ltvm_pkg.release_package import _variant_paths
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    root = ARTIFACTS_DIR / target / arch
+    archive = _variant_paths(root, "", variant)["container_dir"] / "image.tar"
+    missing = [] if archive.is_file() else [str(archive.relative_to(root))]
+    images: list[str] = []
+    for meta_file in root.glob("kernels/*/meta.json"):
+        meta = load_meta_safe(meta_file)
+        if meta is None or meta.get("kernel_version") != kver:
+            continue
+        image_dir = _variant_paths(root, meta_file.parent.name, variant)[
+            "image_dir"
+        ]
+        if current_image(image_dir) is not None:
+            return missing
+        images.append(f"an image in {image_dir.relative_to(root)}")
+    return missing + (images or [f"kernel {kver}"])
+
+
+def _incomplete_copy_error(
+    target: str,
+    arch: str,
+    kver: str,
+    variant: str,
+    *,
+    existing_tag: str,
+    remote: str,
+    missing: list[str],
+    use_json: bool,
+) -> int:
+    from ltvm_pkg.target_config import ARTIFACTS_DIR, DEFAULT_VARIANT
+
+    root = ARTIFACTS_DIR / target / arch
+    doomed = [
+        str(p.relative_to(root))
+        for p in _replace_scope(target, arch, kver, variant)
+        if p.exists()
+    ]
+    hint = "pass --replace to refetch it"
+    if doomed:
+        hint += f"; that removes, under {root}: {', '.join(doomed)}"
+        if variant == DEFAULT_VARIANT:
+            hint += (
+                " (with any local ZFS and MOFED builds in the kernel "
+                "directory, and every variant's container)"
+            )
+    return _error(
+        f"the local copy of {existing_tag} is incomplete (missing: "
+        f"{', '.join(missing)}) and does not match {remote}",
+        use_json,
+        hint=hint,
+    )
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
     use_json = args.json
     url = getattr(args, "url", None)
@@ -1105,6 +1168,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         if release_tag and existing_tag == release_tag
         else ""
     )
+    missing = (
+        _missing_fetched_files(target, arch, fetch_kver, variant)
+        if existing_tag
+        else []
+    )
+    if missing and existing_tag == release_tag and not republished:
+        existing_tag = ""
     if dry_run:
         # Early return so --dry-run ALWAYS reports the resolved URL,
         # even in the no-op "already up to date" and divergent-tag
@@ -1124,6 +1194,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if republished and not replace:
+        if missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=f"the release, republished {republished}",
+                missing=missing,
+                use_json=use_json,
+            )
         return _error(
             f"{release_tag} was republished ({republished}) after the "
             f"local copy was fetched ({_tag_file_date(tag_file)})",
@@ -1174,6 +1255,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 release_tag,
             )
             replace = True
+        if not replace and missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=release_tag,
+                missing=missing,
+                use_json=use_json,
+            )
         if not replace:
             remote_date = _lookup_release_date(release_tag)
             local_date = _tag_file_date(tag_file)
@@ -1205,6 +1297,18 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     # of the idempotency branches, precisely so --dry-run always
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
+
+    # Before anything is removed or extracted: a fetch that fails must
+    # not leave a tag behind.  A base --replace removes the kernel's
+    # variants too, so their tags go with it.
+    stale_tags = [tag_file]
+    if replace and variant == "base" and tag_file.parent.is_dir():
+        same_kernel = tag_file.name.removeprefix(variant)
+        stale_tags += [
+            f for f in tag_file.parent.iterdir() if f.name.endswith(same_kernel)
+        ]
+    for f in stale_tags:
+        f.unlink(missing_ok=True)
 
     # --replace: clear this kernel's artifacts so a partial or
     # mismatched prior fetch doesn't leave stale files behind the new
