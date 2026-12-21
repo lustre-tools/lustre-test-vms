@@ -147,7 +147,7 @@ def _gh_next_link(headers: str) -> str | None:
 
 
 _RHEL_RE = re.compile(r"rhel(\d+)\.(\d+)")
-_SLES_RE = re.compile(r"sles(\d+)sp(\d+)")
+_SLES_RE = re.compile(r"sles(\d+)(?:sp|\.)(\d+)")
 _KVER_PREFIX_RE = re.compile(r"^(\d+\.\d+)")
 _KERNEL_RELEASE_TAILS = ("_lustre-default", "-lustre")
 
@@ -183,7 +183,8 @@ def _kernel_release_signature(kname: str) -> str | None:
       version, so ``5.14-rhel9.5`` -> ``el9_5``.
     - SLES releases start with the service pack, 6.4.0-150700.53.66
       for SLE 15 SP7, so ``6.4-sles15sp7`` -> ``-150700.``; SP6 and
-      SP7 share the 6.4 kernel.
+      SP7 share the 6.4 kernel.  SLE 16 names its minor release the
+      same way, so ``6.12-sles16.0`` -> ``-160000.``.
     - Non-RHEL (e.g. Ubuntu) fall back to the leading ``MAJOR.MINOR``
       kernel version, so ``6.8-ubuntu2404`` -> ``6.8``.  This only
       discriminates if the target's ``kernels.available`` entries

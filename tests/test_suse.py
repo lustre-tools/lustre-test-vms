@@ -278,3 +278,25 @@ class TestFetch:
             _fetched_kernel_name("opensuse156", self._TAGS[1], "x86_64")
             == "6.4-sles15sp6"
         )
+
+
+class TestUsrLibModules:
+    """A 6.12 kernel built in Leap 16 installs under usr/lib/modules."""
+
+    def test_moved_to_lib_modules(self, tmp_path: Path) -> None:
+        usr = tmp_path / "modules" / "usr" / "lib" / "modules" / "6.12.0-x"
+        usr.mkdir(parents=True)
+        (usr / "modules.dep").write_text("")
+        stale = tmp_path / "modules" / "lib" / "modules" / "old"
+        stale.mkdir(parents=True)
+        kernel_build._move_usr_lib_modules(tmp_path)
+        lib = tmp_path / "modules" / "lib" / "modules"
+        assert (lib / "6.12.0-x" / "modules.dep").is_file()
+        assert not (lib / "old").exists()
+        assert not (tmp_path / "modules" / "usr").exists()
+
+    def test_lib_modules_left_alone(self, tmp_path: Path) -> None:
+        lib = tmp_path / "modules" / "lib" / "modules" / "6.4.0-x"
+        lib.mkdir(parents=True)
+        kernel_build._move_usr_lib_modules(tmp_path)
+        assert lib.is_dir()

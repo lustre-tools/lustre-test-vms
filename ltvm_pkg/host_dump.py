@@ -51,7 +51,8 @@ PANIC_WAIT = 20
 
 # In-guest kdump units, masked on the kernel command line of a guest
 # that dumps from the host: without crashkernel they only fail.
-KDUMP_UNITS = ("kdump.service", "kdump-tools.service")
+# kdump-early is SUSE's, which loads the capture kernel from the initrd.
+KDUMP_UNITS = ("kdump.service", "kdump-tools.service", "kdump-early.service")
 
 PANIC_MARKER = b"Kernel panic - not syncing"
 PANIC_END = b"---[ end Kernel panic"

@@ -1,0 +1,18 @@
+# packages-os.txt -- openSUSE Leap 16.0 specific packages
+#
+# Installed on top of the translated common/packages-*.txt lists.
+
+# build-tools.sh installs these itself through dnf or apt, which Leap
+# has neither of
+gcc-c++
+patch
+
+# SUSE's kdump tooling (RHEL's comes with kexec-tools)
+kdump
+makedumpfile
+
+# ltvm itself needs Python 3.10+ for the `make-*` commands (see
+# "Running ltvm inside a VM it built"); Leap 16's python3 is 3.13
+python3
+python3-PyYAML
+python3-pip

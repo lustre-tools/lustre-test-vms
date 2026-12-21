@@ -715,6 +715,20 @@ build container points `CONFIG_SITE` at SUSE's site-config, the
 counterpart of EL's `/usr/share/config.site`, so Lustre installs under
 `/usr/lib64` there too, the path SLES's own Lustre packages use.
 
+**SLES 16** (`opensuse160`, kernel `6.12-sles16.0`, client, x86_64
+only) is the same build on a Leap 16.0 userspace, which differs from
+15.6 in ways kept inside `targets/opensuse160/`: the kernel is built
+with GCC 13 (`GCC_VERSION` in SUSE's rpm/config.sh; Leap 16's gcc is
+15), linked first on the container's PATH; site-config's file is
+`<arch>-pc-linux-gnu`; there is no rc-local generator, so the image
+has an `ltvm-rc-local.service`; PAM's and sudo's files live in
+/usr/lib/pam.d and /usr/etc, so `setup-ssh.sh` gets /etc copies; and
+Whamcloud's sles16 e2fsprogs RPMs carry /lib64 and /sbin links that
+collide on the merged /usr, so the target installs them with `rpm
+--excludepath` through its own `install-e2fsprogs-wc.sh`.  Its kernel
+installs modules under the container kmod's `/usr/lib/modules`, which
+`_move_usr_lib_modules` puts back at `modules/lib/modules`.
+
 ## ZFS
 
 ZFS is a per-build option, not a property of a target.  It
