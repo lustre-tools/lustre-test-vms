@@ -9,7 +9,10 @@ This can shorten a recovery test that spends most of its time waiting
 for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
-Use a disposable x86_64 Rocky 9 or Rocky 10 guest under Linux KVM.
+Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
+or Ubuntu 26.04 server guest under Linux KVM. The measurements below are
+from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
+or `python3.11`; the Rocky 8 image has the latter.
 For example, to run a recovery suite on one VM, use the following
 commands.
 

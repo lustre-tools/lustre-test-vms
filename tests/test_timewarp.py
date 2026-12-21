@@ -234,6 +234,17 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert loads == [(archive, "builder")]
 
 
+@pytest.mark.parametrize(
+    "target", ["rocky8", "debian13", "mainline", "ubuntu2604-server"]
+)
+def test_platform(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
+    timewarp.check_platform(target, "x86_64")
+    with pytest.raises(RuntimeError, match="x86_64"):
+        timewarp.check_platform(target, "aarch64")
+
+
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
     for kind in ("cluster", "vm"):
         t = suite_run.SuiteTarget("c", kind, "v", ["v", "v2"])
@@ -368,7 +379,7 @@ def test_mixed_queue_plan(
         "--dry-run",
         "--timewarp",
         "--target",
-        "rocky8",
+        "opensuse156",
         "--shape",
         "el9=single:target=rocky9",
         "--shape",

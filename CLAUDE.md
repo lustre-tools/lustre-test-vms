@@ -2327,11 +2327,11 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 `# ltvm short timeouts`), which keeps the default profile's durations.
 
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
-queue` (single x86_64 Rocky 9 or 10 VMs only, off by default) skips
-guest time while every vCPU is idle and nothing is in flight, so sleeps
-and recovery windows cost little wall time while the guest sees them
-pass in full.  The guest module is `timewarp/ltvm_timewarp.c`, built
-on first use against the kernel artifact's build tree and cached per
+queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
+server VMs only, off by default) skips guest time while every vCPU is
+idle and nothing is in flight, so sleeps and recovery windows cost
+little wall time while the guest sees them pass in full.  The guest
+module is `timewarp/ltvm_timewarp.c`, built on first use against the kernel artifact's build tree and cached per
 user; `timewarp/guest.py` runs the suite under it and undoes every
 guest change afterwards.  Without the option the ordinary paths are as
 before, apart from two file tests in `/run` before a launch and one
@@ -2445,9 +2445,9 @@ ltvm suite queue --review --subtests-key split --timewarp --dry-run
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
 
-Queue `--timewarp` applies to jobs on supported single x86_64 Rocky 9
-or 10 VMs. Clusters and unsupported single VMs, including NVMe PI
-shapes, use ordinary time. The dry run labels each job with its clock
+Queue `--timewarp` applies to jobs on single VMs of the targets
+`--timewarp` supports. Clusters and unsupported single VMs, including
+NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
