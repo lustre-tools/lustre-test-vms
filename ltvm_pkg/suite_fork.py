@@ -31,6 +31,7 @@ _SUITES = {
     "sanity-lfsck",
     "replay-single",
     "replay-ost-single",
+    "replay-dual",
     "recovery-small",
 }
 _HOST_OP = re.compile(
@@ -126,25 +127,36 @@ def _test_problem(tree: str, job: dict[str, Any]) -> str | None:
 def job_problem(
     cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any], tree: str
 ) -> str | None:
-    if spec["kind"] != suite_shape.SINGLE:
-        return "cluster"
-    if cfg.get("zfs") or any(
-        item == "FSTYPE=zfs" for item in mount_env(spec, job)
-    ):
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    if spec.get("failover"):
+        return "failover"
+    if cluster and (cfg.get("interop") or spec.get("selinux")):
+        return "mixed node builds"
+    env = mount_env(spec, job)
+    if cfg.get("zfs") or any(item == "FSTYPE=zfs" for item in env):
         return "ZFS mounts"
     if cfg.get("timewarp") or cfg.get("snapshots"):
         return "time warp or per-VM snapshots"
-    if spec.get("ost_pi") or spec.get("nvme") or suite_shape.nic_args(spec):
+    if (
+        spec.get("ost_pi")
+        or spec.get("nvme")
+        or spec.get("ipv6")
+        or suite_shape.nic_args(spec)
+    ):
         return "extra network or storage devices"
-    for opt in cfg.get("create_opts") or []:
+    for opt in (
+        cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    ):
         if opt not in _LOCAL_CREATE_OPTS:
             return f"create option {opt}"
-    if cfg.get("deploy_opts"):
+    if cfg.get("cluster_deploy_opts" if cluster else "deploy_opts"):
         return "custom deployment"
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
     if arch_for(target, None) != "x86_64":
         return "guest architecture"
-    if any(_REMOTE_ENV.match(e) for e in mount_env(spec, job)):
+    if "FAILURE_MODE=HARD" in env:
+        return "hard failure mode can power cycle nodes"
+    if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
     return _test_problem(tree, job)
 
@@ -176,7 +188,12 @@ def inputs(
         if tree and not cfg.get("image_lustre")
         else None
     )
+    for flag in ("--wait", "--disk-floor"):
+        if flag in create:
+            i = create.index(flag)
+            create = create[:i] + create[i + 2 :]
     return {
+        "version": 3,
         "create": create,
         "deploy": deploy,
         "image": vm_fork.file_id(arts.image),

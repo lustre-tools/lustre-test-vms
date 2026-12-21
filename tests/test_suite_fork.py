@@ -1,6 +1,12 @@
+import json
+import socket
+import time
+
 import pytest
 
 from ltvm_pkg import (
+    fork_cache,
+    fork_net,
     mem_packing,
     qemu_run,
     suite_fork,
@@ -9,7 +15,7 @@ from ltvm_pkg import (
     vm_state,
 )
 from ltvm_pkg.vm_net import ssh_endpoint
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
 
 @pytest.mark.parametrize(
@@ -82,47 +88,237 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     assert linked["staging"] == real["staging"]
 
 
-def test_last_worker_releases_template_after_queued_jobs(tmp_path):
-    job = {"fork_group": "sanity", "state": "pending"}
-    queue = suite_queue.Queue(
-        tmp_path, {"config": {}, "jobs": [job]}, suite_queue.Ops({}, tmp_path)
+def test_cache_keeps_template_across_queues_and_expires_changed_build(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
+    vm_state.SOCKETS.mkdir()
+    build = tmp_path / "build"
+    build.write_bytes(b"old")
+    key = {name: vm_fork.file_id(build) for name in ("kernel", "image", "qemu")}
+    key["staging"] = None
+    digest = vm_fork.template_id(key)
+    cache = fork_cache.Cache(tmp_path / "cache")
+    directory = cache.root / digest
+    directory.mkdir(parents=True)
+    (directory / vm_fork.MANIFEST).write_text(
+        json.dumps(
+            dict(key=key, cluster=None, sources=[], budgets=[], seconds=1)
+        )
     )
-    directory = tmp_path / "template"
-    directory.mkdir()
-    vm = VMInfo("vf1", "10.77.0.15")
-    saved = vm_fork.Template(directory, vm, 500, 1, {}, references=2)
-    queue.templates["key"] = saved
-    queue.template_groups["key"] = "sanity"
 
-    queue.release_fork("key")
-    assert directory.is_dir()
-    queue.release_fork("key")
-    assert directory.is_dir()
+    queue = suite_queue.Queue(
+        tmp_path, {"config": {}, "jobs": []}, suite_queue.Ops({}, tmp_path)
+    )
+    queue.fork_cache = cache
+    assert queue.borrow_template("sanity", key)
+    saved = queue.templates[digest]
+    saved.references = 1
+    queue.release_fork(digest)
     assert saved.references == 0
-    saved.references += 1
-    job["state"] = "done"
-    queue.release_fork("key")
+    queue.close_forks()
+
+    cache.expire()
+    borrowed = cache.borrow(digest)
+    assert borrowed is not None
+    build.write_bytes(b"new build")
+    cache.expire()
+    assert directory.exists()
+    borrowed[1].close()
+
+    worker = VMInfo("vf1", "10.77.0.15", fork_ram=str(directory / "ram"))
+    worker.save()
+    cache.expire()
+    assert directory.exists()
+    worker.info_path.unlink()
+    cache.expire()
     assert not directory.exists()
-    assert "key" not in queue.templates
 
 
-def test_failed_save_never_publishes_template(tmp_path, monkeypatch):
-    partial = tmp_path / "partial"
-    partial.mkdir()
-    final = tmp_path / "ready"
+def test_private_cluster_segments_forward_only_to_their_members(
+    tmp_path, monkeypatch
+):
+    # Keep the Unix socket under Linux's path length limit.
+    monkeypatch.setattr(fork_net, "SOCKETS", tmp_path.parent)
+    packet = (64).to_bytes(4, "big") + bytes(range(64))
+    with fork_net.network() as first, fork_net.network() as second:
+        with (
+            socket.socket(socket.AF_UNIX) as a,
+            socket.socket(socket.AF_UNIX) as b,
+            socket.socket(socket.AF_UNIX) as c,
+        ):
+            a.connect(str(first))
+            b.connect(str(first))
+            c.connect(str(second))
+            a.settimeout(2)
+            b.settimeout(2)
+            c.settimeout(0.05)
+            # B sending first also confirms the server accepted both peers.
+            b.sendall(packet)
+            assert a.makefile("rb").read(len(packet)) == packet
+            a.sendall(packet)
+            assert b.makefile("rb").read(len(packet)) == packet
+            with pytest.raises(TimeoutError):
+                c.recv(1)
+    for _ in range(50):
+        if not first.exists() and not second.exists():
+            break
+        time.sleep(0.01)
+    assert not first.exists()
+    assert not second.exists()
+
+
+@pytest.mark.parametrize("failure", ["quiesce", "save", "publish"])
+def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
+    partial, final = tmp_path / "partial", tmp_path / "ready"
     vm = VMInfo("vf1", "10.77.0.15")
-    monkeypatch.setattr(vm_fork, "_quiesce", lambda vm: None)
+    (partial / vm.name).mkdir(parents=True)
+    resumed = []
+
+    def quiesce(vm):
+        if failure == "quiesce":
+            raise TimeoutError("quiescing timed out")
+        return ""
+
+    monkeypatch.setattr(vm_fork, "_quiesce", quiesce)
     monkeypatch.setattr(vm_fork, "_ignore_shared", lambda vm: None)
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "pause_all", lambda vms: None)
+    monkeypatch.setattr(qemu_run, "is_running", lambda vm: True)
+    monkeypatch.setattr(
+        vm_fork.mem_snapshot_qmp, "resume_all", lambda vms: resumed.extend(vms)
+    )
+    monkeypatch.setattr(
+        vm_fork, "_unquiesce", lambda vm: resumed.append(vm.name)
+    )
+    monkeypatch.setattr(vm_fork, "_freeze_base", lambda *a: None)
+    monkeypatch.setattr(vm_fork, "_freeze_disks", lambda *a: None)
+    if failure == "publish":
+        final.mkdir()
+        (final / "existing").touch()
 
     def fail(vm, path, **opts):
         path.write_bytes(b"incomplete")
-        raise RuntimeError("migration failed")
+        if failure == "save":
+            raise RuntimeError("migration failed")
 
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "save_ram", fail)
-    with pytest.raises(RuntimeError, match="migration failed"):
-        vm_fork.freeze(vm, partial, final, {}, "", 0)
-    assert not final.exists()
+    error = OSError if failure == "publish" else RuntimeError
+    with pytest.raises(error):
+        vm_fork.freeze(
+            [vm],
+            partial,
+            final,
+            {},
+            "",
+            0,
+            None,
+            {},
+        )
+    assert not (final / vm_fork.MANIFEST).exists()
+    assert not partial.exists()
+    assert resumed == [vm, vm.name]
+
+
+@pytest.mark.parametrize(
+    "layout", [{"ost_pi": "type1"}, {"nvme_sizes": ["1G"]}]
+)
+def test_fork_rejects_nvme_before_saving_or_launching(tmp_path, layout):
+    vm = VMInfo("vf1", "10.77.0.15", **layout)
+    partial, final = tmp_path / "partial", tmp_path / "ready"
+    partial.mkdir()
+    with pytest.raises(ValueError, match="NVMe"):
+        vm_fork.freeze([vm], partial, final, {}, "", 0, None, {})
+    assert not partial.exists()
+    with pytest.raises(ValueError, match="NVMe"):
+        vm_fork.Template(tmp_path, [vm], [512], 0, {}).launch("vf2", "owner", 1)
+
+
+def test_freeze_copies_disks_without_requiring_same_filesystem(
+    tmp_path, monkeypatch
+):
+    for name in ("source", "template"):
+        (tmp_path / name).mkdir()
+    vm = VMInfo(
+        "vf1", "10.77.0.15", ost_disks=1, disk_dir=str(tmp_path / "source")
+    )
+    monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path / "source")
+    monkeypatch.setattr(vm_fork, "_qemu_img", lambda *a: None)
+    monkeypatch.setattr(
+        type(tmp_path),
+        "rename",
+        lambda *a: pytest.fail("a source disk cannot be renamed across mounts"),
+    )
+    vm.overlay_path.write_bytes(b"root")
+    vm.disk_paths()[0].write_bytes(b"data")
+    dest = tmp_path / "template"
+    vm_fork._freeze_disks(vm, dest, dest / "base")
+    assert (dest / vm_fork.ROOT).read_bytes() == vm.overlay_path.read_bytes()
+    assert (dest / vm_fork._disk(1)).read_bytes() == vm.disk_paths()[
+        0
+    ].read_bytes()
+
+
+def test_cluster_freeze_saves_every_node_before_publishing(
+    tmp_path, monkeypatch
+):
+    vms = [
+        VMInfo("vf1-srv", "10.77.0.100", image="root"),
+        VMInfo("vf1-c1", "10.77.0.101", image="root"),
+    ]
+    cluster = ClusterInfo(
+        "vf1",
+        nodes=[
+            {"name": vms[0].name, "roles": ["mgs", "mds", "oss"]},
+            {"name": vms[1].name, "roles": ["client"]},
+        ],
+    )
+    partial, final = tmp_path / "partial", tmp_path / "ready"
+    for vm in vms:
+        (partial / vm.name).mkdir(parents=True)
+    events = []
+
+    def stop(nodes):
+        assert nodes == vms
+        assert events.count("quiesce") == 2
+        events.append("pause")
+
+    def save(vm, path, **options):
+        assert "pause" in events
+        assert not final.exists()
+        path.write_text(vm.name)
+        events.append("save")
+
+    def kill(vm):
+        assert events.count("save") == 2
+        events.append("kill")
+
+    def disks(vm, path, base):
+        assert events.count("save") == 2
+        assert "kill" not in events
+        assert not final.exists()
+        (path / vm_fork.ROOT).touch()
+
+    monkeypatch.setattr(
+        vm_fork, "_quiesce", lambda vm: events.append("quiesce")
+    )
+    monkeypatch.setattr(vm_fork, "_ignore_shared", lambda vm: None)
+    monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "pause_all", stop)
+    monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "save_ram", save)
+    monkeypatch.setattr(vm_fork.qemu_run, "kill_qemu", kill)
+    monkeypatch.setattr(vm_fork, "_freeze_disks", disks)
+    monkeypatch.setattr(
+        vm_fork, "_freeze_base", lambda image, base: base.touch()
+    )
+    saved = vm_fork.freeze(
+        vms, partial, final, {}, "", time.monotonic(), cluster, {}
+    )
+    assert saved.cluster is not None
+    assert [n.name for n in saved.cluster.get_nodes()] == [
+        vm.name for vm in vms
+    ]
+    loaded = vm_fork.Template.load(final)
+    assert loaded.sources == vms
+    assert all((final / vm.name / vm_fork.STATE).is_file() for vm in vms)
 
 
 def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
@@ -142,8 +338,8 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
     assert "Port=32001" in opts
     monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: 780)
     assert qemu_run.working_mb(vm) == 780
-    template = vm_fork.Template(tmp_path, vm, 1200, 1, {})
+    template = vm_fork.Template(tmp_path, [vm], [1200], 1, {})
     monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: 300)
-    template.measure_worker(vm)
+    template.measure_workers([vm])
     assert template.working_mb == 600
     assert VMInfo.load(vm.name).fork_mb == 600

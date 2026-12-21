@@ -12,23 +12,24 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import mem_packing, mem_snapshot_qmp, qemu_run, suite_run
+from . import fork_net, mem_packing, mem_snapshot_qmp, qemu_run, suite_run
 from .vm_net import _ip_alloc_lock
-from .vm_state import QEMU_IMG, VMInfo
+from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
 from .vm_state import _atomic_write as atomic_write
 
-SOURCE_RAM = "LTVM_FORK_SOURCE_RAM"
+SOURCE_NODES = "LTVM_FORK_SOURCE_NODES"
 DEPLOY_STAMP = "LTVM_FORK_DEPLOY_STAMP"
 RAM = "guest.ram"
 STATE = "devices.state"
 ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
+_BUDGETS = "working-set.json"
 _TIMEOUT = 30
 _GUEST = r"""
 #!/bin/bash
@@ -76,15 +77,17 @@ fd = os.open('/var/lib/systemd/random-seed', os.O_WRONLY | os.O_CREAT | os.O_TRU
 with os.fdopen(fd, 'wb') as saved:
     saved.write(os.getrandom(512))
 PY
-hostnamectl set-hostname "$name"
-sed -i '/^10\.77\.0\.15[[:space:]]/d' /etc/hosts
-printf '10.77.0.15 %s\n' "$name" >> /etc/hosts
-if ! ip link set dev eth0 address "$mac"; then
-	ip link set dev eth0 down
-	ip link set dev eth0 address "$mac"
-	ip link set dev eth0 up
+if [[ $name != - ]]; then
+	hostnamectl set-hostname "$name"
+	sed -i '/^10\.77\.0\.15[[:space:]]/d' /etc/hosts
+	printf '10.77.0.15 %s\n' "$name" >> /etc/hosts
+	if ! ip link set dev eth0 address "$mac"; then
+		ip link set dev eth0 down
+		ip link set dev eth0 address "$mac"
+		ip link set dev eth0 up
+	fi
+	ip address add "$address/24" dev eth0
 fi
-ip address add "$address/24" dev eth0
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
 start_ssh
@@ -174,7 +177,8 @@ def _quiesce(vm: VMInfo) -> None:
 def _identify(vm: VMInfo) -> None:
     seed = base64.b64encode(os.urandom(64)).decode("ascii")
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
-        sock.sendall(f"{vm.name} {vm.ip} {vm.mac} {seed}\n".encode())
+        name = "-" if vm.fork_network else vm.name
+        sock.sendall(f"{name} {vm.ip} {vm.mac} {seed}\n".encode())
         key = stream.readline(256).decode("ascii").split()
         if len(key) < 3 or key[:2] != ["HOSTKEY", "ssh-ed25519"]:
             raise RuntimeError(f"{vm.name} did not supply its SSH host key")
@@ -197,18 +201,21 @@ def _disk(index: int) -> str:
     return f"disk{index}.raw"
 
 
-def _freeze_disks(vm: VMInfo, partial: Path, final: Path) -> None:
-    base = partial / "base.ext4"
+def _freeze_base(image: str, base: Path) -> None:
     try:
-        os.link(vm.image, base)
+        os.link(image, base)
     except OSError as e:
         if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
             raise
         subprocess.run(
-            ["cp", "--sparse=always", "--reflink=auto", vm.image, str(base)],
+            ["cp", "--sparse=always", "--reflink=auto", image, str(base)],
             check=True,
             timeout=120,
         )
+        base.chmod(0o400)
+
+
+def _freeze_disks(vm: VMInfo, partial: Path, base: Path) -> None:
     _copy_disk(vm.overlay_path, partial / ROOT, reflink="auto")
     _qemu_img(
         "rebase",
@@ -218,14 +225,13 @@ def _freeze_disks(vm: VMInfo, partial: Path, final: Path) -> None:
         "-F",
         "raw",
         "-b",
-        str(final / base.name),
+        str(base),
         str(partial / ROOT),
     )
     for i, disk in enumerate(vm.disk_paths(), 1):
         _copy_disk(disk, partial / _disk(i), reflink="auto")
     for path in partial.iterdir():
-        if path != base or base.stat().st_nlink == 1:
-            path.chmod(0o400)
+        path.chmod(0o400)
 
 
 def _copy_disk(source: Path, dest: Path, *, reflink: str) -> None:
@@ -250,79 +256,167 @@ def _check_layout(vm: VMInfo) -> None:
         raise ValueError(f"{vm.name}: NVMe disks cannot be forked")
 
 
+def _parallel(vms: list[VMInfo], operation: Callable[[VMInfo], object]) -> None:
+    results = mem_snapshot_qmp.run_parallel(vms, operation)
+    if any(results.values()):
+        raise mem_snapshot_qmp.SnapshotQmpError(
+            {
+                name: str(error)
+                for name, error in results.items()
+                if error is not None
+            }
+        )
+
+
+def template_id(key: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
 @dataclass
 class Template:
     path: Path
-    vm: VMInfo
-    working_mb: int
+    sources: list[VMInfo]
+    budgets: list[int]
     seconds: float
     key: dict[str, Any]
+    cluster: ClusterInfo | None = None
     references: int = 0
+    measured: bool = False
+
+    @property
+    def working_mb(self) -> int:
+        return sum(self.budgets)
 
     @classmethod
     def load(cls, path: Path) -> Template:
         saved = json.loads((path / MANIFEST).read_text())
+        cluster = ClusterInfo(**saved["cluster"]) if saved["cluster"] else None
+        budgets = saved["budgets"]
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            measured = json.loads((path / _BUDGETS).read_text())
+            if len(measured) == len(budgets) and all(
+                isinstance(mb, int) and 0 < mb <= vm["mem"]
+                for mb, vm in zip(measured, saved["sources"], strict=True)
+            ):
+                budgets = measured
         return cls(
             path,
-            VMInfo(**saved["vm"]),
-            saved["working_mb"],
+            [VMInfo(**vm) for vm in saved["sources"]],
+            budgets,
             saved["seconds"],
             saved["key"],
+            cluster,
         )
 
-    def measure_worker(self, vm: VMInfo) -> None:
-        held = mem_packing.pss_mb(vm.pid)
-        if held:
-            # The first measured worker is mounted and idle. Allow it
-            # to double its working set as the suite faults in pages.
-            self.working_mb = min(vm.mem, 2 * held)
-            vm._update_fields({"FORK_MB": str(self.working_mb)})
-            vm.fork_mb = self.working_mb
+    def measure_workers(self, vms: list[VMInfo]) -> None:
+        for i, vm in enumerate(vms):
+            held = mem_packing.pss_mb(vm.pid)
+            if held:
+                # The first measured worker is mounted and idle. Allow it
+                # to double its working set as the suite faults in pages.
+                vm.fork_mb = min(vm.mem, 2 * held)
+                vm._update_fields({"FORK_MB": str(vm.fork_mb)})
+                self.budgets[i] = vm.fork_mb
+        self.measured = True
+        with contextlib.suppress(OSError):
+            atomic_write(self.path / _BUDGETS, json.dumps(self.budgets) + "\n")
 
-    def launch(self, name: str, wait: int) -> VMInfo:
-        _check_layout(self.vm)
-        disk = self.path / ROOT
-        st = disk.stat()
+    def _worker(
+        self,
+        source: VMInfo,
+        name: str,
+        owner: str,
+        link: Path | None,
+        budget: int,
+    ) -> VMInfo:
+        disk = (self.path / source.name / ROOT).stat()
         mac = bytes([2]) + os.urandom(5)
-        vm = replace(
-            self.vm,
+        return replace(
+            source,
             name=name,
             pid=0,
             ssh_port=0,
-            ip=f"10.77.0.{16 + mac[-1] % 230}",
-            mac=mac.hex(":"),
-            image_id=f"{st.st_size}:{st.st_mtime_ns}",
+            owner_id=owner,
+            ip=source.ip if link else f"10.77.0.{16 + mac[-1] % 230}",
+            mac=source.mac if link else mac.hex(":"),
+            image_id=f"{disk.st_size}:{disk.st_mtime_ns}",
             created=int(time.time()),
             last_boot=0,
             pin_cpus="",
             l3_cpus="",
-            fork_ram=str(self.path / RAM),
-            fork_mb=self.working_mb,
+            fork_ram=str(self.path / source.name / RAM),
+            fork_mb=budget,
+            fork_network=str(link) if link else "",
+            fork_hostname=source.name if link else "",
         )
-        with _ip_alloc_lock():
-            if (
-                vm.info_path.exists()
-                or vm.overlay_path.exists()
-                or any(p.exists() for p in vm.disk_paths())
-            ):
-                raise FileExistsError(f"VM artifacts already exist for {name}")
-            # The usual destroy path finds any partially created disks.
-            vm.save()
-        _overlay(vm.overlay_path, disk, "qcow2")
-        for i, disk in enumerate(vm.disk_paths(), 1):
-            _overlay(disk, self.path / _disk(i), "raw")
-        qemu_run.launch_qemu(vm, wait_seconds=wait, incoming=True)
-        _ignore_shared(vm)
-        mem_snapshot_qmp.load_ram(
-            vm,
-            self.path / STATE,
-            mapped_ram=False,
-            timeout=_TIMEOUT,
-            alive=lambda: qemu_run.is_running(vm),
-        )
-        mem_snapshot_qmp.default_qmp(vm, "cont")
-        _identify(vm)
-        return vm
+
+    def launch(self, name: str, owner: str, wait: int) -> list[VMInfo]:
+        for source in self.sources:
+            _check_layout(source)
+        with contextlib.ExitStack() as stack:
+            cluster = self.cluster
+            link = stack.enter_context(fork_net.network()) if cluster else None
+            names = {
+                src.name: name + src.name.removeprefix(cluster.name)
+                if cluster
+                else name
+                for src in self.sources
+            }
+            vms = [
+                self._worker(src, names[src.name], owner, link, budget)
+                for src, budget in zip(self.sources, self.budgets, strict=True)
+            ]
+            record = (
+                replace(
+                    cluster,
+                    name=name,
+                    owner_id=owner,
+                    nodes=[
+                        dict(node, name=names[node["name"]])
+                        for node in cluster.nodes
+                    ],
+                )
+                if cluster
+                else None
+            )
+
+            with _ip_alloc_lock():
+                if record is not None and record.path.exists():
+                    raise FileExistsError(f"cluster {name} already exists")
+                for vm in vms:
+                    if (
+                        vm.info_path.exists()
+                        or vm.overlay_path.exists()
+                        or any(p.exists() for p in vm.disk_paths())
+                    ):
+                        raise FileExistsError(
+                            f"VM artifacts already exist for {vm.name}"
+                        )
+                # The usual destroy path finds any partially created disks.
+                if record is not None:
+                    record.save()
+                for vm in vms:
+                    vm.save()
+
+            def load(vm: VMInfo) -> None:
+                backing = Path(vm.fork_ram).parent
+                _overlay(vm.overlay_path, backing / ROOT, "qcow2")
+                for i, disk in enumerate(vm.disk_paths(), 1):
+                    _overlay(disk, backing / _disk(i), "raw")
+                qemu_run.launch_qemu(vm, wait_seconds=wait, incoming=True)
+                _ignore_shared(vm)
+                mem_snapshot_qmp.load_ram(
+                    vm,
+                    backing / STATE,
+                    mapped_ram=False,
+                    timeout=_TIMEOUT,
+                    alive=lambda: qemu_run.is_running(vm),
+                )
+
+            _parallel(vms, load)
+            mem_snapshot_qmp.resume_all(vms)
+            _parallel(vms, _identify)
+            return vms
 
 
 def _overlay(path: Path, backing: Path, fmt: str) -> None:
@@ -331,63 +425,83 @@ def _overlay(path: Path, backing: Path, fmt: str) -> None:
     )
 
 
+def check_mounts(vms: list[VMInfo], env: list[str]) -> None:
+    _parallel(vms, lambda vm: suite_run.check_inherited_mount(vm, env))
+
+
 def freeze(
-    vm: VMInfo,
+    vms: list[VMInfo],
     partial: Path,
     final: Path,
     key: dict[str, Any],
     mount_base: str,
     started: float,
-    boot_args: str = "",
+    cluster: ClusterInfo | None,
+    boot_args: dict[str, str],
 ) -> Template:
-    published = False
+    published = quiescing = False
     try:
-        _check_layout(vm)
-        _quiesce(vm)
-        mem_snapshot_qmp.pause_all([vm])
-        held = mem_packing.pss_mb(vm.pid) or vm.mem
-        working_mb = min(vm.mem, math.ceil(held * 1.25))
-        _ignore_shared(vm)
-        mem_snapshot_qmp.save_ram(
-            vm, partial / STATE, mapped_ram=False, timeout=_TIMEOUT
-        )
-        _freeze_disks(vm, partial, final)
+        for vm in vms:
+            _check_layout(vm)
+        quiescing = True
+        _parallel(vms, _quiesce)
+        mem_snapshot_qmp.pause_all(vms)
+        budgets = [
+            min(
+                vm.mem, math.ceil((mem_packing.pss_mb(vm.pid) or vm.mem) * 1.25)
+            )
+            for vm in vms
+        ]
+
+        def save(vm: VMInfo) -> None:
+            _ignore_shared(vm)
+            mem_snapshot_qmp.save_ram(
+                vm,
+                partial / vm.name / STATE,
+                mapped_ram=False,
+                timeout=_TIMEOUT,
+            )
+
+        _parallel(vms, save)
+        bases = {
+            image: f"base{i}.ext4"
+            for i, image in enumerate(dict.fromkeys(vm.image for vm in vms), 1)
+        }
+        for image, base in bases.items():
+            _freeze_base(image, partial / base)
+        for vm in vms:
+            _freeze_disks(vm, partial / vm.name, final / bases[vm.image])
         elapsed = round(time.monotonic() - started, 3)
         manifest = {
             "key": key,
             "boot_args": boot_args,
-            "vm": asdict(vm),
-            "working_mb": working_mb,
+            "sources": [asdict(vm) for vm in vms],
+            "budgets": budgets,
+            "cluster": asdict(cluster) if cluster else None,
             "mount_base": mount_base,
             "seconds": elapsed,
-            "files": sorted(p.name for p in partial.iterdir()),
+            "files": sorted(
+                str(p.relative_to(partial))
+                for p in partial.rglob("*")
+                if p.is_file()
+            ),
         }
         (partial / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
         (partial / MANIFEST).chmod(0o400)
         partial.rename(final)
         published = True
-        qemu_run.kill_qemu(vm)
+        _parallel(vms, qemu_run.kill_qemu)
     except BaseException:
         try:
-            if qemu_run.is_running(vm):
+            if quiescing:
+                running = [vm for vm in vms if qemu_run.is_running(vm)]
                 try:
-                    mem_snapshot_qmp.resume_all([vm])
+                    mem_snapshot_qmp.resume_all(running)
                 finally:
-                    _unquiesce(vm)
+                    _parallel(running, _unquiesce)
         except (OSError, RuntimeError) as error:
             print(f"could not resume the fork source: {error}", file=sys.stderr)
         finally:
             shutil.rmtree(final if published else partial, ignore_errors=True)
         raise
-    return Template(final, vm, working_mb, elapsed, key)
-
-
-def collect_unused(root: Path, keep: set[Path]) -> None:
-    """Remove only templates with no VM or queue holding a reference."""
-    if not root.is_dir():
-        return
-    for path in root.iterdir():
-        if path.is_dir() and path not in keep:
-            shutil.rmtree(path)
-    with contextlib.suppress(OSError):
-        root.rmdir()
+    return Template(final, vms, budgets, elapsed, key, cluster)

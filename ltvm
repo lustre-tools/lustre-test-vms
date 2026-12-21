@@ -4462,7 +4462,7 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--fork",
         action="store_true",
-        help="Start eligible single-VM jobs from a shared mounted template "
+        help="Start eligible VM and cluster jobs from a cached mounted template "
         "with private RAM and disk copies",
     )
     sqp.add_argument(
