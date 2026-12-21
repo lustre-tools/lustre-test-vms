@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import suite_run, wait_census, wait_report
+from tests.host_marks import needs_proc
 
 RID = "sanity-20261213-120000"
 
@@ -101,6 +102,7 @@ class TestCensusScript:
             pytest.skip("a census run is active on this host")
         assert r.stdout.strip() == "file"
 
+    @needs_proc
     def test_sampler_writes_cpu_lines_until_stopped(
         self, tmp_path: Path
     ) -> None:
@@ -167,6 +169,7 @@ class TestRunScript:
             )
 
     @needs_bash5
+    @needs_proc
     def test_setup_installs_hooks_once_and_samples(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
