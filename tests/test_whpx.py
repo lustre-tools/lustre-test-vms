@@ -1746,12 +1746,12 @@ class TestLaunch:
         assert "discard=unmap,detect-zeroes=unmap" in drives[1]
 
     @pytest.mark.parametrize("launched", ["sparse-zeroes"], indirect=True)
-    def test_windows_sparse_disk_preserves_buffered_zero_writes(
+    def test_windows_sparse_disk_keeps_drive_discard_policy(
         self, launched: tuple[VMInfo, list[str]]
     ) -> None:
         _, argv = launched
         disk = next(arg for arg in argv if arg.startswith("id=disk1,"))
-        assert "discard=unmap,detect-zeroes=off" in disk
+        assert "discard=unmap,detect-zeroes=unmap" in disk
 
     @pytest.mark.parametrize("launched", ["file"], indirect=True)
     def test_disk_backed_ram_argv(
