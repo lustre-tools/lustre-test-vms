@@ -286,6 +286,24 @@ class TestRegistry:
         assert not stale.exists()
         assert not marker.exists()
 
+    def test_a_reader_during_register_leaves_the_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another queue lists the registry just before the lock is taken."""
+        real = fcntl.flock
+
+        def flock(fd: int, op: int) -> None:
+            if op == fcntl.LOCK_EX:
+                queue_share.running()
+            real(fd, op)
+
+        monkeypatch.setattr(queue_share.fcntl, "flock", flock)
+        held = queue_share.register("suite-queue:/a", tmp_path / "a", 1)
+        assert held is not None
+        assert [q.owner for q in queue_share.running()] == ["suite-queue:/a"]
+        held.close()
+        assert list(queue_share.registry_dir().iterdir()) == []
+
     @staticmethod
     def _locked(path: Path, text: str) -> int:
         path.write_text(text)
