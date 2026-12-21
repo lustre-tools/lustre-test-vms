@@ -39,14 +39,11 @@ def drive(
     untestable: dict[int, str] | None = None,
     seed: int = 0,
     check_ends: bool = True,
-    iterations: int = 1,
 ) -> tuple[CommitSearch, int, int]:
     """Run a whole search: commit i fails at *rate* when i >= first_bad.
     Returns the search, its rounds and the runs it spent."""
     rng = random.Random(seed)
-    s = CommitSearch(
-        commits(n), policy, check_ends=check_ends, iterations=iterations
-    )
+    s = CommitSearch(commits(n), policy, check_ends=check_ends)
     rounds = runs = 0
     untestable = untestable or {}
     while True:
@@ -68,7 +65,7 @@ def drive(
                 elif i >= first_bad and rng.random() < rate:
                     t.add(FAIL)
                 else:
-                    t.add(PASS, iterations)
+                    t.add(PASS)
     return s, rounds, runs
 
 
@@ -88,9 +85,6 @@ class TestPolicy:
         assert (p.repeats, p.needed) == (5, 5)
         p = Policy.make(repeats=2, iterations=3)
         assert (p.repeats, p.needed) == (2, 2)
-        t = Tally()
-        t.add(PASS, trials=3)
-        assert t.passes == 1
 
     def test_a_certain_failure_needs_one_run(self) -> None:
         assert Policy.make(fail_rate=1.0).needed == 1
