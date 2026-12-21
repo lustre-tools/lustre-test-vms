@@ -23,13 +23,17 @@ typecheck:
 # stays serial, which suits running one file.
 PYTEST_PARALLEL = -n auto --maxprocesses=8
 
+# Agent shells set PYTHONDONTWRITEBYTECODE, and then every worker of
+# every run compiles all the test files again.
+PYTEST = env -u PYTHONDONTWRITEBYTECODE uv run pytest
+
 # Run tests (with coverage summary in terminal)
 test:
-	uv run pytest $(PYTEST_PARALLEL)
+	$(PYTEST) $(PYTEST_PARALLEL)
 
 # Run tests without coverage (faster iteration during development)
 test-fast:
-	uv run pytest $(PYTEST_PARALLEL) --no-cov -q
+	$(PYTEST) $(PYTEST_PARALLEL) --no-cov -q
 
 # Run end-to-end tests (requires root, KVM, and a built rocky9 image).
 # These drive the real `ltvm` binary; they skip cleanly when the host
@@ -37,7 +41,7 @@ test-fast:
 # holds the three root-filesystem scripts, which write to / and must
 # only be run inside a throwaway machine (see CLAUDE.md).
 test-e2e:
-	uv run pytest tests/test_e2e/ -v --no-cov
+	$(PYTEST) tests/test_e2e/ -v --no-cov
 
 # Shell-level tests for the LNet setup scripts baked into every image.
 # Plain bash, no pytest -- 44 assertions over targets/common/setup-*.sh.
@@ -48,7 +52,7 @@ test-sh:
 
 # Run tests + open HTML coverage report
 coverage:
-	uv run pytest $(PYTEST_PARALLEL) --cov-report=html
+	$(PYTEST) $(PYTEST_PARALLEL) --cov-report=html
 	@echo "Coverage report: htmlcov/index.html"
 
 # CI-friendly check (non-zero exit on any issue)
