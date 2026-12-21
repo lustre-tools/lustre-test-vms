@@ -14,11 +14,37 @@ from ltvm_pkg import (
     qemu_run,
     suite_fork,
     suite_queue,
+    suite_run,
+    vm_commands,
     vm_fork,
     vm_state,
 )
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+
+
+def test_mount_check_retries_before_ssh_login(monkeypatch):
+    vm = VMInfo("vf1", "10.77.0.15")
+    responses = iter(
+        [
+            subprocess.CompletedProcess(
+                [], 255, "", "Connection timed out during banner exchange"
+            ),
+            subprocess.CompletedProcess(
+                [], 0, "export MOUNT=/mnt/lustre\n", ""
+            ),
+        ]
+    )
+    delays = []
+    monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rpm")
+    monkeypatch.setattr(
+        suite_run, "_ssh", lambda *args, **kwargs: next(responses)
+    )
+    monkeypatch.setattr(suite_run.time, "sleep", delays.append)
+    assert (
+        suite_run.check_inherited_mount(vm, []) == "export MOUNT=/mnt/lustre\n"
+    )
+    assert delays == [2]
 
 
 @pytest.mark.parametrize(

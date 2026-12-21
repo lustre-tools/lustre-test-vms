@@ -57,7 +57,13 @@ from . import (
     wait_census,
 )
 from .qemu_run import die, is_running
-from .vm_net import ssh_endpoint, sshpass_argv, sshpass_ssh_argv
+from .vm_net import (
+    SSH_CONNECT_RETRY_DELAYS,
+    ssh_endpoint,
+    ssh_never_connected,
+    sshpass_argv,
+    sshpass_ssh_argv,
+)
 from .vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -333,11 +339,17 @@ def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
     cmd = " ".join(
         [*env_assignments(env), "bash", "-c", shlex.quote(REUSE_CHECK)]
     )
-    r = _ssh(
-        vm.name,
-        f"cd {shlex.quote(libdir)}/tests && export LUSTRE={shlex.quote(libdir)} && {cmd}",
-        timeout=30,
-    )
+    command = f"cd {shlex.quote(libdir)}/tests && export LUSTRE={shlex.quote(libdir)} && {cmd}"
+    r = _ssh(vm.name, command, timeout=30)
+    for delay in SSH_CONNECT_RETRY_DELAYS:
+        if not ssh_never_connected(r.returncode, r.stderr):
+            break
+        print(
+            f"{vm.name}: fork SSH not ready, retrying in {delay}s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        r = _ssh(vm.name, command, timeout=30)
     if r.returncode:
         raise RuntimeError(
             f"{vm.name}: inherited mount check failed: {r.stderr.strip()}"
