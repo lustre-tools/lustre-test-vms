@@ -415,6 +415,7 @@ def room(
     *,
     guard: int = 0,
     claims: Iterable[DiskClaim] = (),
+    freed: Iterable[tuple[Path, list[Path]]] = (),
 ) -> Room:
     """Whether a new machine fits: *new* is what it will write, per
     directory; *running* what each running machine is expected to hold
@@ -454,9 +455,19 @@ def room(
         mine = set(claim.files or ()) - counted
         counted.update(mine)
         claimed.append((claim, allocated(mine)))
+    credits = []
+    released: set[Path] = set()
+    for path, files in freed:
+        mine = set(files) - released
+        released.update(mine)
+        credits.append((path, allocated(mine)))
     # Sample free space after the allocations used to discount growth.
     for d in watch:
         fs_for(d)
+    for path, amount in credits:
+        f = fs_for(path)
+        if f is not None:
+            f.free += amount
     for d, amount in owed:
         f = fs_for(d)
         if f is not None:

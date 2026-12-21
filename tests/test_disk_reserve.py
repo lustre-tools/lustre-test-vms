@@ -752,6 +752,14 @@ def test_planning_room_uses_same_claims_without_reserving(
             "data": Estimate(300 * M, 60 * M, 420 * M),
         },
     )
+    watch.history.record_job(
+        watch._key("single"),
+        "quota",
+        {
+            "root": Estimate(1200 * M, 40 * M, 1260 * M),
+            "data": Estimate(1500 * M, 60 * M, 1620 * M),
+        },
+    )
     a = watch.candidate("single", "sanity")
     b = watch.candidate("single", "sanity")
     assert a.name != b.name
@@ -764,7 +772,30 @@ def test_planning_room_uses_same_claims_without_reserving(
     before = watch.planning_room([a])
     q.vm_record("tt-q1", 1)
     q.disk = watch
-    admitted = watch.admit("tt-q1", "single")
+    admitted = watch.admit("tt-q1", "single", "sanity")
     assert admitted.ok
     assert admitted.need == before.need
     watch.stop()
+
+
+def test_planning_baseline_credits_only_this_queues_files(
+    tmp_path: Path, rdir: Path
+) -> None:
+    q = _queue(tmp_path, [], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    path = _write(tmp_path / "own-disk", 8 * M)
+    q.ops.disk_files = lambda vm, shape: ([path], [path])  # type: ignore[method-assign]
+    own = q.vm_record("tt-q1", 1)
+    own["up"] = sq.now()
+    other = dr.Reservation(rdir, "other")
+    try:
+        other.set([_machine("other", q.disk.root_dir, 80 * M)])
+        [now] = q.disk.planning_room([]).filesystems
+        planned = q.disk.planning_baseline()
+        [baseline] = planned.filesystems
+        assert now.owed > baseline.owed == 80 * M
+        assert baseline.free == now.free + qd.allocated([path])
+        assert planned.floor == 15 * G + qd.GUARD
+        assert not own.get("disk_admitted")
+    finally:
+        other.release()

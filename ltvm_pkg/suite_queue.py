@@ -4009,8 +4009,21 @@ class DiskWatch:
         with disk_reserve.host_lock(self.reserve_dir):
             return self._room(list(candidates), planning=True)
 
+    def planning_baseline(
+        self, candidates: Iterable[disk_reserve.Machine] = ()
+    ) -> disk_floor.Room:
+        """Plan from the room this queue would have with its own guests gone."""
+        with disk_reserve.host_lock(self.reserve_dir):
+            return self._room(
+                list(candidates), planning=True, release_ours=True
+            )
+
     def _room(
-        self, candidates: list[disk_reserve.Machine], *, planning: bool = False
+        self,
+        candidates: list[disk_reserve.Machine],
+        *,
+        planning: bool = False,
+        release_ours: bool = False,
     ) -> disk_floor.Room:
         q = self.q
         new_names = {m.name for m in candidates}
@@ -4018,9 +4031,11 @@ class DiskWatch:
             recs = [
                 r.copy()
                 for r in q.state["vms"]
-                if self._counted(r) and r["name"] not in new_names
+                if self._counted(r)
+                and (release_ours or r["name"] not in new_names)
             ]
         running: list[tuple[Path, int, list[Path]]] = []
+        freed: list[tuple[Path, list[Path]]] = []
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -4031,7 +4046,19 @@ class DiskWatch:
             roots, datas = self._files(
                 machine.name, rec.get("shape") or "single"
             )
-            running.extend(machine.running(roots, datas, claims=claims))
+            if release_ours:
+                freed.extend(
+                    [(machine.root_dir, roots), (machine.data_dir, datas)]
+                )
+                if machine.snap_dir is not None:
+                    freed.append(
+                        (
+                            machine.snap_dir,
+                            disk_reserve.snapshot_files(machine.snap_dir),
+                        )
+                    )
+            else:
+                running.extend(machine.running(roots, datas, claims=claims))
             mine.update(machine.nodes)
             if machine.evicted:
                 evicting.update(machine.paths())
@@ -4056,8 +4083,11 @@ class DiskWatch:
         guard = (
             DISK_GUARD
             if self.floor
-            and candidates
-            and (claims or any(m.capacity for m in candidates))
+            and (
+                release_ours
+                or candidates
+                and (claims or any(m.capacity for m in candidates))
+            )
             else 0
         )
         room = disk_floor.room(
@@ -4068,6 +4098,7 @@ class DiskWatch:
             statvfs=self.statvfs,
             guard=0 if planning else guard,
             claims=claims,
+            freed=freed,
         )
         room.evicting = evicting
         room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
@@ -4166,13 +4197,17 @@ class DiskWatch:
                 }
         return fields
 
-    def admit(self, vm: str, shape: str) -> disk_floor.Room:
+    def admit(
+        self, vm: str, shape: str, suite: str | None = None
+    ) -> disk_floor.Room:
         """Room for machine *vm*; when there is, it counts from now,
         for every admitter on the host."""
         with self.q.lock:
             current = self.q.live_record(vm) or {}
             base = disk_reserve.SharedBase.of(current)
-        fields = self._candidate_fields(vm, shape, self.job_kind(current))
+        fields = self._candidate_fields(
+            vm, shape, self.job_kind(current), [suite] if suite else None
+        )
         if base is not None:
             fields.update(base.as_dict())
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
