@@ -1240,7 +1240,8 @@ class Queue:
         # [memory] packing = pooled: the watcher (QueueWatch), and when
         # the next machine may be made (packing_stagger apart).
         self.watch: QueueWatch | None = None
-        self.stagger = threading.Lock()
+        self.stagger = threading.Condition()
+        self.create_order: dict[str, float] = {}
         self.next_create = 0.0
         # The queue's entry in the host's queue registry (queue_share),
         # while the runner runs under pooled packing.
@@ -1255,6 +1256,11 @@ class Queue:
         self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
         self.unavailable: dict[str, tuple[float, str]] = {}
         self.resource_scheduling = "resource_target" in self.cfg
+        self.fork_scheduling = (
+            self.resource_scheduling
+            and bool(self.cfg.get("fork"))
+            and any(self.fork_group(job) for job in self.jobs())
+        )
         self.capacity: suite_schedule.Host | None = None
         self.resource_jobs: dict[
             tuple[str, str, str],
@@ -2171,12 +2177,44 @@ class Queue:
                         raise Retire(vm)
                     w.changed.wait(mem_watch.POLL_S)
         self.share_hold(vm, shape, budgets)
+        if self.fork_scheduling:
+            self.stagger_scheduled_create(vm, w.packing.stagger)
+            return
         with self.stagger:
             pause = self.next_create - now()
             if pause > 0:
                 with self.held(vm, "stagger"):
                     time.sleep(pause)
             self.next_create = now() + w.packing.stagger
+
+    def stagger_scheduled_create(self, vm: str, interval: float) -> None:
+        with self.lock:
+            allocation = self.allocations.get(vm)
+            order = allocation[1] if allocation is not None else now()
+        with self.stagger:
+            self.create_order[vm] = order
+            try:
+
+                def first() -> bool:
+                    return vm == min(
+                        self.create_order, key=self.create_order.__getitem__
+                    )
+
+                if self.next_create > now() or not first():
+                    with self.held(vm, "stagger"):
+                        while not self.stopping:
+                            if first():
+                                pause = self.next_create - now()
+                                if pause <= 0:
+                                    break
+                                self.stagger.wait(pause)
+                            else:
+                                self.stagger.wait()
+                if not self.stopping:
+                    self.next_create = now() + interval
+            finally:
+                self.create_order.pop(vm)
+                self.stagger.notify_all()
 
     def disk_hold(self, vm: str, shape: str) -> None:
         """Hold a machine's create while a filesystem its disks go on
