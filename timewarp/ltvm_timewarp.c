@@ -5,6 +5,9 @@
 #include <linux/context_tracking_state.h>
 #include <linux/hashtable.h>
 #include <linux/hrtimer.h>
+#if __has_include(<linux/hrtimer_bases.h>)
+#include <linux/hrtimer_bases.h>
+#endif
 #include <linux/interrupt.h>
 #include <linux/kprobes.h>
 #include <linux/llist.h>
@@ -24,6 +27,10 @@ static struct clocksource *base;
 static ktime_t (*next_event)(void);
 static unsigned int (*iowait)(void);
 static unsigned int (*running)(void);
+#if !defined(CT_RCU_WATCHING) && !defined(RCU_DYNTICKS_IDX)
+#define LTVM_LEGACY_RCU_IDLE
+static bool (*rcu_idle)(int cpu);
+#endif
 
 static DEFINE_RAW_SPINLOCK(idle_lock);
 static struct llist_head __percpu *call_queue;
@@ -322,6 +329,17 @@ static void softirq_entry(void *data, unsigned int vec)
 	activity(raw_smp_processor_id());
 }
 
+static bool cpu_rcu_watching(int cpu)
+{
+#ifdef CT_RCU_WATCHING
+	return ct_rcu_watching_cpu_acquire(cpu) & CT_RCU_WATCHING;
+#elif defined(RCU_DYNTICKS_IDX)
+	return ct_dynticks_cpu_acquire(cpu) & RCU_DYNTICKS_IDX;
+#else
+	return !rcu_idle(cpu);
+#endif
+}
+
 static bool advance(unsigned int cpu, struct cpumask *stale)
 {
 	ktime_t first = KTIME_MAX;
@@ -337,7 +355,7 @@ static bool advance(unsigned int cpu, struct cpumask *stale)
 
 	for_each_online_cpu(c) {
 		/* An interrupt can run before the idle exit tracepoint. */
-		if (c != cpu && (ct_rcu_watching_cpu_acquire(c) & CT_RCU_WATCHING))
+		if (c != cpu && cpu_rcu_watching(c))
 			return false;
 	}
 	for_each_online_cpu(c) {
@@ -493,15 +511,24 @@ static int __init clock_init(void)
 	unsigned long (*lookup)(const char *);
 	int i, rc;
 
+#ifdef X86_FEATURE_IBT
 	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
 		pr_err("ltvm_timewarp: kernel IBT is enabled, boot with ibt=off\n");
 		return -EOPNOTSUPP;
 	}
+#endif
 	rc = register_kprobe(&kp);
 	if (rc)
 		return rc;
 	lookup = (void *)kp.addr;
 	unregister_kprobe(&kp);
+#ifdef LTVM_LEGACY_RCU_IDLE
+	rcu_idle = (void *)lookup("rcu_is_idle_cpu");
+	if (!rcu_idle) {
+		pr_err("ltvm_timewarp: kernel lacks a cross-CPU RCU idle query\n");
+		return -ENODEV;
+	}
+#endif
 	if (!strcmp(base_clock, "kvm-clock")) {
 		base = (void *)lookup("kvm_clock");
 	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
@@ -511,8 +538,8 @@ static int __init clock_init(void)
 	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
 	iowait = (void *)lookup("nr_iowait");
 	running = (void *)lookup("nr_running");
-	call_queue = (void *)lookup("call_single_queue");
-	irq_work_queue = (void *)lookup("raised_list");
+	call_queue = (typeof(call_queue))lookup("call_single_queue");
+	irq_work_queue = (typeof(irq_work_queue))lookup("raised_list");
 	if (!base || strcmp(base->name, base_clock) || !next_event ||
 	    !iowait || !running || !call_queue || !irq_work_queue)
 		return -ENODEV;

@@ -293,6 +293,12 @@ targets:
         CONFIG_MEMORY_HOTREMOVE: y
         CONFIG_ZONE_DEVICE: y
         CONFIG_PCI_P2PDMA: y
+      arch_config:
+        # The x86 defconfig omits the Hyper-V clock and the reporting balloon.
+        x86_64: &whpx_x86_config
+          CONFIG_HYPERVISOR_GUEST: y
+          CONFIG_HYPERV: y
+          CONFIG_VIRTIO_BALLOON: m
       # `stable` rather than `latest`: the default build should be a
       # finished release.  Ask for `latest` explicitly to chase -rcs.
       default: stable
@@ -436,6 +442,7 @@ targets:
         CONFIG_XFS_QUOTA: y
         CONFIG_XFS_POSIX_ACL: y
       arch_config:
+        x86_64: *whpx_x86_config
         aarch64:
           # linux-source-6.8.0 6.8.0-149 does not build coresight-catu.c
           # on arm64 (csdev->refcnt became atomic_t, catu still does
@@ -546,6 +553,8 @@ targets:
         CONFIG_XFS_FS: m
         CONFIG_XFS_QUOTA: y
         CONFIG_XFS_POSIX_ACL: y
+      arch_config:
+        x86_64: *whpx_x86_config
       default: 7.0-ubuntu2604
     lustre:
       mode: client
@@ -594,6 +603,8 @@ targets:
         CONFIG_NFSD: m
         CONFIG_SCSI_DEBUG: m
         CONFIG_BLK_DEV_NULL_BLK: m
+      arch_config:
+        x86_64: *whpx_x86_config
       default: 7.0.0-14-ubuntu26
     lustre:
       mode: server_ldiskfs

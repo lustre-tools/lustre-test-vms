@@ -2348,10 +2348,10 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 `# ltvm short timeouts`), which keeps the default profile's durations.
 
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
-queue` (single x86_64 Rocky 9 or 10 VMs only, off by default) skips
-guest time while every vCPU is idle and nothing is in flight, so sleeps
-and recovery windows cost little wall time while the guest sees them
-pass in full.  The guest module is `timewarp/ltvm_timewarp.c`, built
+queue` (one x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04 server
+VM, off by default) skips guest time while every vCPU is idle and nothing is in
+flight, so sleeps and recovery windows cost little wall time while the
+guest sees them pass in full.  The guest module is `timewarp/ltvm_timewarp.c`, built
 on first use against the kernel artifact's build tree and cached per
 user; `timewarp/guest.py` runs the suite under it and undoes every
 guest change afterwards.  Without the option the ordinary paths are as
