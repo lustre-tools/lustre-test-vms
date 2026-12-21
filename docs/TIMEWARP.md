@@ -91,11 +91,15 @@ timeout configuration. The pre-run cleanup happens on ordinary time.
 Before changing clock settings the supervisor saves the keepalive
 values, service states and wall time target in `/run/ltvm-timewarp.json`.
 It stops and temporarily masks installed time services it knows about,
-including chronyd, ntpd, systemd-timesyncd and phc2sys. It refuses to
-run if adjtimex still reports a nonzero frequency correction or a
-nonstandard tick, or if the boot command line sets a nonzero
+including chronyd, ntpd, systemd-timesyncd and phc2sys. A stopped service
+leaves its last correction in the kernel, so the supervisor then resets
+the frequency, tick, any offset still being slewed and any pending leap
+second, and marks the clock unsynchronized. These are not restored: the
+service corrects the clock again once it restarts. The supervisor
+refuses to run if adjtimex still reports a nonzero frequency correction
+or a nonstandard tick, or if the boot command line sets a nonzero
 `ntp_tick_adj`. It also refuses an active masked time service because
-systemd cannot restart that service. It leaves those settings alone.
+systemd cannot restart that service.
 
 The supervisor loads the module and selects ltvm for auster's setup,
 tests and cleanup. On stop or exit it revokes the grant, switches to

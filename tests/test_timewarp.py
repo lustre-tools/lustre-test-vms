@@ -833,6 +833,43 @@ def test_restore_only_active_services(monkeypatch: pytest.MonkeyPatch) -> None:
     assert guest.sync_units() == saved
 
 
+class KernelClock:
+    """What adjtimex() changes in the kernel, as in kernel/time/ntp.c."""
+
+    def __init__(self) -> None:
+        self.nominal = 1_000_000 // os.sysconf("SC_CLK_TCK")
+        self.freq = self.offset = self.adjust = 0
+        self.tick = self.nominal
+        self.status = 0x40
+
+    def discipline(self) -> None:
+        self.freq = 6553600
+        self.tick = self.nominal - 1
+        self.offset = 500
+        self.adjust = 300
+        self.status = 0x2011  # STA_NANO | STA_INS | STA_PLL
+
+    def adjtimex(self, ptr: Any) -> int:
+        tx = ptr._obj
+        if tx.modes & 0x8000:
+            assert tx.modes == 0x8001
+            tx.offset, self.adjust = self.adjust, tx.offset
+            return 0
+        if tx.modes & 0x10:
+            if self.status & 1 and not tx.status & 1:
+                self.status = 0x40
+            self.status = self.status & 0xFF00 | tx.status & 0xFF
+        if tx.modes & 0x2:
+            self.freq = tx.freq
+        if tx.modes & 0x1 and self.status & 1:
+            self.offset = tx.offset
+        if tx.modes & 0x4000:
+            self.tick = tx.tick
+        tx.freq, tx.tick = self.freq, self.tick
+        tx.offset, tx.status = self.offset, self.status
+        return 5 if self.status & 0x40 else 0
+
+
 @pytest.fixture
 def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     for key, name in (
@@ -874,7 +911,8 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     monkeypatch.setattr(guest, "command", command)
     monkeypatch.setattr(guest, "sync_units", dict)
-    monkeypatch.setattr(guest, "check_rate", Mock())
+    kernel = KernelClock()
+    monkeypatch.setattr(guest.ctypes, "CDLL", lambda *a, **kw: kernel)
     monkeypatch.setattr(guest, "check_timers", Mock())
     monkeypatch.setattr(guest, "lustre_live", lambda: False)
     monkeypatch.setattr(guest.signal, "signal", Mock())
@@ -884,6 +922,20 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     settime = Mock()
     monkeypatch.setattr(guest.time, "clock_settime_ns", settime)
     return settime
+
+
+@guest_side
+def test_enable_resets_the_stopped_service_correction(
+    tmp_path: Path, machine: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = guest.ctypes.CDLL(None)
+    # The last correction stays in the kernel when the service stops.
+    monkeypatch.setattr(guest, "suspend_sync", kernel.discipline)
+    guest.enable(tmp_path)
+    assert guest.SOURCE.read_text() == "ltvm"
+    assert (kernel.freq, kernel.tick) == (0, kernel.nominal)
+    assert (kernel.offset, kernel.adjust) == (0, 0)
+    assert kernel.status == 0x40
 
 
 @guest_side
