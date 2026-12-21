@@ -1364,6 +1364,9 @@ def smp_args(
     host_node: int = -1,
     shared_backend: str = shmrdma.SHARED_RAM_BACKEND,
     host_policy: str = "bind",
+    ram_backend: str = "memory-backend-ram",
+    ram_options: str = "",
+    ram_id: str = "ram0",
 ) -> list[str]:
     """-smp, -m and, for a simulated NUMA layout, -numa arguments.
 
@@ -1375,22 +1378,23 @@ def smp_args(
 
     *shared* backs guest RAM with a shared memfd (POSIX shm on macOS),
     which a vhost-user backend (shmrdmad) can map.  *host_node* binds
-    guest RAM to that host NUMA node.  Either makes, without NUMA nodes,
-    the backend ``ram0``, which -machine must name.
+    guest RAM to that host NUMA node. Without guest NUMA nodes, -machine
+    must name the explicit backend using *ram_id*.
     """
-    backend = shared_backend if shared else "memory-backend-ram"
+    backend = shared_backend if shared else ram_backend
     share = ",share=on" if shared else ""
+    options = share + ram_options
     if host_node >= 0:
-        share += f",host-nodes={host_node},policy={host_policy}"
+        options += f",host-nodes={host_node},policy={host_policy}"
     if nodes <= 1:
-        if shared or host_node >= 0:
+        if shared or ram_options or host_node >= 0:
             return [
                 "-smp",
                 str(vcpus),
                 "-m",
                 str(mem),
                 "-object",
-                f"{backend},id=ram0,size={mem}M{share}",
+                f"{backend},id={ram_id},size={mem}M{options}",
             ]
         return ["-smp", str(vcpus), "-m", str(mem)]
     per_cpu = vcpus // nodes
@@ -1407,7 +1411,7 @@ def smp_args(
         cpus = f"{first}-{first + per_cpu - 1}" if per_cpu > 1 else f"{first}"
         args += [
             "-object",
-            f"{backend},id=numa{i},size={size}M{share}",
+            f"{backend},id=numa{i},size={size}M{options}",
             "-numa",
             f"node,nodeid={i},cpus={cpus},memdev=numa{i}",
         ]
@@ -1874,8 +1878,15 @@ def launch_qemu(
                         if is_running(vm):
                             return
                         problem = whpx.memory_shortfall(
-                            [whpx.guest_memory_mb(vm.mem, vm.p2pmem)],
+                            [
+                                whpx.guest_memory_mb(
+                                    vm.mem, vm.p2pmem, prepared.ram_dir
+                                )
+                            ],
                             build_helper=False,
+                            ram_files=(prepared.ram_dir, vm.mem)
+                            if prepared.ram_dir is not None
+                            else None,
                         )
                         if problem is None:
                             _start_qemu_whpx(
@@ -2710,6 +2721,7 @@ class WhpxLaunch:
     disk_args: list[str]
     standalone_pipe: str
     shm_endpoints: dict[str, tuple[str, int]]
+    ram_dir: Path | None = None
 
 
 def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
@@ -2736,14 +2748,16 @@ def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
         sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
     }
     whpx.prepare_memory_check()
+    features = whpx.qemu_features()
     return WhpxLaunch(
         whpx.accel(disable_nesting=vm.disable_nesting, arch=vm.arch),
-        whpx.qemu_features(),
+        features,
         boot_args,
         kernel,
         disk_args,
         standalone_pipe,
         shm_endpoints,
+        whpx.file_ram_dir(features),
     )
 
 
@@ -2760,6 +2774,10 @@ def _start_qemu_whpx(
     features, shm_endpoints = plan.features, plan.shm_endpoints
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     backend = "memory-backend-win32-shared"
+    ram_options = ""
+    if plan.ram_dir is not None:
+        path = whpx.win_path(plan.ram_dir).replace(",", ",,")
+        ram_options = f",backing-dir={path}"
 
     def shm_device(socket: str) -> str:
         pipe, pid = shm_endpoints[socket]
@@ -2781,7 +2799,7 @@ def _start_qemu_whpx(
         "-name",
         vm.name,
         "-machine",
-        whpx.machine(vm, features),
+        whpx.machine(vm, features, plan.ram_dir),
         "-accel",
         plan.accel,
         "-cpu",
@@ -2795,6 +2813,9 @@ def _start_qemu_whpx(
             shared_backend=backend,
             host_node=whpx.memory_node(vm, features),
             host_policy="preferred",
+            ram_backend=backend if ram_options else "memory-backend-ram",
+            ram_options=ram_options,
+            ram_id=whpx.memory_id(vm, features),
         ),
         *(p2p.args if p2p else []),
         "-kernel",

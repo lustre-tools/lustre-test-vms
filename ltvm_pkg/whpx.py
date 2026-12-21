@@ -198,10 +198,20 @@ def memory_node(vm: vm_state.VMInfo, features: frozenset[str]) -> int:
     return vm.host_node if "win32-numa" in features else -1
 
 
-def machine(vm: vm_state.VMInfo, features: frozenset[str]) -> str:
+def memory_id(vm: vm_state.VMInfo, features: frozenset[str]) -> str:
+    if vm.shared_ram or memory_node(vm, features) >= 0:
+        return "ram0"
+    return "mach-virt.ram" if uses_tcg(vm.arch) else "pc.ram"
+
+
+def machine(
+    vm: vm_state.VMInfo, features: frozenset[str], ram_dir: Path | None = None
+) -> str:
     model = "virt,gic-version=max" if uses_tcg(vm.arch) else MACHINE
-    if vm.numa_nodes <= 1 and (vm.shared_ram or memory_node(vm, features) >= 0):
-        model += ",memory-backend=ram0"
+    if vm.numa_nodes <= 1 and (
+        ram_dir is not None or vm.shared_ram or memory_node(vm, features) >= 0
+    ):
+        model += f",memory-backend={memory_id(vm, features)}"
     return model
 
 
@@ -714,11 +724,28 @@ def _reserve_mb(name: str, default: int) -> int:
     return default
 
 
-def guest_memory_mb(mem: int, p2p: str) -> int:
+def file_ram_dir(features: frozenset[str] | None = None) -> Path | None:
+    value = _setting("LTVM_WHPX_RAM_DIR", "ram_dir", "").strip()
+    if not value:
+        return None
+    if features is None:
+        ensure_qemu()
+        features = qemu_features()
+    if "file-backed-ram" not in features:
+        raise WhpxError("[whpx] ram_dir requires QEMU with file-backed-ram")
+    path = Path(value).resolve()
+    if not on_windows_drive(path) or not path.is_dir():
+        raise WhpxError("[whpx] ram_dir must be an existing Windows directory")
+    return path
+
+
+def guest_memory_mb(mem: int, p2p: str, ram_dir: Path | None = None) -> int:
     """The Windows commit charge before the fixed QEMU startup overhead."""
     from . import p2pmem
 
-    return mem + (p2pmem.parse(p2p).size_mb if p2p else 0)
+    return (mem if ram_dir is None else 0) + (
+        p2pmem.parse(p2p).size_mb if p2p else 0
+    )
 
 
 def _commit_check() -> bool:
@@ -739,9 +766,24 @@ def prepare_memory_check() -> None:
 
 
 def memory_shortfall(
-    sizes: list[int], *, build_helper: bool = True
+    sizes: list[int],
+    *,
+    build_helper: bool = True,
+    ram_files: tuple[Path, int] | None = None,
 ) -> tuple[str, bool] | None:
     """The Windows admission failure and whether it can clear."""
+    if ram_files is not None:
+        path, size_mb = ram_files
+        # Leave one extra MiB per VM for the shared RAM metadata.
+        need_disk = size_mb + len(sizes)
+        disk = shutil.disk_usage(path)
+        free_mb = disk.free >> 20
+        if free_mb < need_disk:
+            return (
+                f"{path} has {free_mb} MiB free; the guest RAM files "
+                f"need {need_disk} MiB",
+                disk.total >> 20 >= need_disk,
+            )
     if not _commit_check():
         return None
     memory = windows_memory(build_helper=build_helper)
@@ -759,13 +801,23 @@ def memory_shortfall(
             memory.commit_limit_mb - need >= reserve,
         )
     reserve = _reserve_mb("available_reserve_mb", AVAILABLE_RESERVE_MB)
-    if memory.ram_available_mb - overhead < reserve:
+    physical_need = (
+        max(ram_files[1] + sum(sizes), overhead)
+        if ram_files is not None
+        else overhead
+    )
+    if memory.ram_available_mb - physical_need < reserve:
+        reason = (
+            f"allow about {physical_need} MiB for resident guest RAM"
+            if ram_files is not None
+            else f"allow about {physical_need} MiB for QEMU startup"
+        )
         return (
             f"Windows has {memory.ram_available_mb} MiB of RAM available out of "
-            f"{memory.ram_total_mb} MiB; allow about {overhead} MiB for QEMU "
-            f"startup and keep {reserve} MiB available. Stop guests or close "
+            f"{memory.ram_total_mb} MiB; {reason} and keep {reserve} MiB "
+            "available. Stop guests or close "
             "programs to free Windows RAM",
-            memory.ram_total_mb - overhead >= reserve,
+            memory.ram_total_mb - physical_need >= reserve,
         )
     return None
 

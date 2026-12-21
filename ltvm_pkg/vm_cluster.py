@@ -1182,13 +1182,18 @@ def _require_cluster_memory(
     if backend:
         from . import whpx
 
+        try:
+            ram_dir = whpx.file_ram_dir()
+        except (OSError, whpx.WhpxError) as exc:
+            die(str(exc))
         problem = whpx.memory_shortfall(
             [
                 whpx.guest_memory_mb(
-                    sizes[node.name], p2pmem if node.is_client else ""
+                    sizes[node.name], p2pmem if node.is_client else "", ram_dir
                 )
                 for node in node_specs
-            ]
+            ],
+            ram_files=(ram_dir, sum(sizes.values())) if ram_dir else None,
         )
         if problem and (not wait_seconds or not problem[1]):
             die(problem[0])

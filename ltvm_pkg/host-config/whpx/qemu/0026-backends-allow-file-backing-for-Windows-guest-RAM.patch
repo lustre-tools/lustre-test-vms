@@ -1,0 +1,231 @@
+From 865d23d84e38d4e773dbd32d820aac0b4abb0a43 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 13:43:32 -0600
+Subject: [PATCH] backends: allow file backing for Windows guest RAM
+
+Use a temporary writable data file to back the Windows RAM section. Keep the file handle until all local views and the section have been released. The section can back its own pages, leaving system commit for other allocations.
+
+AI-used-for: code, testing and draft commit message pending human revision
+---
+ backends/hostmem-win32-shared.c       | 72 +++++++++++++++++++++++++--
+ include/system/hostmem-win32-shared.h |  1 +
+ qapi/qom.json                         | 15 +++++-
+ system/physmem.c                      | 33 ++++++------
+ 4 files changed, 102 insertions(+), 19 deletions(-)
+
+diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
+index b42ed18..aae8a55 100644
+--- a/backends/hostmem-win32-shared.c
++++ b/backends/hostmem-win32-shared.c
+@@ -13,6 +13,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Win32SharedMemory, MEMORY_BACKEND_WIN32_SHARED)
+ 
+ struct Win32SharedMemory {
+     HostMemoryBackend parent;
++    char *backing_dir;
++    HANDLE file;
+     HANDLE section;
+     void *view;
+     QemuMutex trim_lock;
+@@ -33,6 +35,13 @@ HANDLE win32_shared_memory_handle(MemoryRegion *mr)
+     return s ? s->section : NULL;
+ }
+ 
++bool win32_shared_memory_is_file_backed(MemoryRegion *mr)
++{
++    Win32SharedMemory *s = win32_shared_owner(mr);
++
++    return s && s->backing_dir;
++}
++
+ void win32_shared_memory_discarded(MemoryRegion *mr, uint64_t offset,
+                                    size_t length)
+ {
+@@ -62,13 +71,38 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+     uint64_t size = backend->size;
+     uint64_t allocation = size + sizeof(WinShmTrim);
+ 
+-    if (!size || size % qemu_real_host_page_size() || allocation < size) {
++    if (!size || size % qemu_real_host_page_size() || allocation > INT64_MAX ||
++        allocation < size) {
+         error_setg(errp, "memory size must be a multiple of host page size");
+         return false;
+     }
+ 
+-    s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+-                                    allocation >> 32, (DWORD)allocation, NULL);
++    if (s->backing_dir) {
++        g_autofree char *uuid = g_uuid_string_random();
++        g_autofree char *leaf = g_strdup_printf("ltvm-ram-%s.tmp", uuid);
++        g_autofree char *path = g_build_filename(s->backing_dir, leaf, NULL);
++        g_autofree gunichar2 *wpath = g_utf8_to_utf16(path, -1, NULL, NULL,
++                                                   NULL);
++        LARGE_INTEGER end = { .QuadPart = allocation };
++
++        if (!wpath) {
++            error_setg(errp, "invalid guest RAM backing directory");
++            return false;
++        }
++        s->file = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, 0, NULL,
++                              CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
++        if (s->file == INVALID_HANDLE_VALUE) {
++            error_setg_win32(errp, GetLastError(), "cannot create RAM file");
++            return false;
++        }
++        if (!SetFilePointerEx(s->file, end, NULL, FILE_BEGIN) ||
++            !SetEndOfFile(s->file)) {
++            error_setg_win32(errp, GetLastError(), "cannot allocate RAM file");
++            return false;
++        }
++    }
++    s->section = CreateFileMappingW(s->file, NULL, PAGE_READWRITE,
++                                   allocation >> 32, (DWORD)allocation, NULL);
+     if (!s->section) {
+         error_setg_win32(errp, GetLastError(),
+                          "cannot create guest RAM section");
+@@ -87,7 +121,10 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+ 
+ static void win32_shared_init(Object *obj)
+ {
+-    qemu_mutex_init(&MEMORY_BACKEND_WIN32_SHARED(obj)->trim_lock);
++    Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(obj);
++
++    s->file = INVALID_HANDLE_VALUE;
++    qemu_mutex_init(&s->trim_lock);
+ }
+ 
+ static void win32_shared_finalize(Object *obj)
+@@ -101,11 +138,38 @@ static void win32_shared_finalize(Object *obj)
+     if (s->section) {
+         CloseHandle(s->section);
+     }
++    if (s->file != INVALID_HANDLE_VALUE) {
++        CloseHandle(s->file);
++    }
++    g_free(s->backing_dir);
++}
++
++static char *win32_shared_get_backing_dir(Object *obj, Error **errp)
++{
++    Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(obj);
++
++    return g_strdup(s->backing_dir ? s->backing_dir : "");
++}
++
++static void win32_shared_set_backing_dir(Object *obj, const char *value,
++                                        Error **errp)
++{
++    Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(obj);
++
++    if (host_memory_backend_mr_inited(MEMORY_BACKEND(obj))) {
++        error_setg(errp, "cannot change backing directory of allocated RAM");
++        return;
++    }
++    g_free(s->backing_dir);
++    s->backing_dir = *value ? g_strdup(value) : NULL;
+ }
+ 
+ static void win32_shared_class_init(ObjectClass *oc, const void *data)
+ {
+     MEMORY_BACKEND_CLASS(oc)->alloc = win32_shared_alloc;
++    object_class_property_add_str(oc, "backing-dir",
++                                  win32_shared_get_backing_dir,
++                                  win32_shared_set_backing_dir);
+ }
+ 
+ static const TypeInfo win32_shared_info = {
+diff --git a/include/system/hostmem-win32-shared.h b/include/system/hostmem-win32-shared.h
+index e7e386d..9a9f28a 100644
+--- a/include/system/hostmem-win32-shared.h
++++ b/include/system/hostmem-win32-shared.h
+@@ -8,5 +8,6 @@
+ 
+ HANDLE win32_shared_memory_handle(MemoryRegion *mr);
+ void win32_shared_memory_discarded(MemoryRegion *mr, uint64_t offset, size_t length);
++bool win32_shared_memory_is_file_backed(MemoryRegion *mr);
+ 
+ #endif
+diff --git a/qapi/qom.json b/qapi/qom.json
+index bb9e45a..20df52f 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -1241,6 +1241,19 @@
+   'data': { '*pretty': 'bool',
+             '*close-action': 'MonitorQMPCloseAction' } }
+ 
++##
++# @MemoryBackendWin32SharedProperties:
++#
++# @backing-dir: directory for a temporary RAM file.  With an empty
++#     directory name, use a paging-file-backed section.
++#
++# Since: 11.2
++##
++{ 'struct': 'MemoryBackendWin32SharedProperties',
++  'base': 'MemoryBackendProperties',
++  'data': { '*backing-dir': 'str' },
++  'if': 'CONFIG_WIN32' }
++
+ ##
+ # @ObjectType:
+ #
+@@ -1369,7 +1382,7 @@
+       'memory-backend-memfd':       { 'type': 'MemoryBackendMemfdProperties',
+                                       'if': 'CONFIG_LINUX' },
+       'memory-backend-ram':         'MemoryBackendProperties',
+-      'memory-backend-win32-shared': { 'type': 'MemoryBackendProperties',
++      'memory-backend-win32-shared': { 'type': 'MemoryBackendWin32SharedProperties',
+                                       'if': 'CONFIG_WIN32' },
+       'memory-backend-shm':         { 'type': 'MemoryBackendShmProperties',
+                                       'if': 'CONFIG_POSIX' },
+diff --git a/system/physmem.c b/system/physmem.c
+index a5d5845..8e09747 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4270,25 +4270,30 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+ #elif defined(CONFIG_WIN32)
+             DiscardVirtualMemoryFn discard = win32_discard_virtual_memory();
+ 
+-            if (!discard) {
++            if (win32_shared_memory_is_file_backed(rb->mr)) {
++                memset(host_startaddr, 0, length);
++                VirtualUnlock(host_startaddr, length);
++                ret = 0;
++            } else if (!discard) {
+                 ret = -ENOSYS;
+                 error_report("%s: DiscardVirtualMemory not available "
+                              "%s:%" PRIx64 " +%zx (%d)",
+                              __func__, rb->idstr, offset, length, ret);
+                 goto err;
+-            }
+-            /*
+-             * A discarded page reads back as its old contents or as
+-             * zeroes, so zero it first.
+-             */
+-            memset(host_startaddr, 0, length);
+-            ret = discard(host_startaddr, length);
+-            if (ret) {
+-                error_report("%s: Failed to discard range "
+-                             "%s:%" PRIx64 " +%zx (error %d)",
+-                             __func__, rb->idstr, offset, length, ret);
+-                ret = -EIO;
+-                goto err;
++            } else {
++                /*
++                 * A discarded page reads back as its old contents or as
++                 * zeroes, so zero it first.
++                 */
++                memset(host_startaddr, 0, length);
++                ret = discard(host_startaddr, length);
++                if (ret) {
++                    error_report("%s: Failed to discard range "
++                                 "%s:%" PRIx64 " +%zx (error %d)",
++                                 __func__, rb->idstr, offset, length, ret);
++                    ret = -EIO;
++                    goto err;
++                }
+             }
+             win32_shared_memory_discarded(rb->mr, offset, length);
+ #else
+-- 
+2.43.0
+

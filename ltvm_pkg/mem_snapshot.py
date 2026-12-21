@@ -155,9 +155,10 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     from .vm_state import qemu_machine_for_arch
 
     windows = vm.backend == whpx.BACKEND
+    features = whpx.qemu_features() if windows else frozenset()
     result = {
         "machine": (
-            whpx.machine(vm, whpx.qemu_features())
+            whpx.machine(vm, features, whpx.file_ram_dir(features))
             if windows
             else qemu_machine_for_arch(vm.arch or "x86_64")
         ),

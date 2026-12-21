@@ -48,6 +48,7 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `qemu_url` | `LTVM_WHPX_QEMU_URL` | the GitHub release | where to fetch ltvm's QEMU from: a mirror, or `file:///path` |
    | `commit_check` | `LTVM_WHPX_COMMIT_CHECK` | `on` | `off` skips Windows memory admission |
    | `commit_reserve_mb` | `LTVM_WHPX_COMMIT_RESERVE_MB` | 2048 | Windows commit to keep free, in MiB |
+   | `ram_dir` | `LTVM_WHPX_RAM_DIR` | empty | Existing directory on an uncompressed local NTFS volume for temporary guest RAM files |
    | `available_reserve_mb` | `LTVM_WHPX_AVAILABLE_RESERVE_MB` | 1024 | Windows physical memory to keep available, in MiB |
    | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | extra WHPX accelerator options, such as `hyperv=off` |
    | `default` | `LTVM_BACKEND` | (native) | `whpx` makes it the default for new VMs |
@@ -240,22 +241,56 @@ apply to native VMs. `ltvm list` shows the Windows host's commit and
 available RAM alongside the WHPX guests' configured RAM and working
 sets. The JSON summary puts those values in `totals.windows`.
 
-Windows charges the guest's whole size plus about 300 MiB of startup
-overhead against commit. A `--p2pmem` BAR adds its size to that charge.
-ltvm checks available commit and whether physical RAM can cover startup
-overhead and the physical reserve. `create` and `start` can wait for
-memory using `--wait`. A cluster without `--wait` checks its nodes
-together before creating any of them. As on native, individual
-starts recheck under the host launch lock.
+By default, ltvm budgets the guest's configured RAM plus 300 MiB for
+Windows commit. A `--p2pmem` BAR adds its size to that budget. Use
+`ram_dir` with a QEMU bundle that advertises `file-backed-ram` to back
+guest RAM with a temporary writable file per memory region. ltvm then
+budgets RAM against free space on that volume and keeps the QEMU
+startup and BAR charges in commit. This works with ordinary RAM and
+the RAM sections shared with shmnet and shmrdma. The files occupy
+about the configured RAM size even for an idle guest. Windows deletes
+them after QEMU unmaps the RAM and closes the backing file. Use a
+directory on a fast local volume and account for paging I/O and guest
+memory data on that volume.
 
-The virtio balloon reports free pages to ltvm's QEMU, which returns
-resident memory to Windows while keeping its commit charge. With the
-`shmrdma-reclaim` feature the balloon can also return resident pages
-from the QEMU and daemon views of shared guest RAM.
+Both modes check measured free Windows commit and available physical
+RAM. A cluster checks the combined startup budget, and each node
+rechecks under the host launch lock. Use `--wait` with `create` or
+`start` when the reserve can recover. Depending on WSL and other host
+activity, the available-RAM reserve can bind first.
+With `ram_dir`, admission budgets the configured guest RAM size as
+resident physical memory in addition to the reserve. A mounted 1 GiB
+server occupied 975 MiB of working set in the measured setup. A BAR
+that uses private memory adds its size to this budget.
 
-`--guest-reclaim` lets compatible guest kernels report blocks as small
-as 32 KiB. Every WHPX guest runs without page sharing. The KSM part of
-guest reclaim only applies to native Linux QEMU.
+The virtio balloon reports free pages to ltvm's QEMU, which can trim
+the working set from both the QEMU and daemon views. Pagefile-backed
+RAM keeps its commit charge after reporting. With `ram_dir` the file
+already backs those pages, so reporting is for physical reclamation.
+`--guest-reclaim` lets compatible guest kernels report blocks as
+small as 32 KiB.
+
+Use `ltvm vm set NAME --live --mem 768` to request a 768 MiB balloon
+target on a running WHPX guest that has the reporting balloon. Use
+the configured boot size to deflate it again. The target is
+asynchronous and may be adjusted by the guest's out-of-memory
+handling. ltvm keeps the boot size for admission. Stop the VM and
+use `ltvm vm set NAME --mem 768` for a persistent change. Growing
+beyond the boot size requires a restart.
+
+Windows page combining and memory compression can affect resident
+pages. Budget commit without either saving. A Windows writable
+copy-on-write view charges its full length even before a write.
+Native Linux KSM can merge identical guest RAM across processes.
+
+Size the Windows page file for observed peak commit plus the reserve.
+Use a system-managed page file on a volume with room to grow, or set
+a minimum that provides the required commit before starting guests.
+If most guests use WHPX, a lower `[wsl2] memory` cap in `.wslconfig`
+can leave more RAM for Windows. Choose the cap from WSL's peak build
+and native-VM use. A smaller WSL cap also lowers the native VM
+budget. [Windows page file sizing](https://learn.microsoft.com/windows/client-management/introduction-page-file)
+and [WSL configuration](https://learn.microsoft.com/windows/wsl/wsl-config).
 
 ## Multiple users
 

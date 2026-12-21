@@ -16,7 +16,8 @@ BUILD=4
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot snapshot-pmu shmrdma pause-clock direct-file-io"
-FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover aarch64-tcg win32-numa"
+FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover"
+FEATURES+=" aarch64-tcg win32-numa file-backed-ram"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
