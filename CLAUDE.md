@@ -2451,6 +2451,14 @@ shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
+A new queue tries to fork eligible jobs from a cached mounted
+template. It probes the selected QEMU once and reports ordinary VM
+fallback in one queue note. `--no-fork` selects ordinary VMs and
+`--fork` is accepted for compatibility. Resume uses the saved
+setting, so queues written before this default keep their original
+behavior. An explicit `--no-fork` on resume turns off forking for
+pending jobs.
+
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is

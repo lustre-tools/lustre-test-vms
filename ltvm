@@ -4460,10 +4460,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Random order from SEED (implies --random-order)",
     )
     sqp.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Use ordinary VMs for all jobs (the default uses mounted "
+        "templates where supported)",
+    )
+    sqp.add_argument(
         "--fork",
         action="store_true",
-        help="Start eligible VM and cluster jobs from a cached mounted template "
-        "with private RAM and disk copies",
+        help="Accepted for compatibility. New queues already try to fork.",
     )
     sqp.add_argument(
         "--snapshots",

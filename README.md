@@ -948,18 +948,24 @@ person's `ltvm create`, as under the reserved count.
 
 ### Forked suite workers
 
-On Linux x86-64 with KVM and ltvm's QEMU 11.2.0-1 package,
-`ltvm suite queue --fork` can start compatible single-VM and cluster ldiskfs jobs
-from one mounted template. Each job gets its own disk overlays, private
-RAM writes, an isolated network and fresh SSH host keys. The local
-Lustre NID stays the same inside each isolated network. Memory admission
+New `ltvm suite queue` runs use mounted templates for eligible single-VM
+and cluster ldiskfs jobs. The queue checks the selected QEMU for KVM,
+private RAM, device migration, private networking, and the private
+page reporting patch. The ltvm Linux QEMU 11.2.0-1 package provides
+these capabilities. Each fork gets private disk overlays, private RAM
+writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then
-uses the measured memory of that worker with room for growth. Running
-workers count for at least the memory they currently hold.
+uses the measured memory of that worker with room for growth.
 
-`--dry-run` shows which jobs are eligible. Failover, ZFS, custom devices,
-and jobs that need reboots or shared networks use ordinary VMs. On a
-cold queue, preparation runs alongside ordinary jobs. As soon as a
+A queue uses ordinary VMs on hosts that fail the capability check
+and for jobs that need failover, ZFS, custom devices, reboots or a
+shared network. It explains the fallback once. `--dry-run` shows
+which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
+queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
+queue keeps its saved setting unless given `--no-fork`. Standalone
+`ltvm suite run` continues to run on the VM or cluster you supply.
+
+On a cold queue, preparation runs alongside ordinary jobs. As soon as a
 template is ready, later jobs of its shape and mount configuration can
 fork from it. A cluster fork gives all its nodes one private Ethernet
 segment with the template's internal addresses and NIDs.

@@ -1,5 +1,6 @@
 import json
 import socket
+import subprocess
 import time
 
 import pytest
@@ -16,6 +17,139 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+
+
+@pytest.mark.parametrize(
+    ("machine", "patched", "migration", "problem"),
+    [
+        ("q35,accel=kvm", True, True, None),
+        ("q35,accel=kvm", False, True, "private page reporting patch"),
+        ("q35,accel=kvm", True, False, "migrate device state"),
+        ("q35,accel=hvf", True, True, "accelerator"),
+        ("q35,accel=whpx", True, True, "accelerator"),
+    ],
+)
+def test_host_probes_features(
+    tmp_path, monkeypatch, machine, patched, migration, problem
+):
+    qemu = tmp_path / "qemu"
+    qemu.write_bytes(
+        b"QEMU_TEMPLATE_ANON_RECLAIM\0" if patched else b"ltvm-11.2.0-1"
+    )
+    monkeypatch.setattr(suite_fork, "qemu_binary_for_arch", lambda: str(qemu))
+    monkeypatch.setattr(suite_fork, "qemu_machine_for_arch", lambda: machine)
+    calls = []
+
+    def probe(argv, **kwargs):
+        calls.append(argv)
+        replies = [{"id": "kvm", "return": {"enabled": True}}]
+        if migration:
+            replies.append({"id": "migration", "return": {}})
+        return subprocess.CompletedProcess(
+            argv, 0, "\n".join(json.dumps(r) for r in replies)
+        )
+
+    monkeypatch.setattr(suite_fork.subprocess, "run", probe)
+    found = suite_fork.host_problem()
+    if problem is None:
+        assert found is None
+    else:
+        assert found is not None and problem in found
+    assert len(calls) == int(patched and machine.endswith("kvm"))
+
+
+@pytest.mark.parametrize(
+    ("flags", "host_problem", "enabled", "eligible", "notes"),
+    [
+        ([], None, True, 1, 1),
+        (["--fork"], None, True, 1, 1),
+        (["--no-fork", "--fork"], None, False, 0, 0),
+        ([], "QEMU lacks the private page reporting patch", True, 0, 1),
+    ],
+)
+def test_queue_dry_run_reports_one_fallback_note(
+    tmp_path, monkeypatch, capsys, flags, host_problem, enabled, eligible, notes
+):
+    from tests.test_parser_coverage import ltvm
+
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text(
+        'test_1() {\n\ttrue\n}\nrun_test 1 "regular test"\n'
+    )
+    checks = []
+
+    def probe():
+        checks.append(True)
+        return host_problem
+
+    monkeypatch.setattr(suite_fork, "host_problem", probe)
+    args = ltvm.build_parser().parse_args(
+        [
+            "suite",
+            "queue",
+            "sanity",
+            "sanity:FAILURE_MODE=HARD",
+            "--lustre-tree",
+            str(tmp_path),
+            "--dry-run",
+            "--json",
+            *flags,
+        ]
+    )
+    assert suite_queue.cmd_suite_queue(args) == 0
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    assert plan["config"]["fork"] is enabled
+    assert len(plan["jobs"]) == 2
+    assert sum("fork_group" in job for job in plan["jobs"]) == eligible
+    assert captured.err.count("Using ordinary VMs") == notes
+    if host_problem:
+        assert all("fork_reason" not in job for job in plan["jobs"])
+    assert len(checks) == int(enabled)
+
+
+@pytest.mark.parametrize(
+    ("saved", "flags", "enabled", "checks"),
+    [
+        ({}, [], False, 0),
+        ({"fork": False}, ["--fork"], False, 0),
+        ({"fork": True}, [], True, 1),
+        ({"fork": True}, ["--no-fork"], False, 0),
+    ],
+)
+def test_resume_keeps_the_saved_fork_setting(
+    tmp_path, monkeypatch, saved, flags, enabled, checks
+):
+    from tests.test_parser_coverage import ltvm
+
+    job = (
+        {"state": "pending", "fork_group": "old"}
+        if saved.get("fork")
+        else {"state": "pending"}
+    )
+    (tmp_path / suite_queue.STATE).write_text(
+        json.dumps({"config": saved, "jobs": [job]})
+    )
+    calls = []
+
+    def probe():
+        calls.append(True)
+        return "KVM is unavailable"
+
+    def run(queue, held):
+        assert bool(queue.cfg.get("fork")) is enabled
+        assert "fork_group" not in queue.jobs()[0]
+        return 0
+
+    monkeypatch.setattr(suite_fork, "host_problem", probe)
+    monkeypatch.setattr(suite_queue, "prepare_resume", lambda queue: None)
+    monkeypatch.setattr(suite_queue, "_run", run)
+    args = ltvm.build_parser().parse_args(
+        ["suite", "queue", "--resume", str(tmp_path), *flags]
+    )
+    assert suite_queue.cmd_suite_queue(args) == 0
+    assert len(calls) == checks
 
 
 @pytest.mark.parametrize(

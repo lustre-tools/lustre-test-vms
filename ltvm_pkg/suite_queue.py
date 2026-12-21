@@ -1723,7 +1723,12 @@ class Queue:
         return True
 
     def fork_plan(self) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
-        if not self.cfg.get("fork"):
+        pending = [
+            job
+            for job in self.jobs()
+            if job["state"] == "pending" and job.get("fork_group")
+        ]
+        if not self.cfg.get("fork") or not pending:
             return []
         try:
             self.fork_cache.expire()
@@ -1731,9 +1736,9 @@ class Queue:
             self.log(f"fork cache cleanup: {e}")
         planned = set()
         missing = []
-        for job in self.jobs():
-            group = job.get("fork_group")
-            if not group or group in planned or job["state"] != "pending":
+        for job in pending:
+            group = job["fork_group"]
+            if group in planned:
                 continue
             planned.add(group)
             try:
@@ -6316,7 +6321,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
-        "fork": bool(getattr(args, "fork", False)),
+        "fork": not getattr(args, "no_fork", False),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
         **(
             {"timewarp_budget": args.timewarp_budget}
@@ -7194,31 +7199,40 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
     ]
 
 
-def plan_forks(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
-    if not cfg.get("fork"):
-        return
-    host = suite_fork.host_problem()
+def plan_forks(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> str | None:
+    pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
+    for job in pending:
+        job.pop("fork_group", None)
+        job.pop("fork_reason", None)
+    if not cfg.get("fork") or not pending:
+        return None
+    if host := suite_fork.host_problem():
+        return f"Using ordinary VMs for this queue because {host}."
+
     specs = cfg.get("shapes") or {}
-    for job in jobs:
-        if job["state"] not in ("pending", "assigned"):
-            continue
+    ordinary = []
+    for job in pending:
         shape = job_shape(job)
         spec = specs.get(shape) or suite_shape.single_default(cfg)
         tree = str(spec.get("lustre_tree") or scripts_tree(cfg) or "")
-        reason = (
-            host
-            or snapshot_shape_refusal(cfg, spec)
-            or suite_fork.job_problem(cfg, spec, job, tree)
+        reason = snapshot_shape_refusal(cfg, spec) or suite_fork.job_problem(
+            cfg, spec, job, tree
         )
-        job.pop("fork_group", None)
-        job.pop("fork_reason", None)
         if reason:
             job["fork_reason"] = reason
+            ordinary.append(reason)
         else:
             job["fork_group"] = json.dumps(
                 [spec, job["suite"], suite_fork.mount_env(spec, job)],
                 sort_keys=True,
             )
+    if ordinary:
+        reasons = ", ".join(sorted(set(ordinary)))
+        return (
+            f"Using ordinary VMs for {len(ordinary)} of {len(pending)} "
+            f"jobs ({reasons})."
+        )
+    return None
 
 
 def print_plan(
@@ -7230,6 +7244,7 @@ def print_plan(
     projection: dict[str, Any] | None = None,
 ) -> None:
     ops = Ops(cfg, Path("."))
+    show_start = any(job.get("fork_group") for job in jobs)
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
         span = (
@@ -7252,11 +7267,9 @@ def print_plan(
                 else "  [ordinary time]"
             )
         startup = ""
-        if cfg.get("fork"):
+        if show_start:
             startup = (
-                "  fork when ready"
-                if j.get("fork_group")
-                else f"  ordinary ({j.get('fork_reason')})"
+                "  fork when ready" if j.get("fork_group") else "  ordinary"
             )
         print(
             f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
@@ -7503,8 +7516,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "snapshots"
         ):
             die("--resume keeps the queue's own --snapshots setting")
-        if getattr(args, "fork", False) and not saved["config"].get("fork"):
-            die("--resume keeps the queue's own --fork setting")
+        if getattr(args, "no_fork", False):
+            saved["config"]["fork"] = False
         if getattr(args, "timewarp", False) and not saved["config"].get(
             "timewarp"
         ):
@@ -7551,8 +7564,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                     "and format"
                 )
         prepare_resume(q)
-        if saved["config"].get("fork"):
-            plan_forks(q.jobs(), q.cfg)
+        if note := plan_forks(saved["jobs"], saved["config"]):
+            q.log(note)
         return _run(q, held)
 
     if not args.lustre_tree and not getattr(args, "image_lustre", False):
@@ -7733,8 +7746,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
-    plan_forks(jobs, cfg)
+    fork_note = plan_forks(jobs, cfg)
     if args.dry_run:
+        if fork_note:
+            print(fork_note, file=sys.stderr)
         if use_json:
             out: dict[str, Any] = {
                 "config": cfg,
@@ -7806,6 +7821,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if not use_json:
         print_plan(jobs, cfg, record, needed, cost, projection)
     q.log(f"queue in {qdir}")
+    if fork_note:
+        q.log(fork_note)
     return _run(q, held)
 
 

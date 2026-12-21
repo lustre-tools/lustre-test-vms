@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import functools
-import os
-import platform
+import json
+import mmap
 import re
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import suite_changes, suite_plan, suite_run, suite_shape, vm_fork
 from .cli.util import arch_for
 from .lustre_build import staging_path
-from .qemu_config import QEMU_PACKAGE
 from .vm_state import (
     DEFAULT_TARGET,
     qemu_binary_for_arch,
@@ -56,23 +55,84 @@ _LOCAL_CREATE_OPTS = {
 
 
 def host_problem() -> str | None:
-    if (
-        sys.platform != "linux"
-        or platform.machine() not in ("x86_64", "amd64")
-        or "accel=kvm" not in qemu_machine_for_arch()
-    ):
-        return "forks require Linux x86-64 with KVM"
-    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
-        return "KVM is unavailable"
+    machine = qemu_machine_for_arch()
+    if "accel=kvm" not in machine.split(","):
+        return "the selected accelerator cannot run KVM forks"
     qemu = qemu_binary_for_arch()
     try:
-        version = subprocess.run(
-            [qemu, "--version"], capture_output=True, text=True, timeout=5
+        with open(qemu, "rb") as binary:
+            with mmap.mmap(
+                binary.fileno(), 0, access=mmap.ACCESS_READ
+            ) as image:
+                # The Linux patch uses this switch and has no QMP property.
+                if image.find(b"QEMU_TEMPLATE_ANON_RECLAIM\0") == -1:
+                    return "QEMU lacks the private page reporting patch"
+    except (OSError, ValueError):
+        return "the QEMU executable is unavailable"
+
+    commands = (
+        {"execute": "qmp_capabilities"},
+        {"execute": "query-kvm", "id": "kvm"},
+        {
+            "execute": "migrate-set-capabilities",
+            "arguments": {
+                "capabilities": [
+                    {"capability": "x-ignore-shared", "state": True}
+                ],
+            },
+            "id": "migration",
+        },
+        {"execute": "quit"},
+    )
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="ltvm-fork-", dir="/tmp"
+        ) as directory:
+            ram = Path(directory) / "ram"
+            with ram.open("wb") as f:
+                f.truncate(64 << 20)
+            result = subprocess.run(
+                [
+                    qemu,
+                    "-machine",
+                    f"{machine},memory-backend=pc.ram",
+                    "-m",
+                    "64M",
+                    "-no-user-config",
+                    "-nodefaults",
+                    "-display",
+                    "none",
+                    "-object",
+                    f"memory-backend-file,id=pc.ram,mem-path={str(ram).replace(',', ',,')},"
+                    "size=64M,share=off,readonly=on,rom=off",
+                    "-netdev",
+                    "user,id=management,restrict=on",
+                    "-netdev",
+                    "stream,id=lan,addr.type=unix,server=on,addr.path="
+                    + str(ram.with_name("lan")).replace(",", ",,"),
+                    "-device",
+                    "virtio-balloon-pci,free-page-reporting=on",
+                    "-S",
+                    "-qmp",
+                    "stdio",
+                ],
+                input="".join(json.dumps(cmd) + "\n" for cmd in commands),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "QEMU could not check KVM fork support"
+    if result.returncode:
+        return (
+            "QEMU could not start a KVM machine with private RAM and networking"
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return "the ltvm QEMU package is unavailable"
-    if version.returncode or f"({QEMU_PACKAGE})" not in version.stdout:
-        return f"forks require QEMU {QEMU_PACKAGE}"
+    answers = {r.get("id"): r["return"] for r in replies if "return" in r}
+    if not answers.get("kvm", {}).get("enabled"):
+        return "KVM is unavailable"
+    if "migration" not in answers:
+        return "QEMU cannot migrate device state separately from shared RAM"
     return None
 
 
