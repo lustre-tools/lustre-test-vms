@@ -7915,8 +7915,8 @@ def cut_for_resources(
         long_kinds = {j.demand.kind for j in work if j.entry["est"] > half}
         proposals.extend({kind: half} for kind in sorted(long_kinds))
 
-    def longest_cuttable(candidate: list[dict[str, Any]]) -> float:
-        return max(
+    def cut_risk(candidate: list[dict[str, Any]], finish: float) -> float:
+        longest = max(
             (
                 float(j["est"])
                 for j in candidate
@@ -7924,14 +7924,14 @@ def cut_for_resources(
             ),
             default=0.0,
         )
+        return max(0.0, longest - 2 * finish / 3)
 
-    trials = [(projection["finish_s"], longest_cuttable(jobs), len(jobs), 0)]
+    finish = projection["finish_s"]
+    trials = [(finish, cut_risk(jobs, finish), len(jobs), 0)]
     for i, limits in enumerate(proposals[1:], 1):
         candidate = cut(limits)
-        trial = project_queue(q, candidate)
-        trials.append(
-            (trial["finish_s"], longest_cuttable(candidate), len(candidate), i)
-        )
+        finish = project_queue(q, candidate)["finish_s"]
+        trials.append((finish, cut_risk(candidate, finish), len(candidate), i))
     best = min(
         trials, key=(lambda trial: (trial[0], trial[3])) if target else None
     )

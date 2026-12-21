@@ -492,20 +492,20 @@ def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
     halves = [_job("sanity.1", ["1"], 1000), _job("sanity.2", ["2"], 1000)]
 
     def cut(limits):
-        return (
-            [fixed, *halves]
-            if limits == {"single": 1200.0}
-            else [fixed, coarse]
-        )
+        if limits == {"single": 1200.0}:
+            return [fixed, *halves]
+        if len(limits) == 2:
+            return [
+                fixed,
+                *[_job(f"tiny.{i}", [str(i)], 500) for i in range(4)],
+            ]
+        return [fixed, coarse]
 
     assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
     assert q.cfg["chunk_by_kind"] == {"single": 20.0}
 
 
 class TestWorkers:
-    def test_resource_forecast_follows_the_ready_fork_kind(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
     def test_fork_demand_uses_pss_forecast_and_respects_live_growth(
         self, tmp_path
     ):
@@ -529,6 +529,9 @@ class TestWorkers:
         rec.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
         assert q.scheduled_job(job, active="tt-q1").demand.mem == 940
 
+    def test_resource_forecast_follows_the_ready_fork_kind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
