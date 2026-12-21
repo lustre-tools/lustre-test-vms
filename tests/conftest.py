@@ -215,6 +215,8 @@ def _block_guest_launches(
                 ["-machine", "help"],
                 ["-accel", "help"],
                 ["-device", "help"],
+                ["-M", "none", "-device", "help"],
+                ["-M", "none", "-object", "help"],
             ):
                 raise AssertionError("Unit test attempted a real QEMU launch")
         return popen_init(popen, args, *pos, **kw)
