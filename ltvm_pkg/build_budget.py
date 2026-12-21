@@ -391,9 +391,26 @@ def slots_dir(s: Settings) -> Path:
 
 
 def _open_shared(path: Path, flags: int) -> int:
-    """Open a file in the slot directory without following a link, and
-    leave it readable by every user."""
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    """Open or create a file in the slot directory without following a
+    link, and leave it readable by every user.
+
+    Never O_CREAT an existing file: with fs.protected_regular that fails
+    in a sticky world-writable directory for a file another user created.
+    """
+    flags |= os.O_NOFOLLOW | os.O_CLOEXEC
+    while True:
+        if not flags & os.O_EXCL:
+            try:
+                fd = os.open(path, flags & ~os.O_CREAT)
+                break
+            except FileNotFoundError:
+                pass
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+            break
+        except FileExistsError:
+            if flags & os.O_EXCL:
+                raise
     with contextlib.suppress(OSError):
         if os.fstat(fd).st_uid == os.getuid():
             os.fchmod(fd, 0o644)
