@@ -30,6 +30,7 @@ from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
     LINUX_CURRENT,
+    QEMU_LINUX_SHA256,
     QEMU_MACOS_VERSION,
     QEMU_PREFIX,
     QEMU_VERSION,
@@ -929,6 +930,12 @@ def _validate_linux_qemu(prefix: Path) -> None:
 
 
 def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
+    expected = QEMU_LINUX_SHA256.get(QEMU_VERSION, {}).get(asset)
+    if expected is None:
+        raise RuntimeError(
+            f"No pinned SHA-256 for {asset} in ltvm_pkg/qemu_config.py; "
+            f"refusing to install it into {QEMU_PREFIX}."
+        )
     url = (
         f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
         f"{_QEMU_RELEASE_TAG}/{asset}"
@@ -937,7 +944,7 @@ def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="qemu-fetch.") as temporary:
         archive = Path(temporary) / asset
         _run(["curl", "-fsSL", url, "-o", str(archive)])
-        _verify_qemu_asset(url, archive, asset)
+        _verify_qemu_asset(archive, asset, expected)
         _run(
             [
                 "tar",
@@ -3586,21 +3593,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
-    """Require the published digest before extracting a Linux release."""
-    sha_url = url + ".sha256"
-    sha_file = local.with_suffix(local.suffix + ".sha256")
-    r = _run(
-        ["curl", "-fsSL", sha_url, "-o", str(sha_file)],
-        check=False,
-        quiet=True,
-    )
-    if r.returncode != 0 or not sha_file.is_file():
-        raise RuntimeError(f"Missing published SHA-256 for {asset}")
-    fields = sha_file.read_text().split()
-    if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
-        raise RuntimeError(f"Invalid published SHA-256 for {asset}")
-    expected = fields[0].lower()
+def _verify_qemu_asset(local: Path, asset: str, expected: str) -> None:
+    """Require the pinned digest before extracting a Linux release."""
     actual = _sha256_file(local)
     if actual != expected:
         raise RuntimeError(
@@ -3611,7 +3605,7 @@ def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
             f"retry the download; if it persists, the published asset "
             f"may have been corrupted or replaced."
         )
-    log.info("Verified %s against published sha256", asset)
+    log.info("Verified %s against its pinned sha256", asset)
 
 
 def _current_secure_path() -> list[str]:

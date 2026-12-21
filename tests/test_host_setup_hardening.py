@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup
+from ltvm_pkg import host_setup, qemu_config
 
 
 class TestSudoersFragment:
@@ -78,44 +79,91 @@ class TestSudoersFragment:
 
 
 class TestQemuAssetVerification:
-    def _write(self, tmp_path: Path, data: bytes) -> Path:
-        p = tmp_path / "qemu-9.2.2-el9.tar.gz"
-        p.write_bytes(data)
-        return p
+    """The archive is unpacked as root, so its digest is pinned in ltvm's
+    code: whoever can replace a release asset can replace its .sha256."""
 
-    def test_matching_digest_passes(self, tmp_path: Path) -> None:
-        local = self._write(tmp_path, b"tarball contents")
-        digest = hashlib.sha256(b"tarball contents").hexdigest()
+    ASSET = "qemu-1.2.3-el9-x86_64.tar.gz"
 
-        def fake_run(cmd, **kw):
-            Path(cmd[cmd.index("-o") + 1]).write_text(
-                f"{digest}  {local.name}\n"
+    def _fetch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        pins: dict[str, dict[str, str]],
+        served: bytes,
+    ) -> list[list[str]]:
+        """Fetch from a release whose .sha256 always matches its archive."""
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kw: object) -> MagicMock:
+            cmds.append(cmd)
+            if cmd[0] == "curl":
+                out = Path(cmd[cmd.index("-o") + 1])
+                if out.name.endswith(".sha256"):
+                    digest = hashlib.sha256(served).hexdigest()
+                    out.write_text(f"{digest}  {self.ASSET}\n")
+                else:
+                    out.write_bytes(served)
+            return MagicMock(returncode=0)
+
+        monkeypatch.setattr(host_setup, "_run", fake_run)
+        monkeypatch.setattr(host_setup, "QEMU_VERSION", "1.2.3")
+        monkeypatch.setattr(
+            host_setup, "QEMU_LINUX_SHA256", pins, raising=False
+        )
+        try:
+            host_setup._fetch_prebuilt_qemu(self.ASSET, tmp_path)
+        finally:
+            self.programs = [cmd[0] for cmd in cmds]
+        return cmds
+
+    def test_pinned_digest_extracts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pin = hashlib.sha256(b"genuine").hexdigest()
+        cmds = self._fetch(
+            tmp_path, monkeypatch, {"1.2.3": {self.ASSET: pin}}, b"genuine"
+        )
+        assert self.programs == ["curl", "tar"]
+        assert not any(".sha256" in arg for cmd in cmds for arg in cmd)
+
+    def test_replaced_archive_and_companion_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pin = hashlib.sha256(b"genuine").hexdigest()
+        with pytest.raises(RuntimeError, match="Checksum mismatch"):
+            self._fetch(
+                tmp_path, monkeypatch, {"1.2.3": {self.ASSET: pin}}, b"evil"
             )
-            return MagicMock(returncode=0)
+        assert "tar" not in self.programs
 
-        with patch.object(host_setup, "_run", side_effect=fake_run):
-            host_setup._verify_qemu_asset("https://x/a", local, local.name)
+    @pytest.mark.parametrize(
+        "pins",
+        [
+            {},
+            {"1.2.2": {ASSET: "0" * 64}},
+            {"1.2.3": {"qemu-1.2.3-el8-x86_64.tar.gz": "0" * 64}},
+        ],
+    )
+    def test_unpinned_archive_refused(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        pins: dict[str, dict[str, str]],
+    ) -> None:
+        with pytest.raises(RuntimeError, match="No pinned SHA-256"):
+            self._fetch(tmp_path, monkeypatch, pins, b"anything")
+        assert self.programs == []
 
-    def test_mismatched_digest_refuses(self, tmp_path: Path) -> None:
-        """The check that stands between a substituted asset and /opt."""
-        local = self._write(tmp_path, b"tarball contents")
-
-        def fake_run(cmd, **kw):
-            Path(cmd[cmd.index("-o") + 1]).write_text(f"{'0' * 64}  x\n")
-            return MagicMock(returncode=0)
-
-        with patch.object(host_setup, "_run", side_effect=fake_run):
-            with pytest.raises(RuntimeError, match="Checksum mismatch"):
-                host_setup._verify_qemu_asset("https://x/a", local, local.name)
-
-    def test_absent_digest_refuses(self, tmp_path: Path) -> None:
-        local = self._write(tmp_path, b"tarball contents")
-
-        with patch.object(
-            host_setup, "_run", return_value=MagicMock(returncode=22)
-        ):
-            with pytest.raises(RuntimeError, match="Missing published SHA-256"):
-                host_setup._verify_qemu_asset("https://x/a", local, local.name)
+    def test_every_packaged_host_is_pinned(self) -> None:
+        pins = qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
+        assert set(pins) == {
+            qemu_config.linux_asset(distro, arch)
+            for distro in qemu_config.LINUX_BUILD_IMAGES
+            for arch in ("x86_64", "aarch64")
+        }
+        for digest in pins.values():
+            assert re.fullmatch(r"[0-9a-f]{64}", digest)
+        assert len(set(pins.values())) == len(pins)
 
 
 class TestPrerequisitesReportFailure:
