@@ -1453,7 +1453,7 @@ class TestSubnetCollision:
         assert "--subnet" in msg
         assert "--force" in msg
 
-    def test_force_proceeds(self) -> None:
+    def test_force_proceeds(self, tmp_path: Path) -> None:
         from ltvm_pkg.host_setup import setup_network
 
         with (
@@ -1465,7 +1465,7 @@ class TestSubnetCollision:
                 "ltvm_pkg.host_setup._network_already_configured",
                 return_value=True,
             ),
-            patch("ltvm_pkg.host_setup.VM_DIR", Path("/tmp/ltvm-test-vmdir")),
+            patch("ltvm_pkg.host_setup.VM_DIR", tmp_path),
         ):
             setup_network(MagicMock(), subnet="192.168.100", force=True)
 

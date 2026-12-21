@@ -183,6 +183,10 @@ def _block_guest_launches(
     """Require unit tests to fake VM launches at the subprocess boundary."""
     if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
         return
+    monkeypatch.setattr(
+        "ltvm_pkg.suite_fork.host_problem",
+        lambda: "unit tests do not probe QEMU",
+    )
     popen_init = subprocess.Popen.__init__
 
     def guarded(popen, args, *pos, **kw):
@@ -194,7 +198,16 @@ def _block_guest_launches(
             argv = [os.fsdecode(arg) for arg in args]
         if kw.get("executable"):
             argv = [os.fsdecode(kw["executable"]), *argv[1:]]
-        for idx, arg in enumerate(argv):
+        launcher = Path(argv[0]).name if argv else ""
+        wrapped = launcher.startswith("python") or launcher in {
+            "sudo",
+            "systemd-run",
+            "numactl",
+            "taskset",
+            "timeout",
+            "env",
+        }
+        for idx, arg in enumerate(argv if wrapped else argv[:1]):
             tool = Path(arg).name
             rest = argv[idx + 1 :]
             if tool == "ltvm" and not {"--help", "--dry-run"}.intersection(
@@ -217,6 +230,7 @@ def _block_guest_launches(
                 ["-device", "help"],
                 ["-M", "none", "-device", "help"],
                 ["-M", "none", "-object", "help"],
+                ["-M", "none", "-netdev", "help"],
             ):
                 raise AssertionError("Unit test attempted a real QEMU launch")
         return popen_init(popen, args, *pos, **kw)

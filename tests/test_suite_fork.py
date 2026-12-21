@@ -22,6 +22,8 @@ from ltvm_pkg import (
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
+_probe_host = suite_fork.host_problem
+
 
 def test_mount_check_retries_before_ssh_login(monkeypatch):
     vm = VMInfo("vf1", "10.77.0.15")
@@ -78,7 +80,7 @@ def test_host_probes_features(
         )
 
     monkeypatch.setattr(suite_fork.subprocess, "run", probe)
-    found = suite_fork.host_problem()
+    found = _probe_host()
     if problem is None:
         assert found is None
     else:
