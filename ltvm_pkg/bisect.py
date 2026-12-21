@@ -470,6 +470,11 @@ class Bisect:
         self.stopping = False
         # The notes already logged, so each is said once a runner.
         self.noted: set[str] = set()
+        # Rounds judged before this runner: a resume tries every host
+        # again.
+        self.judged_before = sum(
+            1 for r in state.get("rounds") or [] if r.get("judged")
+        )
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -591,16 +596,40 @@ class Bisect:
         )
         return rnd
 
+    def lost_hosts(self) -> set[str]:
+        """The hosts where no run of their last round finished on a VM;
+        none when that is all of them.  A run whose setup failed counts
+        as finished: the commit may not mount."""
+        last: dict[str, tuple[int, bool]] = {}
+        for r in self.state["runs"]:
+            n = r["round"]
+            if n <= self.judged_before:
+                continue
+            seen, ran = last.get(r["host"], (0, False))
+            if n > seen:
+                ran = False
+            ran = ran or r["outcome"] != INFRA or r.get("verdict") in VERDICTS
+            last[r["host"]] = (n, ran)
+        lost = {h for h, (_, ran) in last.items() if not ran}
+        return lost if len(lost) < len(self.hosts) else set()
+
     def assign(self, want: dict[str, int]) -> dict[str, list[str]]:
         """Spread the commits over the hosts by VM slots, keeping a
-        commit on the host that built it before."""
-        load = {h.name: 0.0 for h in self.hosts}
+        commit on the host that built it before, and giving none to a
+        host that loses its runs."""
+        lost = self.lost_hosts()
+        for name in sorted(lost):
+            self.note_once(
+                f"{name}: gets no more commits (no run of its last round "
+                "finished on a VM); a resume tries it again"
+            )
+        load = {h.name: 0.0 for h in self.hosts if h.name not in lost}
         slots = {h.name: h.vms for h in self.hosts}
         out: dict[str, list[str]] = {h.name: [] for h in self.hosts}
         builds = self.state.get("builds") or {}
         for sha, runs in sorted(want.items(), key=lambda kv: -kv[1]):
             prev = (builds.get(sha) or {}).get("host")
-            if prev in out and (builds.get(sha) or {}).get("ok"):
+            if prev in load and (builds.get(sha) or {}).get("ok"):
                 name = prev
             else:
                 name = min(load, key=lambda h: (load[h] + runs) / slots[h])
