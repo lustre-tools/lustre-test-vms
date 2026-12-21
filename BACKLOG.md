@@ -51,7 +51,8 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
 - **Look at the long jumps.**  In round 1, conf-sanity skipped 25 days
   of guest time and lustre-rsync-test 34 hours.  Most likely wait
   loops spinning on a condition that never came (the zombie bug fixed
-  since); check that current runs no longer do it.
+  since).  A runaway guard is in; what is left is to check that current
+  runs no longer do it.
 - **Run the flake farm under timewarp too.**  Timer-driven events
   happen much sooner relative to I/O and CPU work, so timewarp is a
   cheap second schedule for races.  Read a failure that only happens
@@ -135,9 +136,10 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   destroys its machines, so every round pays one create, deploy and
   mount per machine.  Matters most for `bisect subtests`, where every
   round runs the same commit.
-- **Memory snapshots on cluster shapes** for the queue's
-  `--snapshots`, and for shmrdma and p2pmem nodes (the daemon's RDMA
-  state would have to be saved too).  It stays opt-in: it changes how a
+- **Memory snapshots of shmrdma and p2pmem nodes** (the daemon's RDMA
+  state would have to be saved too), failover pairs and PI disks, for
+  the queue's `--snapshots`.  Plain cluster shapes work.  It stays
+  opt-in: it changes how a
   test's setup happens, and saves only about 30 s a job beside mount
   reuse.
 
@@ -147,7 +149,9 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   (`suite run --wait-census`, `suite waits`) is in; what is left is
   running it across the suites and shortening the waits it ranks.
 - **Recovery and eviction timeouts tuned for local VMs** (A19):
-  TIMEOUT, at_min/at_max, recovery windows.  Timewarp keeps the
+  TIMEOUT, at_min/at_max, recovery windows.  `suite run
+  --short-timeouts` is in; what is left is measuring and tuning it.
+  Timewarp keeps the
   timeouts as written, so this matters most for runs without it.
 - **Per-job fixed cost** (A8): reformat, teardown, `llmountcleanup`
   when nothing is mounted; fewer, longer chunks.
@@ -172,9 +176,9 @@ These go to Gerrit as Lustre changes, not into ltvm.
 
 - **Debug and coverage builds.**  Kernels and Lustre builds that find
   more bugs and say what ran.
-  - Debug kernel variants beside rocky10-kasan: lockdep, kmemleak,
-    KFENCE and KCSAN (KCSAN builds as a target entry; never run on
-    Lustre yet).
+  - Debug kernel variants beside rocky10-kasan: lockdep, KFENCE
+    and KCSAN (KCSAN builds as a target entry; never run on Lustre
+    yet).  kmemleak is already built in, off until `kmemleak=on`.
   - Coverage builds: Lustre with gcov, per node first (KCOV follows a
     task and misses server threads), recording which code each subtest
     reaches.  Feeds test selection: which subtests cover a patch's
@@ -195,7 +199,9 @@ These go to Gerrit as Lustre changes, not into ltvm.
   pair).  Needs more reflection first: which settings, which values,
   and what a run of the set should check.
 - **Distro coverage** (A24): Autotest runs its groups across many
-  client and server distro pairings; an ltvm run uses one target.
+  client and server distro pairings.  One run can mix two targets
+  (`suite queue --server-target`, `cluster create --node-target`); what
+  is left is running the set of pairings.
 - **Smaller ideas:** an md RAID geometry fixture, a cross-client MPI
   checkpoint workload, syzkaller, ASan for the userspace tools,
   Pacemaker-managed clusters, a sparse possible-CPU mask.
@@ -282,11 +288,13 @@ These go to Gerrit as Lustre changes, not into ltvm.
   suite queue or flake farm over several hosts (both run only on the
   host they start from today), so the two use the same notion of a
   remote host.
-- **Vanilla kernels** (issue #3): build Lustre against an unpatched
-  upstream kernel, as Lustre supports for clients and some servers.
+- **Vanilla kernels** (issue #3): the `mainline` target builds
+  kernel.org releases; what is left is the user's own kernel tree or git
+  ref.
 - **Configure probe audit** in `ltvm build check`: find configure
   probes that give the wrong answer for the kernel being built.  Its
   first run found the ldiskfs dir_rec_len probe bug (in the garage).
-- **Mainline release candidate canary.**  Build Lustre against each
-  mainline rc as it comes out, so kernel API breaks show up before
+- **Mainline release candidate canary.**  `--kernel latest` on the
+  `mainline` target takes the newest rc; what is left is running it on
+  each rc as it comes out, so kernel API breaks show up before
   the release.
