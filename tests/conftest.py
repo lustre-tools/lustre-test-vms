@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import textwrap
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -183,6 +183,18 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     from ltvm_pkg import disk_floor
 
     monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
+@pytest.fixture(autouse=True)
+def _no_own_reservation_left() -> Iterator[None]:
+    """A create reserves its disk until the process exits: drop that
+    after each test, or the next one starts with it."""
+    from ltvm_pkg import disk_reserve
+
+    yield
+    for r in disk_reserve._mine.values():
+        r.release()
+    disk_reserve._mine.clear()
 
 
 @pytest.fixture(autouse=True)
