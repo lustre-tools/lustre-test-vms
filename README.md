@@ -965,10 +965,12 @@ queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
 queue keeps its saved setting unless given `--no-fork`. Standalone
 `ltvm suite run` continues to run on the VM or cluster you supply.
 
-On a cold queue, preparation runs alongside ordinary jobs. As soon as a
-template is ready, later jobs of its shape and mount configuration can
-fork from it. A cluster fork gives all its nodes one private Ethernet
-segment with the template's internal addresses and NIDs.
+On a cold queue, eligible jobs wait for their mounted template.
+The queue builds the needed templates in parallel within its VM and
+cluster limits and applies the same resource admission as an ordinary
+start. It cancels preparation when no remaining job needs the template.
+A cluster fork gives all its nodes one private Ethernet segment with
+the template's internal addresses and NIDs.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,

@@ -2451,9 +2451,10 @@ shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
-A new queue tries to fork eligible jobs from a cached mounted
-template. It probes the selected QEMU once and reports ordinary VM
-fallback in one queue note. `--no-fork` selects ordinary VMs and
+A new queue forks eligible jobs from mounted templates. On a cold cache,
+a job waits for its template. Template builders count against the same
+VM and cluster limits as workers. The queue probes QEMU once and reports
+ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
 `--fork` is accepted for compatibility. Resume uses the saved
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for

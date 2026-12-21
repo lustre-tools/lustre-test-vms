@@ -1,6 +1,8 @@
 import json
+import os
 import socket
 import subprocess
+import threading
 import time
 
 import pytest
@@ -222,6 +224,170 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     assert linked["staging"] == real["staging"]
 
 
+@pytest.mark.parametrize(
+    ("warm", "jobs", "builds"), [(False, 1, 1), (True, 1, 0), (False, 2, 1)]
+)
+def test_template_plan_includes_the_only_job(
+    tmp_path, monkeypatch, warm, jobs, builds
+):
+    cfg = {"fork": True}
+    pending = [
+        {"id": str(i), "state": "pending", "fork_group": "sanity"}
+        for i in range(jobs)
+    ]
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": pending},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    borrowed = []
+
+    def borrow(group, key):
+        borrowed.append(group)
+        return warm
+
+    monkeypatch.setattr(q, "_template_inputs", lambda job: {})
+    monkeypatch.setattr(q, "borrow_template", borrow)
+    monkeypatch.setattr(q.fork_cache, "expire", lambda: None)
+    assert len(q.fork_plan()) == builds
+    assert borrowed == ["sanity"]
+
+
+def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
+    cfg = {"fork": True, "prefix": "vf1", "max_vms": 2}
+    jobs = [
+        {"state": "pending", "id": group, "fork_group": group, "est": 1}
+        for group in ("sanity", "replay")
+    ]
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": jobs, "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    barrier = threading.Barrier(2)
+    launches = []
+
+    def prepare(group, task):
+        assert not q.pending_for("vf1", ordinary=True)
+        barrier.wait(3)
+        with q.fork_changed:
+            q.fork_ready[group] = group
+            q.fork_building.remove(group)
+            q.fork_changed.notify_all()
+
+    def launch(vm, job):
+        launches.append(job["id"])
+        job["state"] = "done"
+        return suite_queue.Outcome("pass", False)
+
+    def fork(vm, idx, job):
+        assert job["fork_group"] in q.fork_ready
+        return True
+
+    monkeypatch.setattr(
+        q, "fork_plan", lambda **kw: [(j["fork_group"], j, {}) for j in jobs]
+    )
+    monkeypatch.setattr(q, "prepare_fork", prepare)
+    monkeypatch.setattr(q, "bring_up_fork", fork)
+    monkeypatch.setattr(
+        q, "bring_up", lambda *args: pytest.fail("ordinary start")
+    )
+    monkeypatch.setattr(q, "launch", launch)
+    monkeypatch.setattr(q, "tear_down", lambda *args: True)
+    q.run()
+    assert sorted(launches) == ["replay", "sanity"]
+
+
+def test_cluster_template_releases_create_lock_after_nodes_start(
+    tmp_path, monkeypatch
+):
+    cfg = {"prefix": "vf1", "max_vms": 1}
+    job = {"state": "pending", "fork_group": "sanity", "shape": "cluster"}
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [job], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    nodes = q.ops.nodes("vf1-t1", "cluster")
+    checks = iter([True, False])
+
+    class Builder:
+        def wait(self, timeout):
+            assert q.cluster_create.locked() == next(checks)
+            if q.cluster_create.locked():
+                raise subprocess.TimeoutExpired("builder", timeout)
+            return 0
+
+    monkeypatch.setattr(
+        suite_queue.subprocess, "Popen", lambda *a, **kw: Builder()
+    )
+    monkeypatch.setattr(
+        q.ops, "_infos", lambda *a: [VMInfo(n, "") for n in nodes]
+    )
+    monkeypatch.setattr(qemu_run, "is_running", lambda vm: True)
+    assert q._prepare_fork("vf1-t1", job, {})
+
+
+def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
+    cfg = {"prefix": "vf1", "max_vms": 1}
+    job = {"state": "pending", "fork_group": "sanity"}
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [job], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    wait_started = threading.Event()
+    child = []
+
+    def popen(*args, pass_fds, **kwargs):
+        reader = os.dup(pass_fds[0])
+
+        class Builder:
+            def wait(self, timeout):
+                wait_started.set()
+                raise subprocess.TimeoutExpired("builder", timeout)
+
+        child.append(reader)
+        return Builder()
+
+    monkeypatch.setattr(suite_queue.subprocess, "Popen", popen)
+    worker = threading.Thread(
+        target=q._prepare_fork, args=("vf1-t1", job, {}), daemon=True
+    )
+    worker.start()
+    try:
+        assert wait_started.wait(3)
+        with q.lock:
+            job["state"] = "done"
+        worker.join(1)
+        assert not worker.is_alive()
+        assert os.read(child[0], 1) == b""
+    finally:
+        for fd in child:
+            os.close(fd)
+
+
+def test_template_with_no_pending_job_never_takes_admission(
+    tmp_path, monkeypatch
+):
+    cfg = {"prefix": "vf1", "max_vms": 1}
+    job = {"state": "done", "fork_group": "sanity"}
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [job], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    task = (1, job, {})
+    q.fork_pending["sanity"] = task
+    monkeypatch.setattr(
+        q, "gate", lambda *args: pytest.fail("admitted a source")
+    )
+    assert q.claim_template("single") is None
+    q.prepare_fork("sanity", task)
+    assert not q.fork_pending
+    assert not q.state["vms"]
+
+
 def test_cache_keeps_template_across_queues_and_expires_changed_build(
     tmp_path, monkeypatch
 ):
@@ -302,11 +468,12 @@ def test_private_cluster_segments_forward_only_to_their_members(
     assert not second.exists()
 
 
-@pytest.mark.parametrize("failure", ["quiesce", "save", "publish"])
+@pytest.mark.parametrize("failure", ["quiesce", "save", "cancel", "publish"])
 def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
     partial, final = tmp_path / "partial", tmp_path / "ready"
     vm = VMInfo("vf1", "10.77.0.15")
     (partial / vm.name).mkdir(parents=True)
+    cancelled = threading.Event()
     resumed = []
 
     def quiesce(vm):
@@ -332,11 +499,13 @@ def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
 
     def fail(vm, path, **opts):
         path.write_bytes(b"incomplete")
-        if failure == "save":
+        if failure == "cancel":
+            cancelled.set()
+        elif failure == "save":
             raise RuntimeError("migration failed")
 
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "save_ram", fail)
-    error = OSError if failure == "publish" else RuntimeError
+    error = OSError if failure in {"cancel", "publish"} else RuntimeError
     with pytest.raises(error):
         vm_fork.freeze(
             [vm],
@@ -347,6 +516,7 @@ def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
             0,
             None,
             {},
+            cancelled=cancelled.is_set,
         )
     assert not (final / vm_fork.MANIFEST).exists()
     assert not partial.exists()
@@ -432,9 +602,11 @@ def test_cluster_freeze_saves_every_node_before_publishing(
         assert not final.exists()
         (path / vm_fork.ROOT).touch()
 
-    monkeypatch.setattr(
-        vm_fork, "_quiesce", lambda vm: events.append("quiesce")
-    )
+    def quiesce(vm):
+        events.append("quiesce")
+        return f"fc_name={vm.name}"
+
+    monkeypatch.setattr(vm_fork, "_quiesce", quiesce)
     monkeypatch.setattr(vm_fork, "_ignore_shared", lambda vm: None)
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "pause_all", stop)
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "save_ram", save)
@@ -452,6 +624,10 @@ def test_cluster_freeze_saves_every_node_before_publishing(
     ]
     loaded = vm_fork.Template.load(final)
     assert loaded.sources == vms
+    manifest = json.loads((final / vm_fork.MANIFEST).read_text())
+    assert manifest["boot_args"] == {
+        vm.name: f"fc_name={vm.name}" for vm in vms
+    }
     assert all((final / vm.name / vm_fork.STATE).is_file() for vm in vms)
 
 

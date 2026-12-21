@@ -209,6 +209,30 @@ class TestRunScript:
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
 
+    def test_fork_reuses_the_checked_mount(self) -> None:
+        exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", reuse=True, fork_mount=exports
+        )
+        assert exports in s
+        assert "mounted.env" in s
+        assert "check servers" not in s
+        assert "llmountcleanup.sh" not in s
+
+    def test_fresh_template_formats_and_mounts_once(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            mount_only=True,
+            fresh_mount=True,
+        )
+        assert "llmountcleanup.sh" not in s
+        assert "state.start" not in s
+        assert "/auster -k -v -r" in s
+        assert "/drop-cache; exit 0" in s
+
     def test_every_run_drops_the_page_cache_after_its_setup(
         self, tmp_path: Path
     ) -> None:

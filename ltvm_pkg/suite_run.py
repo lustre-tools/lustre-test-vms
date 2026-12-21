@@ -326,7 +326,7 @@ DROP_CACHE_HOOK = r"""(
 """
 
 
-def check_inherited_mount(vm: VMInfo, env: list[str]) -> None:
+def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
     from .vm_commands import _os_family_for_vm
 
     libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
@@ -342,6 +342,11 @@ def check_inherited_mount(vm: VMInfo, env: list[str]) -> None:
         raise RuntimeError(
             f"{vm.name}: inherited mount check failed: {r.stderr.strip()}"
         )
+    return "".join(
+        line
+        for line in r.stdout.splitlines(keepends=True)
+        if line.startswith("export ")
+    )
 
 
 def run_script(
@@ -362,8 +367,10 @@ def run_script(
     layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    fresh_mount: bool = False,
     check_pi: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
@@ -445,14 +452,20 @@ def run_script(
         lines += random_order.run_lines(d, random_record)
     assigns = env_assignments(env or [])
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
-    if reuse:
+    if fork_mount is not None:
+        lines += [
+            f"printf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
+            f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
+        ]
+    elif reuse:
         lines += [
             " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
         ]
-    else:
+    elif not fresh_mount:
         lines.append(cleanup)
     setup_hooks = []
     if check_pi:
@@ -465,7 +478,7 @@ def run_script(
         ]
         setup_hooks.append(f". {d}/check-pi.sh")
     cleanup_hook = ""
-    if keep_mounted:
+    if keep_mounted and not fresh_mount:
         # Sample the mount settings after setup and before cleanup so
         # mount_state can tell whether another run may reuse the mount.
         start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
@@ -1566,8 +1579,10 @@ def start(
     timewarp_budget: int | None = None,
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    fresh_mount: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
     census: bool = False,
@@ -1614,7 +1629,7 @@ def start(
         layout = test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
-    else:
+    elif fork_mount is None and not fresh_mount:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
@@ -1656,8 +1671,10 @@ def start(
         layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
+        fork_mount=fork_mount,
         stop_on_error=stop_on_error,
         mount_only=mount_only,
+        fresh_mount=fresh_mount,
         check_pi=check_pi,
         random_seed=random_seed,
         random_record=random_record,

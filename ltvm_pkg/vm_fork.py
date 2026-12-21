@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -159,11 +160,24 @@ def _identity_socket(vm: VMInfo) -> socket.socket:
         raise
 
 
-def _quiesce(vm: VMInfo) -> None:
+def seed_source_name(vm: VMInfo) -> None:
+    # A restricted Slirp network has no DNS server.
+    r = suite_run._ssh(
+        vm.name,
+        "cat >> /etc/hosts",
+        stdin=f"\n{vm.ip} {vm.name}\n",
+    )
+    if r.returncode:
+        raise RuntimeError(
+            f"could not set hostname lookup on {vm.name}: {r.stderr.strip()}"
+        )
+
+
+def _quiesce(vm: VMInfo) -> str:
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         r = suite_run._ssh(
             vm.name,
-            "umask 077; cat > /run/ltvm-fork.sh && "
+            "umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && "
             "systemd-run --quiet --no-block --unit=ltvm-fork "
             "/bin/bash /run/ltvm-fork.sh",
             stdin=_GUEST,
@@ -172,6 +186,7 @@ def _quiesce(vm: VMInfo) -> None:
             raise RuntimeError(
                 f"could not quiesce {vm.name}: {r.stderr.strip()}"
             )
+        return r.stdout.strip()
 
 
 def _identify(vm: VMInfo) -> None:
@@ -351,7 +366,14 @@ class Template:
             fork_hostname=source.name if link else "",
         )
 
-    def launch(self, name: str, owner: str, wait: int) -> list[VMInfo]:
+    def launch(
+        self,
+        name: str,
+        owner: str,
+        wait: int,
+        *,
+        start_nodes: contextlib.AbstractContextManager[object] | None = None,
+    ) -> list[VMInfo]:
         for source in self.sources:
             _check_layout(source)
         with contextlib.ExitStack() as stack:
@@ -414,7 +436,8 @@ class Template:
                     alive=lambda: qemu_run.is_running(vm),
                 )
 
-            _parallel(vms, load)
+            with start_nodes or contextlib.nullcontext():
+                _parallel(vms, load)
             mem_snapshot_qmp.resume_all(vms)
             _parallel(vms, _identify)
             return vms
@@ -426,8 +449,14 @@ def _overlay(path: Path, backing: Path, fmt: str) -> None:
     )
 
 
-def check_mounts(vms: list[VMInfo], env: list[str]) -> None:
-    _parallel(vms, lambda vm: suite_run.check_inherited_mount(vm, env))
+def check_mounts(vms: list[VMInfo], env: list[str]) -> dict[str, str]:
+    exports: dict[str, str] = {}
+
+    def check(vm: VMInfo) -> None:
+        exports[vm.name] = suite_run.check_inherited_mount(vm, env)
+
+    _parallel(vms, check)
+    return exports
 
 
 def freeze(
@@ -439,13 +468,24 @@ def freeze(
     started: float,
     cluster: ClusterInfo | None,
     boot_args: dict[str, str],
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Template:
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("fork preparation cancelled")
+
+    def quiesce(vm: VMInfo) -> None:
+        boot_args[vm.name] = _quiesce(vm)
+
     published = quiescing = False
     try:
         for vm in vms:
             _check_layout(vm)
+        check_cancelled()
         quiescing = True
-        _parallel(vms, _quiesce)
+        _parallel(vms, quiesce)
+        check_cancelled()
         mem_snapshot_qmp.pause_all(vms)
         budgets = [
             min(
@@ -464,14 +504,20 @@ def freeze(
             )
 
         _parallel(vms, save)
+        check_cancelled()
         bases = {
             image: f"base{i}.ext4"
             for i, image in enumerate(dict.fromkeys(vm.image for vm in vms), 1)
         }
         for image, base in bases.items():
+            check_cancelled()
             _freeze_base(image, partial / base)
-        for vm in vms:
+
+        def disks(vm: VMInfo) -> None:
+            check_cancelled()
             _freeze_disks(vm, partial / vm.name, final / bases[vm.image])
+
+        _parallel(vms, disks)
         elapsed = round(time.monotonic() - started, 3)
         manifest = {
             "key": key,
@@ -489,8 +535,10 @@ def freeze(
         }
         (partial / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
         (partial / MANIFEST).chmod(0o400)
+        check_cancelled()
         partial.rename(final)
         published = True
+        # The cache write lock covers publication until the source RAM is closed.
         _parallel(vms, qemu_run.kill_qemu)
     except BaseException:
         try:
