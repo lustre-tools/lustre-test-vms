@@ -1168,8 +1168,13 @@ class TestArchiveOutgoingVmlinux:
         os.utime(old, (past, past))
 
         self._mk(tmp_path, "cccc")
-        with patch.object(kernel_build, "elf_build_id", return_value="cccc"):
-            kernel_build.archive_outgoing_vmlinux(tmp_path, keep=1)
+        with (
+            patch.object(
+                kernel_build, "elf_build_id", side_effect=["cccc", "dddd"]
+            ),
+            kernel_build.keeping_outgoing_vmlinux(tmp_path, keep=1),
+        ):
+            self._mk(tmp_path, "dddd")
 
         # newest archive survives, older ones pruned
         remaining = sorted(p.name for p in tmp_path.glob("vmlinux-*"))
