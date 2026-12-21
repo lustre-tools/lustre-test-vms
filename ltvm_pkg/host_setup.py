@@ -3635,6 +3635,38 @@ def _current_secure_path() -> list[str]:
     return ["/sbin", "/bin", "/usr/sbin", "/usr/bin"]
 
 
+def _write_sudoers_fragment(path: Path, lines: list[str]) -> bool:
+    """Replace ``path`` with ``lines`` if visudo accepts them.
+
+    A parse error in /etc/sudoers.d disables sudo altogether.
+    """
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text("\n".join(lines) + "\n")
+        tmp.chmod(0o440)
+        check = subprocess.run(
+            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
+        )
+        if check.returncode != 0:
+            log.warning(
+                "refusing to install %s: visudo rejected it: %s",
+                path,
+                (check.stderr or check.stdout or "").strip(),
+            )
+            return False
+        tmp.replace(path)
+        path.chmod(0o440)
+    except OSError as e:
+        log.warning("could not install sudoers fragment %s: %s", path, e)
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
 def _install_sudoers_fragment(path: Path) -> None:
     """Make `sudo ltvm` work without clobbering the distro's secure_path.
 
@@ -3651,48 +3683,26 @@ def _install_sudoers_fragment(path: Path) -> None:
 
     Derive the value from the secure_path in force, add only what is
     missing, and skip the directive entirely when nothing is missing.
-    Validate with visudo before installing: a parse error in
-    /etc/sudoers.d disables sudo altogether.
     """
-    wanted = ["/usr/local/sbin", "/usr/local/bin"]
-    current = _current_secure_path()
-    missing = [d for d in wanted if d not in current]
-
     # The session identity VM claims use (ltvm_pkg.vm_claim) must survive
     # `sudo ltvm ...`, or a session's own claim would refuse it.
     lines = [
         'Defaults env_keep += "LTVM_OWNER_ID LTVM_OWNER_PID'
         ' CLAUDE_CODE_SESSION_ID CLAUDE_PID"'
     ]
+    # Must precede the query: a secure_path line left by an earlier
+    # install would otherwise be read back as the host's own.
+    if not _write_sudoers_fragment(path, lines):
+        return
+
+    wanted = ["/usr/local/sbin", "/usr/local/bin"]
+    current = _current_secure_path()
+    missing = [d for d in wanted if d not in current]
     if missing:
         merged = ":".join(current + missing)
         lines.insert(0, f'Defaults secure_path="{merged}"')
-    body = "\n".join(lines) + "\n"
-
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        tmp.write_text(body)
-        tmp.chmod(0o440)
-        check = subprocess.run(
-            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
-        )
-        if check.returncode != 0:
-            log.warning(
-                "refusing to install %s: visudo rejected it: %s",
-                path,
-                (check.stderr or check.stdout or "").strip(),
-            )
+        if not _write_sudoers_fragment(path, lines):
             return
-        tmp.replace(path)
-        path.chmod(0o440)
-    except OSError as e:
-        log.warning("could not install sudoers fragment %s: %s", path, e)
-        return
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     if missing:
         log.info(
