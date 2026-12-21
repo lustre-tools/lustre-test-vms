@@ -1,0 +1,85 @@
+# host: macos (Darwin arm64)
+> ltvm create co1-vm rocky9 --owner golden --shmrdma --p2pmem 1G
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co1-vm.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk2.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk3.img
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co1-vm
+  -machine
+  virt,accel=hvf,gic-version=max,virtualization=on,memory-backend=ram0
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -object
+  memory-backend-shm,id=ram0,size=2048M,share=on
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.40 fc_gw=192.168.105.1 fc_name=co1-vm fc_shmrdma=1 quiet nokaslr
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co1-vm.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co1-vm.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-vm.qmp,server,nowait
+  -object
+  memory-backend-shm,id=p2pmem0,size=1024M,share=on
+  -device
+  pcie-root-port,id=p2prp0,chassis=200
+  -device
+  x3130-upstream,id=p2psw0,bus=p2prp0
+  -device
+  xio3130-downstream,id=p2pdn0,bus=p2psw0,chassis=201,slot=0
+  -device
+  xio3130-downstream,id=p2pdn1,bus=p2psw0,chassis=202,slot=1
+  -device
+  ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0,bus=p2pdn0
+  -chardev
+  socket,id=shmrdma0,path=@ROOT@/shmrdma/rdma.sock
+  -device
+  vhost-user-fs-pci,chardev=shmrdma0,tag=shmrdma,num-request-queues=2,queue-size=256,bus=p2pdn1
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-vm.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co1-vm-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co1-vm-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+watcher co1-vm 0
+exit 0
