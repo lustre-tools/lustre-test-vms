@@ -73,6 +73,7 @@ from . import (
     random_order,
     run_record,
     suite_changes,
+    suite_needs,
     suite_plan,
     suite_require,
     suite_run,
@@ -1094,18 +1095,30 @@ def run_key(job: dict[str, Any]) -> list[Any]:
     return [job["suite"], sorted(job.get("env") or [])]
 
 
-def mark_fresh(jobs: list[dict[str, Any]]) -> None:
+def mark_fresh(
+    jobs: list[dict[str, Any]],
+    headers: dict[str, dict[str, suite_needs.Needs]] | None = None,
+) -> None:
     """Mark the single-VM jobs SUBTEST_NEEDS moved subtests with a
     memory floor to: they run on a VM that has run no other job, since
     sanity 51f ran out of memory on ZFS after 470 other subtests on the
     same VM and passed on a fresh one."""
     for j in jobs:
+        needs = (headers or {}).get(j["suite"], {})
+        tests = j.get("tests") or []
+        fills = {
+            t: needs[t].fills for t in tests if t in needs and needs[t].fills
+        }
+        if fills:
+            j["fills"] = fills
         if (
             j.get("placed")
             and j["kind"] == suite_shape.SINGLE
             and any(
-                suite_shape.memory_floor(j["suite"], t)
-                for t in j.get("tests") or []
+                bool(needs[t].memory)
+                if t in needs and "memory" in needs[t].fields
+                else suite_shape.memory_floor(j["suite"], t)
+                for t in tests
             )
         ):
             j["fresh"] = True
@@ -5297,16 +5310,20 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
     cfg["timewarp_shapes"] = eligible
 
 
-def subtest_shape(
-    spec: suite_plan.SuiteSpec, test: str, cfg: dict[str, Any]
+def _legacy_subtest_shape(
+    suite: str,
+    test: str,
+    name: str,
+    cfg: dict[str, Any],
+    needs: suite_needs.Needs | None,
 ) -> str | None:
     shapes = cfg["shapes"]
-    name = spec.shape or suite_shape.SINGLE
-    base = shapes[name]
-    if base.get("ost_pi"):
+    if shapes[name].get("ost_pi"):
         return None
-    if not (cfg.get("zfs") or cfg.get("interop")) and test in (
-        suite_shape.PI_SUBTESTS.get(spec.suite, ())
+    if (
+        not (cfg.get("zfs") or cfg.get("interop"))
+        and test in suite_shape.PI_SUBTESTS.get(suite, ())
+        and (needs is None or "devices" not in needs.fields)
     ):
         if suite_shape.PI not in shapes:
             shapes[suite_shape.PI] = suite_shape.parse(
@@ -5315,7 +5332,69 @@ def subtest_shape(
         if not shapes[suite_shape.PI].get("ost_pi"):
             raise suite_plan.PlanError("the automatic pi shape requires ost_pi")
         return suite_shape.PI
-    return suite_shape.subtest_shape(spec.suite, test, name, shapes)
+    items = suite_needs.legacy_items(suite, test, needs) if needs else None
+    return suite_shape.subtest_shape(suite, test, name, shapes, items=items)
+
+
+def subtest_shape(
+    spec: suite_plan.SuiteSpec,
+    test: str,
+    cfg: dict[str, Any],
+    *,
+    needs: suite_needs.Needs | None = None,
+    original_shape: str | None = None,
+) -> str | None:
+    shapes = cfg["shapes"]
+    name = spec.shape or suite_shape.SINGLE
+    if needs is None or not needs.fields:
+        return _legacy_subtest_shape(spec.suite, test, name, cfg, None)
+    fstype = next(
+        (
+            v.partition("=")[2]
+            for v in reversed(spec.env)
+            if v.startswith("FSTYPE=")
+        ),
+        "zfs" if cfg.get("zfs") else "ldiskfs",
+    )
+    # The queue builds and mounts one backend. Let the framework
+    # report the skip when a header only allows another backend.
+    if needs.fstype and fstype not in needs.fstype:
+        return None
+
+    base = suite_shape.fit(
+        spec.suite,
+        original_shape or name,
+        shapes,
+        suite_osts="ostcount" not in needs.fields,
+        suite_mem="memory" not in needs.fields,
+    )
+    suite_memory = 0
+    if (
+        "memory" not in needs.fields
+        and spec.suite in suite_shape.SUITE_MEM
+        and shapes[base]["kind"] == suite_shape.SINGLE
+    ):
+        suite_memory = (
+            suite_shape.SUITE_MEM[spec.suite] + suite_shape.kdump_mem()
+        )
+    legacy = _legacy_subtest_shape(spec.suite, test, base, cfg, needs)
+    base = legacy or base
+    if target := suite_needs.fit(
+        spec.suite, base, needs, cfg, suite_memory=suite_memory
+    ):
+        return target
+    if (
+        legacy
+        or base != name
+        or (
+            needs.memory
+            and shapes[base]["kind"] == suite_shape.SINGLE
+            and needs.memory + 128 + suite_shape.kdump_mem()
+            >= shapes[base]["mem"]
+        )
+    ):
+        return base
+    return None
 
 
 def fit_shapes(
@@ -6118,12 +6197,48 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         except suite_plan.PlanError as e:
             die(str(e))
     cfg = config_from_args(args)
+    tree = Path(str(scripts_tree(cfg)))
+    headers: dict[str, dict[str, suite_needs.Needs]] = {}
+    original_shapes: dict[str, str] = {}
+    reported_overrides: set[tuple[str, str]] = set()
+    reported_errors: set[tuple[str, str, str | None]] = set()
 
     def place_subtest(
         spec: suite_plan.SuiteSpec, test: str
     ) -> tuple[str, str] | None:
         shapes = cfg["shapes"]
-        name = subtest_shape(spec, test, cfg)
+        needs = headers.get(spec.suite, {}).get(test)
+        if needs is None or not needs.fields:
+            name = subtest_shape(spec, test, cfg)
+        else:
+            label = (spec.suite, test)
+            if label not in reported_overrides:
+                if conflicts := suite_needs.differences(
+                    spec.suite, test, needs
+                ):
+                    print(
+                        f"{spec.suite} {test}: .ltsh requirements override "
+                        f"{', '.join(conflicts)}",
+                        file=sys.stderr,
+                    )
+                reported_overrides.add(label)
+            try:
+                name = subtest_shape(
+                    spec,
+                    test,
+                    cfg,
+                    needs=needs,
+                    original_shape=original_shapes[spec.tag],
+                )
+            except suite_shape.ShapeError as e:
+                error_key = (*label, spec.shape)
+                if error_key not in reported_errors:
+                    print(
+                        f"{spec.suite} {test}: cannot fit .ltsh requirements: {e}",
+                        file=sys.stderr,
+                    )
+                    reported_errors.add(error_key)
+                name = None
         if name is None:
             return None
         if dial is not None:
@@ -6132,14 +6247,20 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
 
     try:
         specs, selections = selections_from_args(args, cfg)
+        for suite in dict.fromkeys(s.suite for s in specs):
+            headers[suite] = suite_needs.read(tree, suite)
         fitted = fit_shapes(specs, cfg)
+        original_shapes = {
+            fit.tag: spec.shape or cfg["default_shape"]
+            for spec, fit in zip(specs, fitted, strict=True)
+        }
         dial = dial_from_args(args, cfg)
         must_run = must_run_from_args(args, cfg)
 
         def cut(chunk: float) -> list[dict[str, Any]]:
             return suite_plan.plan(
                 fitted,
-                Path(str(scripts_tree(cfg))),
+                tree,
                 chunk,
                 fstype="zfs" if cfg["zfs"] else "ldiskfs",
                 selections=selections,
@@ -6173,7 +6294,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             chunk = fit
             jobs = cut(chunk)
         cfg["chunk_minutes"] = round(chunk / 60, 1)
-        mark_fresh(jobs)
+        mark_fresh(jobs, headers)
         for j in jobs if random_seed(cfg) is not None else []:
             j["order"] = run_order(cfg, j, j.get("only") or j.get("tests"))
         stray = unclassified(args, specs, Path(str(scripts_tree(cfg))))
