@@ -69,9 +69,9 @@ DEFAULT_QMP_BASE = 44000
 # Built and packed by build-qemu.sh there and published as the GitHub
 # release qemu-windows-<version>; bump this and the zip's sha256 with a
 # new one.
-QEMU_VERSION = "11.2.0-3"
+QEMU_VERSION = "11.2.0-5"
 _QEMU_SHA256 = (
-    "807c74bbe1208e28008954651555cb597f6f49b8cb9e0088098e3cd00e60c3b5"
+    "c8628fc5f0c2edd607122326a9ba0d3d17349dd4d7e7a62a5cb4a950450fb91c"
 )
 _QEMU_ASSET = f"qemu-{QEMU_VERSION}-windows-x86_64.zip"
 _QEMU_URL = (
