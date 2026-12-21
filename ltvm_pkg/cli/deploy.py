@@ -332,6 +332,15 @@ def _bundled_kernels(tc: Any, variant: str | None) -> list[str]:
     return [n for n in names if _bundled_snapshot(tc, n, variant) is not None]
 
 
+def _warn_version(tree: Path, use_json: bool) -> None:
+    """Say when the tree's version is unknown or older than the tree
+    says it is (missing tags); the build says it when it runs."""
+    from ltvm_pkg.lustre_version import version_warning
+
+    if warning := version_warning(tree):
+        print(warning, file=sys.stderr if use_json else sys.stdout, flush=True)
+
+
 def cmd_deploy(args: argparse.Namespace) -> int:
     use_json = args.json
     target = getattr(args, "target", None)
@@ -602,6 +611,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             )
         if not use_json:
             print("  Userspace-only deploy (skipping kernel modules)")
+        _warn_version(build_path, use_json)
     elif bundled_snapshot is not None:
         # Bundled snapshot: staging was either just mirrored or already
         # populated.  Don't run _staging_is_fresh -- build_path here is
@@ -628,6 +638,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             if staging_fresh:
                 if not use_json:
                     print("  Staging up to date, skipping build")
+                _warn_version(build_path, use_json)
             else:
                 _cli_attr("_gate_lustre_validation")(
                     tc,

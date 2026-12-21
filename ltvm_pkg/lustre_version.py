@@ -86,17 +86,46 @@ def read_version_file(tree: Path) -> str | None:
 
 def pin_version(tree: Path) -> LustreVersion:
     """Decide the build's version and write it where configure finds it."""
+    pin = describe_version(tree)
+    if pin.source == "git" and read_version_file(tree) != pin.version:
+        (tree / VERSION_FILE).write_text(f"LUSTRE_VERSION = {pin.version}\n")
+    return pin
+
+
+def describe_version(tree: Path) -> LustreVersion:
+    """The version a build of *tree* would carry, decided as pin_version
+    does it, without writing LUSTRE-VERSION-FILE."""
     default = default_version(tree)
     version, why = git_version(tree)
     if version is not None:
-        line = f"LUSTRE_VERSION = {version}\n"
-        if read_version_file(tree) != version:
-            (tree / VERSION_FILE).write_text(line)
         return LustreVersion(version, "git", default)
     from_file = read_version_file(tree)
     if from_file is not None:
         return LustreVersion(from_file, "file", default)
     return LustreVersion(None, "default", default, why)
+
+
+def version_warning(tree: Path) -> str | None:
+    """What a deploy that skips the build says about *tree*'s version:
+    undetermined, older than the tree itself says it is, or a release
+    other than the last build's (tags fetched since); None when it is
+    fine."""
+    pin = describe_version(tree)
+    if pin.source == "default":
+        return undetermined_warning(pin)
+    if warning := stale_tags_warning(tree, pin):
+        return warning
+    built = configured_version(tree)
+    if built and pin.version and release_of(built) != release_of(pin.version):
+        return (
+            f"--- WARNING: the staged build of {tree} is {built}, but git "
+            f"now describes the tree as {pin.version}.\n"
+            f"    A deploy ships the build, so version-gated tests see "
+            f"{release_of(built)}.\n"
+            f"    Fix: `ltvm build lustre` before deploying (the staging "
+            f"looks current because no source changed)."
+        )
+    return None
 
 
 def tree_version(tree: Path) -> str | None:
@@ -171,6 +200,34 @@ def undetermined_warning(pin: LustreVersion) -> str:
         f"version will skip.\n"
         f"    Fix: build from a checkout with its tags (git fetch --tags, "
         f"or deepen a shallow clone)."
+    )
+
+
+def _release_numbers(version: str | None) -> tuple[int, ...] | None:
+    release = release_of(version)
+    return tuple(int(x) for x in release.split(".")) if release else None
+
+
+def stale_tags_warning(tree: Path, pin: LustreVersion) -> str | None:
+    """A warning when git describes *tree* as an older release than its
+    own LUSTRE-VERSION-GEN's DEFAULT_VERSION, which each release tag's
+    commit sets: the checkout lacks that tag.  None when the version
+    came from elsewhere or looks current.  Local only: no fetch."""
+    if pin.source != "git":
+        return None
+    have = _release_numbers(pin.version)
+    want = _release_numbers(pin.default)
+    if have is None or want is None or have >= want:
+        return None
+    tag = "v" + "_".join(str(x) for x in want)
+    return (
+        f"--- WARNING: git describes {tree} as {pin.version}, older than "
+        f"its LUSTRE-VERSION-GEN's {pin.default}.\n"
+        f"    The checkout lacks the {pin.default} tag ({tag}), so the "
+        f"build reports {release_of(pin.version)} and tests gated on a "
+        f"newer version skip.\n"
+        f"    Fix: git -C {tree} fetch --tags, then `ltvm build lustre` "
+        f"(a deploy keeps a staging built before the fetch)."
     )
 
 

@@ -1733,6 +1733,48 @@ def deployed_subtests(t: SuiteTarget, suite: str) -> list[str] | None:
         return suite_plan.list_subtests(tree, suite)
 
 
+# A line in a suite script that skips when there are too few MDTs:
+# `[ $MDSCOUNT -lt 2 ] && skip "needs >= 2 MDTs"`.
+_MDT_SKIP = r"MDSCOUNT.*skip(_env)? +.needs"
+
+
+def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
+    """A note for a run on a single VM with one MDT, whose suite has
+    subtests that skip without more; None otherwise, or when the
+    scripts cannot be read."""
+    from .vm_commands import _os_family_for_vm
+
+    if t.kind != "vm" or any(e.startswith("MDSCOUNT=") for e in env):
+        return None
+    try:
+        vm = VMInfo.load(t.exec_node)
+    except VMNotFound:
+        return None
+    if vm.mdt_disks >= 2:
+        return None
+    libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
+    q = shlex.quote(suite)
+    try:
+        r = _ssh(
+            t.exec_node,
+            f"cd {libdir}/tests && cat -- {q}.sh {q}.d/*.ltsh 2>/dev/null"
+            f" | grep -cE {shlex.quote(_MDT_SKIP)}",
+            timeout=20,
+        )
+    except (Unreachable, OSError):
+        return None
+    n = _int(r.stdout.strip())
+    if not n:
+        return None
+    return (
+        f"{t.name} has {vm.mdt_disks} MDT{'' if vm.mdt_disks == 1 else 's'}"
+        f": about {n} of {suite}'s subtests skip without more.  `ltvm suite "
+        "queue` makes its VMs with 2 MDTs, and 4 for the subtests that "
+        "need them; a VM of your own wants `ltvm create --mdt-disks 2` "
+        "(or 4)."
+    )
+
+
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
@@ -1934,6 +1976,8 @@ def _run_suite(args: argparse.Namespace) -> int:
                 f"  ltvm suite status {t.name} {busy[0].run_id}"
             )
 
+    if note := mdt_skip_note(t, args.suite, env):
+        print(f"note: {note}", file=sys.stderr, flush=True)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
         run_id += TIMEWARP_RUN_SUFFIX
