@@ -7890,12 +7890,32 @@ def cut_for_resources(
                 suite_shape.CLUSTER: max(MIN_CHUNK_SECONDS, cluster),
             }
         )
-    trials = [(projection["finish_s"], 0)]
+    if not target:
+        half = max(MIN_CHUNK_SECONDS, whole / 2)
+        long_kinds = {j.demand.kind for j in work if j.entry["est"] > half}
+        proposals.extend({kind: half} for kind in sorted(long_kinds))
+
+    def longest_cuttable(candidate: list[dict[str, Any]]) -> float:
+        return max(
+            (
+                float(j["est"])
+                for j in candidate
+                if len(suite_plan.groups(j.get("tests") or [])) > 1
+            ),
+            default=0.0,
+        )
+
+    trials = [(projection["finish_s"], longest_cuttable(jobs), len(jobs), 0)]
     for i, limits in enumerate(proposals[1:], 1):
-        trial = project_queue(q, cut(limits))
-        trials.append((trial["finish_s"], i))
-    best = min(trials)
-    _, i = next((trial for trial in trials if trial[0] <= target), best)
+        candidate = cut(limits)
+        trial = project_queue(q, candidate)
+        trials.append(
+            (trial["finish_s"], longest_cuttable(candidate), len(candidate), i)
+        )
+    best = min(
+        trials, key=(lambda trial: (trial[0], trial[3])) if target else None
+    )
+    _, _, _, i = next((trial for trial in trials if trial[0] <= target), best)
     limits = proposals[i]
     if limits:
         cfg["chunk_by_kind"] = {k: round(v / 60, 1) for k, v in limits.items()}

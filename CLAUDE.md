@@ -2577,6 +2577,9 @@ with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 from its lettered subtests (ONLY=56 runs every 56*). With neither
 option given, `cut_for_resources` compares cuts up to the default
 40-minute chunk length and chooses the earliest projected finish.
+It tries cutting singles and clusters independently. If two cuts
+have the same projected finish, it prefers the shorter longest
+job that can still be split.
 `--target-minutes M` takes the first cut projected to finish within M,
 starting with the coarsest. If none meets M, it takes the fastest.
 Use `--chunk-minutes` separately to fix a nominal chunk length.

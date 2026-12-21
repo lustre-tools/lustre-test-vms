@@ -483,6 +483,25 @@ def test_target_prefers_first_meeting_it_and_untargeted_picks_fastest(
     assert int(chosen[0]["id"]) == selected
 
 
+def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
+    q = _queue(tmp_path, [], FakeOps({}), resource_target=85, chunk_minutes=40)
+    q.capacity = sq.suite_schedule.Host(60000, 90, 256, {}, {})
+    fixed = _job("large-scale", ["1"], 2500)
+    fixed["kind"] = "cluster"
+    coarse = _job("sanity", ["1", "2"], 2000)
+    halves = [_job("sanity.1", ["1"], 1000), _job("sanity.2", ["2"], 1000)]
+
+    def cut(limits):
+        return (
+            [fixed, *halves]
+            if limits == {"single": 1200.0}
+            else [fixed, coarse]
+        )
+
+    assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
+    assert q.cfg["chunk_by_kind"] == {"single": 20.0}
+
+
 class TestWorkers:
     def test_resource_forecast_follows_the_ready_fork_kind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
