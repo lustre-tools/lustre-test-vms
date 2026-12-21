@@ -1363,6 +1363,7 @@ def smp_args(
     shared: bool = False,
     host_node: int = -1,
     shared_backend: str = shmrdma.SHARED_RAM_BACKEND,
+    host_policy: str = "bind",
 ) -> list[str]:
     """-smp, -m and, for a simulated NUMA layout, -numa arguments.
 
@@ -1380,7 +1381,7 @@ def smp_args(
     backend = shared_backend if shared else "memory-backend-ram"
     share = ",share=on" if shared else ""
     if host_node >= 0:
-        share += f",host-nodes={host_node},policy=bind"
+        share += f",host-nodes={host_node},policy={host_policy}"
     if nodes <= 1:
         if shared or host_node >= 0:
             return [
@@ -2736,7 +2737,7 @@ def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
     }
     whpx.prepare_memory_check()
     return WhpxLaunch(
-        whpx.accel(disable_nesting=vm.disable_nesting),
+        whpx.accel(disable_nesting=vm.disable_nesting, arch=vm.arch),
         whpx.qemu_features(),
         boot_args,
         kernel,
@@ -2758,10 +2759,7 @@ def _start_qemu_whpx(
 
     features, shm_endpoints = plan.features, plan.shm_endpoints
     mtu = f",host_mtu={whpx.GUEST_MTU}"
-    machine = whpx.MACHINE
     backend = "memory-backend-win32-shared"
-    if shm_endpoints and vm.numa_nodes <= 1:
-        machine += ",memory-backend=ram0"
 
     def shm_device(socket: str) -> str:
         pipe, pid = shm_endpoints[socket]
@@ -2779,15 +2777,15 @@ def _start_qemu_whpx(
         return f",bus={p2p.rdma_bus}" if p2p and p2p.near == nic else ""
 
     qemu_args = [
-        whpx.qemu_binary(),
+        whpx.qemu_binary(vm.arch),
         "-name",
         vm.name,
         "-machine",
-        machine,
+        whpx.machine(vm, features),
         "-accel",
         plan.accel,
         "-cpu",
-        "host",
+        "cortex-a57" if whpx.uses_tcg(vm.arch) else "host",
         *smp_args(
             vm.vcpus,
             vm.mem,
@@ -2795,6 +2793,8 @@ def _start_qemu_whpx(
             vm.numa_dist,
             shared=bool(shm_endpoints),
             shared_backend=backend,
+            host_node=whpx.memory_node(vm, features),
+            host_policy="preferred",
         ),
         *(p2p.args if p2p else []),
         "-kernel",

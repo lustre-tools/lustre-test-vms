@@ -12,11 +12,11 @@ set -euo pipefail
 
 QEMU_TAG=v11.2.0
 # Bump with any change to the patches or the build; whpx.py names it.
-BUILD=3
+BUILD=4
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot snapshot-pmu shmrdma pause-clock direct-file-io"
-FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover"
+FEATURES+=" shmrdma-regions shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover aarch64-tcg win32-numa"
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "${1:-.}" && pwd)
@@ -57,7 +57,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 	--env "LTVM_QEMU_BUILD_JOBS=${LTVM_QEMU_BUILD_JOBS:-8}" "$image" bash -euc '
 	mkdir build && cd build
 	../configure --cross-prefix=x86_64-w64-mingw32- \
-		--target-list=x86_64-softmmu --enable-whpx --enable-slirp \
+		--target-list=x86_64-softmmu,aarch64-softmmu --enable-whpx --enable-slirp \
 		--disable-docs --disable-sdl --disable-gtk --disable-opengl \
 		--disable-rust --disable-werror --disable-guest-agent \
 		--disable-tools --with-pkgversion="ltvm '"$VERSION $build_id"'" \
@@ -68,7 +68,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 	# The DLLs the executable loads, found by walking its imports.
 	bundle=/work/bundle
 	mkdir -p $bundle
-	cp /work/stage/qemu/qemu-system-x86_64.exe $bundle/
+	cp /work/stage/qemu/qemu-system-{x86_64,aarch64}.exe "$bundle/"
 	x86_64-w64-mingw32-gcc -O2 -std=gnu11 -static -pthread \
 		-o "$bundle/shmrdmad.exe" /work/shmrdma/daemon/shmrdmad.c \
 		-lws2_32 -ladvapi32
@@ -77,7 +77,7 @@ podman run --rm -v "$work:/work:z" -w /work/qemu \
 	# Built with QEMU rather than taken from the sysroot (libslirp).
 	find /work/stage /work/qemu/build/subprojects -name "*.dll" -exec cp -n {} $bundle/ \;
 	sysroot=/usr/x86_64-w64-mingw32/sys-root/mingw/bin
-	todo=($bundle/qemu-system-x86_64.exe $bundle/*.dll)
+	todo=($bundle/qemu-system-{x86_64,aarch64}.exe $bundle/*.dll)
 	while ((${#todo[@]})); do
 		f=${todo[0]}; todo=("${todo[@]:1}")
 		for dll in $(x86_64-w64-mingw32-objdump -p "$f" |
