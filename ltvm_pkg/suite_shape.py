@@ -424,12 +424,19 @@ def shapes_from_args(
     return out
 
 
-def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
+def fit(
+    suite: str,
+    name: str,
+    shapes: dict[str, dict[str, Any]],
+    *,
+    suite_osts: bool = True,
+    suite_mem: bool = True,
+) -> str:
     """The shape *suite* runs on in place of shape *name*: *name* if it
     has the OSTs SUITE_OSTS asks, else a copy with them (a cluster's
     spread over its OSS hosts), added to *shapes* as `<name>-osts<N>`.
     A single-VM suite may also ask for a memory floor in SUITE_MEM."""
-    want = SUITE_OSTS.get(suite, 0)
+    want = SUITE_OSTS.get(suite, 0) if suite_osts else 0
     shape = shapes[name]
     hosts = int(shape.get("oss") or 1) if shape["kind"] == CLUSTER else 1
     per = -(-want // hosts)
@@ -438,7 +445,11 @@ def fit(suite: str, name: str, shapes: dict[str, dict[str, Any]]) -> str:
         larger = {**shape, "osts": per}
         if shapes.setdefault(name, larger) != larger:
             raise ShapeError(f"shape {name} is defined, as something else")
-    return _fit_memory(name, SUITE_MEM.get(suite, 0), shapes)
+    return (
+        _fit_memory(name, SUITE_MEM.get(suite, 0), shapes)
+        if suite_mem
+        else name
+    )
 
 
 _NEED_RE = re.compile(r"^(mem|mdts|osts|disk)(>=|<=)([0-9]+[MG]?)$")
@@ -487,17 +498,24 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
 
 
 def subtest_shape(
-    suite: str, test: str, name: str, shapes: dict[str, dict[str, Any]]
+    suite: str,
+    test: str,
+    name: str,
+    shapes: dict[str, dict[str, Any]],
+    *,
+    items: list[tuple[str, str, str]] | None = None,
 ) -> str | None:
     """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
     added to *shapes* when new; None when it has none, its shape is a
     cluster, or its shape already meets it.  A memory floor at or above
     the shape's memory still gives *name* back, so the subtest runs in
     a job of its own on a fresh VM."""
-    need = SUBTEST_NEEDS.get(suite, {}).get(test)
-    if need is None or shapes[name]["kind"] != SINGLE:
+    if shapes[name]["kind"] != SINGLE:
         return None
-    items = parse_need(need)
+    if items is None:
+        items = parse_need(SUBTEST_NEEDS.get(suite, {}).get(test, ""))
+    if not items:
+        return None
     fit = fit_need(name, items, shapes)
     if fit is None and any(
         k == "mem"
@@ -560,10 +578,17 @@ def fit_need(
             parts.append(slug or CLUSTER)
     if not parts:
         return None
+    return register_shape(shapes, f"{name}-{'-'.join(parts)}", want)
+
+
+def register_shape(
+    shapes: dict[str, dict[str, Any]], stem: str, want: dict[str, Any]
+) -> str:
+    """Reuse an identical shape, or add it with a unique name."""
     for other, spec in shapes.items():
         if spec == want:
             return other
-    stem = out = f"{name}-{'-'.join(parts)}"
+    out = stem
     n = 1
     while shapes.setdefault(out, want) != want:
         n += 1
