@@ -3,6 +3,7 @@ set -euo pipefail
 
 version=$1
 jobs=$2
+package=$4
 arch=$(uname -m)
 if [[ -n ${3:-} && $arch != "$3" ]]; then
 	echo "QEMU builder is $arch, expected $3" >&2
@@ -15,7 +16,8 @@ case "$ID" in
 		apt-get update -qq
 		apt-get install -y --no-install-recommends build-essential \
 			python3-venv ninja-build pkg-config libglib2.0-dev \
-			libpixman-1-dev libfdt-dev libcap-ng-dev bison flex xz-utils
+			libpixman-1-dev libfdt-dev libcap-ng-dev libslirp-dev \
+			bison flex patch xz-utils
 		if [[ $VERSION_ID == 22.04 || $VERSION_ID == 12 ]]; then
 			python3 -m venv /tmp/qemu-python
 			/tmp/qemu-python/bin/pip install uv==0.9.26
@@ -34,12 +36,14 @@ case "$ID" in
 		fi
 		dnf install -y --enablerepo="$repo" "$compiler" make python3.12 \
 			python3.12-pip ninja-build pkgconf-pkg-config glib2-devel \
-			pixman-devel libfdt-devel libcap-ng-devel bison flex xz \
+			pixman-devel libfdt-devel libcap-ng-devel libslirp-devel \
+			bison flex patch xz \
 			bzip2 tar gzip zlib-devel
 		;;
 esac
 
 tar -xJf "/input/qemu-$version.tar.xz" -C /tmp
+patch -d "/tmp/qemu-$version" -p1 < /input/private-reporting.patch
 if [[ $ID == rocky && ${VERSION_ID%%.*} == 8 ]]; then
 	# EL8's glib2 is older than QEMU's minimum.
 	export PATH="/opt/rh/gcc-toolset-14/root/usr/bin:$PATH"
@@ -84,6 +88,7 @@ cd /tmp/qemu-build
 "/tmp/qemu-$version/configure" --prefix=/opt/qemu --sysconfdir=/etc \
 	--target-list=x86_64-softmmu,aarch64-softmmu \
 	--without-default-features --enable-tools --enable-pixman \
+	--with-pkgversion="$package" --enable-slirp \
 	--enable-kvm --enable-tcg --enable-vhost-kernel --enable-vhost-net \
 	--enable-vhost-user --enable-fdt=system --enable-cap-ng \
 	--disable-docs

@@ -1704,6 +1704,42 @@ class TestVerifyReportsNat:
 
 
 class TestPackagedLinuxQemu:
+    @pytest.mark.parametrize("revision", ["", "current", "other"])
+    def test_requires_the_patched_package(
+        self, tmp_path, monkeypatch, revision
+    ):
+        import ltvm_pkg.host_setup as hs
+
+        package = {
+            "": "",
+            "current": f" ({hs.QEMU_PACKAGE})",
+            "other": " (other)",
+        }
+        for name in (
+            "share/qemu/bios-256k.bin",
+            "share/qemu/linuxboot_dma.bin",
+            "share/qemu/efi-virtio.rom",
+            "libexec/qemu-bridge-helper",
+        ):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+        def run(argv, **kw):
+            output = (
+                f"QEMU emulator version {hs.QEMU_SOURCE_VERSION}{package[revision]}"
+                if argv[-1] == "--version"
+                else "q35 PC\nvirt ARM\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        monkeypatch.setattr(hs, "_run_quiet", run)
+        if revision == "current":
+            hs._validate_linux_qemu(tmp_path)
+        else:
+            with pytest.raises(RuntimeError, match="is not QEMU"):
+                hs._validate_linux_qemu(tmp_path)
+
     def test_qemu_only_private_prefix(self, tmp_path, monkeypatch):
         import ltvm_pkg.host_setup as hs
 

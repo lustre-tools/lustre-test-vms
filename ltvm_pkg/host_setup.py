@@ -31,7 +31,9 @@ from .qemu_config import (
     LINUX_BUILD_IMAGES,
     LINUX_CURRENT,
     QEMU_MACOS_VERSION,
+    QEMU_PACKAGE,
     QEMU_PREFIX,
+    QEMU_SOURCE_VERSION,
     QEMU_VERSION,
     linux_asset,
     qemu_bin_dir,
@@ -867,7 +869,8 @@ def _validate_linux_qemu(prefix: Path) -> None:
                     f"Cannot run packaged {tool}: {version.stderr.strip()}"
                 )
             if not re.search(
-                rf"version {re.escape(QEMU_VERSION)}\b", version.stdout
+                rf"version {re.escape(QEMU_SOURCE_VERSION)}\b.*\({re.escape(QEMU_PACKAGE)}\)",
+                version.stdout,
             ):
                 raise RuntimeError(
                     f"Packaged {tool} is not QEMU {QEMU_VERSION}"
@@ -2244,6 +2247,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "libpixman-1-0",
                         "libfdt1",
                         "libcap-ng0",
+                        "libslirp0",
                         no_recommends=True,
                     )
                 else:
@@ -2253,6 +2257,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "pixman",
                         "libfdt",
                         "libcap-ng",
+                        "libslirp",
                         no_recommends=True,
                     )
             _validate_linux_qemu(stage)

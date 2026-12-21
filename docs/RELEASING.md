@@ -425,4 +425,7 @@ Upload both files for each distro and host architecture to the
 `qemu-<version>` GitHub release before shipping the ltvm update. The
 installer checks the companion digest and tests the staged binaries before
 activating the package. When bumping Linux QEMU, update the version and
-the upstream tarball digest together in `ltvm_pkg/qemu_config.py`.
+the upstream tarball digest together in `ltvm_pkg/qemu_config.py`. Bump
+the package revision for changes to the Linux patches or build options.
+The private RAM page reporting patch is Linux specific and is enabled
+only for forked suite workers.
