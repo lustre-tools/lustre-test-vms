@@ -35,6 +35,7 @@ import functools
 import hashlib
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -1436,7 +1437,29 @@ def build_relay() -> Path:
     return relay
 
 
+def _store_helper_user() -> pwd.struct_passwd | None:
+    from .rootless import sudo_user
+
+    if os.geteuid() != 0:
+        return None
+    user = sudo_user()
+    if user is None or user.pw_uid == 0:
+        raise WhpxError(
+            "WHPX helpers require an unprivileged ltvm user. "
+            "Run ltvm from that user's account."
+        )
+    return user
+
+
 def _detached(argv: list[str], log: Path) -> subprocess.Popen[bytes]:
+    user = _store_helper_user()
+    credentials: dict[str, Any] = {}
+    if user is not None:
+        credentials = {
+            "user": user.pw_uid,
+            "group": user.pw_gid,
+            "extra_groups": os.getgrouplist(user.pw_name, user.pw_gid),
+        }
     with open(log, "ab") as out:
         return subprocess.Popen(
             argv,
@@ -1445,6 +1468,7 @@ def _detached(argv: list[str], log: Path) -> subprocess.Popen[bytes]:
             stderr=out,
             start_new_session=True,
             cwd=_interop_cwd(),
+            **credentials,
         )
 
 
@@ -1612,6 +1636,13 @@ def _relay_process(port: int) -> tuple[int, list[str]] | None:
         ):
             return int(proc.name), args
     return None
+
+
+def _relay_is_privileged(pid: int) -> bool:
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("Uid:"):
+            return "0" in line.split()[1:]
+    raise WhpxError(f"cannot read the uid of WHPX relay process {pid}")
 
 
 def _network_guests(port: int) -> tuple[list[str], list[str], list[str]]:
@@ -1817,6 +1848,7 @@ def network_upgrade_pending() -> bool:
 
 def ensure_network() -> str | None:
     """Start the switch and its uplink to ltvm's bridge, if not running."""
+    _store_helper_user()
     port = switch_port()
     revision = _network_revision()
     tap = Path("/sys/class/net") / f"ltvm-whpx{port}"
@@ -1827,7 +1859,17 @@ def ensure_network() -> str | None:
             raise WhpxError(
                 f"Windows guest socket path is too long: {guest_win}"
             )
+        relay = _relay_process(port)
+        if relay is not None and _relay_is_privileged(relay[0]):
+            raise WhpxError(
+                f"stop the existing root-run WHPX relay on port {port} "
+                "before starting guests with an unprivileged relay"
+            )
         if guest.exists() and _uplink_up(port, tap, revision):
+            if relay is None:
+                raise WhpxError(
+                    f"cannot identify the WHPX relay on port {port}"
+                )
             return guest_win
         listening = _listening(port)
         existing = _switch_process(port) if listening else None
@@ -1839,7 +1881,6 @@ def ensure_network() -> str | None:
         if existing is None or not existing[1].rstrip('"').endswith(
             f" {revision}"
         ):
-            relay = _relay_process(port)
             legacy_switch = existing is not None and guest_win not in existing[
                 1
             ].replace("\\", "/")
@@ -1893,6 +1934,8 @@ def ensure_network() -> str | None:
         relay_exe = (
             build_relay() if previous or not _relay_running(port) else None
         )
+        if relay_exe is None and relay is None:
+            raise WhpxError(f"cannot identify the WHPX relay on port {port}")
         if previous:
             _stop_previous_network(port, *previous)
         started = []

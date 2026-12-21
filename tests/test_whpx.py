@@ -60,6 +60,12 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+@pytest.fixture
+def unprivileged_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(whpx, "_store_helper_user", _returns(None))
+    monkeypatch.setattr(whpx, "_relay_is_privileged", _returns(False))
+
+
 def _vm(**kw: Any) -> VMInfo:
     fields: dict[str, Any] = {
         "name": "co1-single",
@@ -909,9 +915,76 @@ def test_previous_uplink_accepts_authenticated_pipe_relay(
     assert whpx._previous_uplink(44901, (123, args))
 
 
+@pytest.mark.parametrize("mode", ["plain", "sudo", "root"])
+def test_switch_helper_exec_uses_unprivileged_identity(
+    store: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    argv = [str(store / "ltvm-taprelay"), "ltvm-whpx44900", "44900"]
+    log = store / "relay.log"
+    calls = []
+    monkeypatch.setattr(
+        whpx.os, "geteuid", _returns(1000 if mode == "plain" else 0)
+    )
+    monkeypatch.setattr(
+        "ltvm_pkg.rootless.sudo_user",
+        _returns(
+            SimpleNamespace(pw_name="caller", pw_uid=1000, pw_gid=1000)
+            if mode == "sudo"
+            else None
+        ),
+    )
+    monkeypatch.setattr(whpx.os, "getgrouplist", _returns([1000, 1234]))
+    monkeypatch.setattr(
+        whpx.subprocess, "Popen", lambda args, **kw: calls.append((args, kw))
+    )
+
+    if mode == "root":
+        with pytest.raises(whpx.WhpxError, match="unprivileged.*user"):
+            whpx._detached(argv, log)
+        assert not calls
+    else:
+        whpx._detached(argv, log)
+        [(args, kwargs)] = calls
+        assert args == argv
+        credentials = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("user", "group", "extra_groups")
+        }
+        assert credentials == (
+            {"user": 1000, "group": 1000, "extra_groups": [1000, 1234]}
+            if mode == "sudo"
+            else {}
+        )
+
+
+def test_network_refuses_an_existing_root_relay(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whpx.os, "geteuid", _returns(1000))
+    guest = store / "guest-socket"
+    guest.touch()
+    monkeypatch.setattr(whpx, "_guest_socket", _returns(guest))
+    monkeypatch.setattr(whpx, "win_path", _returns("C:/store/guest/s"))
+    monkeypatch.setattr(whpx, "_uplink_up", _returns(True))
+    monkeypatch.setattr(whpx, "_relay_process", _returns((456, ["relay"])))
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path: (
+            "Uid:\t0\t0\t0\t0\n" if path == Path("/proc/456/status") else ""
+        ),
+    )
+    with pytest.raises(whpx.WhpxError, match="root-run WHPX relay"):
+        whpx.ensure_network()
+
+
 @pytest.mark.parametrize("busy", [True, False])
 def test_switch_upgrade_waits_for_guests(
-    store: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+    store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    busy: bool,
+    unprivileged_network: None,
 ) -> None:
     switch = (123, "ltvm-vswitch.exe 44900")
     relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
@@ -956,6 +1029,7 @@ def test_legacy_network_recovers_each_lost_helper(
     monkeypatch: pytest.MonkeyPatch,
     switch_lost: bool,
     relay_lost: bool,
+    unprivileged_network: None,
 ) -> None:
     switch = (123, "ltvm-vswitch.exe 44900")
     relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
@@ -995,7 +1069,7 @@ def test_legacy_network_recovers_each_lost_helper(
 
 
 def test_unreadable_live_guest_preserves_transport(
-    store: Path, monkeypatch: pytest.MonkeyPatch
+    store: Path, monkeypatch: pytest.MonkeyPatch, unprivileged_network: None
 ) -> None:
     vm = _vm(pid=4213)
     vm.save()
@@ -1041,7 +1115,7 @@ def test_failed_legacy_recovery_reaps_only_new_helpers(
 
 
 def test_failed_switch_upgrade_cleans_up_partial_replacement(
-    store: Path, monkeypatch: pytest.MonkeyPatch
+    store: Path, monkeypatch: pytest.MonkeyPatch, unprivileged_network: None
 ) -> None:
     switch = (123, "ltvm-vswitch.exe 44900")
     relay = (456, ["ltvm-taprelay", "ltvm-whpx0", "44900"])
