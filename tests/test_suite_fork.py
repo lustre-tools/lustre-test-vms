@@ -565,6 +565,19 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     assert not directory.exists()
 
 
+def test_cache_uses_direct_link_when_the_original_can_be_linked(tmp_path):
+    original = tmp_path / "image.ext4"
+    original.touch()
+    template = tmp_path / "cache" / "template"
+    template.mkdir(parents=True)
+    base = template / "base1.ext4"
+
+    vm_fork._freeze_base(str(original), base)
+
+    assert original.samefile(base)
+    assert not (template.parent / "bases").exists()
+
+
 def test_cache_copies_a_base_once_when_the_original_cannot_be_linked(
     tmp_path, monkeypatch
 ):

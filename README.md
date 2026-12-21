@@ -967,8 +967,9 @@ queue keeps its saved setting unless given `--no-fork`. Standalone
 
 On a cold queue, eligible jobs wait for their mounted template.
 The queue builds the needed templates in parallel within its VM and
-cluster limits and admits each source at its ordinary disk cost and
-full RAM. The queue uses fork forecasts when the template is ready.
+cluster limits and reserves each source's full RAM, ordinary disks
+and the additional template files. Once the template is ready,
+worker disk forecasts cover its private overlay writes.
 A failed restore returns the job to admission as an ordinary VM.
 The queue cancels preparation when no remaining job needs the template.
 A cluster fork gives all its nodes one private Ethernet segment with

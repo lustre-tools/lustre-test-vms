@@ -25,7 +25,9 @@ def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
 
     def disk(mean: int, spread: int, peak: int) -> resource_estimate.Estimate:
         m = disk_floor.MIB
-        return resource_estimate.Estimate(mean * m, spread * m, peak * m)
+        return resource_estimate.Estimate(
+            mean * m, spread * m, max(mean, peak) * m
+        )
 
     return {
         resource_estimate.ROOT: disk(32 * nodes, 32, 128),

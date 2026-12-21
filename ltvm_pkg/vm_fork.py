@@ -221,6 +221,7 @@ def _disk(index: int) -> str:
 def _freeze_base(image: str, base: Path) -> None:
     try:
         os.link(image, base)
+        return
     except OSError as e:
         if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
             raise
