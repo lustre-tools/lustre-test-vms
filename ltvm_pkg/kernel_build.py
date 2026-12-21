@@ -889,6 +889,7 @@ def _ensure_container_image(
     checkout of a user, so inspecting it afterwards can name another's.
     Each build writes it, so the last one, the image returned, wins.
     """
+    target_config.note_build_inputs("container")
     iid_args = ["--iidfile", str(iidfile)] if iidfile is not None else []
     from .target_config import DEFAULT_VARIANT, build_container_tag
 
@@ -1144,6 +1145,7 @@ def _finalize_kernel_build(
     full_name: str,
     lustre_target: str,
     patches_applied: int,
+    ib_opt_out: bool,
     extra_meta: dict[str, Any],
     extra_hash: bytes = b"",
 ) -> dict[str, object]:
@@ -1212,7 +1214,7 @@ def _finalize_kernel_build(
         # matches the vmcore it is about to be paired with.
         "kernel_build_id": kernel_build_id,
         "config_overlay_missed": overlay_missed,
-        "infiniband_opt_out": infiniband_opt_out(target_config),
+        "infiniband_opt_out": ib_opt_out,
         "built_at": datetime.now(timezone.utc).isoformat(),
         **extra_meta,
     }
@@ -1276,6 +1278,10 @@ def _build_kernel_upstream(
     cache_dir = target_config.output_dir / "cache"
     tarball = uk.download_tarball(rel, cache_dir)
 
+    target_config.note_build_inputs(
+        "kernel", kernel=spec, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     image_tag = _ensure_kernel_builder(target_config)
 
     kernel_out = target_config.output_dir / "kernels" / full_name
@@ -1333,6 +1339,7 @@ def _build_kernel_upstream(
         full_name,
         spec,
         patches_applied=0,
+        ib_opt_out=ib_opt_out,
         extra_meta={
             "upstream_version": rel.version,
             "upstream_source": rel.source,
@@ -1371,6 +1378,8 @@ def _build_kernel_deb(
     full_name = lustre_target
     log.info("Kernel output directory: kernels/%s", full_name)
 
+    target_config.note_build_inputs("kernel", kernel=lustre_target)
+    ib_opt_out = infiniband_opt_out(target_config)
     # Ensure container image
     image_tag = _ensure_kernel_builder(target_config)
 
@@ -1433,6 +1442,7 @@ def _build_kernel_deb(
         full_name,
         lustre_target,
         patches_applied=0,
+        ib_opt_out=ib_opt_out,
         extra_meta={"deb_source": deb_source},
     )
 
@@ -1631,6 +1641,10 @@ def _build_kernel_suse(
         config_url, cache_dir / f"suse-config-{tag}-{target_config.arch}"
     )
 
+    target_config.note_build_inputs(
+        "kernel", kernel=lustre_target, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     image_tag = _ensure_kernel_builder(target_config)
 
     kernel_out = target_config.output_dir / "kernels" / full_name
@@ -1689,6 +1703,7 @@ def _build_kernel_suse(
         full_name,
         lustre_target,
         patches_applied=len(lustre_patches),
+        ib_opt_out=ib_opt_out,
         extra_meta={"suse_tag": tag, "suse_source": tree_url},
         extra_hash=extra_hash,
     )
@@ -1799,6 +1814,10 @@ def _build_kernel_srpm(
             raise diag from None
         raise
 
+    target_config.note_build_inputs(
+        "kernel", kernel=lustre_target, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     # Ensure container image
     image_tag = _ensure_kernel_builder(target_config)
 
@@ -1876,6 +1895,7 @@ def _build_kernel_srpm(
         full_name,
         lustre_target,
         patches_applied=len(lustre_patches),
+        ib_opt_out=ib_opt_out,
         extra_meta={
             "srpm": target_info["srpm"],
             "lnxmaj": target_info["lnxmaj"],

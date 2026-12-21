@@ -333,6 +333,26 @@ class TestDoBuildContainer:
         assert meta["target"] == "rocky9"
         assert "input_hash" in meta
 
+    def test_dockerfile_edited_during_the_build(
+        self, tmp_targets: Path
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+        from ltvm_pkg import cli as cli_mod
+
+        tc = _make_tc(tmp_targets)
+        with (
+            patch.object(cfg, "TARGETS_DIR", tmp_targets / "targets"),
+            patch("ltvm_pkg.kernel_build.Superseded"),
+            patch("ltvm_pkg.kernel_build.subprocess.run") as podman,
+        ):
+            want = tc.input_hash("container")
+            podman.side_effect = lambda *a, **kw: (
+                tc.target_dir / "container.Dockerfile"
+            ).write_text("FROM edited\n")
+            cli_mod._do_build_container(tc)
+        meta = json.loads((tc.container_output_dir() / "meta.json").read_text())
+        assert meta["input_hash"] == want
+
 
 # ---------------------------------------------------------------------------
 # cmd_build_kernel -- happy path + missing-tree error

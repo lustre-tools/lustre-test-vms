@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -158,3 +159,38 @@ class TestOutgoingVmlinux:
         assert [f.name for f in kdir.glob("vmlinux-*")] == [
             f"vmlinux-{'02' * 20}"
         ]
+
+
+class TestInputsEditedDuringTheBuild:
+    """meta.json records the inputs the build read, not the ones there
+    when it ended."""
+
+    def test_kernel_config(self, builder: Builder) -> None:
+        kdir = builder.build()
+        want = json.loads((kdir / "meta.json").read_text())
+        frag = cfg.TARGETS_DIR / "common" / "kernel-config.fragment"
+        builder.during = lambda: frag.write_text("CONFIG_EDITED=y\n")
+        builder.build()
+        got = json.loads((kdir / "meta.json").read_text())
+        assert got["input_hash"] == want["input_hash"]
+        assert got["input_components"] == want["input_components"]
+        # so the next build takes the edit
+        builder.during = lambda: None
+        builder.build(force=False)
+        got = json.loads((kdir / "meta.json").read_text())
+        assert got["input_hash"] != want["input_hash"]
+
+    def test_container_a_kernel_is_built_in(self, builder: Builder) -> None:
+        want = builder.tc.input_hash("container")
+        df = builder.tc.target_dir / "container.Dockerfile"
+        builder.during = lambda: df.write_text("FROM edited\n")
+        kdir = builder.build()
+        got = json.loads((kdir / "meta.json").read_text())
+        assert got["container_input_hash"] == want
+
+    def test_infiniband_opt_out(self, builder: Builder) -> None:
+        frag = cfg.TARGETS_DIR / "common" / "kernel-config.fragment"
+        builder.during = lambda: frag.write_text("CONFIG_INFINIBAND=n\n")
+        kdir = builder.build()
+        got = json.loads((kdir / "meta.json").read_text())
+        assert got["infiniband_opt_out"] is False
