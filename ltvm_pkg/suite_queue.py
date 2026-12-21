@@ -75,6 +75,7 @@ from . import (
     mem_pool,
     mem_watch,
     mount_state,
+    page_reporting,
     qemu_run,
     queue_share,
     random_order,
@@ -4117,18 +4118,21 @@ class Queue:
             if resource_key[2] == disk_usage.TEMPLATE and machine is not None:
                 machine = replace(machine, snap_dir=machine.root_dir)
         forked = resource_key[2] == disk_usage.FORK
+        source = resource_key[2] == disk_usage.TEMPLATE
+        pooled_working_set = bool(
+            (forked or source)
+            and self.capacity.pool is not None
+            and resource_estimate.MEMORY in forecast
+        )
         template = (
             self.templates.get(self.fork_ready.get(self.fork_group(j), ""))
-            if forked
+            if forked and not pooled_working_set
             else None
         )
         if template is not None:
             mem = template.working_mb
-        elif forked and rec is not None:
+        elif forked and rec is not None and not pooled_working_set:
             mem = int(rec.get("fork_working_mb") or mem)
-        source = active in self.fork_sources or (
-            active is None and self.fork_group(j) in self.fork_pending
-        )
         demand = self.capacity.demand(
             kind,
             nodes,
@@ -4137,7 +4141,14 @@ class Queue:
             forked or source or unmerged(self.cfg, kind),
             machine,
             forecast,
+            pool_unmerged=pooled_working_set,
         )
+        if active and self.capacity.held:
+            names = (rec or {}).get("resource_nodes") or suite_shape.node_names(
+                active, spec
+            )
+            held = sum(self.capacity.held.get(name, 0) for name in names)
+            demand = replace(demand, mem=max(demand.mem, held))
         mount = suite_plan.MOUNT_JOB_SECONDS
         reuse = mount - float(j.get("setup", mount))
         if vm and rec and rec.get("mounted") == run_key(j):
@@ -4710,6 +4721,7 @@ class DiskWatch:
         self.reserve_dir = disk_reserve.reserve_dir()
         self.reservation: disk_reserve.Reservation | None = None
         self.history = disk_usage.History()
+        self.page_reporting = page_reporting.site_default()
         packing = mem_packing.settings()
         self.eviction_limit = (
             packing.evictions if packing else mem_packing.DEFAULT_EVICTIONS
@@ -4773,10 +4785,18 @@ class DiskWatch:
             selected,
             kind=disk_usage.ORDINARY if kind == disk_usage.TEMPLATE else kind,
         )
+        spec = self.q.ops.spec(shape)
         if kind == disk_usage.FORK:
-            return {**disk_usage.fork_prior(self.q.ops.spec(shape)), **learned}
-        if not learned and self.history.estimate(key, selected) is None:
-            return disk_usage.queue_prior(self.q.ops.spec(shape), self.q.cfg)
+            learned = {**disk_usage.fork_prior(spec), **learned}
+        elif not learned and self.history.estimate(key, selected) is None:
+            learned = disk_usage.queue_prior(spec, self.q.cfg)
+        if self.page_reporting and (
+            memory := disk_usage.queue_memory(spec, self.q.cfg, kind)
+        ):
+            if kind == disk_usage.TEMPLATE:
+                learned[resource_estimate.MEMORY] = memory
+            else:
+                learned.setdefault(resource_estimate.MEMORY, memory)
         return learned
 
     def forecast_fields(

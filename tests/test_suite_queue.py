@@ -506,6 +506,29 @@ class TestWorkers:
     def test_resource_forecast_follows_the_ready_fork_kind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+    def test_fork_demand_uses_pss_forecast_and_respects_live_growth(
+        self, tmp_path
+    ):
+        job = _job("sanity", ["1"], 100)
+        job["fork_group"] = "group"
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
+        q.disk = sq.DiskWatch(q, 0)
+        q.disk.page_reporting = True
+        q.fork_ready["group"] = "digest"
+        packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
+        pool = sq.mem_pool.plan(10000, 2000, [], [], [], packing, True)
+        q.capacity = sq.suite_schedule.Host(
+            8000, 4, 10, {}, {}, packing, pool, held={"tt-q1": 940}
+        )
+
+        demand = q.scheduled_job(job).demand
+        assert demand.mem == 680
+        assert demand.spreads == (260.0,)
+
+        rec = q.vm_record("tt-q1", 1)
+        rec.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
+        assert q.scheduled_job(job, active="tt-q1").demand.mem == 940
+
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)

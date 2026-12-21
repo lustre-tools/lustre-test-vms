@@ -20,6 +20,30 @@ FORK = "fork"
 TEMPLATE = "template"
 
 
+def queue_memory(
+    spec: dict[str, Any], cfg: dict[str, Any], kind: str
+) -> resource_estimate.Estimate | None:
+    """PSS, including resident template pages, for standard queue guests."""
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    nodes, _, memory = suite_shape.size(spec)
+    if (
+        not 1536 <= memory / nodes <= 2560
+        or cfg.get("zfs")
+        or cfg.get("no_ksm")
+        or cfg.get("cluster_create_opts" if cluster else "create_opts")
+        or suite_shape.uses_snapshots(cfg, spec)
+    ):
+        return None
+    mean, spread = {
+        ORDINARY: (530, 225) if cluster else (720, 240),
+        FORK: (400, 100) if cluster else (680, 260),
+        TEMPLATE: (1152, 180),
+    }[kind]
+    return resource_estimate.Estimate(
+        mean * nodes, spread * math.sqrt(nodes), memory
+    )
+
+
 def queue_prior(
     spec: dict[str, Any], cfg: dict[str, Any]
 ) -> dict[str, resource_estimate.Estimate]:
