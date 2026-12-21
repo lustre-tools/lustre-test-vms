@@ -699,6 +699,16 @@ def _needs_reconfigure(
     ):
         print("  Kernel config changed, reconfiguring")
         return True
+    # Nor does the config show an edited kernel patch, which can change
+    # the exports the probes look for.
+    symvers = _hash_file(Path(build_tree) / "Module.symvers")
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if symvers and (
+        not stamp_symvers.exists()
+        or stamp_symvers.read_text().strip() != symvers
+    ):
+        print("  Kernel ABI changed, reconfiguring")
+        return True
     if stamp_server.exists():
         prev_server = stamp_server.read_text().strip()
         if prev_server != str(enable_server):
@@ -1383,6 +1393,7 @@ def _build_in_container(
         if warning := stale_tags_warning(lustre_tree, version):
             print(warning)
     kconfig_used = _hash_file(build_tree / ".config")
+    symvers_hash = _hash_file(build_tree / "Module.symvers")
     vmlinux = _vmlinux_for_btf(build_tree)
     vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
     stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{_stamp_suffix(target, arch)}"
@@ -2130,10 +2141,14 @@ fi""")
     suffix = _stamp_suffix(target, arch)
     (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
     stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
-    if kconfig_used != _hash_file(build_tree / ".config") or (
-        vmlinux_used and vmlinux_used != vmlinux_id(build_tree)
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if (
+        kconfig_used != _hash_file(build_tree / ".config")
+        or symvers_hash != _hash_file(build_tree / "Module.symvers")
+        or (vmlinux_used and vmlinux_used != vmlinux_id(build_tree))
     ):
         stamp_kconfig.unlink(missing_ok=True)
+        stamp_symvers.unlink(missing_ok=True)
         stamp_vmlinux.unlink(missing_ok=True)
         if not compile_only:
             # it was installed over: nothing may ship or take it as fresh
@@ -2148,6 +2163,10 @@ fi""")
         stamp_kconfig.write_text(kconfig_used + "\n")
     else:
         stamp_kconfig.unlink(missing_ok=True)
+    if symvers_hash:
+        stamp_symvers.write_text(symvers_hash + "\n")
+    else:
+        stamp_symvers.unlink(missing_ok=True)
     if vmlinux_used:
         stamp_vmlinux.write_text(vmlinux_used + "\n")
     else:
@@ -2188,7 +2207,6 @@ fi""")
     #   lustre_modules_sha256 -- the *Lustre* modules just staged.
     #     Changes when Lustre source is rebuilt against an unchanged
     #     kernel, which the symvers hash cannot see.
-    symvers_hash = _hash_file(build_tree / "Module.symvers")
     lustre_hash = _hash_staged_modules(host_staging)
     meta_text = json.dumps(
         {
