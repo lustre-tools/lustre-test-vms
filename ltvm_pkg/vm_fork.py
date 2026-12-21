@@ -32,6 +32,7 @@ RAM = "guest.ram"
 STATE = "devices.state"
 ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
+TEMPLATE_VERSION = 7
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
 _GUEST = r"""
@@ -83,13 +84,12 @@ PY
 if [[ $name != - ]]; then
 	hostnamectl set-hostname "$name"
 	sed -i '/^10\.77\.0\.15[[:space:]]/d' /etc/hosts
-	printf '10.77.0.15 %s\n' "$name" >> /etc/hosts
+	printf '%s %s\n' "$address" "$name" >> /etc/hosts
 	if ! ip link set dev eth0 address "$mac"; then
 		ip link set dev eth0 down
 		ip link set dev eth0 address "$mac"
 		ip link set dev eth0 up
 	fi
-	ip address add "$address/24" dev eth0
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
@@ -386,7 +386,6 @@ class Template:
             pid=0,
             ssh_port=0,
             owner_id=owner,
-            ip=source.ip if link else f"10.77.0.{16 + mac[-1] % 230}",
             mac=source.mac if link else mac.hex(":"),
             image_id=f"{disk.st_size}:{disk.st_mtime_ns}",
             created=int(time.time()),

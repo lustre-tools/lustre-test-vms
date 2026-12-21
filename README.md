@@ -972,7 +972,9 @@ full RAM. The queue uses fork forecasts when the template is ready.
 A failed restore returns the job to admission as an ordinary VM.
 The queue cancels preparation when no remaining job needs the template.
 A cluster fork gives all its nodes one private Ethernet segment with
-the template's internal addresses and NIDs.
+the template's internal addresses and NIDs. A single fork keeps its
+template address inside its own network and gets a separate loopback
+SSH forwarding port.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,

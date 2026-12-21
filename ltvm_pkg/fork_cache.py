@@ -171,6 +171,8 @@ class Cache:
     def _stale(path: Path, stages: dict[str, str]) -> bool:
         try:
             key = vm_fork.Template.load(path).key
+            if key.get("version") != vm_fork.TEMPLATE_VERSION:
+                return True
             for name in ("qemu", "kernel", "image"):
                 if vm_fork.file_id(Path(key[name][0])) != key[name]:
                     return True

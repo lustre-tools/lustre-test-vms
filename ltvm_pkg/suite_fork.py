@@ -257,7 +257,7 @@ def inputs(
             i = create.index(flag)
             create = create[:i] + create[i + 2 :]
     return {
-        "version": 6,
+        "version": vm_fork.TEMPLATE_VERSION,
         "create": create,
         "deploy": deploy,
         "image": vm_fork.file_id(arts.image),

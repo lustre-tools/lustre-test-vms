@@ -526,6 +526,7 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     build.write_bytes(b"old")
     key = {name: vm_fork.file_id(build) for name in ("kernel", "image", "qemu")}
     key["staging"] = None
+    key["version"] = vm_fork.TEMPLATE_VERSION
     digest = vm_fork.template_id(key)
     cache = fork_cache.Cache(tmp_path / "cache")
     directory = cache.root / digest
@@ -816,6 +817,20 @@ def test_cluster_freeze_saves_every_node_before_publishing(
         vm.name: f"fc_name={vm.name}" for vm in vms
     }
     assert all((final / vm.name / vm_fork.STATE).is_file() for vm in vms)
+
+
+def test_single_worker_keeps_the_inherited_nid(tmp_path, monkeypatch):
+    source = VMInfo("vf1-source", "10.77.0.15", mac="02:00:00:00:00:01")
+    (tmp_path / source.name).mkdir()
+    (tmp_path / source.name / vm_fork.ROOT).touch()
+    template = vm_fork.Template(tmp_path, [source], [512], 2, {})
+    monkeypatch.setattr(os, "urandom", lambda n: bytes([2]) * n)
+
+    worker = template._worker(source, "vf1", "queue", None, 512)
+
+    assert worker.ip == source.ip
+    assert worker.mac != source.mac
+    assert worker.name == "vf1"
 
 
 def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
