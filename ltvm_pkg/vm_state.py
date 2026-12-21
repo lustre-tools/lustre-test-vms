@@ -50,17 +50,21 @@ QEMU_BIN = qemu_bin_dir(QEMU_PREFIX)
 QEMU_IMG = str(QEMU_BIN / "qemu-img")
 
 
-def qemu_binary_for_arch(arch: str = "x86_64") -> str:
+def qemu_binary_for_arch(
+    arch: str = "x86_64", *, bin_dir: Path | None = None
+) -> str:
     """Find the emulator in the selected installation."""
     import shutil
 
+    if bin_dir is None:
+        bin_dir = QEMU_BIN
     name = f"qemu-system-{arch}"
-    candidate = QEMU_BIN / name
+    candidate = bin_dir / name
     if (
         arch != "x86_64"
         and not candidate.exists()
         and "LTVM_QEMU_PREFIX" not in os.environ
-        and QEMU_BIN == QEMU_PREFIX / "bin"
+        and bin_dir == QEMU_PREFIX / "bin"
     ):
         return shutil.which(name) or str(candidate)
     return str(candidate)

@@ -813,9 +813,15 @@ def check_kvm(require: bool = True) -> bool:
 # ------------------------------------------------------------------
 
 
-def _qemu_installed_version(arch: str = "x86_64") -> str | None:
+def _qemu_installed_version(
+    arch: str = "x86_64", *, binary: str | None = None
+) -> str | None:
     """Return installed QEMU version string, or None."""
-    qemu = qemu_bin_dir(QEMU_PREFIX) / f"qemu-system-{arch}"
+    qemu = (
+        Path(binary)
+        if binary is not None
+        else qemu_bin_dir(QEMU_PREFIX) / f"qemu-system-{arch}"
+    )
     if not qemu.exists():
         return None
     try:
@@ -844,13 +850,42 @@ def _host_qemu_arch() -> str:
     return {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
 
 
-def _linux_qemu_distro(host: HostInfo) -> str:
+def _linux_qemu_distro(host: HostInfo, arch: str) -> str | None:
+    if arch not in ("x86_64", "aarch64"):
+        return None
     major = host.version.split(".")[0]
     if host.id in ("rocky", "rhel", "centos", "almalinux", "ol"):
-        return f"el{major}"
-    if host.id == "ubuntu":
-        return f"ubuntu{host.version.replace('.', '')}"
-    return f"{host.id}{major}"
+        distro = f"el{major}"
+    elif host.id == "ubuntu":
+        distro = f"ubuntu{host.version.replace('.', '')}"
+    else:
+        distro = f"{host.id}{major}"
+    return distro if distro in LINUX_BUILD_IMAGES else None
+
+
+def linux_qemu_update() -> str | None:
+    """Return the selected native QEMU's version if we package a newer one."""
+    if platform.system() != "Linux":
+        return None
+    try:
+        host = HostInfo()
+    except (OSError, RuntimeError):
+        return None
+    arch = _host_qemu_arch()
+    if _linux_qemu_distro(host, arch) is None:
+        return None
+
+    from .vm_state import qemu_binary_for_arch
+
+    binary = qemu_binary_for_arch(arch, bin_dir=qemu_bin_dir(QEMU_PREFIX))
+    version = _qemu_installed_version(arch, binary=binary)
+    if version is None or version == "unknown":
+        return None
+    if tuple(map(int, version.split("."))) < tuple(
+        map(int, QEMU_VERSION.split("."))
+    ):
+        return version
+    return None
 
 
 def _validate_linux_qemu(prefix: Path) -> None:
@@ -2196,9 +2231,9 @@ def install_image_tools_macos(force: bool = False) -> None:
 
 def install_qemu(host: HostInfo, force: bool = False) -> None:
     """Validate a Linux release in a new directory, then switch future launches."""
-    distro = _linux_qemu_distro(host)
     arch = _host_qemu_arch()
-    if distro not in LINUX_BUILD_IMAGES or arch not in ("x86_64", "aarch64"):
+    distro = _linux_qemu_distro(host, arch)
+    if distro is None:
         raise RuntimeError(
             f"No packaged QEMU {QEMU_VERSION} for {host.pretty_name} ({arch}). "
             f"Linux packages are built for {', '.join(LINUX_BUILD_IMAGES)}."
@@ -2230,6 +2265,12 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
             work = Path(temp)
             stage = work / "package"
             stage.mkdir(mode=0o755)
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                missing = [
+                    tool for tool in ("curl", "tar") if not shutil.which(tool)
+                ]
+                if missing:
+                    _pkg_install(host, *missing, no_recommends=True)
             _fetch_prebuilt_qemu(asset, stage)
             if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
                 if host.pkg_mgr == "apt":
@@ -3815,7 +3856,9 @@ def run_setup(
         _run_setup_macos(steps=steps, force=force)
         return
 
-    if steps == ["qemu"] and QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
+    if steps == ["qemu"]:
+        if QEMU_PREFIX == DEFAULT_QEMU_PREFIX and os.geteuid() != 0:
+            raise RuntimeError("Must run as root")
         install_qemu(HostInfo(), force=force)
         return
     if os.geteuid() != 0:
