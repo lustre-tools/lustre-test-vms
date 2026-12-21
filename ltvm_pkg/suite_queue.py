@@ -48,6 +48,7 @@ import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,7 @@ from . import (
     suite_plan,
     suite_require,
     suite_run,
+    suite_schedule,
     suite_shape,
     vm_claim,
 )
@@ -1210,6 +1212,17 @@ class Queue:
         # job ends.
         self.slots: dict[str, set[int]] = {}
         self.threads: list[threading.Thread] = []
+        self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
+        self.unavailable: set[str] = set()
+        self.resource_scheduling = "resource_target" in self.cfg
+        self.capacity: suite_schedule.Host | None = None
+        self.resource_jobs: dict[
+            tuple[str, str, str],
+            tuple[disk_reserve.Machine, dict[str, resource_estimate.Estimate]],
+        ] = {}
+        self.changed = threading.Event()
+        self.resource_dirty = True
+        self.timing = suite_plan.TimingStore()
         # --snapshots: restores that left a machine stopped, per shape,
         # and the shapes that run without snapshots after too many.
         self.snap_failures: dict[str, int] = {}
@@ -1327,10 +1340,15 @@ class Queue:
         return str(self.ops.spec(shape)["kind"])
 
     def max_of(self, kind: str) -> int:
-        if kind == suite_shape.CLUSTER:
-            n = self.cfg.get("max_clusters")
-            return DEFAULT_MAX_CLUSTERS if n is None else int(n)
-        return int(self.cfg["max_vms"])
+        if not self.dynamic() and "resource_target" in self.cfg:
+            return slots_of(
+                kind,
+                {k: v for k, v in self.cfg.items() if k != "resource_target"},
+            )
+        return slots_of(kind, self.cfg, len(self.jobs()))
+
+    def dynamic(self) -> bool:
+        return self.resource_scheduling
 
     def over_limit(self, kind: str) -> bool:
         """More slots of *kind* run than its limit allows (--set)."""
@@ -1557,7 +1575,9 @@ class Queue:
         them while *vm* waited).  The claim is given back at once, so of
         two creates waiting for one job, one is still made."""
         with self.lock:
-            if self.pending_of(shape) >= self.creating.get(shape, 0):
+            if self.dynamic() or self.pending_of(shape) >= self.creating.get(
+                shape, 0
+            ):
                 return
             self.creating[shape] -= 1
         self.log(f"{vm}: no job left for it; not made")
@@ -1639,10 +1659,13 @@ class Queue:
         if d is None:
             return
         kind = self.kind_of(shape)
+        with self.lock:
+            allocation = self.allocations.get(vm)
+            suite = allocation[0]["suite"] if allocation is not None else None
         since: float | None = None
         with contextlib.ExitStack() as hold:
             while not self.stopping:
-                r = d.admit(vm, shape)
+                r = d.admit(vm, shape, suite)
                 if r.ok:
                     break
                 if self.over_limit(kind):
@@ -2694,6 +2717,8 @@ class Queue:
             self.log(f"{vm}: {job['id']} skipped itself after {took}")
             self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
+        if self.dynamic() and verdict == "done" and not crashed and requested:
+            self.record_timewarp(vm, job, att)
         if verdict == "done":
             fails = len(summary["failures"]) + len(summary["unfinished"])
             kept = (
@@ -3009,7 +3034,10 @@ class Queue:
         makes one of another shape of its kind if that has jobs."""
         vm = self.machine_name(kind, idx)
         up = adopt is not None
-        shape = job_shape(adopt) if adopt is not None else ""
+        allocation = self.allocations.get(vm)
+        planned = allocation[0] if allocation is not None else None
+        starting = adopt if adopt is not None else planned
+        shape = job_shape(starting) if starting is not None else ""
         job = adopt
         failures = errors = 0
         # A job just ended on the machine, which is still up.
@@ -3048,10 +3076,14 @@ class Queue:
                         return
                     up = False
                 if not up:
-                    claimed = self.claim_machine(kind)
-                    if claimed is None:
-                        break
-                    shape = claimed
+                    if self.dynamic():
+                        if planned is None:
+                            break
+                    else:
+                        claimed = self.claim_machine(kind)
+                        if claimed is None:
+                            break
+                        shape = claimed
                     t0 = now()
                     try:
                         up = self.bring_up(vm, idx, shape)
@@ -3059,9 +3091,11 @@ class Queue:
                         # still_wanted gave the claim back.
                         continue
                     except BaseException:
-                        self.unclaim(shape)
+                        if not self.dynamic():
+                            self.unclaim(shape)
                         raise
-                    self.unclaim(shape)
+                    if not self.dynamic():
+                        self.unclaim(shape)
                     if not up and self.watch and self.watch.killed_build(t0):
                         self.log(
                             f"{vm}: the watcher killed a build during its "
@@ -3071,6 +3105,7 @@ class Queue:
                     if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
+                            self.block_shape(shape)
                             self.log(
                                 f"{vm}: could not make the VM "
                                 f"{failures} times; this worker stops"
@@ -3081,9 +3116,15 @@ class Queue:
                 # Taken only now the machine is up, so the longest job
                 # goes to the first one ready, not to one still waiting
                 # for memory.
-                job = self.take(vm, shape)
-                if job is None:
-                    continue
+                if self.dynamic():
+                    job = planned or self.take_ready(vm, shape)
+                    planned = None
+                    if job is None:
+                        break
+                else:
+                    job = self.take(vm, shape)
+                    if job is None:
+                        continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
                 if outcome.rebuild and not self.keep_for_restore(
@@ -3132,6 +3173,7 @@ class Queue:
                         return
                 up = False
                 if errors >= MAX_SETUP_FAILURES:
+                    self.block_shape(shape)
                     self.log(f"{vm}: {errors} errors; this worker stops")
                     break
         if self.stopping:
@@ -3154,6 +3196,12 @@ class Queue:
             self.save()
 
     def run(self) -> None:
+        if self.dynamic():
+            self.run_scheduled()
+            return
+        self.run_fixed()
+
+    def run_fixed(self) -> None:
         """Run the workers until no job is left or none can run: up to
         --max-vms single-VM slots and --max-clusters cluster slots,
         never more of a kind than it has jobs.  `--set` changes the
@@ -3192,6 +3240,13 @@ class Queue:
         finally:
             with self.lock:
                 self.slots.get(kind, set()).discard(idx)
+                vm = self.machine_name(kind, idx)
+                allocation = self.allocations.pop(vm, None)
+                if allocation is not None and not self.stopping:
+                    j = allocation[0]
+                    if j["state"] == "assigned" and j.get("vm") == vm:
+                        self.release(j)
+                self.changed.set()
 
     def fill_slots(self, kind: str) -> int:
         """Start slots of *kind* up to its limit and its pending jobs;
@@ -3217,6 +3272,262 @@ class Queue:
                 self.spawn(kind, idx, None)
                 started += 1
             return started
+
+    def timewarp_key(self, job: dict[str, Any], vcpus: int) -> str:
+        spec = self.ops.spec(job_shape(job))
+        fs = "zfs" if self.cfg.get("zfs") else "ldiskfs"
+        warp = job_shape(job) in self.cfg.get("timewarp_shapes", ()) or (
+            self.cfg.get("timewarp") and "timewarp_shapes" not in self.cfg
+        )
+        return "|".join(
+            (
+                fs,
+                self.ops.target_of(spec) or "",
+                suite_shape.tag(spec, self.cfg),
+                str(vcpus),
+                str(bool(warp)),
+                job["suite"],
+            )
+        )
+
+    def record_timewarp(
+        self, vm: str, j: dict[str, Any], att: dict[str, Any]
+    ) -> None:
+        stats = att.get("timewarp") or {}
+        if (
+            not att.get("collected")
+            or not stats.get("enabled")
+            or stats.get("overflow")
+            or suite_run.guard_tripped(stats)
+            or len(j["attempts"]) != 1
+        ):
+            return
+        elapsed = (
+            att["ended"] - att["started"] - paused_seconds(att, att["ended"])
+        )
+        mount = (
+            suite_plan.KEPT_MOUNT_JOB_SECONDS
+            if att.get("reuse")
+            else suite_plan.MOUNT_JOB_SECONDS
+        )
+        body = sum((j.get("weights") or {}).values())
+        if not j.get("tests"):
+            body = j["est"] - j.get("setup", suite_plan.MOUNT_JOB_SECONDS)
+        body /= float(j.get("wall_factor") or 1)
+        if body < 60 or elapsed <= mount:
+            return
+        factor = min(4.0, max(0.05, (elapsed - mount) / body))
+        try:
+            self.timing.record_timewarp_rate(
+                self.timewarp_key(j, self.planned_vcpus(job_shape(j))),
+                factor,
+            )
+        except OSError as e:
+            self.log(f"{vm}: cannot record timewarp wall time: {e}")
+
+    def planned_vcpus(self, shape: str) -> int:
+        _, vcpus, _ = suite_shape.size(self.ops.spec(shape))
+        if shape in self.cfg.get("timewarp_shapes", ()):
+            return int(self.cfg.get("timewarp_vcpus") or vcpus)
+        return vcpus
+
+    def block_shape(self, shape: str) -> None:
+        if self.dynamic():
+            with self.lock:
+                self.unavailable.add(shape)
+
+    def resource_key(
+        self, job: dict[str, Any], vm: str | None = None
+    ) -> tuple[str, str, str]:
+        name = vm or job.get("vm")
+        rec = self.live_record(name) if name else None
+        if rec is not None:
+            mode = DiskWatch.job_kind(rec)
+        else:
+            group = job.get("fork_group")
+            ready = group is not None and group in getattr(
+                self, "fork_ready", {}
+            )
+            mode = disk_usage.FORK if ready else disk_usage.ORDINARY
+        return job_shape(job), job["suite"], mode
+
+    def refresh_resources(self) -> None:
+        assert self.disk is not None
+        with self.lock:
+            keys = {self.resource_key(j) for j in self.jobs()}
+            caps = machine_caps(self.cfg)
+            target = self.cfg["resource_target"]
+        resources = {
+            (shape, suite, mode): (
+                self.disk.candidate(shape, suite, kind=mode),
+                self.disk.forecast(shape, [suite], kind=mode),
+            )
+            for shape, suite, mode in keys
+        }
+        room = (
+            self.disk.planning_baseline(m for m, _ in resources.values())
+            if self.disk.floor
+            else None
+        )
+        capacity = suite_schedule.host(
+            target,
+            self.ops.owner,
+            {
+                str(f.path): max(0, f.free - f.owed - room.floor)
+                for f in room.filesystems
+            }
+            if room is not None
+            else {},
+            caps,
+        )
+        if room is not None:
+            capacity = replace(
+                capacity,
+                disk_paths={
+                    path: str(f.path)
+                    for f in room.filesystems
+                    for path in f.paths
+                },
+                disk_k=disk_floor.packing_k(),
+            )
+        with self.lock:
+            self.capacity = capacity
+            self.resource_jobs = resources
+            self.resource_dirty = False
+
+    def scheduled_job(
+        self,
+        j: dict[str, Any],
+        vm: str | None = None,
+        *,
+        active: str | None = None,
+    ) -> suite_schedule.Job:
+        assert self.capacity is not None
+        shape = job_shape(j)
+        spec = self.ops.spec(shape)
+        nodes, _, mem = suite_shape.size(spec)
+        vcpus = self.planned_vcpus(shape)
+        kind = self.kind_of(shape)
+        resource_key = self.resource_key(j, vm or active)
+        machine, forecast = self.resource_jobs.get(resource_key, (None, {}))
+        if self.disk is not None:
+            if machine is None:
+                _, suite, mode = resource_key
+                machine = self.disk.candidate(shape, suite, kind=mode)
+                forecast = self.disk.forecast(shape, [suite], kind=mode)
+            if active and (running := self.live_record(active)):
+                if self.disk._counted(running):
+                    machine = self.disk._machine(running)
+        demand = self.capacity.demand(
+            kind,
+            nodes,
+            mem // nodes,
+            vcpus,
+            unmerged(self.cfg, kind),
+            machine,
+            forecast,
+        )
+        mount = suite_plan.MOUNT_JOB_SECONDS
+        reuse = mount - float(j.get("setup", mount))
+        rec = self.live_record(vm) if vm else None
+        if rec and rec.get("mounted") == run_key(j):
+            reuse -= mount - suite_plan.KEPT_MOUNT_JOB_SECONDS
+        setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
+        key = (j["suite"], *sorted(j.get("env") or []))
+        return suite_schedule.Job(
+            j,
+            shape,
+            demand,
+            setup,
+            reuse,
+            key if keeps_mounted(self.cfg, spec) else (),
+        )
+
+    def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
+        if self.capacity is None or self.stopping:
+            return None
+        t = now()
+        active = []
+        for name, (entry, since) in self.allocations.items():
+            if name == vm:
+                continue
+            j = self.scheduled_job(entry, active=name)
+            att = (entry.get("attempts") or [{}])[-1]
+            if entry["state"] == "running" and att.get("vm") == name:
+                since = att["started"]
+                j.setup = 0.0
+            left = j.reserve - (t - since)
+            # An overrun is still holding its entire machine.
+            active.append(
+                suite_schedule.Allocation(
+                    j.demand, left if left > 0 else j.reserve
+                )
+            )
+        usable = (
+            {id(j) for j in self.pending_for(vm, self.shape_of(vm))}
+            if vm
+            else set()
+        )
+        pending = [
+            self.scheduled_job(j, vm if id(j) in usable else None)
+            for j in self.jobs()
+            if j["state"] == "pending"
+            and (job_shape(j) not in self.unavailable or id(j) in usable)
+            and self.max_of(self.kind_of(job_shape(j))) > 0
+        ]
+        return suite_schedule.choose(pending, active, self.capacity)
+
+    def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
+        job["state"] = "assigned"
+        job["vm"] = vm
+        self.allocations[vm] = (job, now())
+        self.save()
+
+    def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
+        with self.lock:
+            selected = self.select_job(vm)
+            if selected is None or selected.entry not in self.pending_for(
+                vm, shape
+            ):
+                return None
+            self.reserve_job(vm, selected.entry)
+            return selected.entry
+
+    def run_scheduled(self) -> None:
+        with self.lock:
+            for j in self.jobs():
+                if j["state"] == "running" and (vm := j.get("vm")):
+                    self.log(f"{vm}: following {j['id']}")
+                    self.allocations[vm] = (j, now())
+                    self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
+        refresh = 0.0
+        while not self.stopping:
+            self.apply_control()
+            if now() >= refresh or self.resource_dirty:
+                self.refresh_resources()
+                refresh = now() + 5.0
+            with self.lock:
+                while (selected := self.select_job()) is not None:
+                    kind = selected.demand.kind
+                    for idx in range(1, len(self.jobs()) + 1):
+                        vm = self.machine_name(kind, idx)
+                        if (
+                            vm not in self.allocations
+                            and self.live_record(vm) is None
+                            and not self.ops.exists(vm, selected.shape)
+                        ):
+                            break
+                    else:
+                        self.log(f"{selected.shape}: no unused machine name")
+                        self.unavailable.add(selected.shape)
+                        continue
+                    self.reserve_job(vm, selected.entry)
+                    self.spawn(kind, idx, None)
+                self.threads = [t for t in self.threads if t.is_alive()]
+                if not self.threads:
+                    break
+            self.changed.wait(1)
+            self.changed.clear()
 
     def apply_control(self) -> None:
         """Take the limits `--set` left in CONTROL: a raised limit starts
@@ -3245,9 +3556,10 @@ class Queue:
         with self.lock:
             for key, value in new.items():
                 old = self.cfg.get(key)
-                if key == "max_clusters" and old is None:
+                if key == "max_clusters" and old is None and not self.dynamic():
                     old = DEFAULT_MAX_CLUSTERS
                 if value != old:
+                    self.resource_dirty = True
                     changes.append(f"{key} {old} -> {value}")
                     self.cfg[key] = value
             if changes:
@@ -3264,7 +3576,7 @@ class Queue:
                     f"{surplus} {kind} machine(s) over the limit: each is "
                     "destroyed when its job ends"
                 )
-            n = self.fill_slots(kind)
+            n = 0 if self.dynamic() else self.fill_slots(kind)
             if n:
                 self.log(f"starting {n} more {kind} slot(s)")
 
@@ -4351,6 +4663,17 @@ def control_values(want: dict[str, Any]) -> dict[str, Any]:
         if v < low:
             raise ValueError(f"{key} must be {low} or more")
         out[key] = v
+    if want.get("resource_target") is not None:
+        v = want["resource_target"]
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, (float, int))
+            or not 0 < v <= 100
+        ):
+            raise ValueError(
+                "resource_target must be greater than 0 and at most 100"
+            )
+        out["resource_target"] = float(v)
     if want.get("disk_floor") is not None:
         try:
             disk_floor.parse_size(want["disk_floor"])
@@ -5519,25 +5842,27 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     prefix = args.prefix or DEFAULT_PREFIX
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", prefix):
         die(f"bad --prefix {prefix!r}: use letters, digits and ._-")
-    max_vms = DEFAULT_MAX_VMS if args.max_vms is None else args.max_vms
-    if max_vms < 1:
+    max_vms = args.max_vms
+    if max_vms is not None and max_vms < 1:
         die("--max-vms must be at least 1")
     interop = interop_from_args(args, tree) if tree else None
     max_clusters = getattr(args, "max_clusters", None)
     if max_clusters is None:
         # An interop queue runs on clusters alone, so it takes the
         # machines --max-vms would have had.
-        max_clusters = max_vms if interop else DEFAULT_MAX_CLUSTERS
-    if max_clusters < 0:
+        max_clusters = max_vms if interop else None
+    if max_clusters is not None and max_clusters < 0:
         die("--max-clusters must be 0 or more")
     target = getattr(args, "target_minutes", None)
-    if target is not None and target <= 0:
+    if target is not None and (not math.isfinite(target) or target <= 0):
         die("--target-minutes must be more than 0")
+    resource = resource_target_arg(getattr(args, "resource_target", None))
+    explicit_chunk = args.chunk_minutes is not None
     if args.chunk_minutes is None:
         args.chunk_minutes = DEFAULT_CHUNK_MINUTES
     elif target is not None:
         die("give --chunk-minutes or --target-minutes, not both")
-    if args.chunk_minutes <= 0:
+    if not math.isfinite(args.chunk_minutes) or args.chunk_minutes <= 0:
         die("--chunk-minutes must be more than 0")
     placed = getattr(args, "placed_skips_fail", None)
     if placed is None:
@@ -5559,6 +5884,10 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "deploy_opts": list(args.deploy_opt or []),
         "zfs": args.zfs,
         "max_vms": max_vms,
+        "resource_target": resource
+        if resource is not None
+        else suite_schedule.DEFAULT_TARGET,
+        "explicit_chunk": explicit_chunk,
         "chunk_minutes": args.chunk_minutes,
         "target_minutes": target,
         "prefix": prefix,
@@ -6313,49 +6642,54 @@ def dial_lines(d: dict[str, Any]) -> list[str]:
 
 # What a machine takes to be ready for its first job, create and deploy,
 # on a busy host; and the shortest job --target-minutes cuts.
-BRING_UP_SECONDS = 180.0
 MIN_CHUNK_SECONDS = 300.0
 
 
-def slots_of(kind: str, cfg: dict[str, Any]) -> int:
+def slots_of(kind: str, cfg: dict[str, Any], available: int = 0) -> int:
     if kind == suite_shape.CLUSTER:
-        return int(cfg.get("max_clusters") or DEFAULT_MAX_CLUSTERS)
-    return int(cfg.get("max_vms") or DEFAULT_MAX_VMS)
+        key, old = "max_clusters", DEFAULT_MAX_CLUSTERS
+    else:
+        key, old = "max_vms", DEFAULT_MAX_VMS
+    cap = cfg.get(key)
+    return (
+        int(cap)
+        if cap is not None
+        else available
+        if "resource_target" in cfg
+        else old
+    )
 
 
-def chunk_for_target(
-    jobs: list[dict[str, Any]], cfg: dict[str, Any], target: float
-) -> tuple[float | None, list[str]]:
-    """The job length that finishes *jobs*' work in *target* seconds on
-    the queue's machines, or None and notes on each kind that cannot.
+def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
+    return {
+        kind: slots_of(kind, cfg)
+        for kind, key in (
+            (suite_shape.SINGLE, "max_vms"),
+            (suite_shape.CLUSTER, "max_clusters"),
+        )
+        if cfg.get(key) is not None
+    }
 
-    Longest first, the last machine finishes within each machine's
-    share of the work plus the longest job, so a job may run as long as
-    the target less the bring-up and that share: few long jobs when
-    there are machines to spare, each paying the setup once.  Shorter
-    jobs than MIN_CHUNK_SECONDS add more setup than they save.
-    """
-    shapes = cfg.get("shapes") or {}
-    work: dict[str, float] = {}
-    for j in jobs:
-        spec = shapes.get(job_shape(j)) or suite_shape.single_default(cfg)
-        work[spec["kind"]] = work.get(spec["kind"], 0.0) + j["est"]
-    notes = []
-    room = target
-    for kind, w in work.items():
-        n = slots_of(kind, cfg)
-        r = target - BRING_UP_SECONDS - w / n
-        if r < MIN_CHUNK_SECONDS:
-            need = math.ceil(
-                w / max(1.0, target - BRING_UP_SECONDS - MIN_CHUNK_SECONDS)
-            )
-            what = "clusters" if kind == suite_shape.CLUSTER else "VMs"
-            notes.append(
-                f"{_fmt(w)} of {kind} jobs on {n} {what} cannot finish in "
-                f"{_fmt(target)}; that needs about {need}"
-            )
-        room = min(room, r)
-    return (None if notes else room), notes
+
+def unmerged(cfg: dict[str, Any], kind: str) -> bool:
+    opts = (
+        cfg.get(
+            "cluster_create_opts"
+            if kind == suite_shape.CLUSTER
+            else "create_opts"
+        )
+        or []
+    )
+    return bool(
+        cfg.get("no_ksm") or set(opts) & {"--no-ksm", "--shmnet", "--shmrdma"}
+    )
+
+
+def resource_target_arg(value: float | None) -> float | None:
+    try:
+        return control_values({"resource_target": value}).get("resource_target")
+    except ValueError as e:
+        die(f"--resource-target: {e}")
 
 
 def plan_cost(
@@ -6445,6 +6779,7 @@ def print_plan(
     dial: dict[str, Any] | None = None,
     must_run: dict[str, Any] | None = None,
     cost: dict[str, Any] | None = None,
+    projection: dict[str, Any] | None = None,
 ) -> None:
     ops = Ops(cfg, Path("."))
     for j in suite_plan.deal_order(jobs):
@@ -6478,20 +6813,49 @@ def print_plan(
         by.setdefault(job_shape(j), []).append(j)
     for shape, js in by.items():
         spec = shapes.get(shape) or suite_shape.single_default(cfg)
-        kind = spec["kind"]
-        cap = slots_of(kind, cfg)
         total = sum(j["est"] for j in js)
-        n = min(cap, len(js))
-        what = ("cluster" if kind == suite_shape.CLUSTER else "VM") + (
-            "" if n == 1 else "s"
-        )
         gbh = ((cost or {}).get("shapes") or {}).get(shape)
         print(
             f"{shape} ({suite_shape.describe(spec)}): {len(js)} jobs, "
             f"{_fmt(total)} by estimate"
             + (f", {gbh['total']:.1f} GB-hours" if gbh else "")
-            + f"; about {_fmt(total / n if n else 0)} on {n} {what}"
         )
+    if projection is not None:
+        print(
+            f"resource target {cfg['resource_target']:g}%: "
+            f"{projection['mem_mb']} MiB, {projection['cpu']:.1f} host CPUs"
+            f"; expected finish {_fmt(projection['finish_s'])}"
+        )
+        if not projection["mem_mb"]:
+            print(
+                "  no memory room sampled; the estimate assumes serial admission"
+            )
+        if projection.get("disk"):
+            print(
+                "  disk room: "
+                + ", ".join(
+                    f"{path} {disk_floor.fmt(size)}"
+                    for path, size in projection["disk"].items()
+                )
+            )
+        chunks = cfg.get("chunk_by_kind") or {}
+        if chunks:
+            print(
+                "slice lengths: "
+                + ", ".join(f"{k} {v:g}m" for k, v in chunks.items())
+            )
+        timeline = projection["timeline"]
+        step = max(1, math.ceil(projection["finish_s"] / 600)) * 60
+        i = 0
+        for at in range(0, max(1, projection["finish_s"]), step):
+            while i + 1 < len(timeline) and timeline[i + 1]["at_s"] <= at:
+                i += 1
+            print(
+                f"  +{_fmt(at):>7}  "
+                + ", ".join(
+                    f"{shape} {n}" for shape, n in timeline[i]["shapes"].items()
+                )
+            )
     for line in interop_lines(cfg) + image_lustre_lines(cfg):
         print(line)
     for line in random_order_lines(cfg):
@@ -6560,6 +6924,80 @@ def interop_lines(cfg: dict[str, Any]) -> list[str]:
     ]
 
 
+def project_queue(q: Queue, jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    capacity = q.capacity
+    assert capacity is not None
+    result = suite_schedule.project(
+        [q.scheduled_job(j) for j in jobs],
+        capacity,
+        capacity.packing.stagger
+        if capacity.packing and capacity.packing.pooled
+        else 0,
+    )
+    return {
+        **result,
+        "mem_mb": capacity.mem,
+        "cpu": capacity.cpu,
+        "disk": capacity.disk,
+    }
+
+
+def cut_for_resources(
+    cut: Callable[[dict[str, float]], list[dict[str, Any]]],
+    jobs: list[dict[str, Any]],
+    q: Queue,
+) -> list[dict[str, Any]]:
+    """Try coarser and finer legal cuts, using one host snapshot for all."""
+    cfg = q.cfg
+    if cfg.get("explicit_chunk") or not jobs:
+        return jobs
+    projection = project_queue(q, jobs)
+    capacity = q.capacity
+    assert capacity is not None
+    work = [q.scheduled_job(j) for j in jobs]
+    dimensions = [
+        sum(j.demand.mem * j.entry["est"] for j in work) / max(1, capacity.mem),
+        sum(j.demand.cpu * j.entry["est"] for j in work) / max(1, capacity.cpu),
+    ]
+    dimensions.extend(
+        sum(j.demand.disk_mean(path) * j.entry["est"] for j in work)
+        / max(1, room)
+        for path, room in capacity.disk.items()
+        if room > 0
+    )
+    dimensions.extend(
+        sum(j.entry["est"] for j in work if j.demand.kind == kind) / cap
+        for kind, cap in capacity.caps.items()
+        if cap > 0
+    )
+    lower = max(dimensions)
+    whole = float(cfg["chunk_minutes"]) * 60
+    target = float(cfg.get("target_minutes") or 0) * 60
+    base = min(whole, max(MIN_CHUNK_SECONDS, (target or lower) / 2))
+    proposals: list[dict[str, float]] = [{}]
+    for single, cluster in (
+        (base, base * 2 / 3),
+        (base * 2 / 3, base / 2),
+        (base / 2, base / 3),
+    ):
+        proposals.append(
+            {
+                suite_shape.SINGLE: max(MIN_CHUNK_SECONDS, single),
+                suite_shape.CLUSTER: max(MIN_CHUNK_SECONDS, cluster),
+            }
+        )
+    trials = [(projection["finish_s"], 0)]
+    for i, limits in enumerate(proposals[1:], 1):
+        trial = project_queue(q, cut(limits))
+        trials.append((trial["finish_s"], i))
+    best = min(finish for finish, _ in trials)
+    _, i = next(trial for trial in trials if trial[0] <= max(best + 60, target))
+    limits = proposals[i]
+    if limits:
+        cfg["chunk_by_kind"] = {k: round(v / 60, 1) for k, v in limits.items()}
+    return cut(limits)
+
+
 def cmd_suite_queue(args: argparse.Namespace) -> int:
     use_json = args.json
     if getattr(args, "status", None) is not None:
@@ -6626,6 +7064,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
             saved["config"]["max_clusters"] = args.max_clusters
+        if (
+            resource := resource_target_arg(
+                getattr(args, "resource_target", None)
+            )
+        ) is not None:
+            saved["config"]["resource_target"] = resource
         if getattr(args, "placed_skips_fail", None) is not None:
             saved["config"]["placed_skips_fail"] = args.placed_skips_fail
         if getattr(args, "require", None) is not None:
@@ -6726,11 +7170,39 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         dial = dial_from_args(args, cfg)
         must_run = must_run_from_args(args, cfg)
 
-        def cut(chunk: float) -> list[dict[str, Any]]:
-            return suite_plan.plan(
+        store = suite_plan.TimingStore()
+        timing = Queue(
+            Path("."),
+            {"config": cfg, "jobs": [], "vms": []},
+            Ops(cfg, Path(".")),
+        )
+        rates = store.timewarp_rates()
+
+        def wall_factor(suite: str, shape: str) -> float:
+            if not cfg.get("timewarp") or timing.ops.is_cluster(shape):
+                return 1.0
+            if "timewarp_shapes" in cfg and shape not in cfg["timewarp_shapes"]:
+                return 1.0
+            key = timing.timewarp_key(
+                {"suite": suite, "shape": shape}, timing.planned_vcpus(shape)
+            )
+            profile = key.rsplit("|", 1)[0]
+            values = rates.get(key) or [
+                v
+                for other, samples in rates.items()
+                if other.rsplit("|", 1)[0] == profile
+                for v in samples
+            ]
+            return float(statistics.median(values)) if values else 1.0
+
+        def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
+            result = suite_plan.plan(
                 fitted,
                 tree,
-                chunk,
+                cfg["chunk_minutes"] * 60,
+                chunk_by_kind=limits,
+                wall_factor=wall_factor,
+                store=store,
                 fstype="zfs" if cfg["zfs"] else "ldiskfs",
                 selections=selections,
                 ci=None if args.no_ci else suite_plan.ci_means,
@@ -6744,26 +7216,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                     cfg, cfg["shapes"][shape]
                 ),
             )
+            mark_fresh(result, headers)
+            return result
 
-        jobs = cut(cfg["chunk_minutes"] * 60)
-        # Each cut changes the jobs' setup in the estimates, so cut
-        # again until the length settles.
-        chunk = cfg["chunk_minutes"] * 60
-        for _ in range(4 if cfg.get("target_minutes") else 0):
-            fit, notes = chunk_for_target(jobs, cfg, cfg["target_minutes"] * 60)
-            if fit is None:
-                for note in notes:
-                    print(
-                        f"note: {note}; jobs of {_fmt(chunk)}",
-                        file=sys.stderr,
-                    )
-                break
-            if abs(fit - chunk) < 60:
-                break
-            chunk = fit
-            jobs = cut(chunk)
-        cfg["chunk_minutes"] = round(chunk / 60, 1)
-        mark_fresh(jobs, headers)
+        jobs = cut({})
+        plan_timewarp(cfg, jobs)
+        if rates and cfg.get("timewarp_shapes"):
+            jobs = cut({})
+        planning = timing
+        planning.state["jobs"] = jobs
+        planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
+        planning.refresh_resources()
+        jobs = cut_for_resources(cut, jobs, planning)
         for j in jobs if random_seed(cfg) is not None else []:
             j["order"] = run_order(cfg, j, j.get("only") or j.get("tests"))
         stray = unclassified(args, specs, Path(str(scripts_tree(cfg))))
@@ -6780,7 +7244,6 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 die(problem)
             if cfg.get("zfs") or "FSTYPE=zfs" in j.get("env", []):
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
-    plan_timewarp(cfg, jobs)
     if cfg.get("interop"):
         lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
         if lone:
@@ -6788,7 +7251,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 f"--server-tree runs on clusters; shape {lone[0]} is a single "
                 f"VM (put its suites on a cluster shape)"
             )
-    if cfg["max_clusters"] < 1 and any(
+    if cfg["max_clusters"] == 0 and any(
         j["kind"] == suite_shape.CLUSTER for j in jobs
     ):
         die("cluster jobs are planned but --max-clusters is 0")
@@ -6807,6 +7270,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             )
     record = dial.record if dial else None
     cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
+    projection = project_queue(planning, jobs)
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
@@ -6818,6 +7282,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 "unclassified": stray,
             }
             out["plan_cost"] = cost
+            out["schedule"] = projection
             if needed:
                 out["must_run"] = needed
             if dial:
@@ -6825,7 +7290,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 out["dial_table"] = dial.rows
             print(json.dumps(out, indent=2))
         else:
-            print_plan(jobs, cfg, record, needed, cost)
+            print_plan(jobs, cfg, record, needed, cost, projection)
         return EXIT_OK
     check_variants(cfg, jobs)
     if cfg.get("snapshots"):
@@ -6853,6 +7318,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         "config": cfg,
         "jobs": jobs,
         "vms": [],
+        "schedule": projection,
         "started": now(),
         "finished": None,
     }
@@ -6878,7 +7344,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     held = _lock(qdir)
     q.save()
     if not use_json:
-        print_plan(jobs, cfg, record, needed, cost)
+        print_plan(jobs, cfg, record, needed, cost, projection)
     q.log(f"queue in {qdir}")
     return _run(q, held)
 
@@ -7195,9 +7661,14 @@ def queue_status(
         "limits": {
             "max_vms": cfg.get("max_vms"),
             "max_clusters": (
-                DEFAULT_MAX_CLUSTERS
-                if cfg.get("max_clusters") is None
-                else cfg["max_clusters"]
+                cfg.get("max_clusters")
+                if "resource_target" in cfg
+                else slots_of(suite_shape.CLUSTER, cfg)
+            ),
+            **(
+                {"resource_target": cfg["resource_target"]}
+                if "resource_target" in cfg
+                else {}
             ),
         },
         "pending_set": pending_control(qdir) if alive else None,
@@ -7276,10 +7747,15 @@ def print_status(st: dict[str, Any]) -> None:
         )
     lim = st.get("limits") or {}
     if lim:
-        line = (
-            f"  limits: --max-vms {lim['max_vms']}, --max-clusters "
-            f"{lim['max_clusters']}"
+        single = lim["max_vms"] if lim["max_vms"] is not None else "uncapped"
+        cluster = (
+            lim["max_clusters"]
+            if lim["max_clusters"] is not None
+            else "uncapped"
         )
+        line = f"  limits: --max-vms {single}, --max-clusters {cluster}"
+        if lim.get("resource_target") is not None:
+            line += f", --resource-target {lim['resource_target']:g}%"
         pend = st.get("pending_set")
         if pend:
             asked = ", ".join(f"{k} {v}" for k, v in pend.items() if k != "at")
@@ -7358,13 +7834,16 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
         "max_vms": args.max_vms,
         "max_clusters": getattr(args, "max_clusters", None),
         "disk_floor": getattr(args, "disk_floor", None),
+        "resource_target": getattr(args, "resource_target", None),
     }
     try:
         new = control_values(want)
     except ValueError as e:
         die(f"--set: {e}")
     if not new:
-        die("--set: give --max-vms, --max-clusters or --disk-floor")
+        die(
+            "--set: give --max-vms, --max-clusters, --resource-target or --disk-floor"
+        )
     said = ", ".join(f"{k} {v}" for k, v in new.items())
     if runner_alive(qdir):
         merged = {**(pending_control(qdir) or {}), **new, "at": now()}

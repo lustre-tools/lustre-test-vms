@@ -230,6 +230,33 @@ class TestSet:
         assert not (tmp_path / sq.CONTROL).exists()
         assert "--set: max_vms 1 -> 3" in _log(tmp_path)
 
+    def test_raising_the_resource_target_admits_more_machines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(3)]
+        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, max_vms=3, resource_target=25)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda target, owner, disk, caps: sq.suite_schedule.Host(
+                int(12_000 * target / 100), 10, 24, disk, caps
+            ),
+        )
+        ops.hold_starts = 3
+
+        def raise_target(n: int, vm: str) -> None:
+            if n == 1:
+                _write_control(tmp_path, resource_target=90)
+
+        ops.on_start = raise_target
+        q.run()
+        assert all(j["state"] == "done" for j in jobs)
+        assert len(ops.made) == 3
+        assert q.cfg["resource_target"] == 90
+        assert "--set: resource_target 25 -> 90.0" in _log(tmp_path)
+
     def test_lowering_lets_jobs_finish_then_destroys_the_surplus(
         self, tmp_path: Path
     ) -> None:

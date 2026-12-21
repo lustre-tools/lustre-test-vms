@@ -1534,7 +1534,7 @@ class TestReviewFixes2:
             specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
         )
         assert asked == ["rs"]
-        assert jobs[0]["sources"] == {"ci": 1}
+        assert jobs[0]["sources"] == {"local": 1}
         assert jobs[1]["sources"] == {"ci": 1}
 
     def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:

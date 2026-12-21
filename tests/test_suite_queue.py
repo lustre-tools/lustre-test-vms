@@ -437,43 +437,73 @@ class TestFreshJobs:
         assert [w for w, _ in ops.calls].count("create") == 2
 
 
-class TestChunkForTarget:
-    def _jobs(self, n: int, est: float) -> list[dict[str, Any]]:
-        return [_job(f"s.{i}", ["1"], int(est)) for i in range(n)]
-
-    def test_spare_machines_get_long_jobs(self) -> None:
-        # 2 h of work on 12 VMs is 10 min each: a 60 min target leaves
-        # 47 min for the longest job.
-        jobs = self._jobs(24, 300)
-        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 12}, 3600)
-        assert chunk == 3600 - sq.BRING_UP_SECONDS - 600
-        assert notes == []
-
-    def test_a_tight_target_cuts_short_and_says_what_it_needs(self) -> None:
-        jobs = self._jobs(40, 600)  # 400 min of work
-        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 4}, 2400)
-        assert chunk is None
-        assert len(notes) == 1
-        # 24000 s over (2400 - 180 - 300) s per VM
-        assert notes[0].endswith("that needs about 13")
-
-    def test_clusters_count_against_their_own_slots(self) -> None:
-        jobs = self._jobs(2, 600)
-        c = _job("c.1", ["1"], 3000)
-        c["shape"] = "cl"
-        cfg = {
-            "max_vms": 2,
-            "max_clusters": 1,
-            "shapes": {
-                "single": {"kind": "single"},
-                "cl": {"kind": "cluster"},
-            },
-        }
-        chunk, _ = sq.chunk_for_target(jobs + [c], cfg, 3600)
-        assert chunk == 3600 - sq.BRING_UP_SECONDS - 3000
-
-
 class TestWorkers:
+    def test_resource_forecast_follows_the_ready_fork_kind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _job("sanity", ["1"], 100)
+        job["fork_group"] = "group"
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        key = sq.disk_usage.profile(q.ops.spec("single"), q.cfg)
+        estimate = sq.resource_estimate.Estimate
+        for mode, cpu in (("ordinary", 0.9), ("fork", 0.3)):
+            q.disk.history.record_job(
+                key, "sanity", {"cpu": estimate(cpu, 0, cpu)}, kind=mode
+            )
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.refresh_resources()
+        assert q.scheduled_job(job).demand.cpu == 0.9
+
+        monkeypatch.setattr(q, "fork_ready", {"group": "digest"}, raising=False)
+        assert q.scheduled_job(job).demand.cpu == 0.3
+
+        vm = q.vm_record("tt-q1", 1)
+        vm.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
+        monkeypatch.setattr(q, "fork_ready", {}, raising=False)
+        assert q.scheduled_job(job, active="tt-q1").demand.cpu == 0.3
+
+    def test_resource_room_moves_from_singles_to_clusters(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = [_job("single", ["1"], 800), _job("cluster", ["2"], 400)]
+        jobs[1].update(kind="cluster", shape="cluster")
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert ops.made == [("tt-q1", "single"), ("tt-q-cl1", "cluster")]
+        assert ops.vms == set()
+        assert q.allocations == {}
+
+    def test_resource_queue_returns_a_job_when_setup_exhausts_retries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 800)]
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        ops.fail_create.add("tt-q1")
+        q = _queue(tmp_path, jobs, ops, resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.run()
+        assert ops.made == [("tt-q1", "single")] * sq.MAX_SETUP_FAILURES
+        assert jobs[0]["state"] == "pending"
+        assert not q.allocations
+
     def test_all_pass_and_every_vm_is_destroyed(self, tmp_path: Path) -> None:
         jobs = [
             _job("sanity.1of3", ["1", "2"], 300),
@@ -1316,7 +1346,11 @@ class TestCommand:
         assert sq.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["jobs"][0]["only"] == ["2", "3"]
-        assert out["config"]["max_vms"] == sq.DEFAULT_MAX_VMS
+        assert out["config"]["max_vms"] is None
+        assert out["config"]["max_clusters"] is None
+        assert out["config"]["resource_target"] == 85
+        assert out["schedule"]["finish_s"] > 0
+        assert out["schedule"]["timeline"][0]["shapes"] == {"single": 1}
 
     def test_refuses_an_existing_vm_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -498,7 +498,8 @@ class TestPlanCost:
         )
         assert sq.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
-        assert "jobs, " in out and " GB-hours; about " in out
+        assert "jobs, " in out and " GB-hours" in out
+        assert "resource target 85%" in out and "expected finish" in out
         assert "cost by ltvm's estimate: " in out
         assert " mandatory, " in out.splitlines()[-1]
         args = TestCommand()._args(repo, "--json", "--dial", "50")
