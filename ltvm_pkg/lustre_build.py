@@ -1934,7 +1934,11 @@ fi""")
     if compile_only:
         script_parts.append(f"echo {compiled_token} > {COMPILED_MARKER}")
     else:
-        script_parts.append("rm -rf /staging/*")
+        # The glob misses the dotfiles that call this staging good.
+        script_parts.append(
+            "rm -rf /staging/.ltvm-staging-stamp "
+            "/staging/.ltvm-staging-meta.json /staging/*"
+        )
         script_parts.append(
             f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
             f"{libtool_silent}{noise_filter}"
