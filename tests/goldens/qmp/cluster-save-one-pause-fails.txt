@@ -1,0 +1,26 @@
+# host: linux
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+> ltvm cluster snapshot co2 t1
+qmp co2-mds query-status
+qmp co2-oss query-status
+qmp co2-c1 query-status
+qmp co2-mds-fo query-status
+qmp co2-mds query-version
+qmp co2-oss query-version
+qmp co2-c1 query-version
+qmp co2-mds-fo query-version
+qmp co2-mds query-migrate-capabilities
+qmp co2-oss query-migrate-capabilities
+qmp co2-c1 query-migrate-capabilities
+qmp co2-mds-fo query-migrate-capabilities
+qmp co2-mds stop
+qmp co2-oss stop
+qmp co2-c1 stop
+qmp co2-mds-fo stop
+qmp co2-mds cont
+qmp co2-oss cont
+qmp co2-c1 cont
+qmp co2-mds-fo cont
+! error: could not pause every node:
+! co2-oss: refused
+exit 1

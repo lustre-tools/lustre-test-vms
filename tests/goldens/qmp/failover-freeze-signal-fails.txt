@@ -1,0 +1,9 @@
+# host: linux
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+> ltvm cluster failover co2 co2-mds --how freeze
+facets co2-c1 active mds1
+qmp co2-mds set_link {"name": "net0", "up": false}
+$ sudo kill -SIGSTOP 4242
+qmp co2-mds set_link {"name": "net0", "up": true}
+! error: cannot send SIGSTOP to the QEMU of co2-mds; nothing moved
+exit 1
