@@ -338,6 +338,25 @@ class TestClusterCreateTargetForms:
         assert ns.os == "rocky9"
         assert ns.name == "co9"
 
+    def test_cluster_create_forwards_disk_floor(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc, ns = self._run(
+            [
+                "cluster",
+                "create",
+                "co9",
+                "rocky9",
+                "mgs+mds:co9-mds:1",
+                "--disk-floor",
+                "8G",
+            ],
+            capsys,
+        )
+        assert rc == 0, capsys.readouterr()
+        assert ns is not None
+        assert ns.disk_floor == "8G"
+
     def test_cluster_create_both_conflict(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
