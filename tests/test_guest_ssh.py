@@ -227,6 +227,69 @@ class TestPam:
         assert (tmp_path / "sshd").read_text() == first
 
 
+def _run_sudo_path(root: Path) -> None:
+    m = re.search(r"^(sudo_path\(\) \{\n.*?^\})$", SETUP_SSH, re.M | re.S)
+    assert m, "setup-ssh.sh no longer extends sudo's secure_path"
+    subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\n{m.group(1)}\nsudo_path {root}"],
+        check=True,
+    )
+
+
+def _fake_root(tmp_path: Path, sudoers: str, *dirs: str) -> Path:
+    (tmp_path / "etc" / "sudoers.d").mkdir(parents=True)
+    (tmp_path / "etc" / "sudoers").write_text(sudoers)
+    for d in dirs:
+        (tmp_path / d.lstrip("/")).mkdir(parents=True)
+    return tmp_path
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="the image build runs it with GNU sed",
+)
+class TestSudoPath:
+    """fb-731304b663a3: under `sudo -E auster` on rocky9, cfg/local.sh's
+    `which mdtest` and `which mpirun` found nothing, since EL's
+    secure_path lacks /usr/local/bin and openmpi's bin."""
+
+    def test_el_gets_mdtest_and_mpirun(self, tmp_path: Path) -> None:
+        root = _fake_root(
+            tmp_path,
+            "Defaults    env_reset\n"
+            "Defaults    secure_path = /sbin:/bin:/usr/sbin:/usr/bin\n"
+            "#includedir /etc/sudoers.d\n",
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/lib64/openmpi/bin",
+        )
+        _run_sudo_path(root)
+        drop = root / "etc" / "sudoers.d" / "ltvm-path"
+        assert drop.read_text() == (
+            'Defaults secure_path="/sbin:/bin:/usr/sbin:/usr/bin:'
+            '/usr/local/sbin:/usr/local/bin:/usr/lib64/openmpi/bin"\n'
+        )
+        assert drop.stat().st_mode & 0o777 == 0o440
+
+    def test_sufficient_path_writes_nothing(self, tmp_path: Path) -> None:
+        """Debian's secure_path already has /usr/local/bin and its
+        openmpi is in /usr/bin: no drop-in."""
+        root = _fake_root(
+            tmp_path,
+            'Defaults\tsecure_path="/usr/local/sbin:/usr/local/bin:'
+            '/usr/sbin:/usr/bin:/sbin:/bin"\n',
+            "/usr/local/sbin",
+            "/usr/local/bin",
+        )
+        _run_sudo_path(root)
+        assert not (root / "etc" / "sudoers.d" / "ltvm-path").exists()
+
+    def test_no_secure_path_writes_nothing(self, tmp_path: Path) -> None:
+        root = _fake_root(tmp_path, "Defaults env_reset\n", "/usr/local/bin")
+        _run_sudo_path(root)
+        assert not (root / "etc" / "sudoers.d" / "ltvm-path").exists()
+
+
 def _run_power(
     tmp_path: Path, action: str, first_rc: int = 0
 ) -> tuple[int, list[str]]:
