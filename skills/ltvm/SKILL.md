@@ -925,13 +925,22 @@ VM.  `run` now turns them into the options, with a note.
 
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
-suites into jobs of about `--chunk-minutes` by local timings (or as
-long as `--target-minutes M` allows on that many VMs, so fewer jobs
-pay the setup; it says when M needs more VMs), makes up
-to `--max-vms` VMs and `--max-clusters` clusters (default 1), runs the
-longest job first on each, and destroys each as soon as no job is left
-for it; a crashed or hung one is remade and the rest of its job retried
-once:
+suites into jobs using local timings and the host's expected capacity.
+The planner compares cuts up to the default 40-minute chunk length and
+normally picks the earliest projected finish. `--target-minutes M` picks the
+first cut projected to finish within M minutes, starting with the coarsest.
+If none meets M, it picks the fastest cut. Use `--chunk-minutes` on its own
+to fix the nominal chunk length. The queue targets 85% of the memory and
+CPU room left by host admission, with the disk floor still in force.
+Resource estimates use the queue's suite and shape history where available.
+Host admission supplies the fallback estimates.
+`--resource-target PERCENT` changes that share. `--max-vms` and
+`--max-clusters` are optional caps with no default count for new queues.
+Long jobs go first, and a blocked cluster
+gets an estimated reservation. Other jobs can fill spare room while preserving
+that start. Workers reuse the machines that fit their next job and destroy
+machines whose room the rest of the queue can use. A dry run shows the
+estimated finish and mix of machines over time.
 
 ```bash
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
@@ -1043,7 +1052,7 @@ need 3 or 4 MDTs the queue reads from the tree's scripts (an MDSCOUNT
 guard in the subtest, or `requires: mdtcount` in an `.ltsh` header),
 and only those go to a 4-MDT VM; replay-single's 112a to 112n, 117 and
 136 do, and its other DNE subtests run on the 2-MDT VMs.  Jobs
-are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines
+are sized for the host or set by `--chunk-minutes`.  `--shape NAME=SPEC` defines
 more (`c2=cluster:servers=combined,clients=1` for a server node holding
 every target and one client, `c3=cluster:clients=3`,
 `mgt=single:mgs=1,mdts=4`, `fs2=single:fs2=1`
@@ -1092,8 +1101,8 @@ queue too: `--server-tree DIR` deploys DIR's Lustre to the servers
 (`cluster deploy --server-only`) and `--lustre-tree`'s to the clients
 (`--client-only`), whose test scripts run the suites, as in Autotest.
 Every job runs on a cluster, by default `interop`, a server holding
-every target and one client, and `--max-clusters` defaults to
-`--max-vms`.  The clients take `--target`/`--kernel`, the servers
+every target and one client. If only `--max-vms` is given, the interop
+queue uses that cap for clusters.  The clients take `--target`/`--kernel`, the servers
 `--server-target`/`--server-kernel`:
 
 ```bash
@@ -1122,9 +1131,9 @@ its share as the others' jobs finish; nothing is evicted for it. VMs
 you make by hand are admitted as before and are never held for a
 queue. To see where things stand:
 
-Change a running queue's limits with `--set DIR --max-vms N`: a higher
-limit makes machines at once; a lower one makes none, lets the running
-jobs finish and then destroys the machines over it.  Stop a runner with
+Change a running queue's target with `--set DIR --resource-target PERCENT`,
+or set a machine cap with `--max-vms N` or `--max-clusters N`. A decrease
+allows active jobs to finish before reclaiming their machines. Stop a runner with
 `--stop DIR`, never `pkill -f` (its pattern also matches your own ssh
 command line): it ends as Ctrl-C does, the guests' runs go on, and
 `--resume DIR` picks them up.  The queue makes a machine only while the

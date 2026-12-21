@@ -522,6 +522,57 @@ def test_mixed_queue_summary_and_learning(
     assert learn.call_args.args[0] == tmp_path / ordinary["attempts"][0]["dir"]
 
 
+def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job("sanity", ["1"], 160)
+    job.update(setup=60, weights={"1": 100})
+    ops = FakeOps({"sanity": [_pass(["1"])]})
+    q = _queue(tmp_path, [job], ops, resource_target=85, timewarp=True)
+    collect = ops.collect
+    tick = 1000.0
+
+    def copy(
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: suite_run.RunStatus | None = None,
+    ) -> bool:
+        nonlocal tick
+        assert collect(vm, run_id, dest, terminal=terminal)
+        (dest / "timewarp-requested").write_text(run_id)
+        (dest / "timewarp.json").write_text(
+            json.dumps(
+                dict(
+                    run_id=run_id,
+                    enabled=True,
+                    jumps=4,
+                    skipped_ns=5000,
+                    longest_ns=1000,
+                    vetoes=0,
+                    nudges=0,
+                    wall_ahead_ns=0,
+                    overflow=False,
+                )
+            )
+        )
+        tick += 160.0
+        return True
+
+    monkeypatch.setattr(suite_queue, "now", lambda: tick)
+    monkeypatch.setattr(ops, "collect", copy)
+    record = Mock(side_effect=TypeError("invalid timing history"))
+    monkeypatch.setattr(q.timing, "record_timewarp_rate", record)
+    assert q.launch("tt-q1", job) is None
+    assert q.follow("tt-q1", job).verdict == "done"
+    assert job["state"] == "done" and len(job["attempts"]) == 1
+    record.assert_called_once_with(q.timewarp_key(job, 2), 1.0)
+    assert (
+        "cannot record timewarp wall time"
+        in (tmp_path / suite_queue.LOG).read_text()
+    )
+
+
 @pytest.mark.parametrize(
     "field",
     [
