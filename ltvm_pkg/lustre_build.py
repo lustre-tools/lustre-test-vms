@@ -31,7 +31,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
 from .lustre_version import (
@@ -967,6 +967,17 @@ CLAIM_STAMP = ".ltvm-last-build"
 # Touched by a compile_only build once make has succeeded.
 COMPILED_MARKER = ".ltvm-compiled"
 
+# Holds a build's start time, in ns, until the build's own shell ends,
+# whatever the result.  A time still in it means the container was
+# killed.  Emptied, not deleted: that would touch the tree's directory,
+# which deploy takes for an edit.
+UNFINISHED_MARKER = ".ltvm-unfinished"
+# On a build's container: the tree it builds.
+TREE_LABEL = "ltvm.lustre-tree"
+_COMPILER_OUTPUT = (
+    ".a", ".cmd", ".ko", ".la", ".lo", ".mod", ".o", ".so",
+)  # fmt: skip
+
 
 def _tree_claim(target: str, arch: str, variant: str, kver: str) -> str:
     """The identity a build claims the shared source tree for."""
@@ -1002,6 +1013,109 @@ def _tree_claim_changed(
     # legacy sweep, which distcleans at most once -- the claim that
     # build writes answers for every run after it.
     return _kernel_changed(lustre_tree, build_tree)
+
+
+def _remove_orphan_build(lustre_tree: Path) -> None:
+    """Remove a build container of this tree whose ltvm was killed.
+
+    Call with the tree's build lock held: any container still running
+    then has no ltvm, and nothing would use what it builds.
+    """
+    label = f"{TREE_LABEL}={lustre_tree}"
+    try:
+        r = subprocess.run(
+            ["podman", "ps", "--quiet", "--filter", f"label={label}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"Cannot tell whether another build of {lustre_tree} is "
+                f"running: {r.stderr.strip()}"
+            )
+        for cid in r.stdout.split():
+            print(
+                f"  Removing container {cid}, left by a build that was killed"
+            )
+            r = subprocess.run(
+                ["podman", "rm", "-f", "--time", "0", cid],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"Container {cid} is still building {lustre_tree} and "
+                    f"could not be removed: {r.stderr.strip()}"
+                )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(
+            f"Cannot stop an earlier build of {lustre_tree}: {e}"
+        ) from e
+
+
+def _discard_unfinished(lustre_tree: Path) -> None:
+    """Delete what the compilers wrote in a build that was killed.
+
+    A killed make leaves files half written and newer than their
+    sources: a cut .cmd stops every later make, and a cut or partly
+    processed object is taken as up to date.  Nothing tells those from
+    the good ones, so all that build's go.  Only files git ignores do.
+    """
+    from .staging_sources import _git_ls
+
+    try:
+        since_ns = int((lustre_tree / UNFINISHED_MARKER).read_text())
+    except (OSError, ValueError):
+        return
+    ignored = _git_ls(
+        lustre_tree, "--others", "--ignored", "--exclude-standard"
+    )
+    if ignored is None:
+        print(
+            "  WARNING: the last build was killed, and git could not say "
+            "which files are its output, so none were deleted.  If this "
+            "build fails on a damaged file, delete that file."
+        )
+        return
+    n = 0
+    kept = []
+    for rel in sorted(ignored):
+        if not rel.endswith(_COMPILER_OUTPUT):
+            continue
+        path = lustre_tree / rel
+        try:
+            if path.lstat().st_mtime_ns >= since_ns:
+                path.unlink()
+                n += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            kept.append(str(e))
+    if n:
+        print(f"  The last build was killed; deleted {n} files it compiled")
+    if kept:
+        print(
+            f"  WARNING: {len(kept)} files the killed build may have left "
+            f"damaged could not be deleted: {kept[0]}"
+        )
+
+
+def _mark_unfinished(lustre_tree: Path, since_ns: int) -> None:
+    marker = lustre_tree / UNFINISHED_MARKER
+    try:
+        try:
+            marker.write_text(f"{since_ns}\n")
+        except PermissionError:
+            # A sudo build that failed leaves root's.
+            marker.unlink()
+            marker.write_text(f"{since_ns}\n")
+    except OSError as e:
+        print(
+            f"  WARNING: if this build is killed, the next one will not "
+            f"repair the tree: {e}"
+        )
 
 
 def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
@@ -1429,6 +1543,7 @@ def _build_in_container(
 
     lnd_dirs = lnd_dirs or {}
     lnds = tuple(sorted(lnd_dirs))
+    _remove_orphan_build(lustre_tree)
     print(f"  Container: {container_tag}")
     print(f"  Lustre:    {lustre_tree}")
     print(f"  Kernel:    {build_tree}")
@@ -1493,7 +1608,12 @@ def _build_in_container(
     cross_compiling = xinfo.crossing
 
     # Build the shell script to run inside the container
-    script_parts = ["set -e", "cd /lustre"]
+    script_parts = [
+        "set -e",
+        "cd /lustre",
+        # An unwritable marker must not become the build's exit status.
+        f"trap '{{ : > {UNFINISHED_MARKER}; }} 2>/dev/null || :' EXIT",
+    ]
 
     # Install cross-compiler and cross-arch dev libraries if needed.
     #
@@ -2047,6 +2167,8 @@ fi""")
         "--rm",
         "--security-opt",
         "label=disable",
+        "--label",
+        f"{TREE_LABEL}={lustre_tree}",
         *build_timeout.podman_args(timeout),
         "-v",
         f"{lustre_tree}:/lustre",
@@ -2113,6 +2235,12 @@ fi""")
     # to host root in rootful podman.  We chown the whole tree back to
     # SUDO_USER after the build so the user can git pull, edit, and
     # rerun the build without sudo if they want.
+    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
+        # Here because the slot runs a killed build again by itself.
+        _discard_unfinished(lustre_tree)
+        _mark_unfinished(lustre_tree, sources_read)
+        return run_podman_with_cleanup(argv)
+
     with (
         _edits_outdate_output(lustre_tree, sources_read),
         build_budget.slot(
@@ -2124,7 +2252,7 @@ fi""")
         skew_retried = False
         while True:
             attempt_start = time.time()
-            r = build_slot.run(cmd, run_podman_with_cleanup)
+            r = build_slot.run(cmd, run_container)
             if r.returncode == 0:
                 break
             if compile_only:
