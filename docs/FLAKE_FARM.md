@@ -99,8 +99,11 @@ a reproduction too, counted apart from failures and as one iteration
 ended for `--hang-minutes` (default 30; 0 turns it off): test-framework
 checks `ONLY_MINUTES` only between iterations, so a hung subtest would
 never end its batch.  It is frozen like a failure, with the run still
-going in the guest.  The node is back up
-after kdump; the farm saves `/var/crash` and freezes it like a failure.
+going in the guest.  A crashed node is frozen like a failure too.  The
+farm saves its `/var/crash`, which only a guest booted with `--kdump`
+fills.  Without `--kdump` the host's dump of the node is in
+`/opt/qemu-vms/crash/<node>/`: copy it before `suite flake --release`,
+which deletes it with the VM.
 
 **Infrastructure trouble is not a reproduction.**  A machine whose QEMU
 is gone, that does not answer ssh for 10 minutes, that cannot be made,
