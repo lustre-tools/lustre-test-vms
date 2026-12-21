@@ -1643,6 +1643,13 @@ panics a guest with no ssh, which is when it is needed.
 `vm nmi` still sets them over ssh for a guest booted before that, and
 refuses only when that fails and the QEMU's cmdline lacks them.
 
+**io_uring:** the EL9 and EL10 kernels default
+`kernel.io_uring_disabled` to 2 (off for everyone) in the source, with
+no config option, so create and start write
+`/etc/sysctl.d/90-ltvm-io-uring.conf` setting it to 0 wherever the
+guest's kernel has the sysctl (`vm_commands._io_uring_script`). Lustre's
+sanity test_906 runs fio on io_uring and fails with EPERM without it.
+
 **Crash dumps:** QEMU dumps a guest that panics from the host
 ([ltvm_pkg/host_dump.py](ltvm_pkg/host_dump.py)), so the guest reserves
 no `crashkernel=` and its kdump units are masked on the cmdline

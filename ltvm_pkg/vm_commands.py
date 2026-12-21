@@ -268,6 +268,25 @@ def _console_level_script(vm: VMInfo) -> str:
     )
 
 
+IO_URING_SYSCTL_CONF = "/etc/sysctl.d/90-ltvm-io-uring.conf"
+_IO_URING_SYSCTL = "/proc/sys/kernel/io_uring_disabled"
+
+
+def _io_uring_script() -> str:
+    """Shell that turns io_uring on, now and every boot, where the
+    kernel has kernel.io_uring_disabled (6.6 and the EL9 and EL10
+    backports).  The EL kernels default it to 2, off for everyone, in
+    the source with no config option, and sanity test_906 then fails
+    in fio with EPERM.  A kernel without the sysctl is left alone.
+    Best effort, like _nmi_panic_script.
+    """
+    return (
+        f"if [ -e {_IO_URING_SYSCTL} ]; then "
+        f"printf 'kernel.io_uring_disabled = 0\\n' > {IO_URING_SYSCTL_CONF} "
+        f"&& sysctl -q -p {IO_URING_SYSCTL_CONF}; fi"
+    )
+
+
 JOURNALD_CONSOLE_CONF = "/run/systemd/journald.conf.d/90-ltvm-console.conf"
 
 
@@ -478,6 +497,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         for step in (
             _nmi_panic_script(vm),
             _console_level_script(vm),
+            _io_uring_script(),
             _journald_console_script(),
         )
         if step
