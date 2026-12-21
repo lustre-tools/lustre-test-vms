@@ -57,7 +57,7 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def unprivileged_network(monkeypatch: pytest.MonkeyPatch) -> None:
+def unprivileged_network(store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(whpx, "_store_helper_user", _returns(None))
     monkeypatch.setattr(whpx, "_relay_is_privileged", _returns(False))
 
