@@ -1391,8 +1391,12 @@ guest panicked: `vm exec` says so and names `console-log` and
 `crash-collect` takes the newest dump (from the host, or from the
 guest's `/var/crash` under `--kdump`), resolves the matching vmlinux
 itself and verifies its ELF build-id against the running kernel, exiting
-non-zero when it cannot find one. A host dump is collected from a
-stopped VM too. Pass the `.ko` directory of the build that **crashed**
+non-zero when it finds no vmlinux at all. When the only vmlinux is from
+another build, or either build-id cannot be read (a stopped VM has no
+running kernel to ask), it uses that vmlinux and prints a warning naming
+it: do not trust symbols from it until you have checked. A host dump is
+collected from a stopped VM too. Pass the `.ko` directory of the build
+that **crashed**
 -- a `git checkout` does not rebuild, so the modules on disk are
 whatever was built last. For reading the dump afterwards, see the crash triage skill.
 

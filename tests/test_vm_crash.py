@@ -35,6 +35,7 @@ from ltvm_pkg.vm_state import (
     EXIT_TIMEOUT,
     VMInfo,
 )
+from tests.test_gaps import fake_vmlinux
 
 
 @pytest.fixture
@@ -470,6 +471,118 @@ class TestCrashFullFlow:
             vm_commands.cmd_crash_collect(args)
 
 
+# ── pairing the dump with its vmlinux ─────────────────────
+
+
+BOOTED = b"\xaa" * 20
+REBUILT = b"\xbb" * 20
+
+
+class TestVmlinuxPairing:
+    """Which vmlinux a dump is paired with, from real ELF files on a host
+    with no readelf, and what the user is told about it."""
+
+    @pytest.fixture
+    def kdir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        monkeypatch.setenv("PATH", str(bindir))
+        kdir = tmp_path / "kernels" / "5.14"
+        kdir.mkdir(parents=True)
+        (kdir / "vmlinuz").write_bytes(b"bz")
+        return kdir
+
+    def _pair(self, kdir: Path, running: bytes | None) -> str:
+        """Pair a dump of a guest booted from *kdir* and return
+        kernel-build-id.txt."""
+        vm = VMInfo(
+            name="pair-vm",
+            ip="10.0.0.50",
+            os_id="rocky9",
+            arch="x86_64",
+            kernel=str(kdir / "vmlinuz"),
+        )
+        out = kdir.parent / "out"
+        out.mkdir()
+        rc = vm_commands._triage_vmcore(
+            _args(vm.name), vm, out, running.hex() if running else None
+        )
+        assert rc == EXIT_OK
+        return (out / "kernel-build-id.txt").read_text()
+
+    def test_match_is_silent(
+        self, kdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        fake_vmlinux(kdir / "vmlinux", BOOTED)
+        ids = self._pair(kdir, BOOTED)
+        assert f"vmlinux={kdir / 'vmlinux'}\n" in ids
+        assert "match=yes\n" in ids
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("readable", [True, False])
+    def test_kept_vmlinux_is_picked(
+        self,
+        readable: bool,
+        kdir: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        kept = kdir / f"vmlinux-{BOOTED.hex()}"
+        fake_vmlinux(kept, BOOTED)
+        if readable:
+            fake_vmlinux(kdir / "vmlinux", REBUILT)
+        else:
+            (kdir / "vmlinux").write_bytes(b"not an ELF file")
+        ids = self._pair(kdir, BOOTED)
+        assert f"vmlinux={kept}\n" in ids
+        assert "match=yes\n" in ids
+        got = capsys.readouterr()
+        assert f"using {kept.name}, which matches this vmcore" in got.out
+        assert f"--vmlinux {kept} " in got.out
+        assert got.err == ""
+
+    def test_no_kept_vmlinux_matches(
+        self, kdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A kept file of the right name but another build is not used."""
+        vmlinux = kdir / "vmlinux"
+        fake_vmlinux(vmlinux, REBUILT)
+        fake_vmlinux(kdir / f"vmlinux-{BOOTED.hex()}", REBUILT)
+        ids = self._pair(kdir, BOOTED)
+        assert f"vmlinux={vmlinux}\n" in ids
+        assert "match=NO\n" in ids
+        err = capsys.readouterr().err
+        assert (
+            f"warning: using {vmlinux}, which does not match this vmcore" in err
+        )
+        assert BOOTED.hex() in err
+        assert REBUILT.hex() in err
+
+    @pytest.mark.parametrize(
+        ("running", "readable"),
+        [(BOOTED, False), (None, True), (None, False)],
+    )
+    def test_unreadable_build_id_warns(
+        self,
+        running: bytes | None,
+        readable: bool,
+        kdir: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vmlinux = kdir / "vmlinux"
+        if readable:
+            fake_vmlinux(vmlinux, REBUILT)
+        else:
+            vmlinux.write_bytes(b"not an ELF file")
+        ids = self._pair(kdir, running)
+        assert f"vmlinux={vmlinux}\n" in ids
+        assert "match=unknown\n" in ids
+        err = capsys.readouterr().err
+        assert (
+            f"warning: using {vmlinux}, which could not be verified "
+            "against this vmcore" in err
+        )
+
+
 # ── triage script resolution ──────────────────────────────
 
 
@@ -500,7 +613,7 @@ class TestCrashTriageScript:
             ),
             patch.object(
                 vm_commands,
-                "_elf_build_id",
+                "elf_build_id",
                 side_effect=lambda path: (
                     "booted" if path == vmlinux else "default"
                 ),
@@ -537,7 +650,7 @@ class TestCrashTriageScript:
         )
         monkeypatch.setattr(
             vm_commands,
-            "_elf_build_id",
+            "elf_build_id",
             lambda path: archived_id if path == archived else "default",
         )
         expected = archived if archived_id == "booted" else default_vmlinux
