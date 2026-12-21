@@ -1740,6 +1740,29 @@ class TestPackagedLinuxQemu:
             with pytest.raises(RuntimeError, match="is not QEMU"):
                 hs._validate_linux_qemu(tmp_path)
 
+    @pytest.mark.parametrize("euid", [0, 1000])
+    def test_qemu_only_system_prefix(self, monkeypatch, euid):
+        import ltvm_pkg.host_setup as hs
+
+        host = MagicMock()
+        install = MagicMock()
+        monkeypatch.setattr(hs, "QEMU_PREFIX", hs.DEFAULT_QEMU_PREFIX)
+        monkeypatch.setattr(hs, "is_macos", lambda: False)
+        monkeypatch.setattr(hs.os, "geteuid", lambda: euid)
+        monkeypatch.setattr(hs, "HostInfo", lambda: host)
+        monkeypatch.setattr(hs, "install_qemu", install)
+        subnet = MagicMock(side_effect=AssertionError("QEMU-only install"))
+        monkeypatch.setattr(hs, "choose_subnet", subnet)
+
+        if euid == 0:
+            hs.run_setup(steps=["qemu"])
+            install.assert_called_once_with(host, force=False)
+        else:
+            with pytest.raises(RuntimeError, match="Must run as root"):
+                hs.run_setup(steps=["qemu"])
+            install.assert_not_called()
+        subnet.assert_not_called()
+
     def test_qemu_only_private_prefix(self, tmp_path, monkeypatch):
         import ltvm_pkg.host_setup as hs
 

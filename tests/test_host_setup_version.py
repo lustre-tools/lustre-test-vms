@@ -171,6 +171,8 @@ class TestRunInstall:
         euid: int,
         rc: int = 0,
         env: dict[str, str] | None = None,
+        *,
+        qemu_only: bool = False,
     ) -> tuple[bool, list[Any]]:
         (tmp_path / "ltvm").write_text("")
         calls: list[Any] = []
@@ -187,7 +189,7 @@ class TestRunInstall:
             patch.object(update_check.subprocess, "run", fake_run),
             patch.dict(update_check.os.environ, env or {}),
         ):
-            ok = _REAL_RUN_INSTALL(tmp_path)
+            ok = _REAL_RUN_INSTALL(tmp_path, qemu_only=qemu_only)
         return ok, calls
 
     def test_linux_user_goes_through_sudo(self, tmp_path: Path) -> None:
@@ -206,6 +208,35 @@ class TestRunInstall:
         assert ok
         assert calls[0][0][0] == sys.executable
         assert "user" not in calls[0][1]
+
+    @pytest.mark.parametrize(
+        ("euid", "private", "sudo"),
+        [(0, False, []), (1000, False, ["sudo"]), (1000, True, [])],
+    )
+    def test_linux_qemu_only(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        euid: int,
+        private: bool,
+        sudo: list[str],
+    ) -> None:
+        from ltvm_pkg import qemu_config
+
+        prefix = (
+            tmp_path / "qemu" if private else qemu_config.DEFAULT_QEMU_PREFIX
+        )
+        monkeypatch.setattr(qemu_config, "QEMU_PREFIX", prefix)
+        monkeypatch.delenv("LTVM_QEMU_PREFIX", raising=False)
+        ok, calls = self._run(tmp_path, "Linux", euid, qemu_only=True)
+        assert ok
+        assert calls[0][0] == [
+            *sudo,
+            sys.executable,
+            str(tmp_path / "ltvm"),
+            "install",
+            "--qemu",
+        ]
 
     def test_macos_user_runs_it_as_itself(self, tmp_path: Path) -> None:
         ok, calls = self._run(tmp_path, "Darwin", 501)

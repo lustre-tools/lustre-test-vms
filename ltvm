@@ -700,9 +700,9 @@ _NO_UPDATE_KWARGS: dict[str, Any] = {
 
 def _update_check_disabled(args: argparse.Namespace) -> bool:
     """True when --no-update or LTVM_NO_UPDATE turns the check off."""
-    if getattr(args, "no_update", False):
-        return True
-    return os.environ.get("LTVM_NO_UPDATE", "") not in ("", "0")
+    from ltvm_pkg.update_check import is_disabled
+
+    return is_disabled(bool(getattr(args, "no_update", False)))
 
 
 def _speed_arg(value: str) -> int:

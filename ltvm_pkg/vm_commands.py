@@ -5361,15 +5361,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # Offer to fix interactively when a human is at the terminal.
     # CI/non-tty callers still get the old "run with --fix" hint +
     # non-zero exit so they can gate on it.
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    from .update_check import _is_interactive
+
+    if not args.json and _is_interactive():
         try:
             resp = input("Fix them now? [y/N] ").strip().lower()
         except EOFError:
             resp = ""
         if resp in ("y", "yes"):
-            args.fix = True
             print("---")
-            return cmd_doctor(args)
+            return cmd_doctor(
+                argparse.Namespace(**(vars(args) | {"fix": True}))
+            )
     else:
         print("run with --fix to clean up")
     # Non-zero exit so CI scripts running `ltvm doctor` can detect
