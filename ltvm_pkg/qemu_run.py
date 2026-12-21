@@ -36,6 +36,7 @@ from . import (
     numa_dist,
     page_reporting,
     queue_share,
+    resource_estimate,
     rootless,
     shmrdma,
     site_config,
@@ -718,6 +719,7 @@ def pooled_room(
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
+    forecast = mem_watch.forecasts(owner).get(skip, {}) if evict else {}
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
@@ -727,6 +729,7 @@ def pooled_room(
         packing,
         ksm,
         reclaim,
+        new_memory=forecast.get(resource_estimate.MEMORY),
     )
     return room, live
 
@@ -742,19 +745,28 @@ def pooled_inputs(
     pids = {os.getpid()}
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
+    forecasts: dict[Path, dict[str, dict[str, resource_estimate.Estimate]]] = {}
     for o in _running_vms(skip=skip):
         pids.add(o.pid)
+        evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
+        forecast = (
+            mem_watch.forecasts(o.owner_id, forecasts).get(o.name, {})
+            if evict
+            else {}
+        )
         guests.append(
             mem_pool.Guest(
                 o.name,
                 o.mem,
                 mem_pool.held_mb(o.pid, counters),
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
-                mem_watch.evictable(o.owner_id, o.name, now, seen),
+                evict,
                 o.unmerged_ram,
                 now - float(o.last_boot or now),
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid),
+                memory=forecast.get(resource_estimate.MEMORY),
+                cpu=forecast.get(resource_estimate.CPU),
             )
         )
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
@@ -1135,7 +1147,15 @@ def _pooled_cpu_shortfall(
     under packing_vcpu_ratio times the CPUs, far above the others."""
     cpus = mem_packing.host_cpus()
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
-    expect = mem_pool.CPU_PRIORS[kind]
+    forecast = (
+        mem_watch.forecasts(vm.owner_id).get(vm.name, {}) if evictable else {}
+    )
+    cpu = forecast.get(resource_estimate.CPU)
+    expect = (
+        min(cpu.mean, vm.vcpus)
+        if cpu is not None
+        else mem_pool.CPU_PRIORS[kind]
+    )
     burned = None if busy is None or not evictable else busy * cpus
     over_busy = (
         burned is not None and burned + expect > packing.cpu_target * cpus

@@ -72,6 +72,7 @@ from . import (
     mount_state,
     queue_share,
     random_order,
+    resource_estimate,
     run_record,
     suite_changes,
     suite_needs,
@@ -1830,6 +1831,12 @@ class Queue:
                 rec["mounted"] = None
                 rec["ran"] = True
                 rec["at_snapshot"] = False
+                if self.disk is not None:
+                    rec.update(
+                        self.disk.forecast_fields(
+                            vm, job_shape(job), [job["suite"]]
+                        )
+                    )
             if reuse:
                 att["reuse"] = True
                 if start is None and rec and rec.get("state_base"):
@@ -1843,6 +1850,8 @@ class Queue:
             "snapshot": ", on the mount its snapshot holds",
         }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
+        if rec is not None and self.disk is not None:
+            self.disk.sample_job(rec, att)
         try:
             self.ops.start(vm, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, OSError) as e:
@@ -3602,6 +3611,10 @@ class DiskWatch:
         self.eviction_limit = (
             packing.evictions if packing else mem_packing.DEFAULT_EVICTIONS
         )
+        self._sample_lock = threading.Lock()
+        self._cpu_last: dict[
+            str, tuple[str, float, tuple[tuple[int, str], ...], float]
+        ] = {}
         self.suites: dict[str, set[str]] = {}
         for job in q.jobs():
             self.suites.setdefault(job_shape(job), set()).add(job["suite"])
@@ -3632,6 +3645,27 @@ class DiskWatch:
 
     def _key(self, shape: str) -> str:
         return disk_usage.profile(self.q.ops.spec(shape), self.q.cfg)
+
+    def forecast(
+        self, shape: str, suites: list[str] | set[str] | None = None
+    ) -> dict[str, resource_estimate.Estimate]:
+        return self.history.forecast(
+            self._key(shape),
+            self.suites.get(shape, ()) if suites is None else suites,
+        )
+
+    def forecast_fields(
+        self, name: str, shape: str, suites: list[str] | None = None
+    ) -> dict[str, Any]:
+        forecast = self.forecast(shape, suites)
+        if not forecast:
+            return {}
+        return {
+            "resource_nodes": self._nodes(name, shape),
+            "resource_forecast": {
+                metric: estimate.row() for metric, estimate in forecast.items()
+            },
+        }
 
     def _budget(
         self, shape: str
@@ -3719,25 +3753,97 @@ class DiskWatch:
                 )
         return disk_floor.Growth(root, data)
 
+    def sample_job(
+        self, rec: dict[str, Any], att: dict[str, Any], *, final: bool = False
+    ) -> None:
+        name, shape = rec["name"], rec.get("shape") or "single"
+        with self._sample_lock:
+            if "resource_usage" in att:
+                return
+            used = self._sample(rec, att)
+            t = time.monotonic()
+            sample = {"t": t}
+            if used is not None:
+                sample.update(root=used.root, data=used.data)
+            try:
+                pids = sorted(
+                    {VMInfo.load(n).pid for n in self._nodes(name, shape)}
+                )
+            except (OSError, VMNotFound, ValueError):
+                pids = []
+            if pids and pids[0] > 0:
+                pss = [mem_packing.pss_mb(pid) for pid in pids]
+                if all(value is not None for value in pss):
+                    sample["memory"] = sum(
+                        value for value in pss if value is not None
+                    )
+                cpu = resource_estimate.process_cpu(pids)
+                if cpu is not None:
+                    identities, seconds = cpu
+                    previous = self._cpu_last.get(name)
+                    run_id = att["run_id"]
+                    self._cpu_last[name] = (run_id, t, identities, seconds)
+                    if previous is not None:
+                        run, before, old_ids, old_seconds = previous
+                        if (
+                            run == run_id
+                            and old_ids == identities
+                            and t > before
+                        ):
+                            sample["cpu"] = max(0.0, seconds - old_seconds) / (
+                                t - before
+                            )
+            with self.q.lock:
+                samples = att.setdefault("resource_samples", [])
+                samples.append(sample)
+                if final:
+                    self._cpu_last.pop(name, None)
+                    if used is not None:
+                        att["disk_end"] = [used.root, used.data]
+                    att["resource_usage"] = {
+                        metric: estimate.row()
+                        for metric, estimate in resource_estimate.summarize(
+                            samples
+                        ).items()
+                    }
+                    del att["resource_samples"]
+
     def finish_sample(self, vm: str, att: dict[str, Any]) -> None:
         with self.q.lock:
             rec = self.q.live_record(vm)
-        if rec is not None and (used := self._sample(rec, att)) is not None:
-            att["disk_end"] = [used.root, used.data]
+        if rec is not None:
+            self.sample_job(rec, att, final=True)
 
     def learn(self, job: dict[str, Any], att: dict[str, Any]) -> None:
-        if "disk_peak" not in att or not (
+        usage = {
+            metric: estimate
+            for metric, row in att.get("resource_usage", {}).items()
+            if (estimate := resource_estimate.Estimate.of(row)) is not None
+        }
+        legacy_peak = None
+        if "disk_peak" in att and (
             "disk_end" in att or att.get("disk_eviction")
         ):
-            return
+            legacy_peak = disk_floor.Growth(*att["disk_peak"])
+        if att.get("disk_eviction") and legacy_peak is not None:
+            # Interrupted jobs contribute their observed peak to the next disk budget.
+            usage = {
+                resource_estimate.ROOT: resource_estimate.Estimate(
+                    legacy_peak.root, 0, legacy_peak.root
+                ),
+                resource_estimate.DATA: resource_estimate.Estimate(
+                    legacy_peak.data, 0, legacy_peak.data
+                ),
+            }
         try:
-            self.history.record(
+            self.history.record_job(
                 self._key(job_shape(job)),
                 job["suite"],
-                disk_floor.Growth(*att["disk_peak"]),
+                usage,
+                legacy_peak=legacy_peak,
             )
         except OSError as e:
-            self.q.log(f"disk: cannot save job disk usage: {e}")
+            self.q.log(f"cannot save job resource usage: {e}")
 
     def _sample_running(self) -> None:
         q = self.q
@@ -3749,7 +3855,11 @@ class DiskWatch:
                 if j["state"] == "running"
             }
         for rec in recs:
-            self._sample(rec, attempts.get(rec["name"]))
+            att = attempts.get(rec["name"])
+            if att is None:
+                self._sample(rec, None)
+            else:
+                self.sample_job(rec, att)
 
     def evicted(self, vm: str) -> bool:
         with self.q.lock:
@@ -3913,8 +4023,11 @@ class DiskWatch:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
                     if rec is not None:
-                        rec.update(fields)
+                        forecast = self.forecast_fields(vm, shape)
+                        rec.update(fields, **forecast)
                         rec["disk_admitted"] = True
+                        if forecast:
+                            self.q.save()
                 self.publish()
             return r
 

@@ -59,6 +59,7 @@ MiB, NG or N% of MemTotal.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -66,6 +67,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import resource_estimate
 from .mem_packing import Packing
 
 POLL_S = 2.0
@@ -322,6 +324,44 @@ def queue_dir(owner: str | None) -> Path | None:
         return None
     path = owner[len(QUEUE_OWNER) :]
     return Path(path) if path.startswith("/") else None
+
+
+def forecasts(
+    owner: str | None,
+    cache: dict[Path, dict[str, dict[str, resource_estimate.Estimate]]]
+    | None = None,
+) -> dict[str, dict[str, resource_estimate.Estimate]]:
+    """The active queue's per-guest forecasts, indexed by guest name."""
+    qdir = queue_dir(owner)
+    if qdir is None:
+        return {}
+    if cache is not None and qdir in cache:
+        return cache[qdir]
+    out = {}
+    try:
+        state = json.loads((qdir / "queue.json").read_text())
+        for rec in state.get("vms", []):
+            if rec.get("destroyed") is not None:
+                continue
+            names = rec.get("resource_nodes") or [rec["name"]]
+            metrics = {}
+            for metric, row in rec.get("resource_forecast", {}).items():
+                estimate = resource_estimate.Estimate.of(row)
+                if estimate is not None:
+                    n = len(names)
+                    metrics[metric] = resource_estimate.Estimate(
+                        estimate.mean / n,
+                        estimate.spread / math.sqrt(n),
+                        estimate.peak / n,
+                    )
+            if metrics:
+                for name in [rec["name"], *names]:
+                    out[name] = metrics
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        out = {}
+    if cache is not None:
+        cache[qdir] = out
+    return out
 
 
 def write_watching(

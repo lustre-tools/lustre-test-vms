@@ -275,6 +275,10 @@ def test_queue_records_disk_end_and_peak(
     q.run()
 
     att = job["attempts"][0]
+    assert "resource_samples" not in att
+    held = qd.allocated([root])
+    assert att["resource_usage"]["root"] == [held, 0, held]
+
     assert (
         att["disk_end"]
         == att["disk_peak"]
@@ -440,6 +444,9 @@ def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
         assert (
             q.disk.history.estimate(key, ["sanity"]).data == index * 5 * G // 4
         )
+        data = q.disk.history.forecast(key, ["sanity"])["data"]
+        assert data.peak == index * G
+        assert data.mean == (index + 1) * G / 2
         assert "disk_end" not in att
 
 
