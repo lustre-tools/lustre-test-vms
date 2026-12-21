@@ -373,7 +373,7 @@ def test_mixed_queue_plan(
         "--dry-run",
         "--timewarp",
         "--target",
-        "rocky8",
+        "opensuse156",
         "--shape",
         "el9=single:target=rocky9",
         "--shape",
