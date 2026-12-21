@@ -1982,6 +1982,8 @@ class Queue:
         with self.lock:
             digest = self.fork_ready.get(group)
             if digest is None:
+                if group in self.fork_pending or group in self.fork_building:
+                    return None
                 self.log(
                     f"{vm}: fork template unavailable; requeueing on an ordinary VM"
                 )
@@ -3657,11 +3659,7 @@ class Queue:
                     if self.dynamic():
                         if planned is None:
                             break
-                        fork_job = (
-                            planned
-                            if self.fork_group(planned) in self.fork_ready
-                            else None
-                        )
+                        fork_job = planned if self.fork_group(planned) else None
                     else:
                         with self.fork_changed:
                             build = self.claim_template(kind)

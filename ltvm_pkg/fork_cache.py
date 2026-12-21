@@ -105,13 +105,13 @@ class Cache:
 
     def reclaimable(self) -> list[Path]:
         idle = []
-        with contextlib.ExitStack() as locks:
-            for path in self.entries():
-                if locks.enter_context(
-                    self.build(path.name)
-                ) and not self._in_use(path):
-                    idle.append(path)
-            return self.allocated_files(idle)
+        for path in self.entries():
+            with self.build(path.name) as locked:
+                if not locked:
+                    continue
+            if not self._in_use(path):
+                idle.append(path)
+        return self.allocated_files(idle)
 
     def trim(self, *, extra: int = 0, reclaim: int = 0) -> int:
         entries = self.entries()

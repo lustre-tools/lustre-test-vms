@@ -636,6 +636,32 @@ def test_cache_reclaims_the_oldest_template_without_a_worker(
     assert paths[2].exists()
 
 
+def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
+    from tests.test_suite_queue import FakeOps, _job, _queue
+
+    first = _job("sanity", ["1"], 50)
+    second = _job("sanity", ["2"], 40)
+    q = _queue(
+        tmp_path, [first, second], FakeOps({}), fork=True, resource_target=85
+    )
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    key = {"shape": "single"}
+    digest = vm_fork.template_id(key)
+    q.fork_ready["shared"] = digest
+    q.templates[digest] = vm_fork.Template(
+        q.fork_cache.root / digest, [], [512], 1, key
+    )
+    for idx, job in enumerate((first, second), 1):
+        job["fork_group"] = "shared"
+        q.reserve_job(f"tt-{idx}", job)
+
+    assert q.bring_up_fork("tt-1", 1, first) is None
+    assert q.bring_up_fork("tt-2", 2, second) is None
+    assert "shared" in q.fork_pending
+    assert not q.fork_ready
+    assert q.templates[digest].references == 0
+
+
 def test_private_cluster_segments_forward_only_to_their_members(
     tmp_path, monkeypatch
 ):
