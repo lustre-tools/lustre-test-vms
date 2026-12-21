@@ -4846,10 +4846,14 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
         f"nested virtualization needs QEMU 11.1 or newer at {binary}; "
         "run `ltvm install --qemu` to install ltvm's macOS bundle from GitHub"
     )
+    from .host_setup import install_qemu_macos_vhost, qemu_macos_users_own
+
+    own = qemu_macos_users_own()
+    if own is not None:
+        print(f"  {own} is not one ltvm installed, so doctor leaves it")
+        return 1, int(fix)
     if not fix:
         return 1, 0
-
-    from .host_setup import install_qemu_macos_vhost
 
     try:
         install_qemu_macos_vhost()
@@ -4859,6 +4863,38 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
         print(f"  FAILED to update macOS QEMU: {exc}")
         return 1, 1
     print("  fixed: installed QEMU with nesting support")
+    return 1, 0
+
+
+def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
+    """Report a Mac whose aarch64 QEMU this ltvm has a newer one for."""
+    from . import host_setup
+
+    own = host_setup.qemu_macos_users_own()
+    if own is not None and "LTVM_QEMU_PREFIX" not in os.environ:
+        print(
+            f"note: {own} is not one ltvm installed, so doctor leaves it "
+            f"(`ltvm install --qemu` replaces it with ltvm's "
+            f"{host_setup.QEMU_MACOS_VERSION})"
+        )
+        return 0, 0
+    current = host_setup.qemu_macos_outdated()
+    if current is None:
+        return 0, 0
+    print(
+        f"QEMU for aarch64 guests is {current}; this ltvm installs "
+        f"{host_setup.QEMU_MACOS_VERSION}: run `ltvm install --qemu`"
+    )
+    if not fix:
+        return 1, 0
+    try:
+        host_setup.install_qemu_macos_vhost()
+        if host_setup.qemu_macos_outdated() is not None:
+            raise RuntimeError("the old one is still linked")
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"  FAILED to update macOS QEMU: {exc}")
+        return 1, 1
+    print(f"  fixed: installed ltvm's QEMU {host_setup.QEMU_MACOS_VERSION}")
     return 1, 0
 
 
@@ -5156,6 +5192,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if is_macos():
         print("note: `ltvm target export` needs a Linux host; not checked")
         found, failed = _check_macos_nesting_qemu(args.fix)
+        if not found:
+            # Not both: the fix is the same.
+            found, failed = _check_macos_qemu_release(args.fix)
         issues += found
         fix_failures += failed
     else:
