@@ -795,6 +795,16 @@ def _neutralize_podman_gc() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_orphan_builds() -> object:
+    """Keep Lustre builds from asking real podman for a killed build's
+    container.  tests/test_staging_stamp.py covers the real function."""
+    with patch(
+        "ltvm_pkg.lustre_build._remove_orphan_build", new=_returns(None)
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
