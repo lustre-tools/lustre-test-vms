@@ -17,6 +17,22 @@ KEEP = 64
 JOB_SAMPLES = "resource_samples"
 ORDINARY = "ordinary"
 FORK = "fork"
+TEMPLATE = "template"
+
+
+def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
+    nodes = suite_shape.size(spec)[0]
+
+    def disk(mean: int, spread: int, peak: int) -> resource_estimate.Estimate:
+        m = disk_floor.MIB
+        return resource_estimate.Estimate(mean * m, spread * m, peak * m)
+
+    return {
+        resource_estimate.ROOT: disk(32 * nodes, 32, 128),
+        resource_estimate.DATA: (
+            disk(192, 192, 1152) if nodes == 1 else disk(32 * nodes, 64, 512)
+        ),
+    }
 
 
 def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:

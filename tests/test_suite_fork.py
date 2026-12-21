@@ -345,7 +345,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     def build(name, entry, _key):
         assert q.allocations[name][0] is entry
         assert q.scheduled_job(entry, active=name).demand.mem > 512
-        assert q.resource_key(entry, name)[2] == "ordinary"
+        assert q.resource_key(entry, name)[2] == "template"
         assert entry["state"] == "pending"
         assert not q.select_job()
         if mode == "build-fails":

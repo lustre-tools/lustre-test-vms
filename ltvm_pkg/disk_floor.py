@@ -398,6 +398,15 @@ def outlier(
     )
 
 
+def fork_growth(
+    estimate: resource_estimate.Estimate, held: int
+) -> resource_estimate.Estimate:
+    mean = max(estimate.mean, held + max(128 * MIB, held // 4))
+    return resource_estimate.Estimate(
+        mean, estimate.spread, max(mean, estimate.peak)
+    )
+
+
 def pooled_growth(claims: Iterable[Remaining], k: float) -> int:
     claims = list(claims)
     mean = math.fsum(c.mean for c in claims)

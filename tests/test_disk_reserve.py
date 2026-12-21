@@ -766,9 +766,13 @@ def test_planning_room_uses_same_claims_without_reserving(
     room = watch.planning_room([a, b])
     assert room.ok
     assert not _files(rdir)
-    assert not watch.planning_room(
-        [watch.candidate("single", "sanity", "fork")]
-    ).ok
+    fork = watch.candidate("single", "sanity", disk_usage.FORK)
+    assert watch.planning_room([fork]).ok
+    assert fork.root < 512 * M
+    assert fork.data < 2 * G
+    source = watch.candidate("single", "sanity", disk_usage.TEMPLATE)
+    assert source.snap >= 2 * G
+    assert not watch.planning_room([source]).ok
     before = watch.planning_room([a])
     q.vm_record("tt-q1", 1)
     q.disk = watch
@@ -838,3 +842,19 @@ def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
         assert not directory.exists()
     finally:
         watch.stop()
+
+
+def test_fork_overrun_reserves_more_than_held_without_charging_full_disk(
+    tmp_path, rdir
+):
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    fields = watch._candidate_fields("tt-q1", "single", disk_usage.FORK)
+    base = dr.SharedBase("template", tmp_path / "template")
+    fields.update(base.as_dict(), disk_overrun=True, disk_held=[M, 2 * G])
+    machine = watch._machine(fields)
+    assert machine.data_estimate is not None
+    assert 2 * G < machine.data_estimate.mean < machine.capacity.data
+    claims = []
+    machine.new(claims)
+    assert len(claims) == 2

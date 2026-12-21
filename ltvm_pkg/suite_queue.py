@@ -1645,12 +1645,10 @@ class Queue:
         shape = job_shape(job)
         started = time.monotonic()
         cache = self.fork_cache
-        nodes_count, _, memory = suite_shape.size(self.ops.spec(shape))
-        cache.trim(extra=memory * disk_floor.MIB + nodes_count * disk_floor.GIB)
+        cache.trim(extra=template_disk_bytes(self.ops.spec(shape)))
         digest = vm_fork.template_id(key)
-        partial = Path(
-            tempfile.mkdtemp(prefix=f".new-{digest}-", dir=cache.root)
-        )
+        partial = cache.root / f".new-{digest}-{vm}"
+        partial.mkdir(mode=0o700)
         cluster_job = self.ops.is_cluster(shape)
         try:
             with contextlib.ExitStack() as stack:
@@ -1853,6 +1851,10 @@ class Queue:
             with self.lock:
                 rec = self.vm_record(name, 0, shape)
                 rec["template"] = True
+                digest = vm_fork.template_id(key)
+                rec["template_path"] = str(
+                    self.fork_cache.root / f".new-{digest}-{name}"
+                )
                 self.save()
             self.gate(name, shape)
             with self.lock:
@@ -3983,12 +3985,19 @@ class Queue:
         name = vm or job.get("vm")
         rec = self.live_record(name) if name else None
         if name in self.fork_sources:
-            mode = disk_usage.ORDINARY
+            mode = disk_usage.TEMPLATE
         elif rec is not None:
             mode = DiskWatch.job_kind(rec)
         else:
-            ready = self.fork_group(job) in self.fork_ready
-            mode = disk_usage.FORK if ready else disk_usage.ORDINARY
+            group = self.fork_group(job)
+            if group in self.fork_pending:
+                mode = disk_usage.TEMPLATE
+            else:
+                mode = (
+                    disk_usage.FORK
+                    if group in self.fork_ready
+                    else disk_usage.ORDINARY
+                )
         return job_shape(job), job["suite"], mode
 
     def refresh_resources(self) -> None:
@@ -4069,6 +4078,8 @@ class Queue:
                 forecast = self.disk.forecast(shape, [suite], kind=mode)
             if active and rec and self.disk._counted(rec):
                 machine = self.disk._machine(rec)
+            if resource_key[2] == disk_usage.TEMPLATE and machine is not None:
+                machine = replace(machine, snap_dir=machine.root_dir)
         forked = resource_key[2] == disk_usage.FORK
         template = (
             self.templates.get(self.fork_ready.get(self.fork_group(j), ""))
@@ -4608,6 +4619,11 @@ class QueueWatch:
                 self._resume(name, t)
 
 
+def template_disk_bytes(spec: dict[str, Any]) -> int:
+    nodes, _, memory = suite_shape.size(spec)
+    return (memory + 768 * nodes) * disk_floor.MIB
+
+
 class DiskWatch:
     """Free disk space for the queue's machines (disk_floor), while the
     runner runs.  Creates ask `admit`, which holds a machine until every
@@ -4698,6 +4714,8 @@ class DiskWatch:
 
     @staticmethod
     def job_kind(rec: dict[str, Any]) -> str:
+        if rec.get("template"):
+            return disk_usage.TEMPLATE
         return (
             disk_usage.FORK
             if disk_reserve.SharedBase.of(rec)
@@ -4711,11 +4729,14 @@ class DiskWatch:
         *,
         kind: str = disk_usage.ORDINARY,
     ) -> dict[str, resource_estimate.Estimate]:
-        return self.history.forecast(
+        learned = self.history.forecast(
             self._key(shape),
             self.suites.get(shape, ()) if suites is None else suites,
-            kind=kind,
+            kind=disk_usage.ORDINARY if kind == disk_usage.TEMPLATE else kind,
         )
+        if kind == disk_usage.FORK:
+            return {**disk_usage.fork_prior(self.q.ops.spec(shape)), **learned}
+        return learned
 
     def forecast_fields(
         self,
@@ -4761,7 +4782,7 @@ class DiskWatch:
         thresholds = self._thresholds(forecast, limit)
         if thresholds is not None:
             return thresholds, limit
-        if kind == disk_usage.ORDINARY:
+        if kind != disk_usage.FORK:
             legacy = self.history.estimate(
                 self._key(shape),
                 self.suites.get(shape, ()) if suites is None else suites,
@@ -4804,16 +4825,35 @@ class DiskWatch:
         estimate = rec.get("disk_estimate")
         limit = None
         forecast = {}
+        base = disk_reserve.SharedBase.of(rec)
         if estimate:
             growth = disk_floor.Growth(*estimate)
             limit = disk_floor.Growth(*rec["disk_capacity"])
-            if rec.get("disk_overrun"):
+            if rec.get("disk_overrun") and base is None:
                 growth = limit
             else:
                 forecast = rec.get("disk_forecast", {})
         else:
             growth = disk_floor.Growth.of(self.q.ops.spec(shape))
-        snap_dir, snap = self.snapshot_room(name, shape)
+        root_estimate = resource_estimate.Estimate.of(
+            forecast.get(resource_estimate.ROOT)
+        )
+        data_estimate = resource_estimate.Estimate.of(
+            forecast.get(resource_estimate.DATA)
+        )
+        if base is not None and (held := rec.get("disk_held")):
+            if root_estimate is not None and held[0] > growth.root:
+                root_estimate = disk_floor.fork_growth(root_estimate, held[0])
+            if data_estimate is not None and held[1] > growth.data:
+                data_estimate = disk_floor.fork_growth(data_estimate, held[1])
+        snap_dir: Path | None
+        if rec.get("template"):
+            snap_dir = Path(
+                rec.get("template_path") or self.root_dir / ".unused-fork-build"
+            )
+            snap = template_disk_bytes(self.q.ops.spec(shape))
+        else:
+            snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
             name,
             tuple(self._nodes(name, shape)),
@@ -4824,9 +4864,9 @@ class DiskWatch:
             snap_dir,
             snap,
             limit,
-            disk_reserve.SharedBase.of(rec),
-            resource_estimate.Estimate.of(forecast.get(resource_estimate.ROOT)),
-            resource_estimate.Estimate.of(forecast.get(resource_estimate.DATA)),
+            base,
+            root_estimate,
+            data_estimate,
             evicted=bool(rec.get("disk_evicted")),
         )
 
@@ -4867,9 +4907,13 @@ class DiskWatch:
                 and (root > estimate[0] or data > estimate[1])
             ):
                 rec["disk_overrun"] = True
+                reserve = (
+                    "adjusting fork disk growth from measured allocation"
+                    if disk_reserve.SharedBase.of(rec) is not None
+                    else "reserving remaining disk capacity"
+                )
                 q.log(
-                    f"{name}: disk allocation exceeded its estimate, "
-                    "reserving remaining disk capacity"
+                    f"{name}: disk allocation exceeded its estimate, {reserve}"
                 )
         return disk_floor.Growth(root, data)
 
@@ -5228,6 +5272,8 @@ class DiskWatch:
             "shape": shape,
             **self._forecast_fields(vm, shape, forecast),
         }
+        if kind == disk_usage.TEMPLATE:
+            fields["template"] = True
         if limit is not None:
             fields.update(
                 disk_estimate=[growth.root, growth.data],
@@ -5259,6 +5305,8 @@ class DiskWatch:
         )
         if base is not None:
             fields.update(base.as_dict())
+        if template_path := current.get("template_path"):
+            fields["template_path"] = template_path
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
             cache = getattr(self.q, "fork_cache", None)
