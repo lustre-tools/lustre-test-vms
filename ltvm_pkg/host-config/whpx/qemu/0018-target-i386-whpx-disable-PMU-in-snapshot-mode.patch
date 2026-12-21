@@ -1,7 +1,12 @@
-From b5e901583cbc80cab7029414c75d854a58d2d527 Mon Sep 17 00:00:00 2001
+From f8ddca5bfb60e3bf0af2221ceb8f888523c7d159 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
-Date: Sun, 20 Dec 2026 11:12:13 -0600
-Subject: [PATCH 24/28] target/i386/whpx: preserve PMU for ordinary auto guests
+Date: Sun, 20 Dec 2026 11:02:58 -0600
+Subject: [PATCH 18/23] target/i386/whpx: disable PMU in snapshot mode
+
+WHPX passes through the host performance monitoring capabilities,
+while the guest counters and controls are outside the available
+migration state. Clear the partition PMU and LBR features when
+snapshot mode is active.
 
 An automatic snapshot request leaves guest PMU and LBR enabled when
 provided by WHP. Allow an explicit snapshot guest to opt out of PMU
@@ -9,11 +14,11 @@ state and report whether the active machine exposes it.
 
 AI-used-for: code, tests and draft commit message pending human revision
 ---
- target/i386/whpx/whpx-all.c | 24 ++++++++++++++++++++++++
- 1 file changed, 24 insertions(+)
+ target/i386/whpx/whpx-all.c | 66 ++++++++++++++++++++++++++-----------
+ 1 file changed, 47 insertions(+), 19 deletions(-)
 
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index acfe623..f87a6fb 100644
+index 5937bc8..f87a6fb 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -63,6 +63,8 @@ static bool is_modern_os = true;
@@ -22,13 +27,13 @@ index acfe623..f87a6fb 100644
  static OnOffAuto whpx_snapshot_mode = ON_OFF_AUTO_OFF;
 +static bool whpx_snapshot_disable_pmu;
 +static bool whpx_guest_pmu;
-
+ 
  static const WHV_REGISTER_NAME whpx_register_names[] = {
-
+ 
 @@ -3816,6 +3818,16 @@ static void whpx_set_nested_virt(Object *obj, bool enabled, Error **errp)
      whpx_global.nested_virt_disabled = !enabled;
  }
-
+ 
 +static void whpx_set_snapshot_disable_pmu(Object *obj, bool value, Error **errp)
 +{
 +    whpx_snapshot_disable_pmu = value;
@@ -58,13 +63,39 @@ index acfe623..f87a6fb 100644
      WHV_PROCESSOR_FEATURES_BANKS processor_features;
      WHV_PROCESSOR_PERFMON_FEATURES perfmon_features;
 +    bool host_pmu;
-
+ 
      UINT32 cpuidExitList[] = {0x0, 0x1, 0x6, 0x7, 0xb, 0xd, 0x14, 0x24, 0x29, 0x1E,
          0x40000000, 0x40000001, 0x40000010, 0x80000000, 0x80000001,
-@@ -4191,7 +4208,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3957,18 +3974,6 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+         warn_report("WHPX: Failed to get performance "
+                     "monitoring features, hr=%08lx", hr);
+         is_modern_os = false;
+-    } else {
+-        hr = whp_dispatch.WHvSetPartitionProperty(
+-                whpx->partition,
+-                WHvPartitionPropertyCodeProcessorPerfmonFeatures,
+-                &perfmon_features,
+-                sizeof(WHV_PROCESSOR_PERFMON_FEATURES));
+-        if (FAILED(hr)) {
+-            error_report("WHPX: Failed to set performance "
+-                         "monitoring features, hr=%08lx", hr);
+-            ret = -EINVAL;
+-            goto error;
+-        }
+     }
+ 
+     /*
+@@ -4203,14 +4208,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
          goto error;
      }
-
+ 
+-    hr = whp_dispatch.WHvSetupPartition(whpx->partition);
+-    if (FAILED(hr)) {
+-        error_report("WHPX: Failed to setup partition, hr=%08lx", hr);
+-        ret = -EINVAL;
+-        goto error;
+-    }
+-
 +    host_pmu = is_modern_os &&
 +        (perfmon_features.PmuSupport || perfmon_features.LbrSupport);
      whpx->snapshot = whpx_snapshot_mode != ON_OFF_AUTO_OFF &&
@@ -73,16 +104,39 @@ index acfe623..f87a6fb 100644
          whpx_irqchip_in_kernel() && features.DirtyPageTracking &&
          whp_dispatch.WHvQueryGpaRangeDirtyBitmap &&
          whp_dispatch.WHvSuspendPartitionTime &&
-@@ -4218,6 +4239,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
-             goto error;
-         }
+@@ -4222,6 +4224,30 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+         goto error;
      }
+ 
++    if (is_modern_os) {
++        /* WHP does not export the guest PMU state. */
++        if (whpx->snapshot) {
++            perfmon_features.AsUINT64 = 0;
++        }
++        hr = whp_dispatch.WHvSetPartitionProperty(
++            whpx->partition, WHvPartitionPropertyCodeProcessorPerfmonFeatures,
++            &perfmon_features, sizeof(perfmon_features));
++        if (FAILED(hr)) {
++            error_report("WHPX: Failed to set performance "
++                         "monitoring features, hr=%08lx", hr);
++            ret = -EINVAL;
++            goto error;
++        }
++    }
 +    whpx_guest_pmu = host_pmu && !whpx->snapshot;
-
-     hr = whp_dispatch.WHvSetupPartition(whpx->partition);
-     if (FAILED(hr)) {
-@@ -4238,6 +4260,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
-
++
++    hr = whp_dispatch.WHvSetupPartition(whpx->partition);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to setup partition, hr=%08lx", hr);
++        ret = -EINVAL;
++        goto error;
++    }
++
+     if (whpx->snapshot) {
+         if (whpx->hyperv_enlightenments_enabled &&
+             vmstate_register(NULL, 0, &whpx_snapshot_hyperv, &whpx_hyperv)) {
+@@ -4234,6 +4260,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+ 
      object_property_add_bool(OBJECT(ms), "whpx-snapshot",
                               whpx_get_snapshot, NULL);
 +    object_property_add_bool(OBJECT(ms), "whpx-guest-pmu",
@@ -90,3 +144,6 @@ index acfe623..f87a6fb 100644
      whpx_memory_init();
      whpx_init_emu();
      qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);
+-- 
+2.43.0
+

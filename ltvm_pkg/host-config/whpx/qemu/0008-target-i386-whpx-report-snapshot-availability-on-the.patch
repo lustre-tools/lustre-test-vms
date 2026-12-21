@@ -1,30 +1,30 @@
-From c337f15ff4e391fbbd39599cd38326d1c93de8a0 Mon Sep 17 00:00:00 2001
+From 019c52bcc1c94d9e5c81870ddf2074107e4a64ae Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:20:22 -0600
-Subject: [PATCH 09/28] target/i386/whpx: report snapshot availability on the
+Subject: [PATCH 08/23] target/i386/whpx: report snapshot availability on the
  machine
 
 Working message for human revision. Let the accelerator negotiate snapshot support with the host and report the result through QOM.
 ---
- target/i386/whpx/whpx-all.c | 36 ++++++++++++++++++++++++------------
- 1 file changed, 24 insertions(+), 12 deletions(-)
+ target/i386/whpx/whpx-all.c | 37 +++++++++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 12 deletions(-)
 
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 8ed1b43..ccb778e 100644
+index 9c74690..a24179c 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -61,6 +61,7 @@
-
+ 
  static bool is_modern_os = true;
  static bool whpx_msr_exits_available = true;
 +static OnOffAuto whpx_snapshot_mode = ON_OFF_AUTO_OFF;
-
+ 
  static const WHV_REGISTER_NAME whpx_register_names[] = {
-
-@@ -3501,14 +3502,21 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
+ 
+@@ -3544,14 +3545,21 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
  }
-
-
+ 
+ 
 -static void whpx_set_snapshot(Object *obj, bool value, Error **errp)
 +static void whpx_set_snapshot(Object *obj, int value, Error **errp)
  {
@@ -36,7 +36,7 @@ index 8ed1b43..ccb778e 100644
 +{
 +    return whpx_global.snapshot;
  }
-
+ 
  void whpx_arch_accel_class_init(ObjectClass *oc)
  {
 -    object_class_property_add_bool(oc, "snapshot", NULL, whpx_set_snapshot);
@@ -46,10 +46,10 @@ index 8ed1b43..ccb778e 100644
      object_class_property_set_description(oc, "snapshot",
          "Enable migration of paused guests");
      object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
-@@ -3891,16 +3899,19 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3934,16 +3942,19 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
          goto error;
      }
-
+ 
 +    whpx->snapshot = whpx_snapshot_mode != ON_OFF_AUTO_OFF &&
 +        whpx_irqchip_in_kernel() && features.DirtyPageTracking &&
 +        whp_dispatch.WHvQueryGpaRangeDirtyBitmap &&
@@ -57,7 +57,7 @@ index 8ed1b43..ccb778e 100644
 +        whp_dispatch.WHvGetVirtualProcessorState &&
 +        whp_dispatch.WHvSetVirtualProcessorState && whpx_has_xsave();
 +    if (whpx_snapshot_mode == ON_OFF_AUTO_ON && !whpx->snapshot) {
-+        error_report("WHPX: snapshot requires an in-kernel irqchip, dirty tracking and VP state APIs");
++        error_report("WHPX: missing irqchip, dirty tracking or VP state API");
 +        ret = -EINVAL;
 +        goto error;
 +    }
@@ -75,11 +75,15 @@ index 8ed1b43..ccb778e 100644
          if (whpx->hyperv_enlightenments_enabled &&
              vmstate_register(NULL, 0, &whpx_snapshot_hyperv, &whpx_hyperv)) {
              error_report("WHPX: could not register Hyper-V partition state");
-@@ -3910,6 +3921,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3953,6 +3964,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
          migration_add_notifier(&whpx_snapshot_notifier, whpx_snapshot_check);
      }
-
-+    object_property_add_bool(OBJECT(ms), "whpx-snapshot", whpx_get_snapshot, NULL);
+ 
++    object_property_add_bool(OBJECT(ms), "whpx-snapshot",
++                             whpx_get_snapshot, NULL);
      whpx_memory_init();
      whpx_init_emu();
      qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
-From 5f27b4e6a32ffeea9bbc41ca0dbe2294117088df Mon Sep 17 00:00:00 2001
+From 03f75e11f43174b7668090c9f45ea3f535ca8fb4 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:43:31 -0600
-Subject: [PATCH 16/28] target/i386/whpx: use WHP translation for MMIO operands
+Subject: [PATCH 14/23] target/i386/whpx: use WHP translation for MMIO operands
 
 The x86 software page walker cannot resolve nested mappings.
 Use the translated address already provided by a matching WHP
@@ -11,13 +11,13 @@ memory exit, and ask WHP to translate other emulated operands.
  1 file changed, 60 insertions(+)
 
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index ea372d2..560e25e 100644
+index bb6a58a..5937bc8 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -1400,7 +1400,67 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
      return 0;
  }
-
+ 
 +static MMUTranslateResult whpx_translate_gva(CPUState *cpu, target_ulong gva,
 +                                             uint64_t *gpa,
 +                                             MMUTranslateFlags flags)
@@ -82,3 +82,6 @@ index ea372d2..560e25e 100644
      .read_segment_descriptor = read_segment_descriptor,
      .handle_io = handle_io,
      .is_protected_mode = is_protected_mode,
+-- 
+2.43.0
+

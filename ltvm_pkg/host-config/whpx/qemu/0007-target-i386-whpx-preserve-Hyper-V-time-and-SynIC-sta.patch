@@ -1,21 +1,26 @@
-From 185c71c98515db7f680fcea310c4e9457f0df884 Mon Sep 17 00:00:00 2001
+From fd6247e17ff559738b0d2e9ead1f0883f2cbc713 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:19:26 -0600
-Subject: [PATCH 08/28] target/i386/whpx: preserve Hyper-V time and SynIC state
+Subject: [PATCH 07/23] target/i386/whpx: preserve Hyper-V time and SynIC state
 
 Working message for human revision. Save partition reference time and hypercall registers, and restore the per-VP SynIC pages, registers and timers.
+
+Preserve synthetic runtime accounting in the VP snapshot when Hyper-V
+is exposed.
+
+AI-used-for: Codex assisted with implementation and tests.
 ---
- target/i386/whpx/whpx-all.c | 198 +++++++++++++++++++++++++++++++++++-
- 1 file changed, 195 insertions(+), 3 deletions(-)
+ target/i386/whpx/whpx-all.c | 228 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 225 insertions(+), 3 deletions(-)
 
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index ffcd823..8ed1b43 100644
+index a12dbe1..9c74690 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
-@@ -2836,12 +2836,39 @@ static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
+@@ -2836,12 +2836,41 @@ static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
      WHvX64RegisterPendingDebugException,
  };
-
+ 
 +static const WHV_REGISTER_NAME whpx_synic_regs[] = {
 +    WHvRegisterVpAssistPage,
 +    WHvRegisterScontrol,
@@ -45,17 +50,19 @@ index ffcd823..8ed1b43 100644
 +    uint8_t synic_messages[4096];
 +    uint8_t synic_events[4096];
 +    uint8_t synic_timers[WHPX_SYNIC_TIMER_BYTES];
++    uint64_t vp_runtime;
 +    union {
 +        WHV_REGISTER_VALUE synic[ARRAY_SIZE(whpx_synic_regs)];
-+        uint8_t synic_data[sizeof(WHV_REGISTER_VALUE) * ARRAY_SIZE(whpx_synic_regs)];
++        uint8_t synic_data[sizeof(WHV_REGISTER_VALUE) *
++                          ARRAY_SIZE(whpx_synic_regs)];
 +    };
      union {
          WHV_REGISTER_VALUE core[ARRAY_SIZE(whpx_register_names)];
-         uint8_t core_data[sizeof(WHV_REGISTER_VALUE) * ARRAY_SIZE(whpx_register_names)];
-@@ -2988,6 +3015,166 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
+         uint8_t core_data[sizeof(WHV_REGISTER_VALUE) *
+@@ -3000,6 +3029,194 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
      return true;
  }
-
+ 
 +static bool whpx_synic_needed(void *opaque)
 +{
 +    return whpx_global.hyperv_enlightenments_enabled;
@@ -66,10 +73,21 @@ index ffcd823..8ed1b43 100644
 +    WhpxSnapshotCpu *state = opaque;
 +    unsigned int vp = state->cpu->cpu_index;
 +    WHV_PARTITION_HANDLE partition = whpx_global.partition;
++    WHV_REGISTER_NAME runtime = WHvRegisterVpRuntime;
++    WHV_REGISTER_VALUE value;
 +    HRESULT hr;
 +
 +    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
-+        partition, vp, whpx_synic_regs, ARRAY_SIZE(whpx_synic_regs), state->synic);
++        partition, vp, &runtime, 1, &value);
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: saving VP %u runtime failed, hr=%08lx", vp, hr);
++        return false;
++    }
++    state->vp_runtime = value.Reg64;
++
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++        partition, vp, whpx_synic_regs, ARRAY_SIZE(whpx_synic_regs),
++        state->synic);
 +    if (SUCCEEDED(hr)) {
 +        hr = whp_dispatch.WHvGetVirtualProcessorState(
 +            partition, vp, WHvVirtualProcessorStateTypeSynicMessagePage,
@@ -86,7 +104,8 @@ index ffcd823..8ed1b43 100644
 +            state->synic_timers, sizeof(state->synic_timers), NULL);
 +    }
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not save VP %u SynIC state, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not save VP %u SynIC state, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
@@ -101,12 +120,13 @@ index ffcd823..8ed1b43 100644
 +    HRESULT hr;
 +
 +    if (!whpx_global.hyperv_enlightenments_enabled) {
-+        error_setg(errp, "WHPX: Hyper-V enlightenments are disabled on the destination");
++        error_setg(errp, "WHPX: destination lacks Hyper-V enlightenments");
 +        return false;
 +    }
 +
 +    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-+        partition, vp, whpx_synic_regs, ARRAY_SIZE(whpx_synic_regs), state->synic);
++        partition, vp, whpx_synic_regs, ARRAY_SIZE(whpx_synic_regs),
++        state->synic);
 +    if (SUCCEEDED(hr)) {
 +        hr = whp_dispatch.WHvSetVirtualProcessorState(
 +            partition, vp, WHvVirtualProcessorStateTypeSynicMessagePage,
@@ -123,16 +143,29 @@ index ffcd823..8ed1b43 100644
 +            state->synic_timers, sizeof(state->synic_timers));
 +    }
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u SynIC state, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not restore VP %u SynIC state, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
++    if (version >= 2) {
++        WHV_REGISTER_NAME runtime = WHvRegisterVpRuntime;
++        WHV_REGISTER_VALUE value = {.Reg64 = state->vp_runtime};
++
++        hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++            partition, vp, &runtime, 1, &value);
++        if (FAILED(hr)) {
++            error_setg(errp, "WHPX: loading VP %u runtime failed, hr=%08lx",
++                       vp, hr);
++            return false;
++        }
++    }
 +    return true;
 +}
 +
 +static const VMStateDescription whpx_snapshot_synic = {
 +    .name = "whpx-vcpu/synic",
-+    .version_id = 1,
++    .version_id = 2,
 +    .minimum_version_id = 1,
 +    .needed = whpx_synic_needed,
 +    .pre_save_errp = whpx_synic_get,
@@ -142,6 +175,7 @@ index ffcd823..8ed1b43 100644
 +        VMSTATE_BUFFER(synic_messages, WhpxSnapshotCpu),
 +        VMSTATE_BUFFER(synic_events, WhpxSnapshotCpu),
 +        VMSTATE_BUFFER(synic_timers, WhpxSnapshotCpu),
++        VMSTATE_UINT64_V(vp_runtime, WhpxSnapshotCpu, 2),
 +        VMSTATE_END_OF_LIST()
 +    }
 +};
@@ -150,7 +184,8 @@ index ffcd823..8ed1b43 100644
 +    uint64_t reference_time;
 +    union {
 +        WHV_REGISTER_VALUE regs[ARRAY_SIZE(whpx_hyperv_regs)];
-+        uint8_t reg_data[sizeof(WHV_REGISTER_VALUE) * ARRAY_SIZE(whpx_hyperv_regs)];
++        uint8_t reg_data[sizeof(WHV_REGISTER_VALUE) *
++                          ARRAY_SIZE(whpx_hyperv_regs)];
 +    };
 +} WhpxSnapshotHyperV;
 +
@@ -163,15 +198,15 @@ index ffcd823..8ed1b43 100644
 +    HRESULT hr;
 +
 +    hr = whp_dispatch.WHvGetPartitionProperty(
-+        partition, WHvPartitionPropertyCodeReferenceTime, &state->reference_time,
-+        sizeof(state->reference_time), NULL);
++        partition, WHvPartitionPropertyCodeReferenceTime,
++        &state->reference_time, sizeof(state->reference_time), NULL);
 +    if (SUCCEEDED(hr)) {
 +        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
 +            partition, 0, whpx_hyperv_regs, ARRAY_SIZE(whpx_hyperv_regs),
 +            state->regs);
 +    }
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not save Hyper-V partition state, hr=%08lx", hr);
++        error_setg(errp, "WHPX: saving Hyper-V state failed, hr=%08lx", hr);
 +        return false;
 +    }
 +
@@ -196,7 +231,7 @@ index ffcd823..8ed1b43 100644
 +            state->regs);
 +    }
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore Hyper-V partition state, hr=%08lx", hr);
++        error_setg(errp, "WHPX: loading Hyper-V state failed, hr=%08lx", hr);
 +        return false;
 +    }
 +
@@ -219,7 +254,7 @@ index ffcd823..8ed1b43 100644
  static const VMStateDescription whpx_snapshot_cpu = {
      .name = "whpx-vcpu",
      .version_id = 1,
-@@ -3003,7 +3190,11 @@ static const VMStateDescription whpx_snapshot_cpu = {
+@@ -3015,7 +3232,11 @@ static const VMStateDescription whpx_snapshot_cpu = {
          VMSTATE_BUFFER(core_data, WhpxSnapshotCpu),
          VMSTATE_BUFFER(reg_data, WhpxSnapshotCpu),
          VMSTATE_END_OF_LIST()
@@ -230,9 +265,9 @@ index ffcd823..8ed1b43 100644
 +        NULL,
 +    },
  };
-
+ 
  static void whpx_snapshot_cpu_destroy(CPUState *cpu)
-@@ -3710,8 +3901,9 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3723,8 +3944,9 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
              ret = -EINVAL;
              goto error;
          }
@@ -244,3 +279,6 @@ index ffcd823..8ed1b43 100644
              ret = -EINVAL;
              goto error;
          }
+-- 
+2.43.0
+

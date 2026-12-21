@@ -1,7 +1,7 @@
-From 5effec6532a703475241c723351fc190595b708a Mon Sep 17 00:00:00 2001
+From 307c6daf083ac87cd4bc5428fbf14e1ff83f82c8 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 14:27:50 -0600
-Subject: [PATCH 28/28] block: batch Windows file I/O and deallocate sparse
+Subject: [PATCH 23/23] block: batch Windows file I/O and deallocate sparse
  zero ranges
 
 Transfer each threaded request with one Windows read or write. Bounce
@@ -30,7 +30,7 @@ index cb98462..95fd2d7 100644
 @@ -64,87 +65,67 @@ typedef struct BDRVRawReopenState {
      HANDLE hfile;
  } BDRVRawReopenState;
-
+ 
 +typedef struct RawWin32ZeroData {
 +    HANDLE hfile;
 +    int64_t offset;
@@ -97,7 +97,7 @@ index cb98462..95fd2d7 100644
 -    return offset;
 +    return ok ? (ssize_t)transferred : -EIO;
  }
-
+ 
  static ssize_t handle_aiocb_aligned(RawWin32AIOData *aiocb)
  {
      BlockDriverState *bs = aiocb->bs;
@@ -108,7 +108,7 @@ index cb98462..95fd2d7 100644
 +    void *buf;
      ssize_t ret;
 -    int i;
-
+ 
 -    if (!(bs->open_flags & BDRV_O_NOCACHE)) {
 -        return handle_aiocb_rw(aiocb);
 -    }
@@ -152,28 +152,28 @@ index cb98462..95fd2d7 100644
 +    qemu_vfree(buf);
      return ret;
  }
-
+ 
 @@ -216,7 +197,7 @@ static BlockAIOCB *paio_submit(BlockDriverState *bs, HANDLE hfile,
      acb->aio_nbytes = count;
      acb->aio_offset = offset;
-
+ 
 -    trace_file_paio_submit(acb, opaque, offset, count, type);
 +    trace_file_paio_submit(acb, opaque, offset, count, type, qiov ? qiov->niov : 0);
      return thread_pool_submit_aio(aio_worker, acb, cb, opaque);
  }
-
+ 
 @@ -449,6 +430,7 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
-
+ 
      /* When extending regular files, we get zeros from the OS */
      bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
 +    bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP | BDRV_REQ_NO_FALLBACK;
-
+ 
      ret = 0;
  fail:
 @@ -493,6 +475,88 @@ static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
      return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
  }
-
+ 
 +static int raw_sparse_zero_range(void *opaque)
 +{
 +    RawWin32ZeroData *req = opaque;
@@ -262,7 +262,7 @@ index cb98462..95fd2d7 100644
 @@ -778,6 +842,8 @@ BlockDriver bdrv_file = {
      .bdrv_aio_pwritev   = raw_aio_pwritev,
      .bdrv_aio_flush     = raw_aio_flush,
-
+ 
 +    .bdrv_co_pdiscard      = raw_co_pdiscard,
 +    .bdrv_co_pwrite_zeroes = raw_co_pwrite_zeroes,
      .bdrv_co_truncate   = raw_co_truncate,
@@ -274,10 +274,13 @@ index 950c82d..a1a721d 100644
 +++ b/block/trace-events
 @@ -59,7 +59,7 @@ qmp_block_job_dismiss(void *job) "job %p"
  qmp_block_stream(void *bs) "bs %p"
-
+ 
  # file-win32.c
 -file_paio_submit(void *acb, void *opaque, int64_t offset, int count, int type) "acb %p opaque %p offset %"PRId64" count %d type %d"
 +file_paio_submit(void *acb, void *opaque, int64_t offset, int count, int type, int niov) "acb %p opaque %p offset %"PRId64" count %d type %d niov %d"
-
+ 
  # io_uring.c
  luring_cqe_handler(void *req, int ret) "req %p ret %d"
+-- 
+2.43.0
+

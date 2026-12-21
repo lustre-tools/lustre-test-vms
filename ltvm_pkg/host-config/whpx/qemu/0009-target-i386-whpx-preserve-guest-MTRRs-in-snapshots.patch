@@ -1,7 +1,7 @@
-From 584585fbcc39f4d71d5a2f38ca6a6e5c237a8a6b Mon Sep 17 00:00:00 2001
+From b3bf4f836ffb7d4e14201493ef1e9afffb27e736 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:37:23 -0600
-Subject: [PATCH 10/28] target/i386/whpx: preserve guest MTRRs in snapshots
+Subject: [PATCH 09/23] target/i386/whpx: preserve guest MTRRs in snapshots
 
 Working message for human revision. Save fixed and variable range
 registers and the default type in a versioned VP subsection.
@@ -12,13 +12,13 @@ AI-used-for: Codex assisted with implementation and tests.
  1 file changed, 87 insertions(+)
 
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index ccb778e..a3adc5a 100644
+index a24179c..d481c81 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -2837,6 +2837,29 @@ static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
      WHvX64RegisterPendingDebugException,
  };
-
+ 
 +static const WHV_REGISTER_NAME whpx_mtrr_regs[] = {
 +    WHvX64RegisterMsrMtrrDefType,
 +    WHvX64RegisterMsrMtrrFix64k00000,
@@ -53,10 +53,10 @@ index ccb778e..a3adc5a 100644
      uint8_t synic_messages[4096];
      uint8_t synic_events[4096];
      uint8_t synic_timers[WHPX_SYNIC_TIMER_BYTES];
-@@ -3016,6 +3040,68 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
+@@ -3030,6 +3054,68 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
      return true;
  }
-
+ 
 +static bool whpx_mtrr_needed(void *opaque)
 +{
 +    WhpxSnapshotCpu *state = opaque;
@@ -122,7 +122,7 @@ index ccb778e..a3adc5a 100644
  static bool whpx_synic_needed(void *opaque)
  {
      return whpx_global.hyperv_enlightenments_enabled;
-@@ -3194,6 +3280,7 @@ static const VMStateDescription whpx_snapshot_cpu = {
+@@ -3236,6 +3322,7 @@ static const VMStateDescription whpx_snapshot_cpu = {
      },
      .subsections = (const VMStateDescription * const []) {
          &whpx_snapshot_synic,
@@ -130,3 +130,6 @@ index ccb778e..a3adc5a 100644
          NULL,
      },
  };
+-- 
+2.43.0
+

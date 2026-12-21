@@ -1,16 +1,16 @@
-From 5b83162f947be95d3f5ad4635eff876c4778d06b Mon Sep 17 00:00:00 2001
+From e04d58dfe1000d5c5cd4c2e4bbd4ec31db9347fa Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:15:04 -0600
-Subject: [PATCH 07/28] target/i386/whpx: save Windows VP state for paused
+Subject: [PATCH 06/23] target/i386/whpx: save Windows VP state for paused
  guests
 
 Working message for human revision. Add opt-in paused snapshots, preserving raw VP registers, x2APIC, XSAVE, XSS and pending events.
 ---
  accel/whpx/whpx-common.c     |   6 +-
  include/system/whpx-common.h |   2 +
- target/i386/whpx/whpx-all.c  | 260 ++++++++++++++++++++++++++++++++++-
+ target/i386/whpx/whpx-all.c  | 273 ++++++++++++++++++++++++++++++++++-
  target/i386/whpx/whpx-apic.c |   8 +-
- 4 files changed, 272 insertions(+), 4 deletions(-)
+ 4 files changed, 285 insertions(+), 4 deletions(-)
 
 diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
 index 7f595ed..fd8f389 100644
@@ -28,14 +28,14 @@ index 7f595ed..fd8f389 100644
 +    }
      cpu->vcpu_dirty = false;
  }
-
+ 
 diff --git a/include/system/whpx-common.h b/include/system/whpx-common.h
 index 79710e2..c45f923 100644
 --- a/include/system/whpx-common.h
 +++ b/include/system/whpx-common.h
 @@ -3,6 +3,8 @@
  #define SYSTEM_WHPX_COMMON_H
-
+ 
  struct AccelCPUState {
 +    struct WhpxSnapshotCpu *snapshot;
 +    bool snapshot_regs_loaded;
@@ -43,7 +43,7 @@ index 79710e2..c45f923 100644
      int window_priority;
      bool interruptable;
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index dfbd47d..ffcd823 100644
+index dfbd47d..a12dbe1 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -32,6 +32,9 @@
@@ -58,8 +58,8 @@ index dfbd47d..ffcd823 100644
  #include <winerror.h>
 @@ -1965,10 +1968,13 @@ void whpx_apply_breakpoints(
  }
-
-
+ 
+ 
 +static void whpx_snapshot_cpu_destroy(CPUState *cpu);
 +
  void whpx_arch_destroy_vcpu(CPUState *cpu)
@@ -70,10 +70,10 @@ index dfbd47d..ffcd823 100644
      g_free(env->emu_mmio_buf);
      qemu_vfree(env->xsave_buf);
      env->xsave_buf = NULL;
-@@ -2810,7 +2816,221 @@ int whpx_vcpu_run(CPUState *cpu)
+@@ -2810,7 +2816,233 @@ int whpx_vcpu_run(CPUState *cpu)
   * Vcpu support.
   */
-
+ 
 +static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
 +    WHvX64RegisterDr0,
 +    WHvX64RegisterDr1,
@@ -102,11 +102,13 @@ index dfbd47d..ffcd823 100644
 +    uint64_t xss;
 +    union {
 +        WHV_REGISTER_VALUE core[ARRAY_SIZE(whpx_register_names)];
-+        uint8_t core_data[sizeof(WHV_REGISTER_VALUE) * ARRAY_SIZE(whpx_register_names)];
++        uint8_t core_data[sizeof(WHV_REGISTER_VALUE) *
++                          ARRAY_SIZE(whpx_register_names)];
 +    };
 +    union {
 +        WHV_REGISTER_VALUE regs[ARRAY_SIZE(whpx_snapshot_regs)];
-+        uint8_t reg_data[sizeof(WHV_REGISTER_VALUE) * ARRAY_SIZE(whpx_snapshot_regs)];
++        uint8_t reg_data[sizeof(WHV_REGISTER_VALUE) *
++                          ARRAY_SIZE(whpx_snapshot_regs)];
 +    };
 +} WhpxSnapshotCpu;
 +
@@ -115,7 +117,8 @@ index dfbd47d..ffcd823 100644
 +    WhpxSnapshotCpu *state = opaque;
 +    unsigned int vp = state->cpu->cpu_index;
 +    WHV_PARTITION_HANDLE partition = whpx_global.partition;
-+    void *xsave = qemu_memalign(qemu_real_host_page_size(), sizeof(state->xsave));
++    void *xsave = qemu_memalign(qemu_real_host_page_size(),
++                                sizeof(state->xsave));
 +    HRESULT hr;
 +
 +    hr = whpx_get_xsave_state_buffer(state->cpu, xsave, sizeof(state->xsave),
@@ -136,7 +139,8 @@ index dfbd47d..ffcd823 100644
 +        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
 +            partition, vp, &xss, 1, &value);
 +        if (FAILED(hr)) {
-+            error_setg(errp, "WHPX: could not save VP %u XSS, hr=%08lx", vp, hr);
++            error_setg(errp, "WHPX: could not save VP %u XSS, hr=%08lx",
++                       vp, hr);
 +            return false;
 +        }
 +        state->xss = value.Reg64;
@@ -146,7 +150,8 @@ index dfbd47d..ffcd823 100644
 +        partition, vp, whpx_register_names, ARRAY_SIZE(whpx_register_names),
 +        state->core);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not save VP %u core registers, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not save VP %u core registers, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
@@ -161,7 +166,8 @@ index dfbd47d..ffcd823 100644
 +        partition, vp, whpx_snapshot_regs, ARRAY_SIZE(whpx_snapshot_regs),
 +        state->regs);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not save VP %u registers, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not save VP %u registers, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +    return true;
@@ -193,21 +199,24 @@ index dfbd47d..ffcd823 100644
 +        partition, vp, whpx_register_names, ARRAY_SIZE(whpx_register_names),
 +        state->core);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u core registers, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: loading VP %u core registers failed, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
 +    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
 +        partition, vp, &name, 1, &apic_base);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u APIC base, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not restore VP %u APIC base, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
 +    hr = whp_dispatch.WHvSetVirtualProcessorInterruptControllerState2(
 +        partition, vp, state->lapic, sizeof(state->lapic));
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u LAPIC, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not restore VP %u LAPIC, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
@@ -215,7 +224,8 @@ index dfbd47d..ffcd823 100644
 +        partition, vp, whpx_snapshot_regs, ARRAY_SIZE(whpx_snapshot_regs),
 +        state->regs);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u registers, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not restore VP %u registers, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
@@ -226,7 +236,8 @@ index dfbd47d..ffcd823 100644
 +        hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
 +            partition, vp, &xss, 1, &value);
 +        if (FAILED(hr)) {
-+            error_setg(errp, "WHPX: could not restore VP %u XSS, hr=%08lx", vp, hr);
++            error_setg(errp, "WHPX: could not restore VP %u XSS, hr=%08lx",
++                       vp, hr);
 +            return false;
 +        }
 +    }
@@ -238,7 +249,8 @@ index dfbd47d..ffcd823 100644
 +        state->xsave_len);
 +    qemu_vfree(xsave);
 +    if (FAILED(hr)) {
-+        error_setg(errp, "WHPX: could not restore VP %u XSAVE, hr=%08lx", vp, hr);
++        error_setg(errp, "WHPX: could not restore VP %u XSAVE, hr=%08lx",
++                   vp, hr);
 +        return false;
 +    }
 +
@@ -289,10 +301,10 @@ index dfbd47d..ffcd823 100644
 +
 +    return 0;
 +}
-
+ 
  static void whpx_partition_update_state(void *opaque, bool running,
                                          RunState state)
-@@ -2855,7 +3075,7 @@ int whpx_init_vcpu(CPUState *cpu)
+@@ -2855,7 +3087,7 @@ int whpx_init_vcpu(CPUState *cpu)
      /* Add migration blockers for all unsupported features of the
       * Windows Hypervisor Platform
       */
@@ -301,8 +313,8 @@ index dfbd47d..ffcd823 100644
          error_setg(&whpx_migration_blocker,
                 "State blocked due to missing dirty memory tracking support,"
                 "And some system register/state save-restore ");
-@@ -2920,6 +3140,18 @@ int whpx_init_vcpu(CPUState *cpu)
-
+@@ -2920,6 +3152,19 @@ int whpx_init_vcpu(CPUState *cpu)
+ 
      vcpu->interruptable = true;
      cpu->vcpu_dirty = true;
 +    if (whpx->snapshot) {
@@ -311,7 +323,8 @@ index dfbd47d..ffcd823 100644
 +        if (vmstate_register(NULL, cpu->cpu_index, &whpx_snapshot_cpu,
 +                             vcpu->snapshot) < 0) {
 +            error_report("WHPX: failed to register snapshot state");
-+            whp_dispatch.WHvDeleteVirtualProcessor(whpx->partition, cpu->cpu_index);
++            whp_dispatch.WHvDeleteVirtualProcessor(whpx->partition,
++                                                   cpu->cpu_index);
 +            g_free(vcpu->snapshot);
 +            ret = -EINVAL;
 +            goto error;
@@ -320,10 +333,10 @@ index dfbd47d..ffcd823 100644
      cpu->accel = vcpu;
      max_vcpu_index = max(max_vcpu_index, cpu->cpu_index);
      qemu_add_vm_change_state_handler(whpx_cpu_update_state, env);
-@@ -3078,8 +3310,16 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
+@@ -3078,8 +3323,16 @@ static void whpx_set_ssd(Object *obj, int value, Error **errp)
  }
-
-
+ 
+ 
 +static void whpx_set_snapshot(Object *obj, bool value, Error **errp)
 +{
 +    whpx_global.snapshot = value;
@@ -337,10 +350,10 @@ index dfbd47d..ffcd823 100644
      object_class_property_add_enum(oc, "ignore-unknown-msr", "OnOffAuto",
                                     &OnOffAuto_type_info, NULL,
                                     whpx_set_unknown_msr);
-@@ -3460,6 +3700,24 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3460,6 +3713,24 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
          goto error;
      }
-
+ 
 +    if (whpx->snapshot) {
 +        if (!whpx_irqchip_in_kernel() || !features.DirtyPageTracking ||
 +            !whp_dispatch.WHvQueryGpaRangeDirtyBitmap ||
@@ -367,7 +380,7 @@ index 951b0ea..5a27760 100644
 --- a/target/i386/whpx/whpx-apic.c
 +++ b/target/i386/whpx/whpx-apic.c
 @@ -244,7 +244,9 @@ void whpx_apic_get(APICCommonState *s)
-
+ 
  static void whpx_apic_post_load(APICCommonState *s)
  {
 -    run_on_cpu(CPU(s->cpu), whpx_apic_put, RUN_ON_CPU_HOST_PTR(s));
@@ -375,16 +388,19 @@ index 951b0ea..5a27760 100644
 +        run_on_cpu(CPU(s->cpu), whpx_apic_put, RUN_ON_CPU_HOST_PTR(s));
 +    }
  }
-
+ 
  static void whpx_apic_external_nmi(APICCommonState *s)
 @@ -329,7 +331,9 @@ static void whpx_apic_reset(APICCommonState *s)
      /* Not used by WHPX. */
      s->wait_for_sipi = 0;
-
+ 
 -    run_on_cpu(CPU(s->cpu), whpx_apic_put, RUN_ON_CPU_HOST_PTR(s));
 +    if (!whpx_global.snapshot) {
 +        run_on_cpu(CPU(s->cpu), whpx_apic_put, RUN_ON_CPU_HOST_PTR(s));
 +    }
  }
-
+ 
  static void whpx_apic_realize(DeviceState *dev, Error **errp)
+-- 
+2.43.0
+

@@ -1,23 +1,24 @@
-From 0eae54945a0a03a9d702a940c992202393e06537 Mon Sep 17 00:00:00 2001
+From 79729a040585e9bb1bdd0dcc8f566566f0e429a0 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:05:41 -0600
-Subject: [PATCH 17/28] backends: allocate shared guest RAM sections on Windows
+Subject: [PATCH 15/23] backends: allocate shared guest RAM sections on Windows
 
+Resolve a shared section from its memory region.
 ---
- backends/hostmem-win32-shared.c       | 80 +++++++++++++++++++++++++++
+ backends/hostmem-win32-shared.c       | 90 +++++++++++++++++++++++++++
  backends/meson.build                  |  4 +-
- include/system/hostmem-win32-shared.h | 11 ++++
+ include/system/hostmem-win32-shared.h | 10 +++
  qapi/qom.json                         |  3 +
- 4 files changed, 97 insertions(+), 1 deletion(-)
+ 4 files changed, 106 insertions(+), 1 deletion(-)
  create mode 100644 backends/hostmem-win32-shared.c
  create mode 100644 include/system/hostmem-win32-shared.h
 
 diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
 new file mode 100644
-index 0000000..090681e
+index 0000000..bfa4921
 --- /dev/null
 +++ b/backends/hostmem-win32-shared.c
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,90 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +#include "qemu/osdep.h"
@@ -33,9 +34,19 @@ index 0000000..090681e
 +    void *view;
 +};
 +
-+HANDLE win32_shared_memory_handle(HostMemoryBackend *backend)
++static Win32SharedMemory *win32_shared_owner(MemoryRegion *mr)
 +{
-+    return MEMORY_BACKEND_WIN32_SHARED(backend)->section;
++    Object *owner = memory_region_owner(mr);
++
++    return owner ? (Win32SharedMemory *)object_dynamic_cast(
++                       owner, TYPE_MEMORY_BACKEND_WIN32_SHARED) : NULL;
++}
++
++HANDLE win32_shared_memory_handle(MemoryRegion *mr)
++{
++    Win32SharedMemory *s = win32_shared_owner(mr);
++
++    return s ? s->section : NULL;
 +}
 +
 +static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
@@ -105,7 +116,7 @@ index 224e967..d737a83 100644
 @@ -13,7 +13,9 @@ if have_hmp
    system_ss.add(files('cryptodev-hmp-cmds.c'))
  endif
-
+ 
 -if host_os != 'windows'
 +if host_os == 'windows'
 +  system_ss.add(files('hostmem-win32-shared.c'))
@@ -115,10 +126,10 @@ index 224e967..d737a83 100644
      system_ss.add(files('hostmem-file.c'))
 diff --git a/include/system/hostmem-win32-shared.h b/include/system/hostmem-win32-shared.h
 new file mode 100644
-index 0000000..54c87d5
+index 0000000..96bd4a8
 --- /dev/null
 +++ b/include/system/hostmem-win32-shared.h
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,10 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef HOSTMEM_WIN32_SHARED_H
 +#define HOSTMEM_WIN32_SHARED_H
@@ -127,8 +138,7 @@ index 0000000..54c87d5
 +
 +#define TYPE_MEMORY_BACKEND_WIN32_SHARED "memory-backend-win32-shared"
 +
-+HANDLE win32_shared_memory_handle(HostMemoryBackend *backend);
-+
++HANDLE win32_shared_memory_handle(MemoryRegion *mr);
 +#endif
 diff --git a/qapi/qom.json b/qapi/qom.json
 index b8237a9..bb9e45a 100644
@@ -151,3 +161,6 @@ index b8237a9..bb9e45a 100644
        'memory-backend-shm':         { 'type': 'MemoryBackendShmProperties',
                                        'if': 'CONFIG_POSIX' },
        'monitor-hmp':                'MonitorHMPProperties',
+-- 
+2.43.0
+

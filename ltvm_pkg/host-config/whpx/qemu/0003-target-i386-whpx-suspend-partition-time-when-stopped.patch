@@ -1,7 +1,7 @@
-From 1a20bd257a2f0dcd929888c9c3aeff6e2c62ed44 Mon Sep 17 00:00:00 2001
+From 77b66cf0543ec59782d29cebe1deab16ea4fe787 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:08:30 -0600
-Subject: [PATCH 04/28] target/i386/whpx: suspend partition time when stopped
+Subject: [PATCH 03/23] target/i386/whpx: suspend partition time when stopped
 
 Suspend the partition after the virtual CPUs have stopped. WHPX resumes partition time when the first virtual CPU runs again.
 ---
@@ -13,9 +13,9 @@ index 1c868a0..dfbd47d 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -2812,6 +2812,23 @@ int whpx_vcpu_run(CPUState *cpu)
-
+ 
  static Error *whpx_migration_blocker;
-
+ 
 +static void whpx_partition_update_state(void *opaque, bool running,
 +                                        RunState state)
 +{
@@ -37,10 +37,13 @@ index 1c868a0..dfbd47d 100644
  {
      CPUX86State *env = opaque;
 @@ -3445,6 +3462,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
-
+ 
      whpx_memory_init();
      whpx_init_emu();
 +    qemu_add_vm_change_state_handler(whpx_partition_update_state, whpx);
-
+ 
      as->gdbstub.sstep_flags = SSTEP_ENABLE;
+ 
+-- 
+2.43.0
 

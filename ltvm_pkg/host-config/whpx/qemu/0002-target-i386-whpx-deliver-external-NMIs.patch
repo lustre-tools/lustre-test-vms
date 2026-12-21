@@ -1,7 +1,7 @@
-From 3a7c3ef60a45db25dd69f9504c50089e0def28e8 Mon Sep 17 00:00:00 2001
+From 5a2cf7983826f502b6b3a534dbe60037bf000d89 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 00:57:24 -0600
-Subject: [PATCH 03/28] target/i386/whpx: deliver external NMIs
+Subject: [PATCH 02/23] target/i386/whpx: deliver external NMIs
 
 WORKING MESSAGE, to be rewritten by a person before this is
 sent to qemu-devel (docs/devel/llm-usage.rst).
@@ -28,7 +28,7 @@ index cc272f8..951b0ea 100644
 --- a/target/i386/whpx/whpx-apic.c
 +++ b/target/i386/whpx/whpx-apic.c
 @@ -249,6 +249,19 @@ static void whpx_apic_post_load(APICCommonState *s)
-
+ 
  static void whpx_apic_external_nmi(APICCommonState *s)
  {
 +    WHV_INTERRUPT_CONTROL interrupt = {
@@ -45,5 +45,8 @@ index cc272f8..951b0ea 100644
 +                     s->initial_apic_id, hr);
 +    }
  }
-
+ 
  static void whpx_send_msi(MSIMessage *msg)
+-- 
+2.43.0
+

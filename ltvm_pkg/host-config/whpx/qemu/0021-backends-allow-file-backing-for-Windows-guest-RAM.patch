@@ -1,7 +1,7 @@
-From eadaa1133c2e573712fed73e56aa4aa2cf04a531 Mon Sep 17 00:00:00 2001
+From 75cbd91655cda8dd30baf2b755b10c1fd46c2524 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 13:43:32 -0600
-Subject: [PATCH 26/28] backends: allow file backing for Windows guest RAM
+Subject: [PATCH 21/23] backends: allow file backing for Windows guest RAM
 
 Use a temporary writable data file to back the Windows RAM section. Keep the file handle until all local views and the section have been released. The section can back its own pages, leaving system commit for other allocations.
 
@@ -18,7 +18,7 @@ index b42ed18..aae8a55 100644
 --- a/backends/hostmem-win32-shared.c
 +++ b/backends/hostmem-win32-shared.c
 @@ -13,6 +13,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Win32SharedMemory, MEMORY_BACKEND_WIN32_SHARED)
-
+ 
  struct Win32SharedMemory {
      HostMemoryBackend parent;
 +    char *backing_dir;
@@ -29,7 +29,7 @@ index b42ed18..aae8a55 100644
 @@ -33,6 +35,13 @@ HANDLE win32_shared_memory_handle(MemoryRegion *mr)
      return s ? s->section : NULL;
  }
-
+ 
 +bool win32_shared_memory_is_file_backed(MemoryRegion *mr)
 +{
 +    Win32SharedMemory *s = win32_shared_owner(mr);
@@ -43,14 +43,14 @@ index b42ed18..aae8a55 100644
 @@ -62,13 +71,38 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
      uint64_t size = backend->size;
      uint64_t allocation = size + sizeof(WinShmTrim);
-
+ 
 -    if (!size || size % qemu_real_host_page_size() || allocation < size) {
 +    if (!size || size % qemu_real_host_page_size() || allocation > INT64_MAX ||
 +        allocation < size) {
          error_setg(errp, "memory size must be a multiple of host page size");
          return false;
      }
-
+ 
 -    s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
 -                                    allocation >> 32, (DWORD)allocation, NULL);
 +    if (s->backing_dir) {
@@ -83,7 +83,7 @@ index b42ed18..aae8a55 100644
          error_setg_win32(errp, GetLastError(),
                           "cannot create guest RAM section");
 @@ -87,7 +121,10 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
-
+ 
  static void win32_shared_init(Object *obj)
  {
 -    qemu_mutex_init(&MEMORY_BACKEND_WIN32_SHARED(obj)->trim_lock);
@@ -92,7 +92,7 @@ index b42ed18..aae8a55 100644
 +    s->file = INVALID_HANDLE_VALUE;
 +    qemu_mutex_init(&s->trim_lock);
  }
-
+ 
  static void win32_shared_finalize(Object *obj)
 @@ -101,11 +138,38 @@ static void win32_shared_finalize(Object *obj)
      if (s->section) {
@@ -123,7 +123,7 @@ index b42ed18..aae8a55 100644
 +    g_free(s->backing_dir);
 +    s->backing_dir = *value ? g_strdup(value) : NULL;
  }
-
+ 
  static void win32_shared_class_init(ObjectClass *oc, const void *data)
  {
      MEMORY_BACKEND_CLASS(oc)->alloc = win32_shared_alloc;
@@ -131,18 +131,18 @@ index b42ed18..aae8a55 100644
 +                                  win32_shared_get_backing_dir,
 +                                  win32_shared_set_backing_dir);
  }
-
+ 
  static const TypeInfo win32_shared_info = {
 diff --git a/include/system/hostmem-win32-shared.h b/include/system/hostmem-win32-shared.h
 index e7e386d..9a9f28a 100644
 --- a/include/system/hostmem-win32-shared.h
 +++ b/include/system/hostmem-win32-shared.h
 @@ -8,5 +8,6 @@
-
+ 
  HANDLE win32_shared_memory_handle(MemoryRegion *mr);
  void win32_shared_memory_discarded(MemoryRegion *mr, uint64_t offset, size_t length);
 +bool win32_shared_memory_is_file_backed(MemoryRegion *mr);
-
+ 
  #endif
 diff --git a/qapi/qom.json b/qapi/qom.json
 index bb9e45a..20df52f 100644
@@ -151,7 +151,7 @@ index bb9e45a..20df52f 100644
 @@ -1241,6 +1241,19 @@
    'data': { '*pretty': 'bool',
              '*close-action': 'MonitorQMPCloseAction' } }
-
+ 
 +##
 +# @MemoryBackendWin32SharedProperties:
 +#
@@ -184,7 +184,7 @@ index a5d5845..8e09747 100644
 @@ -4270,25 +4270,30 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
  #elif defined(CONFIG_WIN32)
              DiscardVirtualMemoryFn discard = win32_discard_virtual_memory();
-
+ 
 -            if (!discard) {
 +            if (win32_shared_memory_is_file_backed(rb->mr)) {
 +                memset(host_startaddr, 0, length);
@@ -226,3 +226,6 @@ index a5d5845..8e09747 100644
              }
              win32_shared_memory_discarded(rb->mr, offset, length);
  #else
+-- 
+2.43.0
+

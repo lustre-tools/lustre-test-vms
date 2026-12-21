@@ -1,7 +1,7 @@
-From 2f49ebfe5841640e5ec68ad7512b400c93eb338b Mon Sep 17 00:00:00 2001
+From b638aec73a9660d32931df14a282ae7d2f0e7a0e Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 12:13:26 -0600
-Subject: [PATCH 25/28] whpx: let failover tests stop a guest with its clock
+Subject: [PATCH 20/23] whpx: let failover tests stop a guest with its clock
  running
 
 Add a QMP stop operation that keeps partition time running for
@@ -26,7 +26,7 @@ index 9f3f329..0f77e41 100644
 +    int (*stop_with_running_clock)(AccelState *as);
      bool (*has_memory)(AccelState *accel, AddressSpace *as,
                         hwaddr start_addr, hwaddr size);
-
+ 
 diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
 index 9722a48..0f6e2aa 100644
 --- a/include/system/whpx-internal.h
@@ -36,7 +36,7 @@ index 9722a48..0f6e2aa 100644
      struct whpx_breakpoints breakpoints;
      bool step_pending;
 +    bool keep_clock_running;
-
+ 
      bool kernel_irqchip_allowed;
      bool kernel_irqchip_required;
 diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
@@ -45,7 +45,7 @@ index 7525a88..8eb6ca3 100644
 +++ b/monitor/qmp-cmds.c
 @@ -14,6 +14,7 @@
   */
-
+ 
  #include "qemu/osdep.h"
 +#include "accel/accel-ops.h"
  #include "qemu/sockets.h"
@@ -54,7 +54,7 @@ index 7525a88..8eb6ca3 100644
 @@ -64,6 +65,27 @@ void qmp_stop(Error **errp)
      }
  }
-
+ 
 +void qmp_x_stop_keep_clock_running(Error **errp)
 +{
 +    AccelState *accel = current_accel();
@@ -86,7 +86,7 @@ index 4469e44..50f06b6 100644
 @@ -159,6 +159,16 @@
  ##
  { 'command': 'stop' }
-
+ 
 +##
 +# @x-stop-keep-clock-running:
 +#
@@ -107,17 +107,17 @@ index f87a6fb..21e2b4e 100644
 @@ -3525,7 +3525,8 @@ static void whpx_partition_update_state(void *opaque, bool running,
      struct whpx_state *whpx = opaque;
      HRESULT hr;
-
+ 
 -    if (running || !whp_dispatch.WHvSuspendPartitionTime) {
 +    if (running || whpx->keep_clock_running ||
 +        !whp_dispatch.WHvSuspendPartitionTime) {
          return;
      }
-
+ 
 @@ -3536,6 +3537,17 @@ static void whpx_partition_update_state(void *opaque, bool running,
      }
  }
-
+ 
 +static int whpx_stop_with_running_clock(AccelState *as)
 +{
 +    struct whpx_state *whpx = &whpx_global;
@@ -133,7 +133,7 @@ index f87a6fb..21e2b4e 100644
  {
      CPUX86State *env = opaque;
 @@ -3830,6 +3842,9 @@ static bool whpx_get_guest_pmu(Object *obj, Error **errp)
-
+ 
  void whpx_arch_accel_class_init(ObjectClass *oc)
  {
 +    AccelClass *ac = ACCEL_CLASS(oc);
@@ -142,3 +142,6 @@ index f87a6fb..21e2b4e 100644
      object_class_property_add_enum(oc, "snapshot", "OnOffAuto",
                                     &OnOffAuto_type_info, NULL,
                                     whpx_set_snapshot);
+-- 
+2.43.0
+

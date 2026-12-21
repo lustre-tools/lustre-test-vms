@@ -3,8 +3,8 @@
 # directory, cross-compiled in the container QEMU's own tree defines,
 # and packed with the DLLs and firmware it needs to run from any
 # directory.  The result is published as the GitHub release
-# qemu-windows-<version> and fetched by `ltvm install --whpx-qemu`
-# (whpx.py pins its version and sha256).
+# qemu-windows-<version> and fetched on first use of a WHPX VM.
+# whpx.py pins its version and sha256.
 #
 # usage: build-qemu.sh [OUTPUT_DIR]      (default: the current directory)
 # needs: git, podman, zip
@@ -12,7 +12,7 @@ set -euo pipefail
 
 QEMU_TAG=v11.2.0
 # Bump with any change to the patches or the build; whpx.py names it.
-BUILD=5
+BUILD=6
 VERSION="${QEMU_TAG#v}-$BUILD"
 # What this build can do that upstream cannot; whpx.py reads it.
 FEATURES="ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot snapshot-pmu shmrdma pause-clock direct-file-io"

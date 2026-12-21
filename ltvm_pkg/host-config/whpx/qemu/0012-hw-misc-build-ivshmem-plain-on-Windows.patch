@@ -1,7 +1,7 @@
-From 73ac11d24900151949d0ea4cb5b626552c3486bd Mon Sep 17 00:00:00 2001
+From 99165500d81448660e24702bb0b68d4d62dbedb7 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:11:04 -0600
-Subject: [PATCH 14/28] hw/misc: build ivshmem-plain on Windows
+Subject: [PATCH 12/23] hw/misc: build ivshmem-plain on Windows
 
 The plain PCI device maps a memory backend directly into BAR 2.
 Windows can supply that memory without eventfd, POSIX fd passing
@@ -27,7 +27,7 @@ index 685b7ff..978a81a 100644
      default y if PCI_DEVICES
 -    depends on PCI && LINUX && IVSHMEM && MSI_NONBROKEN
 +    depends on PCI && IVSHMEM && MSI_NONBROKEN
-
+ 
  config IVSHMEM_FLAT_DEVICE
      bool
 diff --git a/hw/misc/ivshmem-pci.c b/hw/misc/ivshmem-pci.c
@@ -37,7 +37,7 @@ index 372e9dc..39596cd 100644
 @@ -250,6 +250,7 @@ static const MemoryRegionOps ivshmem_mmio_ops = {
      },
  };
-
+ 
 +#ifndef _WIN32
  static void ivshmem_vector_notify(void *opaque)
  {
@@ -45,7 +45,7 @@ index 372e9dc..39596cd 100644
 @@ -272,6 +273,8 @@ static void ivshmem_vector_notify(void *opaque)
      }
  }
-
+ 
 +#endif
 +
  static int ivshmem_vector_unmask(PCIDevice *dev, unsigned vector,
@@ -57,19 +57,19 @@ index 372e9dc..39596cd 100644
  {
 +#ifndef _WIN32
      int eventfd = event_notifier_get_fd(n);
-
+ 
      assert(!s->msi_vectors[vector].pdev);
 @@ -358,6 +362,7 @@ static void watch_vector_notifier(IVShmemState *s, EventNotifier *n,
-
+ 
      qemu_set_fd_handler(eventfd, ivshmem_vector_notify,
                          NULL, &s->msi_vectors[vector]);
 +#endif
  }
-
+ 
  static void ivshmem_add_eventfd(IVShmemState *s, int posn, int i)
 @@ -544,7 +549,18 @@ static void process_msg_connect(IVShmemState *s, uint16_t posn, int fd,
      vector = peer->nb_eventfds++;
-
+ 
      IVSHMEM_DPRINTF("eventfds[%d][%d] = %d\n", posn, vector, fd);
 +#ifdef CONFIG_EVENTFD
      event_notifier_init_fd(&peer->eventfds[vector], fd);
@@ -83,12 +83,12 @@ index 372e9dc..39596cd 100644
 +    close(fd);
 +    return;
 +#endif
-
+ 
      /* msix/irqfd poll non block */
      if (!qemu_set_blocking(fd, false, errp)) {
 @@ -944,6 +960,7 @@ static void ivshmem_exit(PCIDevice *dev)
      migrate_del_blocker(&s->migration_blocker);
-
+ 
      if (memory_region_is_mapped(s->ivshmem_bar2)) {
 +#ifndef _WIN32
          if (!s->hostmem) {
@@ -99,13 +99,13 @@ index 372e9dc..39596cd 100644
              close(fd);
          }
 +#endif
-
+ 
          vmstate_unregister_ram(s->ivshmem_bar2, DEVICE(dev));
      }
 @@ -1085,6 +1103,7 @@ static const TypeInfo ivshmem_plain_info = {
      .class_init    = ivshmem_plain_class_init,
  };
-
+ 
 +#ifndef _WIN32
  static const VMStateDescription ivshmem_doorbell_vmsd = {
      .name = TYPE_IVSHMEM_DOORBELL,
@@ -113,7 +113,7 @@ index 372e9dc..39596cd 100644
 @@ -1145,11 +1164,15 @@ static const TypeInfo ivshmem_doorbell_info = {
      .class_init    = ivshmem_doorbell_class_init,
  };
-
+ 
 +#endif
 +
  static void ivshmem_register_types(void)
@@ -124,7 +124,7 @@ index 372e9dc..39596cd 100644
      type_register_static(&ivshmem_doorbell_info);
 +#endif
  }
-
+ 
  type_init(ivshmem_register_types)
 diff --git a/meson.build b/meson.build
 index 35e10d8..3a3c6f5 100644
@@ -133,7 +133,7 @@ index 35e10d8..3a3c6f5 100644
 @@ -3275,7 +3275,8 @@ disassemblers = {
    'loongarch' : ['CONFIG_LOONGARCH_DIS'],
  }
-
+ 
 -have_ivshmem = config_host_data.get('CONFIG_EVENTFD')
 +# ivshmem-plain needs neither eventfd nor fd passing.
 +have_ivshmem = config_host_data.get('CONFIG_EVENTFD') or host_os == 'windows'
@@ -143,7 +143,7 @@ index 35e10d8..3a3c6f5 100644
 @@ -4640,7 +4641,7 @@ if have_tools
      endif
    endif
-
+ 
 -  if have_ivshmem
 +  if config_host_data.get('CONFIG_EVENTFD')
      subdir('contrib/ivshmem-client')
@@ -154,12 +154,15 @@ index 6e2938d..2087a93 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
 @@ -43,7 +43,8 @@ endif
-
+ 
  qtests_pci = \
    (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) +                  \
 -  (config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
 +  (host_os != 'windows' and
 +   config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
-
+ 
  qtests_cxl = \
    (config_all_devices.has_key('CONFIG_CXL') ? ['cxl-test'] : [])
+-- 
+2.43.0
+
