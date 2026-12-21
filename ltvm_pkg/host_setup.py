@@ -1196,8 +1196,13 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
     `ltvm install`, so laptops that never do pay nothing.
     """
     desired = _render_socket_vmnet_plist()
+    socket_dir = socket_vmnet_socket_path().parent
+    dir_missing = not socket_dir.is_dir()
     needs_write = True
-    if SOCKET_VMNET_PLIST_PATH.exists() and not force:
+    # Without its directory the job is loaded again too.  `brew upgrade`
+    # moves the keg and leaves the plist as it was; a daemon still
+    # running then has its socket in the old keg, where no VM looks.
+    if SOCKET_VMNET_PLIST_PATH.exists() and not dir_missing and not force:
         try:
             if SOCKET_VMNET_PLIST_PATH.read_text() == desired:
                 needs_write = False
@@ -1211,11 +1216,18 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
         # but the daemon binds its Unix socket there -- without this
         # mkdir the plist boots, fails ENOENT on bind(), and respawns
         # forever ("ERROR| socket_bindlisten: No such file or directory").
-        _sudo_run(["mkdir", "-p", str(socket_vmnet_socket_path().parent)])
+        _sudo_run(["mkdir", "-p", str(socket_dir)])
         _sudo_install_text(
             desired, SOCKET_VMNET_PLIST_PATH, "0644", *_ROOT_WHEEL
         )
         log.info("Installed %s", SOCKET_VMNET_PLIST_PATH)
+        if dir_missing and _socket_vmnet_daemon_loaded():
+            log.warning(
+                "%s was missing, so %s is loaded again; running VMs may "
+                "lose their network until they are restarted",
+                socket_dir,
+                SOCKET_VMNET_PLIST_LABEL,
+            )
         _launchd_replace(SOCKET_VMNET_PLIST_LABEL, SOCKET_VMNET_PLIST_PATH)
         log.info("Loaded %s", SOCKET_VMNET_PLIST_LABEL)
     elif not _socket_vmnet_daemon_loaded():
