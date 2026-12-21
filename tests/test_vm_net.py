@@ -493,7 +493,9 @@ class TestPasswordNotInArgv:
 
         t = MagicMock(exec_node="co1-c")
         with patch.object(
-            suite_run.VMInfo, "load", return_value=MagicMock(ip="10.0.0.5")
+            suite_run.VMInfo,
+            "load",
+            return_value=suite_run.VMInfo("co1-c", "10.0.0.5"),
         ):
             argv = suite_run.rsync_argv(t, "run1", Path("/tmp/x"))
         assert "sshpass -e ssh" in " ".join(argv)

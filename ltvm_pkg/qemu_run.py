@@ -15,9 +15,11 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -531,13 +533,20 @@ def _running_vms(skip: str = "") -> list[VMInfo]:
     return running
 
 
+def working_mb(vm: VMInfo) -> int:
+    if not vm.fork_mb:
+        return vm.mem
+    held = mem_packing.pss_mb(vm.pid) or 0
+    return max(vm.fork_mb, held)
+
+
 def running_vm_memory(
     skip: str = "", overcommit: float = 1.0
 ) -> list[tuple[str, int]]:
     """(name, MiB) of every running VM but ``skip``, as charged, and of
     the podman machine on macOS."""
     return [
-        (vm.name, charged_mb(vm.mem, vm.unmerged_ram, overcommit))
+        (vm.name, charged_mb(working_mb(vm), vm.unmerged_ram, overcommit))
         for vm in _running_vms(skip)
     ] + podman_machine_memory()
 
@@ -690,7 +699,7 @@ def _measured_headroom(
     if psi is not None and psi > packing.psi:
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
     growth = sum(
-        mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
+        mem_packing.growth_mb(working_mb(o), o.unmerged_ram, o.pid, packing)
         for o in _running_vms(skip=skip)
     )
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
@@ -753,11 +762,13 @@ def pooled_inputs(
             if evict
             else None
         )
+        pss = mem_packing.pss_mb(o.pid) if o.fork_mb else None
+        held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
                 o.name,
-                o.mem,
-                mem_pool.held_mb(o.pid, counters),
+                max(o.fork_mb, held) if o.fork_mb else o.mem,
+                held,
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
                 evict,
                 o.unmerged_ram,
@@ -868,7 +879,7 @@ def _share_shortfall(
         return None
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
     view = share_view(
-        [vm.mem],
+        [vm.fork_mb or vm.mem],
         kind,
         vm.owner_id,
         vm.name,
@@ -945,7 +956,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     """
     reclaim = guest_reclaim.expected(vm)
     verdict = live_admits(
-        [vm.mem],
+        [vm.fork_mb or vm.mem],
         vm.unmerged_ram,
         skip=vm.name,
         owner=vm.owner_id,
@@ -963,7 +974,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         pool, _ = pooled_room(
-            [vm.mem],
+            [vm.fork_mb or vm.mem],
             vm.unmerged_ram,
             vm.name,
             packing,
@@ -1011,7 +1022,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     VMs together commit that multiple of the budget; a single VM must
     still fit the budget itself.
     """
-    needed_mb = vm.mem
+    needed_mb = vm.fork_mb or vm.mem
     budget = memory_budget(_guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -1484,6 +1495,8 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         if shared:
             device += ",share-rw=on"
         drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
+        if vm.fork_mb:
+            drive = drive.replace(",format=raw,", ",format=qcow2,", 1)
         args += ["-device", device, "-drive", drive]
     return args
 
@@ -1823,6 +1836,8 @@ def launch_qemu(
     starts it paused, waiting for a memory snapshot to be loaded
     (mem_snapshot).
     """
+    if vm.fork_mb and not incoming:
+        die(f"{vm.name}: a fork worker can only start from its template")
     if is_running(vm):
         print(f"VM '{vm.name}' is already running", file=sys.stderr)
         return
@@ -1890,7 +1905,9 @@ def launch_qemu(
                     if vm.name in _cluster_nodes()
                     else mem_pool.SINGLE
                 )
-                want_mb, want_cpus = queue_want(vm.mem, kind, vm.unmerged_ram)
+                want_mb, want_cpus = queue_want(
+                    vm.fork_mb or vm.mem, kind, vm.unmerged_ram
+                )
                 marker = queue_share.wait_marker(
                     vm.owner_id, want_mb, want_cpus
                 )
@@ -2103,11 +2120,12 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 "" if nic.node is None else str(nic.node)
                 for (_i, nic, _t, _m) in extra_nics
             )
+    gateway = "10.77.0.2" if vm.fork_ram else GATEWAY
     boot_args = (
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
-        f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={GATEWAY} "
+        f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={gateway} "
         f"fc_name={vm.name}"
         f"{fc_nics_fragment}"
         f"{fc_nic_ips_fragment}"
@@ -2123,7 +2141,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         if "accel=kvm" in qemu_machine_for_arch("x86_64"):
             if periodic_tick():
                 boot_args += KVM_TICK_ARGS
-            if tsc_clock():
+            if vm.fork_ram:
+                boot_args += " clocksource=kvm-clock"
+            elif tsc_clock():
                 boot_args += KVM_TSC_CLOCK_ARGS
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
@@ -2187,8 +2207,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     # QEMU connects to socket_vmnet's socket itself.  Passthrough still
     # needs a root QEMU for the vfio device.
     helper: Path | None = None
-    as_user = False
-    if not has_passthrough and os.geteuid() != 0:
+    as_user = bool(vm.fork_ram)
+    if not as_user and not has_passthrough and os.geteuid() != 0:
         ready = rootless.readiness()
         if ready.ok:
             helper = ready.helper
@@ -2198,7 +2218,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     vmnet_socket: str | None = None
     if macos:
         vmnet_socket = str(socket_vmnet_socket_path())
-    elif helper is None:
+    elif helper is None and not vm.fork_ram:
         # On Linux the TAP is created with ``user $LOGNAME`` so QEMU can
         # attach to it without root via TUNSETIFF; the ``ip`` calls
         # themselves still need sudo for CAP_NET_ADMIN.
@@ -2346,14 +2366,32 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     )
     if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
+    if vm.fork_ram:
+        machine += ",memory-backend=pc.ram"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            vm.ssh_port = listener.getsockname()[1]
+        vm._update_fields({"SSH_PORT": str(vm.ssh_port)})
     machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
-    vhost = not macos and vhost_net_usable(as_user)
+    vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
 
     if "accel=kvm" in machine:
         # ksmtuned starts KSM only for processes whose command line
         # starts with "qemu-system" and holds -enable-kvm.
         accel_args = ["-enable-kvm", *accel_args]
+    if vm.fork_ram:
+        netdev = (
+            "user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,"
+            "ipv6=off,dhcpstart=10.77.0.15,"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{vm.ip}:22"
+        )
+    elif macos:
+        netdev = (
+            f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
+        )
+    else:
+        netdev = bridge_netdev("net0", vm.tap, helper, vhost)
     qemu_args = [
         *ksmtuned_visible(qemu_bin, "accel=kvm" in machine),
         "-name",
@@ -2396,11 +2434,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
         f"discard=unmap,cache={vm.cache_mode}",
         "-netdev",
-        (
-            f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
-            if macos
-            else bridge_netdev("net0", vm.tap, helper, vhost)
-        ),
+        netdev,
         "-device",
         f"{net_driver},netdev=net0,mac={vm.mac}"
         + speed_device_opts(vm.eth0_speed),
@@ -2533,6 +2567,27 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
+    if vm.fork_ram:
+        vm.identity_path.unlink(missing_ok=True)
+        backend = (
+            f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+            f"mem-path={vm.fork_ram.replace(',', ',,')},merge=off,"
+        )
+        backend += "share=off,readonly=on,rom=off" if incoming else "share=on"
+        qemu_args += [
+            "-object",
+            backend,
+            "-uuid",
+            str(uuid.uuid4()),
+            "-device",
+            f"vmgenid,guid={uuid.uuid4()}",
+            "-chardev",
+            f"socket,id=identity,path={vm.identity_path},server=on,wait=off",
+            "-device",
+            "virtio-serial-pci,id=forkserial",
+            "-device",
+            "virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork",
+        ]
     if incoming:
         qemu_args += ["-S", "-incoming", "defer"]
 
@@ -2550,6 +2605,11 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
 
+    env = None
+    if vm.fork_ram:
+        env = dict(
+            os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if incoming else "0"
+        )
     try:
         _prepare_log(vm)
         with open(vm.log_path, "a") as log:
@@ -2561,13 +2621,13 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             scope = _guest_scope(vm) if as_user else []
             log.flush()
             logged = os.fstat(log.fileno()).st_size
-            r = subprocess.run([*scope, *argv], stdout=log, stderr=log)
+            r = subprocess.run([*scope, *argv], stdout=log, stderr=log, env=env)
             if (
                 r.returncode != 0
                 and scope
                 and _scope_refused(vm.log_path, logged)
             ):
-                r = subprocess.run(argv, stdout=log, stderr=log)
+                r = subprocess.run(argv, stdout=log, stderr=log, env=env)
                 scope = []
         if r.returncode != 0:
             die(
@@ -2608,6 +2668,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         # the 0755 SOCKETS dir is local code execution as that owner.
         try:
             sockets = [vm.socket_path]
+            if vm.fork_ram:
+                sockets.append(vm.identity_path)
             if host_dump.watch_socket(vm.name).exists():
                 sockets.append(host_dump.watch_socket(vm.name))
             if owner is not None:
@@ -2629,7 +2691,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         # catches SystemExit raised by die() so cleanup runs before
         # the process exits.  macOS has no TAPs -- socket_vmnet owns
         # the L2 fabric and no per-VM host state was created here.
-        if not macos and helper is None:
+        if not (macos or vm.fork_ram) and helper is None:
             for _tap in all_taps:
                 sudo_run(
                     ["ip", "link", "del", _tap],
@@ -2752,7 +2814,7 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
-    if is_macos():
+    if is_macos() or vm.fork_ram:
         return
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
     if os.geteuid() != 0 and rootless.readiness().ok:

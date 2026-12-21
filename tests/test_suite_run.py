@@ -608,7 +608,7 @@ class TestTarget:
 
         monkeypatch.setattr(suite_run.ClusterInfo, "load", no_cluster)
         monkeypatch.setattr(
-            suite_run.VMInfo, "load", lambda name: SimpleNamespace(ip="x")
+            suite_run.VMInfo, "load", lambda name: suite_run.VMInfo(name, "x")
         )
         t = suite_run.resolve_target("co1-single")
         assert (t.kind, t.exec_node, t.nodes) == (
@@ -691,7 +691,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         t = suite_run.SuiteTarget("co1", "vm", "co1", ["co1"])
         argv = suite_run.rsync_argv(t, RID, tmp_path)
@@ -708,7 +708,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         argvs: list[list[str]] = []
 
@@ -731,7 +731,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         monkeypatch.setattr(
             suite_run.subprocess,
@@ -1025,7 +1025,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         suite_run.VMInfo,
         "load",
-        lambda name: SimpleNamespace(
+        lambda name: suite_run.VMInfo(
+            name,
             ip="10.0.0.5",
             os_id="rocky9",
             mdt_disks=2,

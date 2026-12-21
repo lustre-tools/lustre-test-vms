@@ -165,7 +165,7 @@ def _stream_tree_once(
     # Never ship ltvm's own build bookkeeping into the VM's /.
     tar_argv += ["--exclude=./.ltvm-*", "."]
     ssh_argv = sshpass_ssh_argv(
-        vm.ip,
+        vm.ssh_host,
         "tar xzf - -C / --keep-directory-symlink --no-same-owner",
         extra_opts=["-o", "ConnectTimeout=5", *SSH_KEEPALIVE_OPTS],
     )
@@ -233,7 +233,7 @@ def _stream_tree_once(
 
         if stalled.is_set():
             raise RuntimeError(
-                f"tar deploy to {vm.ip} stopped: no progress for {stall}s "
+                f"tar deploy to {vm.ssh_host} stopped: no progress for {stall}s "
                 f"after {sent // (1 << 20)} MB (compressed) of {tree}; "
                 f"{timeout_hint()}"
             )
@@ -302,7 +302,7 @@ def _chunked(lines: list[str]) -> Iterator[list[str]]:
 
 
 def _guest_step(vm: VMInfo, script: str, what: str) -> str:
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
             f"{what} on {vm.name} failed (rc={r.returncode}): {r.stderr}"
@@ -418,7 +418,7 @@ AUSTER_WRAPPER_SCRIPT = (
 def ensure_auster_wrapper(vm: VMInfo) -> None:
     """Write the auster wrapper into an image from before it had one."""
     try:
-        r = run_ssh(vm.ip, AUSTER_WRAPPER_SCRIPT, timeout=step_timeout())
+        r = run_ssh(vm.ssh_host, AUSTER_WRAPPER_SCRIPT, timeout=step_timeout())
     except subprocess.TimeoutExpired:
         r = None
     if r is None or r.returncode != 0:
@@ -552,7 +552,7 @@ def _deploy_to_vm(
     if not userspace_only:
         unload_lustre(vm)
 
-    blocks = read_kept_blocks(vm.ip, os_family)
+    blocks = read_kept_blocks(vm.ssh_host, os_family)
 
     # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
     # below only resolves that if both are already on disk.
@@ -586,7 +586,7 @@ def _deploy_to_vm(
 
     # depmod + ldconfig to pick up new modules and libraries.
     post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
-    r = run_ssh(vm.ip, post_deploy_cmd, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, post_deploy_cmd, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
             f"post-deploy ({post_deploy_cmd}) failed "
@@ -608,7 +608,7 @@ def _deploy_to_vm(
     # Configure test framework's local.sh with VM disk topology
     if vm.mdt_disks or vm.ost_disks:
         configure_test_disks(
-            vm.ip,
+            vm.ssh_host,
             vm.mdt_disks,
             vm.ost_disks,
             vm.disk_size,
@@ -618,7 +618,7 @@ def _deploy_to_vm(
 
     if ost_count is not None:
         configure_ost_count(
-            vm.ip,
+            vm.ssh_host,
             ost_count,
             vm.ost_disks,
             vm.disk_size,
@@ -632,7 +632,7 @@ def _deploy_to_vm(
     # follows it, so `source cfg/local.sh` takes the ram devices.
     if ram_osts:
         configure_ram_osts(
-            vm.ip,
+            vm.ssh_host,
             ram_osts,
             ram_ost_size_gb,
             ram_mdt=ram_mdt,
@@ -640,25 +640,25 @@ def _deploy_to_vm(
         )
 
     if fstype is not None:
-        configure_fstype(vm.ip, fstype, os_family=os_family)
+        configure_fstype(vm.ssh_host, fstype, os_family=os_family)
 
     skip = set()
     if ost_count is not None or ram_osts:
         skip.add(OST_COUNT_BEGIN)
     if fstype is not None:
         skip.add(FSTYPE_BEGIN)
-    restore_kept_blocks(vm.ip, blocks, skip, os_family=os_family)
+    restore_kept_blocks(vm.ssh_host, blocks, skip, os_family=os_family)
 
     if lnet and uses_own_lnet(vm):
         configure_single_lnet(
-            vm.ip, os_family=os_family, required=lnet_required
+            vm.ssh_host, os_family=os_family, required=lnet_required
         )
 
 
 def require_zfs_modules(vm: VMInfo) -> None:
     """Refuse to pin FSTYPE=zfs on a VM without ZFS and osd_zfs."""
     r = run_ssh(
-        vm.ip,
+        vm.ssh_host,
         "modinfo -n zfs >/dev/null 2>&1 && modinfo -n osd_zfs >/dev/null 2>&1",
         timeout=step_timeout(),
     )
@@ -702,7 +702,7 @@ def unload_lustre(vm: VMInfo) -> None:
     """
     restart = f"ltvm stop {vm.name} && ltvm start {vm.name}"
     try:
-        r = run_ssh(vm.ip, _UNLOAD_SCRIPT, timeout=180)
+        r = run_ssh(vm.ssh_host, _UNLOAD_SCRIPT, timeout=180)
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
             f"unmounting Lustre on {vm.name} timed out after {e.timeout}s; "
@@ -781,7 +781,7 @@ def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
     script = unstaged_modules_script(staging)
     if not script:
         return
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
             f"removing stale modules on {vm.name} failed "
@@ -842,7 +842,7 @@ def remove_unstaged_test_files(vm: VMInfo, staging: Path) -> None:
     script = unstaged_test_files_script(staging)
     if not script:
         return
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
             f"removing stale test files on {vm.name} failed "
@@ -897,7 +897,7 @@ def verify_deployed_modules(vm: VMInfo, staging: Path) -> None:
         f'"$(modinfo -F srcversion {shlex.quote(n)} 2>/dev/null)"'
         for n in names
     )
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         print(
             f"warning: could not verify deployed modules on {vm.name} "
@@ -951,7 +951,7 @@ def configure_zfs_mmp(vm: VMInfo) -> None:
         f"echo 'options zfs zfs_multihost_fail_intervals=0' > {ZFS_MMP_CONF}"
         f" && {{ [ ! -e {_ZFS_MMP_PARAM} ] || echo 0 > {_ZFS_MMP_PARAM}; }}"
     )
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         print(
             f"warning: could not turn off ZFS's MMP suspend on {vm.name} "
@@ -1051,7 +1051,7 @@ def _guest_mem_mb(vm: VMInfo) -> int:
     """
     try:
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             "awk '/^MemTotal:/{print $2}' /proc/meminfo",
             timeout=step_timeout(),
         )
@@ -1096,7 +1096,7 @@ def configure_zfs_arc(vm: VMInfo, setting: str | None = None) -> None:
             f" && {{ [ ! -e {_ZFS_ARC_PARAM} ] || "
             f"echo {nbytes} > {_ZFS_ARC_PARAM}; }}"
         )
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         print(
             f"warning: could not set the ZFS ARC cap on {vm.name} "
@@ -1129,7 +1129,7 @@ def retire_stale_zfs(vm: VMInfo) -> None:
         "modprobe -r zfs 2>/dev/null; "
         "cat /sys/module/zfs/version 2>/dev/null || true"
     )
-    r = run_ssh(vm.ip, script, timeout=step_timeout())
+    r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     still = (r.stdout or "").strip().splitlines()
     still = [ln for ln in still if ln and not ln.startswith("retiring")]
     if still:
@@ -1726,7 +1726,9 @@ def targets_unformatted(vm: VMInfo) -> bool:
     if not (vm.mdt_disks or vm.ost_disks):
         return False
     try:
-        r = run_ssh(vm.ip, "blkid -p -s TYPE -o value /dev/vdb", timeout=15)
+        r = run_ssh(
+            vm.ssh_host, "blkid -p -s TYPE -o value /dev/vdb", timeout=15
+        )
     except subprocess.TimeoutExpired:
         return False
     # blkid exits 2 when the device carries nothing it can identify.
@@ -1856,20 +1858,20 @@ def lustre_mount_vm(
     out = sys.stderr if quiet else sys.stdout
     try:
         print(f"  Cleaning up previous Lustre state on {name}...", file=out)
-        run_ssh(vm.ip, premount_cleanup_script(libdir), timeout=timeout)
+        run_ssh(vm.ssh_host, premount_cleanup_script(libdir), timeout=timeout)
         print(f"  Running llmount.sh on {name} (up to {timeout}s)...", file=out)
         # Streamed: llmount.sh takes minutes, and captured its progress
         # would only appear once it was over.
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             f"cd {libdir}/tests && LUSTRE={libdir} bash llmount.sh",
             timeout=timeout,
             stream=out,
         )
         if r.returncode == 0 and vm.ost_pi:
-            print(nvme_pi.verify_mount(vm.ip, libdir), file=out)
+            print(nvme_pi.verify_mount(vm.ssh_host, libdir), file=out)
         if r.returncode == 0:
-            drop_page_cache({name: vm.ip}, out)
+            drop_page_cache({name: vm.ssh_host}, out)
         return r.returncode
     except subprocess.TimeoutExpired as e:
         print(

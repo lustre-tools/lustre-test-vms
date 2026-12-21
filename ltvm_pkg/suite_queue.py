@@ -994,15 +994,7 @@ class Ops:
                 (dest / "crash-dmesg.txt").write_text(
                     r.stdout or "(no vmcore-dmesg)\n"
                 )
-            ip = VMInfo.load(vm).ip
-            ssh = " ".join(
-                [
-                    *suite_run.sshpass_argv(),
-                    "ssh",
-                    *suite_run.SSH_OPTS,
-                    *suite_run._SSH_EXTRA,
-                ]
-            )
+            ip, ssh = suite_run.rsync_transport(vm)
             subprocess.run(
                 [
                     "rsync",

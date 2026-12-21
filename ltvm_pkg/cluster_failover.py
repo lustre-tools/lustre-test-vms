@@ -135,7 +135,7 @@ class _Pair:
         )
         try:
             r = subprocess.run(
-                sshpass_ssh_argv(self.client.ip, start),
+                sshpass_ssh_argv(self.client.ssh_host, start),
                 input=FACETS_SCRIPT.read_text(),
                 capture_output=True,
                 text=True,
@@ -152,7 +152,7 @@ class _Pair:
             time.sleep(2)
             try:
                 p = run_ssh(
-                    self.client.ip,
+                    self.client.ssh_host,
                     f"cat {run}.rc 2>/dev/null && cat {run}.out",
                     timeout=_SSH_PROBE,
                 )
@@ -163,7 +163,9 @@ class _Pair:
                 return subprocess.CompletedProcess(start, int(rc), out, "")
         # Stop the job: a later action must not run beside it.
         with contextlib.suppress(subprocess.TimeoutExpired):
-            run_ssh(self.client.ip, f"pkill -f {run}.sh", timeout=_SSH_PROBE)
+            run_ssh(
+                self.client.ssh_host, f"pkill -f {run}.sh", timeout=_SSH_PROBE
+            )
         return subprocess.CompletedProcess(
             start, 124, "", f"{action} timed out after {timeout}s; stopped it"
         )
@@ -238,7 +240,7 @@ def _ssh_up(vm: VMInfo) -> bool:
         # A probe in a polling loop: the loop retries, not run_ssh.
         return (
             run_ssh(
-                vm.ip, "true", timeout=_SSH_PROBE, retry_connect=False
+                vm.ssh_host, "true", timeout=_SSH_PROBE, retry_connect=False
             ).returncode
             == 0
         )
@@ -273,7 +275,7 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
         _signal(vm, signal.SIGKILL, "it still runs, and nothing moved")
     elif how == "panic":
         try:
-            run_ssh(vm.ip, "echo c > /proc/sysrq-trigger", timeout=5)
+            run_ssh(vm.ssh_host, "echo c > /proc/sysrq-trigger", timeout=5)
         except subprocess.TimeoutExpired:
             pass  # the panic took ssh down with it
     elif how == "freeze":

@@ -13,7 +13,7 @@ import pytest
 
 from ltvm_pkg import flake_capture as fc
 from ltvm_pkg.suite_run import Unreachable
-from ltvm_pkg.vm_state import VMNotFound
+from ltvm_pkg.vm_state import VMInfo, VMNotFound
 
 GiB = 1 << 30
 Usage = namedtuple("Usage", "total used free")
@@ -23,6 +23,7 @@ def _info(name: str, mem: int = 2048) -> SimpleNamespace:
     return SimpleNamespace(
         name=name,
         ip="192.168.100.9",
+        ssh_host="192.168.100.9",
         socket_path=Path(f"/qmp/{name}.sock"),
         pid=4242,
         mem=mem,
@@ -43,6 +44,27 @@ def vms(monkeypatch: pytest.MonkeyPatch) -> dict[str, SimpleNamespace]:
 
 
 # -- capture_node -------------------------------------------------------
+
+
+def test_fork_capture_uses_the_pinned_forward(monkeypatch, tmp_path):
+    vm = VMInfo(
+        "vf1", "10.77.0.15", fork_ram="/ram", fork_mb=512, ssh_port=1234
+    )
+    monkeypatch.setattr(VMInfo, "load", lambda name: vm)
+    commands = []
+
+    def run(argv, **kw):
+        commands.append(argv)
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(fc.subprocess, "run", run)
+    assert fc._ssh_to_file(vm.name, "true", tmp_path / "out", 1) == (0, "")
+    assert fc._copy_crash(vm.name, tmp_path, 1) is None
+    assert "root@127.0.0.1" in commands[0]
+    assert "Port=1234" in commands[0]
+    assert "StrictHostKeyChecking=yes" in commands[0]
+    assert "root@127.0.0.1:/var/crash/" in commands[1]
+    assert "Port=1234" in commands[1][commands[1].index("-e") + 1]
 
 
 class FakeGuest:

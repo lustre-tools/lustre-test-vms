@@ -79,6 +79,35 @@ def sshpass_argv() -> list[str]:
     return ["sshpass", "-e"]
 
 
+def ssh_endpoint(host: str) -> tuple[str, list[str]]:
+    """Resolve a VM's isolated SSH forward and its pinned key."""
+    if not host.startswith("ltvm-fork/"):
+        return host, SSH_OPTS
+    vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
+    if not vm.fork_ram or not 0 < vm.ssh_port < 65536:
+        raise ValueError(f"{vm.name} has no fork SSH endpoint")
+    opts = [
+        "-F",
+        "/dev/null",
+        "-o",
+        f"Port={vm.ssh_port}",
+        "-o",
+        f"HostKeyAlias={vm.name}",
+    ]
+    if vm.fork_mb:
+        opts += [
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={vm.fork_key_path}",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "HostKeyAlgorithms=ssh-ed25519",
+        ]
+    return "127.0.0.1", opts + SSH_OPTS
+
+
 def sshpass_ssh_argv(
     ip: str,
     command: str,
@@ -86,7 +115,8 @@ def sshpass_ssh_argv(
     extra_opts: list[str] | None = None,
 ) -> list[str]:
     """argv for `sshpass ssh [opts] root@<ip> <command>`."""
-    opts = SSH_OPTS + (extra_opts or [])
+    ip, opts = ssh_endpoint(ip)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "ssh",
@@ -107,7 +137,13 @@ def sshpass_scp_argv(
     Either src or dst may be a `root@host:/path` remote spec; scp
     figures out the direction itself.
     """
-    opts = SSH_OPTS + (extra_opts or [])
+    remote = src if src.startswith("root@") else dst
+    host, sep, path = remote.partition(":")
+    ip, opts = ssh_endpoint(host.removeprefix("root@"))
+    if host.startswith("root@") and sep:
+        target = f"root@{ip}:{path}"
+        src, dst = (target, dst) if remote == src else (src, target)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "scp",
@@ -273,6 +309,8 @@ def check_tap_collision(name: str, extra_nics: int) -> None:
             vm = VMInfo.load(other)
         except (VMNotFound, ValueError):
             continue
+        if vm.fork_ram:
+            continue
         theirs = taps_for_vm(other, len(vm.nics))
         clash = mine & theirs
         if clash:
@@ -340,6 +378,8 @@ def _used_ips_by_net(exclude_name: str) -> dict[str, set[str]]:
             log.warning(
                 "skipping corrupt VM state for %r during IP scan: %s", n, e
             )
+            continue
+        if vm.fork_ram:
             continue
         for ip in [vm.ip, *vm.nic_ips]:
             if ip:
@@ -953,6 +993,9 @@ def provision_vm_ssh(
     /etc/hosts populated even if wait_for_ssh times out, so the user
     can `ssh root@<name>` to diagnose a stalled boot.
     """
+    if vm.fork_ram:
+        wait_for_ssh(vm.ssh_host, timeout, vm=vm)
+        return
     if register_before_wait:
         register_ssh_name(vm.name, vm.ip)
         wait_for_ssh(vm.ip, timeout, vm=vm)

@@ -57,7 +57,7 @@ from . import (
     wait_census,
 )
 from .qemu_run import die, is_running
-from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
+from .vm_net import ssh_endpoint, sshpass_argv, sshpass_ssh_argv
 from .vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -125,7 +125,7 @@ def resolve_target(name: str) -> SuiteTarget:
 def _ssh(
     node: str, command: str, *, stdin: str | None = None, timeout: int = 60
 ) -> subprocess.CompletedProcess[str]:
-    ip = VMInfo.load(node).ip
+    ip = VMInfo.load(node).ssh_host
     try:
         return subprocess.run(
             sshpass_ssh_argv(ip, command, extra_opts=_SSH_EXTRA),
@@ -1022,8 +1022,7 @@ DEBUG_LOG_GLOB = "*.debug_log.*"
 def rsync_argv(
     t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
 ) -> list[str]:
-    ip = VMInfo.load(t.exec_node).ip
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    ip, ssh = rsync_transport(t.exec_node)
     exclude = [] if debug_logs else ["--exclude", DEBUG_LOG_GLOB]
     return [
         "rsync",
@@ -1160,9 +1159,13 @@ def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
         die(f"rsync from {node} failed (rc={r.returncode}): {r.stderr.strip()}")
 
 
+def rsync_transport(node: str) -> tuple[str, str]:
+    ip, opts = ssh_endpoint(VMInfo.load(node).ssh_host)
+    return ip, shlex.join([*sshpass_argv(), "ssh", *opts, *_SSH_EXTRA])
+
+
 def census_rsync_argv(node: str, run_id: str, dest: Path) -> list[str]:
-    ip = VMInfo.load(node).ip
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    ip, ssh = rsync_transport(node)
     return [
         "rsync",
         "-a",
@@ -1478,7 +1481,7 @@ def _ensure_layout(
 
         try:
             configure_test_disks(
-                exec_vm.ip,
+                exec_vm.ssh_host,
                 exec_vm.mdt_disks,
                 exec_vm.ost_disks,
                 disk_size_bytes=exec_vm.disk_size,

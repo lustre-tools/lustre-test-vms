@@ -2272,11 +2272,7 @@ class TestVerifyDeployedModules:
         return d
 
     def _vm(self):
-        class V:
-            ip = "10.0.0.1"
-            name = "co1-test"
-
-        return V()
+        return VMInfo("co1-test", "10.0.0.1")
 
     def test_warns_on_mismatch(self, tmp_path, capsys):
         from unittest.mock import MagicMock, patch
