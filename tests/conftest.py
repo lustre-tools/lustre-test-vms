@@ -200,6 +200,8 @@ def _block_guest_launches(
             argv = [os.fsdecode(kw["executable"]), *argv[1:]]
         launcher = Path(argv[0]).name if argv else ""
         wrapped = launcher.startswith("python") or launcher in {
+            "bash",
+            "sh",
             "sudo",
             "systemd-run",
             "numactl",
@@ -236,6 +238,16 @@ def _block_guest_launches(
         return popen_init(popen, args, *pos, **kw)
 
     monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask() -> object:
+    """Contain the group umask used by artifact-writing commands."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
 
 
 @pytest.fixture(autouse=True)
