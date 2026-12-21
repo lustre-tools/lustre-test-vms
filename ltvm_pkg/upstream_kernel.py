@@ -300,6 +300,8 @@ def download_tarball(rel: UpstreamRelease, cache_dir: str | Path) -> Path:
             raise UpstreamResolveError(
                 f"downloaded an empty tarball from {rel.source}"
             )
+        # mkstemp gives 0600; the cache is shared between users
+        os.chmod(tmp, 0o644)
         tmp.rename(cached)
     except subprocess.CalledProcessError as exc:
         raise UpstreamResolveError(

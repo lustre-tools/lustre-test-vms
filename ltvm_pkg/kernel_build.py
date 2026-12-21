@@ -557,6 +557,8 @@ def download_srpm(srpm_name: str, cache_dir: str | Path, base_url: str) -> Path:
         else:
             assert last_err is not None
             raise last_err
+        # mkstemp gives 0600; the cache is shared between users
+        os.chmod(tmp, 0o644)
         tmp.rename(cached)
     except BaseException:
         try:
@@ -1518,6 +1520,8 @@ def _download(url: str, cached: Path) -> Path:
         )
         if tmp.stat().st_size == 0:
             raise RuntimeError(f"downloaded an empty file from {url}")
+        # mkstemp gives 0600; the cache is shared between users
+        os.chmod(tmp, 0o644)
         tmp.rename(cached)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"could not download {url}: {exc}") from exc

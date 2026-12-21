@@ -354,6 +354,29 @@ class TestDownloadSrpm:
         assert calls[1].endswith(srpm)
 
 
+class TestDownloadMode:
+    """The cache is shared: another user's build must read the source."""
+
+    @pytest.mark.parametrize("source", ["srpm", "suse", "upstream"])
+    def test_cached_source_is_world_readable(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        from ltvm_pkg.kernel_build import _download
+        from ltvm_pkg.upstream_kernel import UpstreamRelease, download_tarball
+
+        with patch("subprocess.run", new=TestDownloadSrpm._curl_mock()):
+            if source == "srpm":
+                got = download_srpm("k.src.rpm", tmp_path, _ROCKY9_SRPM_URL)
+            elif source == "suse":
+                got = _download("https://x/k.tar.gz", tmp_path / "k.tar.gz")
+            else:
+                got = download_tarball(
+                    UpstreamRelease("7.2.3", "https://x/linux-7.2.3.tar.xz"),
+                    tmp_path,
+                )
+        assert got.stat().st_mode & 0o777 == 0o644
+
+
 class TestSrpmFallbackUrls:
     _PUB = "https://dl.rockylinux.org/pub/rocky/9/BaseOS/source/tree/Packages/k"
 
