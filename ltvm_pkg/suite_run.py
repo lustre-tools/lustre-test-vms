@@ -400,17 +400,28 @@ def run_script(
     if timewarp:
         # A snapshot may include a supervisor and its still running suite.
         lines += [
+            "timewarp_python=",
+            "for candidate in python3 python3.11; do",
+            '  if "$candidate" -c \'import sys; '
+            "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
+            '    timewarp_python="$candidate"',
+            "    break",
+            "  fi",
+            "done",
+            "[[ -n $timewarp_python ]] || { "
+            "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
+            f"echo rc=125 > {d}/done; exit 125; }}",
             "exec 9>/run/ltvm-timewarp.lock",
             "flock -n 9 || { echo 'another timewarp run is active' >&2; "
             f"echo rc=125 > {d}/done; exit 125; }}",
             "touch /run/ltvm-timewarp.active",
             "(",
             "set -e",
-            f"python3 {d}/guest.py --reset --keep-active",
+            f'"$timewarp_python" {d}/guest.py --reset --keep-active',
             layout,
             timeouts_command(short_timeouts),
             ")",
-            f"(( $? == 0 )) || {{ python3 {d}/guest.py --reset; "
+            f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
             f"echo rc=125 > {d}/done; exit 125; }}",
         ]
     lines += [
@@ -491,7 +502,7 @@ def run_script(
     run = [*assigns, *ordered, shlex.join(["bash", *auster])]
     if timewarp:
         lines.append(
-            f"exec python3 {d}/guest.py --budget {int(timewarp_budget)} "
+            f'exec "$timewarp_python" {d}/guest.py --budget {int(timewarp_budget)} '
             f"{d}/run.sh env " + " ".join(run)
         )
         return "\n".join(lines) + "\n"
