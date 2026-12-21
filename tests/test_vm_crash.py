@@ -517,6 +517,43 @@ class TestCrashTriageScript:
             in (tmp_path / "kernel-build-id.txt").read_text()
         )
 
+    @pytest.mark.parametrize("archived_id", ["booted", "other"])
+    def test_finds_archived_symbols_without_current_vmlinux(
+        self,
+        archived_id: str,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        kdir, current = self._setup_vm(tmp_vmdir, tmp_path)
+        archived = current.rename(kdir / "vmlinux-booted")
+        default = tmp_path / "default"
+        default.mkdir()
+        default_vmlinux = default / "vmlinux"
+        default_vmlinux.write_bytes(b"ELF")
+        arts = SimpleNamespace(kernel=default / "vmlinuz")
+        monkeypatch.setattr(
+            vm_commands, "resolve_os_artifacts", lambda *_a, **_kw: arts
+        )
+        monkeypatch.setattr(
+            vm_commands,
+            "_elf_build_id",
+            lambda path: archived_id if path == archived else "default",
+        )
+        expected = archived if archived_id == "booted" else default_vmlinux
+        vm = VMInfo.load("triage-vm")
+
+        assert (
+            vm_commands._triage_vmcore(
+                _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+            )
+            == EXIT_OK
+        )
+        assert (
+            f"vmlinux={expected}\n"
+            in (tmp_path / "kernel-build-id.txt").read_text()
+        )
+
     def _ssh_side_effect(self):
         def _ssh(ip, cmd, **kw):
             if "find /var/crash" in cmd:
