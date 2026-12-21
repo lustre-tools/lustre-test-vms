@@ -68,6 +68,7 @@ class Claim:
     user: str
     pid: int | None = None
     pid_start: str | None = None
+    pid_ticks: str | None = None
     since: float = 0.0
     expires: float | None = None
     tree: str | None = None
@@ -79,7 +80,7 @@ class Claim:
             return False
         if self.pid is None:
             return True
-        return _pid_alive(self.pid, self.pid_start)
+        return _pid_alive(self.pid, self.pid_start, self.pid_ticks)
 
     def describe(self) -> str:
         parts = [f"owner {self.owner}", f"user {self.user}"]
@@ -171,7 +172,20 @@ def _pid_start(pid: int) -> str | None:
     return out or None
 
 
-def _pid_alive(pid: int, start: str | None) -> bool:
+def _pid_ticks(pid: int) -> str | None:
+    """Start time of *pid* in ticks since boot, or None without /proc.
+
+    Unlike ps's date, it stays the same when the wall clock is stepped.
+    """
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+        # comm may hold spaces and parentheses.
+        return text.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _pid_alive(pid: int, start: str | None, ticks: str | None = None) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -180,6 +194,9 @@ def _pid_alive(pid: int, start: str | None) -> bool:
         pass
     except OSError:
         return False
+    now_ticks = _pid_ticks(pid) if ticks is not None else None
+    if now_ticks is not None:
+        return now_ticks == ticks
     if start is None:
         return True
     now_start = _pid_start(pid)
@@ -505,6 +522,7 @@ def _read(fd: int, vm: str) -> Claim | None:
             user=str(d.get("user", "?")),
             pid=int(d["pid"]) if d.get("pid") is not None else None,
             pid_start=d.get("pid_start"),
+            pid_ticks=d.get("pid_ticks"),
             since=float(d.get("since", 0)),
             expires=float(d["expires"])
             if d.get("expires") is not None
@@ -566,6 +584,7 @@ def _new_claim(
         user=_user_name(),
         pid=pid,
         pid_start=_pid_start(pid) if pid is not None else None,
+        pid_ticks=_pid_ticks(pid) if pid is not None else None,
         since=prev.since if keep and prev is not None else now,
         expires=now + ttl if ttl else (prev.expires if keep and prev else None),
         tree=tree or (prev.tree if keep and prev else None),

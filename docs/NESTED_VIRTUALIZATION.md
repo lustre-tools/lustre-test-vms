@@ -306,9 +306,10 @@ recompiles that one file everywhere; the rest is overhead.
   (CLAUDE.md, "Building on macOS").  The Lustre tree stays a bind
   mount, since it is edited on macOS; moving it too would take the
   full build to 139 s.
-- **The podman machine's lifecycle.**  ltvm stops the machine after a
-  build to give its memory back and starts it for the next one: about
-  12 s per build command, and the machine's page cache.
+- **The podman machine's lifecycle.**  ltvm stops the machine once
+  it has been idle for 30 minutes (`LTVM_PODMAN_IDLE_STOP`) to give its
+  memory back.  The next build pays about 12 s to start it, and the
+  machine's page cache.
 - **Not CPUs, not `-j`.**  Over virtiofs 10 CPUs build no faster than
   5 (325 s), and ltvm's `make -j<the Mac's cores>` beats `-j5` there
   by hiding the I/O wait (make 235 s against 295 s); with the volumes,
@@ -343,7 +344,7 @@ dmesg | grep -i kvm
 
 ```bash
 # Test KVM directly
-/opt/qemu/bin/qemu-system-x86_64 -machine accel=kvm -nographic -no-reboot \
+/opt/qemu/linux-current/bin/qemu-system-x86_64 -machine accel=kvm -nographic -no-reboot \
     -kernel /boot/vmlinuz-$(uname -r) -append "console=ttyS0 panic=1" &
 # Should boot briefly and panic (no rootfs) -- proves KVM works
 # Kill it: kill %1

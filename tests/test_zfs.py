@@ -717,6 +717,39 @@ def _build(tc, tmp: Path, *, podman=_fake_podman_into_mounts, **kw):
     return out, pm
 
 
+class TestCleanupEof:
+    """podman on macOS can drop its socket and exit 126 with an EOF,
+    after the build or in the middle of it."""
+
+    @staticmethod
+    def _eof(finished: bool):
+        def podman(cmd, **kw):
+            _fake_podman_into_mounts(cmd)
+            if finished:
+                src = next(a for a in cmd if a.endswith(":/zfs-src"))
+                (Path(src.split(":")[0]) / ".ltvm-built").touch()
+            return SimpleNamespace(returncode=126, cleanup_eof=True)
+
+        return podman
+
+    def test_finished_build_is_kept(self, tmp_targets: Path) -> None:
+        tc = _zfs_tc(tmp_targets)
+        _seed_kernel(tc)
+        _out, pm = _build(tc, tmp_targets, podman=self._eof(True))
+        assert zb.is_stale(tc, None, "2.4.0") is False
+        assert pm.call_args.args[0][-1].endswith(
+            "bash /zfs-build-inner.sh && touch /zfs-src/.ltvm-built"
+        )
+
+    def test_unfinished_install_still_fails(self, tmp_targets: Path) -> None:
+        """zfs.ko is in staging, but the script never got to its end."""
+        tc = _zfs_tc(tmp_targets)
+        _seed_kernel(tc)
+        with pytest.raises(zb.ZfsBuildError, match="rc=126"):
+            _build(tc, tmp_targets, podman=self._eof(False))
+        assert zb.is_stale(tc, None, "2.4.0") is True
+
+
 @pytest.fixture
 def not_owner():
     """Run as a user who does not own the kernel artifacts."""
@@ -1166,7 +1199,8 @@ class TestZfsSource:
         cmd = pm.call_args.args[0]
         assert cmd[-2:] == [
             "-c",
-            "cd /zfs-src && ./autogen.sh && exec bash /zfs-build-inner.sh",
+            "cd /zfs-src && ./autogen.sh && bash /zfs-build-inner.sh"
+            " && touch /zfs-src/.ltvm-built",
         ]
         meta = json.loads((out / "meta.json").read_text())
         assert meta["zfs_version"] == label

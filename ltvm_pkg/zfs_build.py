@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 INNER_SCRIPT = Path(__file__).parent / "zfs-build-inner.sh"
+# Written into the source tree once the inner script has succeeded.
+BUILT_MARKER = ".ltvm-built"
 
 # What lustre/ChangeLog's newest entry lists under "Recommended ZFS
 # version".  Only the fallback: a target may name its own under a
@@ -929,20 +931,27 @@ def _run_build(
         "bash",
         tc.container_tag,
     ]
-    if (src_dir / "configure").is_file():
-        cmd.append("/zfs-build-inner.sh")
-    else:
+    # A --zfs-source tree may bring one along.
+    marker = src_dir / BUILT_MARKER
+    marker.unlink(missing_ok=True)
+    # Outside zfs-build-inner.sh, whose bytes are in every ZFS
+    # artifact's input hash.
+    script = f"bash /zfs-build-inner.sh && touch /zfs-src/{BUILT_MARKER}"
+    if not (src_dir / "configure").is_file():
         # A git checkout, not a release: generate configure first.
-        # Outside zfs-build-inner.sh, whose bytes are in every ZFS
-        # artifact's input hash.
-        cmd += [
-            "-c",
-            "cd /zfs-src && ./autogen.sh && exec bash /zfs-build-inner.sh",
-        ]
+        script = f"cd /zfs-src && ./autogen.sh && {script}"
+    cmd += ["-c", script]
     with build_budget.slot("zfs", what=f"{ver} {kver}", want=jobs) as slot:
         t0 = time.monotonic()
         r = slot.run(cmd, run_podman_with_cleanup)
-    if r.returncode != 0:
+    if getattr(r, "cleanup_eof", False) and marker.exists():
+        log.warning(
+            "ZFS build finished but podman cleanup exited %d with an EOF "
+            "(macOS podman-machine socket drop).  Artifacts are on disk; "
+            "treating as success.",
+            r.returncode,
+        )
+    elif r.returncode != 0:
         why = build_timeout.explain(timeout, time.monotonic() - t0)
         if r.returncode == build_budget.OOM_EXIT:
             why = slot.out_of_memory()

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -39,6 +39,17 @@ os.environ.update(
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
     }
 )
+
+# Past eight workers the suite gets no faster, only dearer: each one
+# loads every test file.
+_MAX_AUTO_WORKERS = 8
+
+
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers() -> Generator[None, int, int]:
+    """Cap `-n auto`; an explicit `-n 12` does not come through here."""
+    return min((yield), _MAX_AUTO_WORKERS)
+
 
 _ROCKY9_YAML: dict = {
     "defaults": {"arch": "x86_64", "os_family": "rhel"},
@@ -248,6 +259,18 @@ def _restore_umask() -> object:
         yield
     finally:
         os.umask(old)
+
+
+@pytest.fixture(autouse=True)
+def _no_own_reservation_left() -> Iterator[None]:
+    """A create reserves its disk until the process exits: drop that
+    after each test, or the next one starts with it."""
+    from ltvm_pkg import disk_reserve
+
+    yield
+    for r in disk_reserve._mine.values():
+        r.release()
+    disk_reserve._mine.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -326,6 +326,24 @@ class TestJudge:
         assert bi.matches("64b", "64") and not bi.matches("640", "64")
         assert not bi.matches("64b", "64a")
 
+    def test_a_span_takes_the_subtests_in_it(self, tmp_path: Path) -> None:
+        a = _att(
+            tmp_path,
+            "done",
+            [("60a", "PASS", 3), ("65", "FAIL", 2)],
+            suite_status="FAIL",
+        )
+        assert bi.judge_attempt(tmp_path, a, ["60-70"])["outcome"] == FAIL
+        b = _att(
+            tmp_path, "done", [("60a", "PASS", 3), ("70", "PASS", 2)], name="b"
+        )
+        assert bi.judge_attempt(tmp_path, b, ["60-70"])["outcome"] == PASS
+        assert bi.judge_attempt(tmp_path, b, ["80-90"])["outcome"] == MISSING
+
+    def test_exact_is_the_name_alone(self) -> None:
+        assert bi.matches("64", "64", exact=True)
+        assert not bi.matches("64b", "64", exact=True)
+
     def test_judge_queue(self, tmp_path: Path) -> None:
         a = _att(tmp_path, "done", [("1", "PASS", 1)])
         state = {
@@ -824,6 +842,94 @@ class TestRun:
         n = {h: sum(rnd["runs"][s] for s in v) for h, v in rnd["hosts"].items()}
         assert n["far"] >= 2 * n["local"]
 
+    def test_a_host_that_loses_its_runs_gets_no_more(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def ensure(g: bh.Git, s: list) -> None:
+            if g.host.remote:
+                raise bh.HostError("ssh: no route to host")
+
+        monkeypatch.setattr(bh.Git, "ensure", ensure)
+        monkeypatch.setattr(bh, "check_controller", lambda hosts: None)
+        monkeypatch.setattr(bh, "check_tools", lambda h: None)
+        monkeypatch.setattr(bh.Git, "exists", lambda g, p: False)
+        hosts = ["local:vms=1", "far:ssh=u@far,dir=/x,ltvm=/x/ltvm,vms=3"]
+        rc = bi.cmd_bisect_commits(
+            _args(tmp_path, r, good=shas[0], bad=shas[-1], host=hosts, ways=4)
+        )
+        assert rc == bi.EXIT_OK
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+        bdir = tmp_path / "bisect"
+        state = json.loads((bdir / bi.STATE).read_text())
+        far = [n["n"] for n in state["rounds"] if n["hosts"]["far"]]
+        assert far == [1]
+        assert "far: gets no more commits" in (bdir / bi.LOG).read_text()
+        # A new runner (resume) tries it again.
+        b = bi.Bisect(bdir, state, True)
+        assert b.assign({shas[1]: 1})["far"] == [shas[1]]
+
+    def test_a_host_given_commits_that_do_not_mount_keeps_its_work(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+
+        def start(host: bh.Host, qdir: str) -> None:
+            fake.start_queue(host, qdir)
+            if not (host.remote and "/rounds/1/" in qdir):
+                return
+            state = json.loads((Path(qdir) / sq.STATE).read_text())
+            for job in state["jobs"]:
+                att = job["attempts"][0]
+                att["verdict"] = "setup-fail"
+                (Path(qdir) / att["dest"] / "logs/results.yml").unlink()
+            (Path(qdir) / sq.STATE).write_text(json.dumps(state))
+
+        monkeypatch.setattr(bh, "start_queue", start)
+        monkeypatch.setattr(bh, "check_controller", lambda hosts: None)
+        monkeypatch.setattr(bh, "check_tools", lambda h: None)
+        monkeypatch.setattr(bh.Git, "exists", lambda g, p: False)
+        monkeypatch.setattr(
+            bh.Host,
+            "run",
+            lambda h, cmd, **k: Path(cmd[2]).mkdir(parents=True, exist_ok=True),
+        )
+        monkeypatch.setattr(
+            bh.Host, "rsync_to", lambda h, src, dest: shutil.copy(src, dest)
+        )
+        monkeypatch.setattr(
+            bh.Host,
+            "rsync_from",
+            lambda h, src, dest: shutil.copytree(src, dest, dirs_exist_ok=True),
+        )
+        far = f"far:ssh=u@far,dir={tmp_path / 'remote'},ltvm=/x/ltvm,vms=2"
+        rc = bi.cmd_bisect_commits(
+            _args(
+                tmp_path,
+                r,
+                good=shas[0],
+                bad=shas[-1],
+                host=["local:vms=2", far],
+                ways=4,
+            )
+        )
+        assert rc == bi.EXIT_OK
+        state = json.loads((tmp_path / "bisect" / bi.STATE).read_text())
+        first = [
+            x for x in state["runs"] if x["round"] == 1 and x["host"] == "far"
+        ]
+        assert first and all(x["outcome"] == INFRA for x in first)
+        assert state["rounds"][1]["hosts"]["far"]
+
     def test_script_mode(
         self,
         tmp_path: Path,
@@ -907,6 +1013,19 @@ class TestArgs:
         ):
             with pytest.raises(SystemExit):
                 bi.config_from_args(_args(tmp_path, r, **kw))
+
+    def test_judge_may_name_part_of_a_span(
+        self, tmp_path: Path, repo: Any
+    ) -> None:
+        r, shas = repo
+        cfg = bi.config_from_args(
+            _args(tmp_path, r, only=["60-70"], judge=["65 66a"])
+        )
+        assert cfg["judge"] == ["65", "66a"]
+        with pytest.raises(SystemExit):
+            bi.config_from_args(
+                _args(tmp_path, r, only=["60-70"], judge=["71"])
+            )
 
     def test_range_must_be_a_line(self, repo: Any) -> None:
         r, shas = repo

@@ -44,7 +44,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import host_setup, rootless
+from . import host_setup, host_setup_version, rootless
 from .host_setup import QEMU_PREFIX, VM_DIR
 from .priv import atomic_write, sudo_run, which
 from .qemu_config import DEFAULT_QEMU_PREFIX as _DEFAULT_QEMU_PREFIX
@@ -340,7 +340,8 @@ def describe(s: Survey, c: Choices) -> list[str]:
         lines.append(f"  {QEMU_PREFIX}, {DK_FILTER}")
     lines.append(f"  {VM_DIR} and the '{rootless.GROUP}' group")
     lines.append(
-        "  tab completion, the agent skill links, ltvm's config and state"
+        "  tab completion, the agent skill links, ltvm's config and state, "
+        "and the record of the installed setup"
     )
     for p in s.launchers:
         lines.append(f"  the launcher {p}")
@@ -1001,6 +1002,16 @@ def _user_state() -> str | None:
     return " ".join(removed) or None
 
 
+def _setup_record() -> str | None:
+    """The record that every install step has been applied here."""
+    record = host_setup_version.record_path()
+    removed = _rm(record)
+    # On macOS the reload script may still be in it; _macos_files
+    # removes both.
+    removed += _rmdir_if_empty(record.parent)
+    return " ".join(removed) or None
+
+
 def _launchers(s: Survey) -> str | None:
     return " ".join(_rm(*s.launchers)) or None
 
@@ -1020,6 +1031,9 @@ def steps(
         ("vm names", lambda: _forget_stray_names(s)),
         ("podman images", lambda: _remove_podman_images(s, c)),
         ("podman machine", lambda: _remove_podman_machine(s, c)),
+        # Before the setup itself, so that one removed in part does not
+        # read as complete.
+        ("setup record", _setup_record),
     ]
     if s.macos:
         out += [

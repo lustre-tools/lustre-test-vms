@@ -275,7 +275,8 @@ def read_command(run_sh: str) -> dict[str, Any]:
         "",
     )
     line = re.sub(
-        r"^exec python3 \S+/guest\.py (?:--budget \d+ )?\S+/run\.sh env ",
+        r'^exec (?:python3|"\$timewarp_python") \S+/guest\.py '
+        r"(?:--budget \d+ )?\S+/run\.sh env ",
         "",
         line,
     )

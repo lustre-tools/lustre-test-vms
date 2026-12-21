@@ -447,6 +447,35 @@ class TestContainerBuildStamps:
         ).exists()
 
 
+class TestReconfigureOnKernelAbi:
+    """A kernel rebuilt from an edited patch keeps its release string and
+    .config, but its exports, which configure probes, may differ."""
+
+    def test_new_module_symvers_reconfigures(self, tmp_path: Path) -> None:
+        from ltvm_pkg.lustre_build import _needs_reconfigure
+
+        lustre_tree, build_tree, _ = _container_build(tmp_path)
+        for name in ("configure", "config.status"):
+            (lustre_tree / name).write_text("")
+        assert not _needs_reconfigure(
+            lustre_tree, build_tree, False, target="rocky9"
+        )
+        (build_tree / "Module.symvers").write_text("0x1\tnew_export\n")
+        assert _needs_reconfigure(
+            lustre_tree, build_tree, False, target="rocky9"
+        )
+
+    def test_symvers_changed_during_build_not_stamped(
+        self, tmp_path: Path
+    ) -> None:
+        def rebuild_kernel(build_tree: Path) -> None:
+            (build_tree / "Module.symvers").write_text("0x1\tnew_export\n")
+
+        with pytest.raises(RuntimeError, match="rebuilt during this build"):
+            _container_build(tmp_path, rebuild_kernel)
+        assert not list((tmp_path / "lustre").rglob(".ltvm-staging-meta.json"))
+
+
 def fake_vmlinux(path: Path, build_id: bytes) -> None:
     """A little-endian ELF64 file whose one section is a GNU build ID note."""
     import struct
