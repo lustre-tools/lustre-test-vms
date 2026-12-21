@@ -25,7 +25,9 @@ from typing import Any
 
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
+    EXIT_NOT_FOUND,
     EXIT_OK,
+    _emit_error,
     _error,
     _load_target,
     _load_target_args,
@@ -2987,13 +2989,27 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     if not tag:
         kernel_signature: str | None = None
-        if kernel:
+        # Unlike fetch, no falling back to another kernel's release when
+        # the default kernel has none: this deletes what it finds.
+        if kernel or not image_mode:
+            declared_targets = _cli_attr("list_targets")()
+            if target not in declared_targets:
+                return _emit_error(
+                    f"{target} is not in targets.yaml, so its release "
+                    f"cannot be looked up",
+                    use_json,
+                    hint="name the release with --tag; targets: "
+                    + ", ".join(declared_targets),
+                    code=EXIT_NOT_FOUND,
+                )
             tc, err = _load_target(target, use_json, arch=arch)
             if err is not None:
                 return err
             assert tc is not None
             declared = tc.declared_kernels()
-            if kernel not in declared:
+            if not kernel:
+                kernel = tc.default_kernel
+            elif kernel not in declared:
                 return _error(
                     f"--kernel {kernel!r} not in targets.yaml "
                     f"kernels.available for {target}",
@@ -3001,6 +3017,13 @@ def cmd_delete(args: argparse.Namespace) -> int:
                     hint=f"Available: {', '.join(declared)}",
                 )
             kernel_signature = _kernel_release_signature(kernel)
+            if kernel_signature is None:
+                return _error(
+                    f"cannot tell which release of {target} is kernel "
+                    f"{kernel!r}: release names do not show it",
+                    use_json,
+                    hint="name the release with --tag",
+                )
         mode = "bootable" if image_mode else "ecosystem"
         try:
             url = _cli_attr("_find_release_url")(
