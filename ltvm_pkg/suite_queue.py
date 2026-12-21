@@ -3580,13 +3580,17 @@ class QueueWatch:
                 self._resume(name, t)
 
 
-def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
-    from . import whpx
-
+def _queue_disk_opts(cfg: dict[str, Any], kind: str) -> list[str]:
     key = (
         "cluster_create_opts" if kind == suite_shape.CLUSTER else "create_opts"
     )
-    opts = cfg.get(key) or []
+    return list(cfg.get(key) or [])
+
+
+def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
+    from . import whpx
+
+    opts = _queue_disk_opts(cfg, kind)
     root = (
         whpx.overlays()
         if _create_backend(opts) == whpx.BACKEND
@@ -3627,6 +3631,8 @@ class DiskWatch:
         floor: int,
         statvfs: Callable[[str], Any] = os.statvfs,
     ) -> None:
+        from . import whpx
+
         self.q = q
         self.floor = floor
         self.statvfs = statvfs
@@ -3635,6 +3641,11 @@ class DiskWatch:
             for kind in (suite_shape.SINGLE, suite_shape.CLUSTER)
         }
         self.kinds = queue_disk_kinds(q.state)
+        self.ram_dirs = {
+            kind: whpx.file_ram_dir()
+            for kind in self.kinds
+            if _create_backend(_queue_disk_opts(q.cfg, kind)) == whpx.BACKEND
+        }
         # Machine -> its nodes QEMU paused on a write error.
         self.io_error: dict[str, list[str]] = {}
         self.low = False
@@ -3679,20 +3690,32 @@ class DiskWatch:
         running: list[tuple[Path, int, list[Path]]] = []
         mine: set[str] = set()
         for name, sh in recs:
-            grow = disk_floor.Growth.of(q.ops.spec(sh))
+            m = self._machine(name, sh)
             try:
                 roots, datas = q.ops.disk_files(name, sh)
             except (OSError, RuntimeError, ValueError):
                 roots, datas = [], []
-            root_dir, data_dir = self.paths[q.kind_of(sh)]
-            running.append((root_dir, grow.root, roots))
-            running.append((data_dir, grow.data, datas))
-            snap_dir, snap = self.snapshot_room(name, sh)
-            if snap_dir is not None:
+            running.append((m.root_dir, m.root, roots))
+            running.append((m.data_dir, m.data, datas))
+            if m.snap_dir is not None:
                 running.append(
-                    (snap_dir, snap, disk_reserve.snapshot_files(snap_dir))
+                    (
+                        m.snap_dir,
+                        m.snap,
+                        disk_reserve.snapshot_files(m.snap_dir),
+                    )
                 )
-            mine.update(self._nodes(name, sh))
+            if m.ram:
+                active = {
+                    n
+                    for n in m.ram
+                    if (node := disk_reserve.node_disks(n)) and node.running
+                }
+                running.extend(
+                    (path, size, [])
+                    for path, size in m.pending_ram(active).values()
+                )
+            mine.update(m.nodes)
         # Every other admitter's on the host; a VM of the queue's own
         # that an older runner of it reserved counts once.
         running += disk_reserve.scan(
@@ -3701,32 +3724,27 @@ class DiskWatch:
             seen_nodes=mine,
         ).running
         new = (
-            disk_floor.Growth.of(q.ops.spec(shape)).where(
-                *self.paths[q.kind_of(shape)]
-            )
+            self._machine(exclude or "", shape).new()
             if shape is not None
             else []
         )
-        if shape is not None:
-            snap_dir, snap = self.snapshot_room(exclude or "", shape)
-            if snap_dir is not None:
-                new.append((snap_dir, snap))
         watch = (
             [path for kind in sorted(self.kinds) for path in self.paths[kind]]
             if shape is None
             else []
         )
+        if shape is None:
+            watch.extend(
+                path for path in self.ram_dirs.values() if path is not None
+            )
         if shape is None and q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
             for kind in self.kinds:
-                key = (
-                    "cluster_create_opts"
-                    if kind == suite_shape.CLUSTER
-                    else "create_opts"
-                )
                 watch.append(
-                    snapshot_root(backend=_create_backend(q.cfg.get(key) or []))
+                    snapshot_root(
+                        backend=_create_backend(_queue_disk_opts(q.cfg, kind))
+                    )
                 )
         devices = {disk_floor.device_of(path) or path for path in watch}
         devices.update(disk_floor.device_of(path) or path for path, _ in new)
@@ -3759,14 +3777,7 @@ class DiskWatch:
             if spec["kind"] == suite_shape.CLUSTER
             else mem_snapshot.VM
         )
-        opts = (
-            q.cfg.get(
-                "cluster_create_opts"
-                if kind == mem_snapshot.CLUSTER
-                else "create_opts"
-            )
-            or []
-        )
+        opts = _queue_disk_opts(q.cfg, spec["kind"])
         backend = _create_backend(opts)
         grow = disk_floor.Growth.of(spec)
         return mem_snapshot.scope_dir(
@@ -3776,11 +3787,45 @@ class DiskWatch:
     def _nodes(self, name: str, shape: str) -> list[str]:
         nodes = getattr(self.q.ops, "nodes", None)
         if nodes is None:
-            return [name]
+            return suite_shape.node_names(name, self.q.ops.spec(shape))
         try:
             return list(nodes(name, shape))
         except (OSError, RuntimeError, ValueError):
-            return [name]
+            return suite_shape.node_names(name, self.q.ops.spec(shape))
+
+    def _machine(self, name: str, shape: str) -> disk_reserve.Machine:
+        from . import whpx
+
+        q = self.q
+        spec = q.ops.spec(shape)
+        kind = q.kind_of(shape)
+        grow = disk_floor.Growth.of(spec)
+        root_dir, data_dir = self.paths[kind]
+        nodes = tuple(self._nodes(name, shape))
+        snap_dir, snap = self.snapshot_room(name, shape)
+        ram_dir = self.ram_dirs.get(kind)
+        ram = {}
+        if ram_dir is not None:
+            mem = int(spec["mem"])
+            opts = _queue_disk_opts(q.cfg, kind)
+            for i, opt in enumerate(opts):
+                if opt == "--mem" and i + 1 < len(opts):
+                    mem = int(opts[i + 1])
+                elif opt.startswith("--mem="):
+                    mem = int(opt.partition("=")[2])
+            ram = dict.fromkeys(nodes, whpx.ram_file_bytes(mem))
+        return disk_reserve.Machine(
+            name,
+            nodes,
+            root_dir,
+            grow.root,
+            data_dir,
+            grow.data,
+            snap_dir,
+            snap,
+            ram_dir,
+            ram,
+        )
 
     def publish(self) -> None:
         """Write the queue's counted machines as its host-wide
@@ -3792,23 +3837,7 @@ class DiskWatch:
                 for r in q.state["vms"]
                 if self._counted(r)
             ]
-        machines = []
-        for name, sh in recs:
-            grow = disk_floor.Growth.of(q.ops.spec(sh))
-            snap_dir, snap = self.snapshot_room(name, sh)
-            root_dir, data_dir = self.paths[q.kind_of(sh)]
-            machines.append(
-                disk_reserve.Machine(
-                    name,
-                    tuple(self._nodes(name, sh)),
-                    root_dir,
-                    grow.root,
-                    data_dir,
-                    grow.data,
-                    snap_dir,
-                    snap,
-                )
-            )
+        machines = [self._machine(name, sh) for name, sh in recs]
         try:
             if self.reservation is None:
                 self.reservation = disk_reserve.Reservation(

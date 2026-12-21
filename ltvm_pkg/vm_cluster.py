@@ -1102,6 +1102,8 @@ def _require_cluster_disk(
     *,
     backend: str = "",
     preallocate: bool = False,
+    ram_dir: Path | None = None,
+    sizes: dict[str, int] | None = None,
 ) -> None:
     """Admit the cluster's disk growth as one unit (disk_reserve), or
     wait up to *wait_seconds* for it: each node's create then finds its
@@ -1125,6 +1127,7 @@ def _require_cluster_disk(
     root_dir = whpx.overlays() if backend else disk_floor.overlays_dir()
     data_dir = Path(disk_dir or root_dir)
     nodes = [n.name for n in node_specs]
+    ram = {n: whpx.ram_file_bytes(mem) for n, mem in (sizes or {}).items()}
     wait_for_disk_room(
         cluster_name,
         lambda: disk_floor.create_shortfall(
@@ -1135,9 +1138,29 @@ def _require_cluster_disk(
             nodes=nodes,
             name=cluster_name,
             root_dir=root_dir,
+            ram_dir=ram_dir,
+            ram=ram,
         ),
         wait_seconds,
     )
+
+
+def _cluster_memory_sizes(
+    node_specs: list[ClusterNode],
+    mem: int | None,
+    node_targets: dict[str, str | None],
+    os_target: str | None,
+) -> dict[str, int]:
+    from .target_config import TargetConfig
+
+    if mem is not None:
+        return {node.name: mem for node in node_specs}
+    return {
+        node.name: TargetConfig(
+            node_targets.get(node.name) or os_target or DEFAULT_TARGET
+        ).default_mem
+        for node in node_specs
+    }
 
 
 def _require_cluster_memory(
@@ -1167,18 +1190,11 @@ def _require_cluster_memory(
         podman_machine_memory,
         running_vm_memory,
     )
-    from .target_config import TargetConfig
 
-    sizes = {}
-    for node in node_specs:
-        if mem is not None:
-            sizes[node.name] = mem
-            continue
-        target = node_targets.get(node.name) or os_target or DEFAULT_TARGET
-        try:
-            sizes[node.name] = TargetConfig(target).default_mem
-        except (ValueError, FileNotFoundError):
-            return
+    try:
+        sizes = _cluster_memory_sizes(node_specs, mem, node_targets, os_target)
+    except (ValueError, FileNotFoundError):
+        return
     if backend:
         from . import whpx
 
@@ -1562,6 +1578,15 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         p2pmem=getattr(args, "p2pmem", "") or "",
     )
 
+    try:
+        ram_dir = whpx.file_ram_dir() if backend else None
+        sizes = (
+            _cluster_memory_sizes(node_specs, mem, node_targets, os_target)
+            if ram_dir is not None
+            else None
+        )
+    except (OSError, ValueError, whpx.WhpxError) as exc:
+        die(str(exc))
     _require_cluster_disk(
         cluster_name,
         node_specs,
@@ -1572,6 +1597,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         wait_seconds,
         backend=backend,
         preallocate=bool(args.disk_prealloc),
+        ram_dir=ram_dir,
+        sizes=sizes,
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)

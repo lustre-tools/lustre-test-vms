@@ -749,6 +749,11 @@ def guest_memory_mb(mem: int, p2p: str, ram_dir: Path | None = None) -> int:
     )
 
 
+def ram_file_bytes(mem: int, guests: int = 1) -> int:
+    # Leave one extra MiB per VM for the shared RAM metadata.
+    return (mem + guests) << 20
+
+
 def _commit_check() -> bool:
     return _setting(
         "LTVM_WHPX_COMMIT_CHECK", "commit_check", "on"
@@ -775,8 +780,7 @@ def memory_shortfall(
     """The Windows admission failure and whether it can clear."""
     if ram_files is not None:
         path, size_mb = ram_files
-        # Leave one extra MiB per VM for the shared RAM metadata.
-        need_disk = size_mb + len(sizes)
+        need_disk = ram_file_bytes(size_mb, len(sizes)) >> 20
         disk = shutil.disk_usage(path)
         free_mb = disk.free >> 20
         if free_mb < need_disk:

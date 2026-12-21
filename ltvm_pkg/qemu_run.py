@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -1864,17 +1864,28 @@ def launch_qemu(
             die(str(e))
 
     if vm.backend:
+        from . import disk_reserve
+
         try:
             prepared = whpx_launch or prepare_whpx_launch(vm, incoming=incoming)
         except (OSError, whpx.WhpxError) as exc:
             die(f"{vm.name}: {exc}")
         deadline = time.monotonic() + wait_seconds
         waited = False
+        ram_dir = prepared.ram_dir
+        reserve_dir = (
+            disk_reserve.reserve_dir() if ram_dir is not None else None
+        )
         while True:
             try:
                 with whpx.network_launch():
                     guest_socket = whpx.ensure_network()
-                    with _launch_lock():
+                    with (
+                        _launch_lock(),
+                        disk_reserve.host_lock(reserve_dir)
+                        if reserve_dir is not None
+                        else nullcontext(),
+                    ):
                         if is_running(vm):
                             return
                         problem = whpx.memory_shortfall(
@@ -1888,6 +1899,25 @@ def launch_qemu(
                             if prepared.ram_dir is not None
                             else None,
                         )
+                        if (
+                            problem is None
+                            and ram_dir is not None
+                            and reserve_dir is not None
+                        ):
+                            room = disk_reserve.ram_room(
+                                reserve_dir,
+                                {
+                                    vm.name: (
+                                        ram_dir,
+                                        whpx.ram_file_bytes(vm.mem),
+                                    )
+                                },
+                            )
+                            if room is not None and not room.ok:
+                                problem = (
+                                    f"no room for WHPX RAM backing: {room.reason}",
+                                    True,
+                                )
                         if problem is None:
                             _start_qemu_whpx(
                                 vm, prepared, guest_socket, incoming=incoming

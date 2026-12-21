@@ -2416,9 +2416,13 @@ def _wait_for_disk(
     data = data_disks * disk_size + nvme
     if not getattr(args, "disk_prealloc", None):
         data = int(data * disk_floor.DATA_FILL)
-    root_dir = (
-        whpx.overlays() if _backend_for(args) else disk_floor.overlays_dir()
-    )
+    backend = _backend_for(args)
+    root_dir = whpx.overlays() if backend else disk_floor.overlays_dir()
+    try:
+        ram_dir = whpx.file_ram_dir() if backend else None
+    except (OSError, whpx.WhpxError) as exc:
+        die(str(exc))
+    ram = {args.name: whpx.ram_file_bytes(args.mem)} if ram_dir else None
     data_dir = Path(getattr(args, "disk_dir", "") or root_dir)
     return wait_for_disk_room(
         args.name,
@@ -2429,6 +2433,8 @@ def _wait_for_disk(
             data,
             nodes=[args.name],
             root_dir=root_dir,
+            ram_dir=ram_dir,
+            ram=ram,
         ),
         wait_seconds,
     )

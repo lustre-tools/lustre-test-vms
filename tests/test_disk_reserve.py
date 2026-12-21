@@ -18,7 +18,7 @@ import pytest
 from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_shape
+from ltvm_pkg import suite_shape, vm_cluster, vm_commands, whpx
 from tests.test_suite_queue import _queue
 from tests.test_suite_queue_control import HookOps
 
@@ -317,6 +317,95 @@ class TestCluster:
             )
         rec = json.loads(_files(rdir)[0].read_text())
         assert len(rec["machines"]) == 1
+
+
+class TestFileBackedRam:
+    @pytest.fixture
+    def windows(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        monkeypatch.setattr(whpx, "overlays", lambda: tmp_path)
+        monkeypatch.setattr(whpx, "file_ram_dir", lambda: tmp_path)
+        monkeypatch.setattr(qd, "_statvfs", _statvfs(19 * G))
+        return tmp_path
+
+    def test_single_vm_combines_backing_and_overlay_growth(
+        self, windows: Path
+    ) -> None:
+        args = SimpleNamespace(
+            name="solo", backend="whpx", mem=8192, disk_floor="15G"
+        )
+        with pytest.raises(SystemExit):
+            vm_commands._wait_for_disk(args, 0, 0, 0)
+        assert dr._mine == {}
+
+    def test_cluster_combines_backing_before_the_first_node(
+        self, windows: Path
+    ) -> None:
+        nodes = [
+            SimpleNamespace(
+                name=name,
+                failover_for=None,
+                is_mgs=False,
+                is_mds=False,
+                mdt_disks=0,
+                ost_disks=0,
+            )
+            for name in ("cl-mds", "cl-client")
+        ]
+        with pytest.raises(SystemExit):
+            vm_cluster._require_cluster_disk(
+                "cl",
+                nodes,
+                {},
+                "1G",
+                "",
+                "15G",
+                0,
+                backend="whpx",
+                ram_dir=windows,
+                sizes={"cl-mds": 4096, "cl-client": 4096},
+            )
+        assert dr._mine == {}
+
+    def test_queue_reserves_backing_once_until_launch_allocates_it(
+        self, windows: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        q = _queue(windows, [], HookOps({}))
+        q.cfg["create_opts"] = ["--backend", "whpx", "--mem=8192"]
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(19 * G))
+        q.vm_record("tt-a1", 1)
+        blocked = q.disk.admit("tt-a1", "single")
+        assert not blocked.ok
+        assert blocked.need[str(windows)] > 11 * G
+
+        q.disk.statvfs = _statvfs(32 * G)
+        admitted = q.disk.admit("tt-a1", "single")
+        assert admitted.ok
+        scanned = dr.scan(rdir, nodes_of=lambda _: None)
+        assert (
+            sum(size for _, size, _ in scanned.running)
+            == admitted.need[str(windows)]
+        )
+
+        monkeypatch.setattr(qd, "_statvfs", _statvfs(19 * G))
+        args = SimpleNamespace(name="tt-a1", backend="whpx", mem=8192)
+        assert vm_commands._wait_for_disk(args, 0, 0, 0) == 0
+        assert dr._mine == {}
+        with dr.host_lock(rdir):
+            assert dr.ram_room(rdir, {"tt-a1": (windows, 8193 * M)}) is None
+            over = dr.ram_room(rdir, {"tt-a1": (windows, 9 * G)})
+        assert over is not None and not over.ok
+        assert over.need == {str(windows): 9 * G - 8193 * M}
+
+        allocated = dr.NodeDisks(True, [], [])
+        scanned = dr.scan(rdir, nodes_of=lambda _: allocated)
+        assert sum(size for _, size, _ in scanned.running) == (
+            admitted.need[str(windows)] - 8193 * M
+        )
+        monkeypatch.setattr(dr, "node_disks", lambda _: allocated)
+        q.disk.statvfs = _statvfs(32 * G - 8193 * M)
+        [fs] = q.disk.room().filesystems
+        assert fs.owed == admitted.need[str(windows)] - 8193 * M
+        q.disk.stop()
 
 
 class TestLock:

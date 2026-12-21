@@ -8,8 +8,8 @@ queue and a create) each saw the same free space and each took it.
 Now every admitter takes one host lock (an flock on ADMIT_LOCK in the
 queue registry, queue_share.registry_dir), reads every reservation,
 subtracts them as well as its own, and writes its own reservation
-before letting the lock go.  The lock covers reads, statvfs and a
-small write: nothing slow (no boot, no deploy) runs under it.
+before letting the lock go. For WHPX file-backed RAM the same lock
+covers QEMU allocating the backing and publishing that it is running.
 
 A reservation is a file ``d-*.json`` per process: its owner, and per
 machine the VMs it is made of and what it is expected to write in the
@@ -87,12 +87,24 @@ class Machine:
     # directory, and what its snapshots are expected to hold there.
     snap_dir: Path | None = None
     snap: int = 0
+    ram_dir: Path | None = None
+    ram: dict[str, int] = field(default_factory=dict)
 
     def new(self) -> list[tuple[Path, int]]:
         out = [(self.root_dir, self.root), (self.data_dir, self.data)]
         if self.snap_dir is not None and self.snap:
             out.append((self.snap_dir, self.snap))
+        if self.ram_dir is not None and self.ram:
+            out.append((self.ram_dir, sum(self.ram.values())))
         return out
+
+    def pending_ram(self, active: set[str]) -> dict[str, tuple[Path, int]]:
+        path = self.ram_dir
+        if path is None:
+            return {}
+        return {
+            n: (path, size) for n, size in self.ram.items() if n not in active
+        }
 
     def as_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -106,6 +118,9 @@ class Machine:
         if self.snap_dir is not None and self.snap:
             d["snap_dir"] = str(self.snap_dir)
             d["snap"] = self.snap
+        if self.ram_dir is not None and self.ram:
+            d["ram_dir"] = str(self.ram_dir)
+            d["ram"] = self.ram
         return d
 
     @classmethod
@@ -124,6 +139,12 @@ class Machine:
                 if snap and d.get("snap_dir")
                 else None,
                 snap,
+                Path(str(d["ram_dir"])) if d.get("ram_dir") else None,
+                {
+                    n: max(0, int(size))
+                    for n, size in (d.get("ram") or {}).items()
+                    if n in nodes
+                },
             )
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -170,6 +191,7 @@ class Scan:
     running: list[tuple[Path, int, list[Path]]] = field(default_factory=list)
     # VMs a live owner has reserved.
     live_nodes: set[str] = field(default_factory=set)
+    ram: dict[str, tuple[Path, int]] = field(default_factory=dict)
 
 
 def _probe(fd: int) -> bool:
@@ -192,7 +214,8 @@ def scan(
     of a machine with a VM in *seen_nodes* (already counted).  Call
     with host_lock held."""
     out = Scan()
-    seen = set(seen_nodes)
+    ignored = set(seen_nodes)
+    seen = set(ignored)
     try:
         names = sorted(os.listdir(directory))
     except OSError:
@@ -222,16 +245,21 @@ def scan(
         exists = False
         for raw in data["machines"]:
             m = Machine.of(raw)
-            if m is None or seen & set(m.nodes):
+            if m is None or ignored & set(m.nodes):
                 continue
-            disks = [nodes_of(n) for n in m.nodes]
-            present = [d for d in disks if d is not None]
+            disks = {n: nodes_of(n) for n in m.nodes}
+            present = [d for d in disks.values() if d is not None]
             exists = exists or bool(present)
+            if alive:
+                out.live_nodes.update(m.nodes)
+                active = {n for n, d in disks.items() if d and d.running}
+                for n, claim in m.pending_ram(active).items():
+                    out.ram.setdefault(n, claim)
+            if seen & set(m.nodes):
+                continue
             if not alive and not any(d.running for d in present):
                 continue
             seen |= set(m.nodes)
-            if alive:
-                out.live_nodes |= set(m.nodes)
             roots = [p for d in present for p in d.roots]
             datas = [p for d in present for p in d.datas]
             out.running.append((m.root_dir, m.root, roots))
@@ -243,7 +271,34 @@ def scan(
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()
+    out.running.extend((path, size, []) for path, size in out.ram.values())
     return out
+
+
+def ram_room(
+    directory: Path, requests: dict[str, tuple[Path, int]]
+) -> disk_floor.Room | None:
+    """Check backing allocations beyond the RAM already reserved for
+    these nodes. Call with host_lock held until QEMU records its PID."""
+    s = scan(directory)
+    new = []
+    for name, (path, size) in requests.items():
+        old_path, old_size = s.ram.get(name, (path, 0))
+        if (disk_floor.device_of(old_path) or old_path) == (
+            disk_floor.device_of(path) or path
+        ):
+            size -= old_size
+        if size > 0:
+            new.append((path, size))
+    if not new:
+        return None
+    devices = {disk_floor.device_of(path) or path for path, _ in new}
+    running = [
+        entry
+        for entry in s.running
+        if (disk_floor.device_of(entry[0]) or entry[0]) in devices
+    ]
+    return disk_floor.room(disk_floor.floor_of({}), new, running)
 
 
 _seq_lock = threading.Lock()

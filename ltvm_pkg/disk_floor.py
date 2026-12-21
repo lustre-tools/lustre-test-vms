@@ -124,6 +124,9 @@ def create_shortfall(
     nodes: Iterable[str] = (),
     name: str = "",
     root_dir: Path | None = None,
+    *,
+    ram_dir: Path | None = None,
+    ram: dict[str, int] | None = None,
 ) -> str | None:
     """Why `ltvm create` should not make a VM (or a cluster of VMs
     *nodes*) expected to write *root* bytes of overlays and *data*
@@ -141,6 +144,8 @@ def create_shortfall(
             root,
             data_dir,
             data,
+            ram_dir=ram_dir,
+            ram=ram or {},
         ),
         statvfs=statvfs,
     )
@@ -220,9 +225,6 @@ class Growth:
             root=nodes * ROOT_GROWTH,
             data=int(data_disks(spec) * disk_size(spec) * DATA_FILL),
         )
-
-    def where(self, root_dir: Path, data_dir: Path) -> list[tuple[Path, int]]:
-        return [(root_dir, self.root), (data_dir, self.data)]
 
 
 def allocated(paths: Iterable[Path]) -> int:
