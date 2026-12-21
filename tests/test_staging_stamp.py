@@ -179,3 +179,37 @@ class TestSourceSavedDuringBuild:
         for _ in range(2):
             tree.build()
             assert tree.fresh()
+
+
+class TestInstallCutShort:
+    def test_partial_install_is_not_fresh(self, tree: _Tree) -> None:
+        tree.build()
+        assert tree.fresh()
+
+        def podman(cmd: list[str]) -> int:
+            """Run the script's install step with a make that fails after
+            its first module."""
+            script = cmd[-1]
+            step = script[script.index("rm -rf /staging/") :]
+            ko = Path(f"/staging/lib/modules/{KVER}/extra/libcfs.ko")
+            step = f"make() {{ mkdir -p {ko.parent}; touch {ko}; return 1; }}\n{step}"
+            return subprocess.run(
+                [
+                    "bash",
+                    "-ec",
+                    step.replace("/staging/", f"{tree.staging}/"),
+                ]
+            ).returncode
+
+        with pytest.raises(RuntimeError, match="Container build failed"):
+            tree.build(podman)
+        assert [p.name for p in tree.staging.rglob("*.ko")] == ["libcfs.ko"]
+        assert not tree.fresh()
+
+    def test_failed_compile_leaves_the_last_install_good(
+        self, tree: _Tree
+    ) -> None:
+        tree.build()
+        with pytest.raises(RuntimeError, match="Container build failed"):
+            tree.build(lambda cmd: 2)
+        assert tree.fresh()
