@@ -77,6 +77,7 @@ from . import (
     resource_estimate,
     run_record,
     suite_changes,
+    suite_fork,
     suite_needs,
     suite_plan,
     suite_require,
@@ -84,6 +85,7 @@ from . import (
     suite_schedule,
     suite_shape,
     vm_claim,
+    vm_fork,
 )
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
@@ -93,6 +95,7 @@ from .vm_state import (
     EXIT_ERROR,
     EXIT_OK,
     EXIT_UNMET,
+    OVERLAYS,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
@@ -437,16 +440,18 @@ class Ops:
             single.append("--zfs")
         return [single + list(c.get("deploy_opts") or [])]
 
-    def create(self, name: str, shape: str = "single") -> bool:
+    def create(
+        self, name: str, shape: str = "single", fork_ram: Path | None = None
+    ) -> bool:
         waits = self.waits_path(name)
         with contextlib.suppress(OSError):
             waits.unlink()
-        return self._ltvm(
-            name,
-            self.create_argv(name, shape),
-            self.create_timeout(shape),
-            {launch_waits.ENV: str(waits)},
-        )
+        argv = self.create_argv(name, shape)
+        env = {launch_waits.ENV: str(waits)}
+        if fork_ram is not None:
+            argv += ["--no-ksm", "--page-reporting"]
+            env[vm_fork.SOURCE_RAM] = str(fork_ram)
+        return self._ltvm(name, argv, self.create_timeout(shape), env)
 
     def waits_path(self, name: str) -> Path:
         """Where create's launch_qemu records why it held the
@@ -463,9 +468,14 @@ class Ops:
             return 2 * wait + 1800
         return wait + 1800
 
-    def deploy(self, name: str, shape: str = "single") -> bool:
+    def deploy(
+        self, name: str, shape: str = "single", fork_stamp: Path | None = None
+    ) -> bool:
+        env = {vm_fork.DEPLOY_STAMP: str(fork_stamp)} if fork_stamp else None
         return all(
-            self._ltvm(name, argv, 3600)
+            self._ltvm(name, argv, 3600, env)
+            if env
+            else self._ltvm(name, argv, 3600)
             for argv in self.deploy_argvs(name, shape)
         )
 
@@ -1221,6 +1231,12 @@ class Queue:
         # and the shapes that run without snapshots after too many.
         self.snap_failures: dict[str, int] = {}
         self.snap_off: dict[str, str] = {}
+        self.fork_lock = threading.RLock()
+        self.templates: dict[str, vm_fork.Template] = {}
+        self.template_groups: dict[str, str] = {}
+        self.fork_ready: dict[str, str] = {}
+        digest = hashlib.sha256(os.fsencode(qdir)).hexdigest()[:16]
+        self.fork_dir = (OVERLAYS / f".fork-{digest}").resolve()
         # Set while the state could not be written (a full filesystem):
         # the next save tries again.
         self.unsaved = False
@@ -1362,7 +1378,7 @@ class Queue:
     # -- jobs
 
     def pending_for(
-        self, vm: str, shape: str = "single"
+        self, vm: str, shape: str = "single", *, ordinary: bool = False
     ) -> list[dict[str, Any]]:
         """The pending jobs of *shape* that *vm* may take: not a fresh
         one (mark_fresh) once it has run a job."""
@@ -1374,6 +1390,7 @@ class Queue:
             for j in self.jobs()
             if j["state"] == "pending"
             and job_shape(j) == shape
+            and not (ordinary and j.get("fork_group"))
             and not (
                 ran
                 and j.get("fresh")
@@ -1397,14 +1414,18 @@ class Queue:
         snap: dict[str, Any] | None = rec.get("snapshot")
         return snap
 
-    def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
+    def take(
+        self, vm: str, shape: str = "single", *, fork: bool = False
+    ) -> dict[str, Any] | None:
         """Reserve the longest pending job of *shape* for *vm*'s worker,
         or one of the suite *vm* has mounted from its last run when that
         is at least half as long: it saves the cleanup, format and
         mount, and the half keeps the long jobs going first.  A VM that
         has run nothing takes a fresh job first, as only it may."""
         with self.lock:
-            pending = self.pending_for(vm, shape)
+            pending = self.pending_for(vm, shape, ordinary=not fork)
+            if fork:
+                pending = [j for j in pending if j.get("fork_group")]
             if not pending or self.stopping:
                 return None
             order = suite_plan.deal_order(pending)
@@ -1562,6 +1583,245 @@ class Queue:
             + (f" (held {_fmt(waited)}: {why})" if waited >= 5 else "")
         )
         return True
+
+    def _template_inputs(self, job: dict[str, Any]) -> dict[str, Any]:
+        shape = job_shape(job)
+        return suite_fork.inputs(
+            self.cfg,
+            self.ops.spec(shape),
+            job,
+            self.ops.create_argv("template", shape),
+            self.ops.deploy_argvs("template", shape),
+        )
+
+    def _build_template(
+        self, vm: str, job: dict[str, Any], key: dict[str, Any]
+    ) -> vm_fork.Template:
+        shape = job_shape(job)
+        started = time.monotonic()
+        self.fork_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        partial = Path(tempfile.mkdtemp(prefix=".partial-", dir=self.fork_dir))
+        published = False
+        try:
+            self.log(f"{vm}: creating and deploying the fork template")
+            if not self.ops.create(vm, shape, partial / vm_fork.RAM):
+                raise RuntimeError("template create failed")
+            if self.ops.owned(vm, shape) is not True:
+                raise NotOurs(vm)
+            stamp = partial / "deployment.json"
+            if not self.ops.deploy(vm, shape, stamp):
+                raise RuntimeError("template deploy failed")
+            run_id = f"{job['id']}.fork-mount.{time.time_ns()}"
+            base = self.mount_for_snapshot(vm, job, run_id)
+            if base is None:
+                raise RuntimeError(
+                    f"template mount failed; see mounts/{vm}/{run_id}"
+                )
+            source = VMInfo.load(vm)
+            after = self._template_inputs(job)
+            # Deploy can build or refresh the staging tree. Record the
+            # artifacts that were actually used and require them on reuse.
+            if any(after[k] != v for k, v in key.items() if k != "staging"):
+                raise RuntimeError(
+                    "VM compatibility inputs changed during template setup"
+                )
+            if (
+                after["staging"]
+                and json.loads(stamp.read_text()) != after["staging"]
+            ):
+                raise RuntimeError(
+                    "Lustre staging changed after template deploy"
+                )
+            cmdline = suite_run._ssh(vm, "cat /proc/cmdline")
+            if cmdline.returncode:
+                raise RuntimeError(
+                    "could not record the template kernel command line"
+                )
+            template = vm_fork.freeze(
+                source,
+                partial,
+                self.fork_dir / uuid.uuid4().hex,
+                after,
+                base,
+                started,
+                boot_args=cmdline.stdout.strip(),
+            )
+            published = True
+            self.log(
+                f"{vm}: fork template ready in {_fmt(template.seconds)} "
+                f"({template.working_mb} MiB for the first launch)"
+            )
+            return template
+        finally:
+            try:
+                if self.ops.owned(vm, shape):
+                    try:
+                        self.ops.save_console(vm, self.qdir / "mounts" / vm)
+                    finally:
+                        if not self.ops.destroy(vm, shape):
+                            raise RuntimeError(
+                                f"{vm}: could not destroy the template VM"
+                            )
+            finally:
+                if not published and partial.exists():
+                    shutil.rmtree(partial)
+
+    def bring_up_fork(self, vm: str, idx: int, job: dict[str, Any]) -> bool:
+        shape = job_shape(job)
+        group = job.get("fork_group")
+        if not group:
+            return False
+        rec = self.vm_record(vm, idx, shape)
+        self.ops.kinds[vm] = suite_shape.SINGLE
+        try:
+            self.gate(vm, shape)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(self.fork_lock)
+                if self.stopping or not job.get("fork_group"):
+                    self.not_made(rec)
+                    return False
+                key = self._template_inputs(job)
+                digest = hashlib.sha256(
+                    json.dumps(key, sort_keys=True).encode()
+                ).hexdigest()
+                template = self.templates.get(digest)
+                first = template is None
+                if template is None:
+                    template = self._build_template(vm, job, key)
+                    digest = hashlib.sha256(
+                        json.dumps(template.key, sort_keys=True).encode()
+                    ).hexdigest()
+                    self.templates[digest] = template
+                    self.template_groups[digest] = group
+                    self.fork_ready[group] = digest
+                template.references += 1
+                with self.lock:
+                    rec["fork_key"] = digest
+                    rec["fork_path"] = str(template.path)
+                    self.save()
+                if not first:
+                    stack.close()
+                started = time.monotonic()
+                worker = template.launch(
+                    vm, int(self.cfg.get("create_wait", 1800))
+                )
+                env = suite_fork.mount_env(self.ops.spec(shape), job)
+                if self.cfg.get("short_timeouts"):
+                    env = suite_run.short_timeouts_env(env)
+                suite_run.check_inherited_mount(worker, env)
+                if first:
+                    template.measure_worker(worker)
+                    self.log(
+                        f"{vm}: measured worker memory budgets "
+                        f"{template.working_mb} MiB for admission"
+                    )
+        except Retire:
+            self.not_made(rec)
+            raise
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            SystemExit,
+            subprocess.SubprocessError,
+        ) as e:
+            if not self.tear_down(vm, shape):
+                raise NotOurs(vm) from e
+            with self.lock:
+                for other in self.jobs():
+                    if other.get("fork_group") == group and other["state"] in (
+                        "pending",
+                        "assigned",
+                    ):
+                        other.pop("fork_group", None)
+                        other["fork_reason"] = str(e)
+                self.save()
+            self.log(f"{vm}: fork setup failed ({e}); using ordinary VMs")
+            return False
+        with self.lock:
+            rec.update(
+                up=now(),
+                booted=worker.last_boot,
+                result="up",
+                vcpus=worker.vcpus,
+                mem=worker.mem,
+                nodes=1,
+                fork_startup_s=round(time.monotonic() - started, 3),
+                fork_working_mb=template.working_mb,
+                mounted=run_key(job),
+            )
+            self.save()
+        self.log(f"{vm}: fork ready in {rec['fork_startup_s']:.2f}s")
+        return True
+
+    def release_fork(self, key: str) -> None:
+        with self.fork_lock:
+            template = self.templates.get(key)
+            if template is None:
+                return
+            template.references -= 1
+            group = self.template_groups[key]
+            with self.lock:
+                pending = any(
+                    job.get("fork_group") == group
+                    and job["state"] in ("pending", "assigned")
+                    for job in self.jobs()
+                )
+            if template.references == 0 and not pending:
+                shutil.rmtree(template.path)
+                self.templates.pop(key)
+                self.template_groups.pop(key)
+                self.fork_ready.pop(group, None)
+
+    def resume_forks(self) -> None:
+        self.collect_forks()
+        active = {
+            job["vm"]: job["fork_group"]
+            for job in self.jobs()
+            if job["state"] == "running"
+            and job.get("vm")
+            and job.get("fork_group")
+        }
+        for rec in self.state["vms"]:
+            name = rec["name"]
+            if rec.get("destroyed") is not None or name not in active:
+                continue
+            key = rec.get("fork_key")
+            if not key:
+                continue
+            try:
+                vm = VMInfo.load(name)
+                if vm.owner_id != self.ops.owner or not vm.fork_mb:
+                    continue
+                path = Path(vm.fork_ram).parent
+                if path.parent != self.fork_dir:
+                    continue
+                template = self.templates.get(key)
+                if template is None:
+                    template = vm_fork.Template.load(path)
+                    template.working_mb = vm.fork_mb
+                    self.templates[key] = template
+                    self.template_groups[key] = active[name]
+                    self.fork_ready[active[name]] = key
+                template.references += 1
+            except (VMNotFound, OSError, ValueError, KeyError, TypeError) as e:
+                self.log(
+                    f"{name}: could not read its retained fork template: {e}"
+                )
+
+    def collect_forks(self) -> None:
+        if not self.cfg.get("fork"):
+            return
+        keep = set()
+        for rec in self.state["vms"]:
+            if rec.get("destroyed") is None and self.ops.owned(
+                rec["name"], rec.get("shape") or "single"
+            ):
+                with contextlib.suppress(VMNotFound):
+                    vm = VMInfo.load(rec["name"])
+                    if vm.fork_ram:
+                        keep.add(Path(vm.fork_ram).parent)
+        vm_fork.collect_unused(self.fork_dir, keep)
 
     def still_wanted(self, vm: str, shape: str) -> None:
         """Raise NoWork when pending jobs of *shape* no longer outnumber
@@ -1764,6 +2024,8 @@ class Queue:
             self.save()
         if gone and self.watch is not None:
             self.watch.forget(vm)
+        if (gone or owned is False) and rec and rec.get("fork_key"):
+            self.release_fork(rec["fork_key"])
         if gone:
             self.log(f"{vm}: destroyed")
         elif owned is False:
@@ -1865,6 +2127,11 @@ class Queue:
                 att["reuse"] = True
                 if start is None and rec and rec.get("state_base"):
                     att["state_base"] = rec["state_base"]
+            if rec and rec.get("fork_key"):
+                att["start"] = {
+                    "from": "fork",
+                    "seconds": rec["fork_startup_s"],
+                }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
             self.save()
         est = _fmt(job["est"])
@@ -1872,6 +2139,7 @@ class Queue:
             "mounted": ", on the mounted Lustre",
             "restore": ", from its restored snapshot",
             "snapshot": ", on the mount its snapshot holds",
+            "fork": ", from a mounted fork template",
         }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
         if rec is not None and self.disk is not None:
@@ -3048,8 +3316,10 @@ class Queue:
                 if job is not None:
                     outcome = self.follow(vm, job)
                     job = None
-                    if outcome.rebuild and not self.keep_for_restore(
-                        vm, shape, outcome
+                    rec = self.live_record(vm) or {}
+                    if rec.get("fork_key") or (
+                        outcome.rebuild
+                        and not self.keep_for_restore(vm, shape, outcome)
                     ):
                         if not self.tear_down(vm, shape):
                             return
@@ -3069,7 +3339,7 @@ class Queue:
                         )
                         self.tear_down(vm, shape or None)
                     return
-                if up and not self.pending_for(vm, shape):
+                if up and not self.pending_for(vm, shape, ordinary=True):
                     # Nothing left of this shape that this machine may
                     # run; another of the kind may have jobs, and a
                     # fresh job of this shape gets a new machine.
@@ -3086,8 +3356,29 @@ class Queue:
                             break
                         shape = claimed
                     t0 = now()
+                    fork_job = (
+                        planned
+                        if self.dynamic()
+                        and planned
+                        and planned.get("fork_group")
+                        else self.take(vm, shape, fork=True)
+                        if not self.dynamic() and self.cfg.get("fork")
+                        else None
+                    )
+                    if fork_job is not None:
+                        if not self.dynamic():
+                            self.unclaim(shape)
+                        job = fork_job
+                        if not self.bring_up_fork(vm, idx, job):
+                            self.release(job)
+                            job = None
+                            if self.dynamic():
+                                return
+                            continue
+                        up = True
                     try:
-                        up = self.bring_up(vm, idx, shape)
+                        if fork_job is None:
+                            up = self.bring_up(vm, idx, shape)
                     except NoWork:
                         # still_wanted gave the claim back.
                         continue
@@ -3095,7 +3386,7 @@ class Queue:
                         if not self.dynamic():
                             self.unclaim(shape)
                         raise
-                    if not self.dynamic():
+                    if not self.dynamic() and fork_job is None:
                         self.unclaim(shape)
                     if not up and self.watch and self.watch.killed_build(t0):
                         self.log(
@@ -3121,18 +3412,20 @@ class Queue:
                 # goes to the first one ready, not to one still waiting
                 # for memory.
                 if self.dynamic():
-                    job = planned or self.take_ready(vm, shape)
+                    job = job or planned or self.take_ready(vm, shape)
                     planned = None
                     if job is None:
                         break
                 else:
-                    job = self.take(vm, shape)
+                    job = job or self.take(vm, shape)
                     if job is None:
                         continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
-                if outcome.rebuild and not self.keep_for_restore(
-                    vm, shape, outcome
+                rec = self.live_record(vm) or {}
+                if rec.get("fork_key") or (
+                    outcome.rebuild
+                    and not self.keep_for_restore(vm, shape, outcome)
                 ):
                     if not self.tear_down(vm, shape):
                         return
@@ -3140,9 +3433,14 @@ class Queue:
                 else:
                     ended = True
             except NotOurs:
+                if job is not None and job["state"] == "assigned":
+                    self.release(job)
                 self.log(f"{vm}: the name is someone else's VM; worker stops")
                 return
             except Retire:
+                if job is not None and job["state"] == "assigned":
+                    self.release(job)
+                    job = None
                 if self.retire(kind, idx):
                     self.log(
                         f"{vm}: not made: more {kind} machines than the "
@@ -5924,6 +6222,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
+        "fork": bool(getattr(args, "fork", False)),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
         **(
             {"timewarp_budget": args.timewarp_budget}
@@ -6801,6 +7100,33 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
     ]
 
 
+def plan_forks(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
+    if not cfg.get("fork"):
+        return
+    host = suite_fork.host_problem()
+    specs = cfg.get("shapes") or {}
+    for job in jobs:
+        if job["state"] not in ("pending", "assigned"):
+            continue
+        shape = job_shape(job)
+        spec = specs.get(shape) or suite_shape.single_default(cfg)
+        tree = str(spec.get("lustre_tree") or scripts_tree(cfg) or "")
+        reason = (
+            host
+            or snapshot_shape_refusal(cfg, spec)
+            or suite_fork.job_problem(cfg, spec, job, tree)
+        )
+        job.pop("fork_group", None)
+        job.pop("fork_reason", None)
+        if reason:
+            job["fork_reason"] = reason
+        else:
+            job["fork_group"] = json.dumps(
+                [spec, job["suite"], suite_fork.mount_env(spec, job)],
+                sort_keys=True,
+            )
+
+
 def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -6831,9 +7157,16 @@ def print_plan(
                 if ops.timewarp_for(shape)
                 else "  [ordinary time]"
             )
+        startup = ""
+        if cfg.get("fork"):
+            startup = (
+                "  fork"
+                if j.get("fork_group")
+                else f"  ordinary ({j.get('fork_reason')})"
+            )
         print(
             f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
-            f"{shape}  [{src}]{clock}"
+            f"{shape}  [{src}]{clock}{startup}"
         )
     shapes = cfg.get("shapes") or {}
     by: dict[str, list[dict[str, Any]]] = {}
@@ -7076,6 +7409,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "snapshots"
         ):
             die("--resume keeps the queue's own --snapshots setting")
+        if getattr(args, "fork", False) and not saved["config"].get("fork"):
+            die("--resume keeps the queue's own --fork setting")
         if getattr(args, "timewarp", False) and not saved["config"].get(
             "timewarp"
         ):
@@ -7122,6 +7457,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                     "and format"
                 )
         prepare_resume(q)
+        if saved["config"].get("fork"):
+            plan_forks(q.jobs(), q.cfg)
+            q.resume_forks()
         return _run(q, held)
 
     if not args.lustre_tree and not getattr(args, "image_lustre", False):
@@ -7302,6 +7640,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
+    plan_forks(jobs, cfg)
     if args.dry_run:
         if use_json:
             out: dict[str, Any] = {
@@ -7400,6 +7739,7 @@ def _run_held(q: Queue, held: Any) -> int:
         )
     try:
         q.run()
+        q.collect_forks()
     except KeyboardInterrupt as e:
         if isinstance(e, _Stopped):
             q.log("stopped by `ltvm suite queue --stop`")

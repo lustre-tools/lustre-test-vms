@@ -100,7 +100,10 @@ def functions(text: str) -> tuple[dict[str, str], list[str]]:
             if not m:
                 top.append(line)
                 continue
-            n, rest = m.group(1), (m.group(2) or "").split("#")[0].rstrip()
+            n = m.group(1)
+            rest = re.split(r"(?:^|[ \t]+)#", m.group(2) or "", maxsplit=1)[
+                0
+            ].rstrip()
             if rest.endswith("}") and rest.count("{") == rest.count("}"):
                 funcs[n] = funcs.get(n, "") + line + "\n"
                 continue

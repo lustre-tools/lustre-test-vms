@@ -326,6 +326,24 @@ DROP_CACHE_HOOK = r"""(
 """
 
 
+def check_inherited_mount(vm: VMInfo, env: list[str]) -> None:
+    from .vm_commands import _os_family_for_vm
+
+    libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
+    cmd = " ".join(
+        [*env_assignments(env), "bash", "-c", shlex.quote(REUSE_CHECK)]
+    )
+    r = _ssh(
+        vm.name,
+        f"cd {shlex.quote(libdir)}/tests && export LUSTRE={shlex.quote(libdir)} && {cmd}",
+        timeout=30,
+    )
+    if r.returncode:
+        raise RuntimeError(
+            f"{vm.name}: inherited mount check failed: {r.stderr.strip()}"
+        )
+
+
 def run_script(
     run_id: str,
     libdir: str,

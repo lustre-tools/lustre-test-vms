@@ -946,6 +946,23 @@ with KSM merging, where the CPU rule would allow about 150. Any other
 VM is held only to that vCPU ceiling, so a busy host does not stop a
 person's `ltvm create`, as under the reserved count.
 
+### Forked suite workers
+
+On Linux x86-64 with KVM and ltvm's QEMU 11.2.0-1 package,
+`ltvm suite queue --fork` can start compatible single-VM ldiskfs jobs
+from one mounted template. Each job gets its own disk overlays, private
+RAM writes, an isolated network and fresh SSH host keys. The local
+Lustre NID stays the same inside each isolated network. Memory admission
+uses the template's measured working set for the first launch, then
+uses the measured memory of that worker with room for growth. Running
+workers count for at least the memory they currently hold.
+
+`--dry-run` shows which jobs use forks. Clusters, jobs that need guest
+reboots or shared networks, and unsupported devices or setups use the
+ordinary queue path. Each queue keeps a template while it has compatible
+jobs pending or workers using it. If the queue is stopped for
+`--resume`, its live workers keep their backing files.
+
 ### Several suite queues on one host
 
 Suite queues running on the same host share it by weight. Each running

@@ -4460,6 +4460,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Random order from SEED (implies --random-order)",
     )
     sqp.add_argument(
+        "--fork",
+        action="store_true",
+        help="Start eligible single-VM jobs from a shared mounted template "
+        "with private RAM and disk copies",
+    )
+    sqp.add_argument(
         "--snapshots",
         action="store_true",
         help="Save each machine's first mount as a memory snapshot and "

@@ -24,6 +24,7 @@ from .vm_state import QEMU_IMG, VMInfo
 from .vm_state import _atomic_write as atomic_write
 
 SOURCE_RAM = "LTVM_FORK_SOURCE_RAM"
+DEPLOY_STAMP = "LTVM_FORK_DEPLOY_STAMP"
 RAM = "guest.ram"
 STATE = "devices.state"
 ROOT = "root.qcow2"
@@ -111,7 +112,15 @@ def staging_id(staging: Path) -> str:
         if path.is_symlink():
             mark: Any = os.readlink(path)
         elif path.is_file():
-            mark = file_id(path)[1:]
+            st = path.stat()
+            mark = [
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mode,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            ]
         else:
             continue
         digest.update(
@@ -193,7 +202,7 @@ def _freeze_disks(vm: VMInfo, partial: Path, final: Path) -> None:
     try:
         os.link(vm.image, base)
     except OSError as e:
-        if e.errno != errno.EXDEV:
+        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
             raise
         subprocess.run(
             ["cp", "--sparse=always", "--reflink=auto", vm.image, str(base)],
@@ -246,10 +255,29 @@ class Template:
     path: Path
     vm: VMInfo
     working_mb: int
-    mount_base: str
     seconds: float
     key: dict[str, Any]
     references: int = 0
+
+    @classmethod
+    def load(cls, path: Path) -> Template:
+        saved = json.loads((path / MANIFEST).read_text())
+        return cls(
+            path,
+            VMInfo(**saved["vm"]),
+            saved["working_mb"],
+            saved["seconds"],
+            saved["key"],
+        )
+
+    def measure_worker(self, vm: VMInfo) -> None:
+        held = mem_packing.pss_mb(vm.pid)
+        if held:
+            # The first measured worker is mounted and idle. Allow it
+            # to double its working set as the suite faults in pages.
+            self.working_mb = min(vm.mem, 2 * held)
+            vm._update_fields({"FORK_MB": str(self.working_mb)})
+            vm.fork_mb = self.working_mb
 
     def launch(self, name: str, wait: int) -> VMInfo:
         _check_layout(self.vm)
@@ -351,7 +379,7 @@ def freeze(
         finally:
             shutil.rmtree(final if published else partial, ignore_errors=True)
         raise
-    return Template(final, vm, working_mb, mount_base, elapsed, key)
+    return Template(final, vm, working_mb, elapsed, key)
 
 
 def collect_unused(root: Path, keep: set[Path]) -> None:
