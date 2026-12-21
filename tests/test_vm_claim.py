@@ -124,14 +124,41 @@ class TestClaims:
         assert replaced is not None and not replaced.live()
         assert new.owner == "b"
 
-    def test_reused_pid_is_stale(self, session) -> None:
+    @pytest.mark.parametrize("source", ["_pid_ticks", "_pid_start"])
+    def test_reused_pid_is_stale(
+        self, session, source: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """By ticks, or by ps for a claim without them (macOS, older ltvm)."""
         session("a", os.getpid())
-        with patch.object(vm_claim, "_pid_start", return_value="then"):
-            vm_claim.claim("vm1")
+        monkeypatch.setattr(vm_claim, "_pid_ticks", lambda pid: None)
+        monkeypatch.setattr(vm_claim, source, lambda pid: "then")
+        vm_claim.claim("vm1")
         c = vm_claim.load("vm1")
-        assert c is not None
-        with patch.object(vm_claim, "_pid_start", return_value="now"):
-            assert not c.live()
+        assert c is not None and c.live()
+        monkeypatch.setattr(vm_claim, source, lambda pid: "now")
+        assert not c.live()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+    def test_a_wall_clock_step_leaves_a_claim_live(
+        self, session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ps derives lstart from the boot time, which moves with the
+        wall clock: a running process then reports another start."""
+        session("a", os.getpid())
+        lstart = "Wed Dec 16 07:33:00 2026"
+
+        def ps(argv, **kw):
+            assert argv[0] == "ps"
+            return subprocess.CompletedProcess(argv, 0, lstart + "\n", "")
+
+        monkeypatch.setattr(vm_claim.subprocess, "run", ps)
+        vm_claim.claim("vm1")
+        lstart = "Thu Dec 17 22:50:00 2026"
+        c = vm_claim.load("vm1")
+        assert c is not None and c.live()
+        session("b")
+        with pytest.raises(vm_claim.ClaimHeld):
+            vm_claim.claim("vm1")
 
     def test_ttl_expires(self, session) -> None:
         session("a")
