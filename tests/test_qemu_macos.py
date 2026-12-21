@@ -257,3 +257,103 @@ def test_doctor_on_linux_unchanged() -> None:
         reqs = {r.name: r for r in sr.host_checks()}
     assert reqs["QEMU vhost-user-fs-pci"].fix is None
     assert "taskset" in reqs and "host NUMA nodes" not in reqs
+
+
+def _link_aarch64(prefix: Path, target: Path) -> Path:
+    """Make *target* and point the prefix's qemu-system-aarch64 at it."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(FAKE_QEMU)
+    target.chmod(0o755)
+    link = prefix / "bin" / "qemu-system-aarch64"
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(target)
+    return link
+
+
+def test_outdated_names_what_is_linked(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LTVM_QEMU_PREFIX", raising=False)
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    # no QEMU at all is not an outdated one
+    assert hs.qemu_macos_outdated() is None
+    old = prefix / "macos-0.0.0-1" / "bin" / "qemu-system-aarch64"
+    link = _link_aarch64(prefix, old)
+    assert hs.qemu_macos_outdated() == "ltvm's 0.0.0-1"
+
+    link.unlink()
+    brew = tmp_path / "Cellar" / "qemu" / "10.2.2" / "qemu-system-aarch64"
+    link = _link_aarch64(prefix, brew)
+    assert hs.qemu_macos_outdated() == str(brew.resolve())
+    # a prefix of the user's own may hold any QEMU they like
+    monkeypatch.setenv("LTVM_QEMU_PREFIX", str(prefix))
+    assert hs.qemu_macos_outdated() is None
+    monkeypatch.delenv("LTVM_QEMU_PREFIX")
+
+    link.unlink()
+    _link_aarch64(prefix, hs.qemu_macos_dir() / "bin" / "qemu-system-aarch64")
+    assert hs.qemu_macos_outdated() is None
+
+
+def test_outdated_is_for_apple_silicon_only(
+    prefix: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = prefix / "macos-0.0.0-1" / "bin" / "qemu-system-aarch64"
+    _link_aarch64(prefix, old)
+    monkeypatch.setattr(hs, "is_macos", lambda: False)
+    assert hs.qemu_macos_outdated() is None
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    monkeypatch.setattr(hs.platform, "machine", lambda: "x86_64")
+    assert hs.qemu_macos_outdated() is None
+
+
+@pytest.mark.parametrize("newer", ["11.1.3-11", "99.0.0-1"])
+def test_only_an_older_release_is_outdated(
+    prefix: Path, monkeypatch: pytest.MonkeyPatch, newer: str
+) -> None:
+    """Regression: an older checkout called a newer QEMU outdated, and
+    its doctor --fix installed the older one and deleted the newer."""
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    monkeypatch.setattr(hs, "QEMU_MACOS_VERSION", "11.1.3-10")
+    link = _link_aarch64(
+        prefix, prefix / f"macos-{newer}" / "bin" / "qemu-system-aarch64"
+    )
+    assert hs.qemu_macos_outdated() is None
+    link.unlink()
+    # by number, not as text
+    _link_aarch64(
+        prefix, prefix / "macos-11.1.3-9" / "bin" / "qemu-system-aarch64"
+    )
+    assert hs.qemu_macos_outdated() == "ltvm's 11.1.3-9"
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_qemu_ltvm_did_not_install_is_the_users(
+    prefix: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    linked: bool,
+) -> None:
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    binary = prefix / "bin" / "qemu-system-aarch64"
+    if linked:
+        _link_aarch64(prefix, tmp_path / "src" / "qemu-system-aarch64")
+    else:
+        binary.parent.mkdir()
+        binary.write_text(FAKE_QEMU)
+    assert hs.qemu_macos_users_own() == binary
+    assert hs.qemu_macos_outdated() is None
+
+
+def test_ltvm_and_homebrew_qemu_are_not_the_users(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    assert hs.qemu_macos_users_own() is None
+    for target in (
+        prefix / "macos-0.0.0-1" / "bin" / "qemu-system-aarch64",
+        tmp_path / "Cellar" / "qemu" / "10.2.2" / "bin" / "qemu",
+    ):
+        link = _link_aarch64(prefix, target)
+        assert hs.qemu_macos_users_own() is None
+        link.unlink()

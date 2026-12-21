@@ -2003,6 +2003,58 @@ def qemu_macos_installed() -> bool:
         return False
 
 
+def _qemu_macos_release(binary: Path) -> str | None:
+    """The release of ltvm's macOS QEMU that *binary* resolves into, or
+    None for another QEMU or a file that is gone."""
+    try:
+        rel = binary.resolve(strict=True).relative_to(QEMU_PREFIX.resolve())
+    except (OSError, ValueError):
+        return None
+    top = rel.parts[0] if rel.parts else ""
+    return top.removeprefix("macos-") if top.startswith("macos-") else None
+
+
+def _release_key(release: str) -> tuple[int, ...]:
+    """A macOS QEMU release, "11.1.3-2", as numbers to compare."""
+    return tuple(int(n) for n in re.findall(r"\d+", release))
+
+
+def _is_homebrew_qemu(binary: Path) -> bool:
+    return "/Cellar/qemu/" in str(binary.resolve())
+
+
+def qemu_macos_outdated() -> str | None:
+    """What an Apple Silicon Mac runs aarch64 guests on, when this
+    release of ltvm's QEMU should replace it: an older release, or
+    Homebrew's QEMU, unless that is in a prefix the user chose."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    release = _qemu_macos_release(binary)
+    if release:
+        # A newer one is another checkout's.
+        older = _release_key(release) < _release_key(QEMU_MACOS_VERSION)
+        return f"ltvm's {release}" if older else None
+    if "LTVM_QEMU_PREFIX" in os.environ or not binary.exists():
+        return None
+    return str(binary.resolve()) if _is_homebrew_qemu(binary) else None
+
+
+def qemu_macos_users_own() -> Path | None:
+    """The aarch64 QEMU in QEMU_PREFIX on an Apple Silicon Mac, when it
+    is neither ltvm's nor Homebrew's: one the user put there."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    if (
+        not binary.exists()
+        or _qemu_macos_release(binary)
+        or _is_homebrew_qemu(binary)
+    ):
+        return None
+    return binary
+
+
 def install_qemu_macos_vhost(force: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
 
