@@ -64,6 +64,8 @@ if [[ $name == abort ]]; then
 	exit
 fi
 trap 'printf "ERROR\n" >&3' ERR
+# A session saved open has lost its peer, and would hold off time warp.
+pkill -KILL -x 'sshd(-session|-auth)?' || true
 
 python3 - "$entropy" <<'PY'
 import base64

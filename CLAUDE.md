@@ -2458,7 +2458,9 @@ ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
 `--fork` is accepted for compatibility. Resume uses the saved
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
-pending jobs.
+pending jobs. Timewarp jobs fork as well: the template is mounted in
+ordinary time and each worker loads its own clock module. The create
+options in the template key keep timewarp and ordinary templates apart.
 
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the

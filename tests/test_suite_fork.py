@@ -241,6 +241,20 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     )
 
 
+def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path):
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text("test_1() {\n\ttrue\n}\n")
+    spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
+    cfg = {"timewarp": True}
+    assert suite_fork.job_problem(cfg, spec, job, str(tmp_path)) is None
+    cfg["snapshots"] = True
+    assert (
+        suite_fork.job_problem(cfg, spec, job, str(tmp_path))
+        == "per-VM snapshots"
+    )
+
+
 def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     tree = tmp_path / "real"
     tree.mkdir()

@@ -957,6 +957,10 @@ writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then
 uses the measured memory of that worker with room for growth.
 
+A `--timewarp` queue forks its jobs too, from templates of its own
+([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
+forking off.
+
 A queue uses ordinary VMs on hosts that fail the capability check
 and for jobs that need failover, ZFS, custom devices, reboots or a
 shared network. It explains the fallback once. `--dry-run` shows
