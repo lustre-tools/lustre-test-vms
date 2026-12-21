@@ -1270,12 +1270,12 @@ class Queue:
         self.fork_cache = fork_cache.Cache()
         self.templates: dict[str, vm_fork.Template] = {}
         self.fork_ready: dict[str, str] = {}
-        self.fork_sources: set[str] = set()
         self.fork_leases: dict[str, IO[str]] = {}
         self.fork_pending: dict[
             str, tuple[int, dict[str, Any], dict[str, Any]]
         ] = {}
         self.fork_building: set[str] = set()
+        self.fork_sources: set[str] = set()
         self.fork_changed = threading.Condition(self.lock)
         # Set while the state could not be written (a full filesystem):
         # the next save tries again.
@@ -1430,7 +1430,7 @@ class Queue:
             for j in self.jobs()
             if j["state"] == "pending"
             and job_shape(j) == shape
-            and not (ordinary and j.get("fork_group"))
+            and not (ordinary and self.fork_group(j))
             and not (
                 ran
                 and j.get("fresh")
@@ -1466,7 +1466,7 @@ class Queue:
             pending = self.pending_for(vm, shape, ordinary=not fork)
             if fork:
                 pending = [
-                    j for j in pending if j.get("fork_group") in self.fork_ready
+                    j for j in pending if self.fork_group(j) in self.fork_ready
                 ]
             if not pending or self.stopping:
                 return None
@@ -3551,8 +3551,8 @@ class Queue:
                 if j["state"] == "pending"
                 and self.kind_of(job_shape(j)) == kind
                 and (
-                    not j.get("fork_group")
-                    or j["fork_group"] in self.fork_ready
+                    not self.fork_group(j)
+                    or self.fork_group(j) in self.fork_ready
                 )
             ]
             counts = Counter(job_shape(j) for j in pending)
@@ -3951,19 +3951,29 @@ class Queue:
     ) -> tuple[str, str, str]:
         name = vm or job.get("vm")
         rec = self.live_record(name) if name else None
-        if rec is not None:
+        if name in self.fork_sources:
+            mode = disk_usage.ORDINARY
+        elif rec is not None:
             mode = DiskWatch.job_kind(rec)
         else:
-            group = job.get("fork_group")
-            ready = group is not None and group in getattr(
-                self, "fork_ready", {}
-            )
+            ready = self.fork_group(job) in self.fork_ready
             mode = disk_usage.FORK if ready else disk_usage.ORDINARY
         return job_shape(job), job["suite"], mode
 
     def refresh_resources(self) -> None:
         assert self.disk is not None
         with self.lock:
+            for name in list(self.fork_sources):
+                rec = self.live_record(name)
+                if (
+                    rec
+                    and rec["result"]
+                    in ("template cancelled", "template cleanup pending")
+                    and not self.ops.exists(name, self.shape_of(name))
+                ):
+                    self.not_made(rec)
+                    self.allocations.pop(name, None)
+                    self.fork_sources.remove(name)
             keys = {self.resource_key(j) for j in self.jobs()}
             caps = machine_caps(self.cfg)
             target = self.cfg["resource_target"]
@@ -4019,30 +4029,47 @@ class Queue:
         vcpus = self.planned_vcpus(shape)
         kind = self.kind_of(shape)
         resource_key = self.resource_key(j, vm or active)
+        rec = self.live_record(active or vm or "")
         machine, forecast = self.resource_jobs.get(resource_key, (None, {}))
         if self.disk is not None:
             if machine is None:
                 _, suite, mode = resource_key
                 machine = self.disk.candidate(shape, suite, kind=mode)
                 forecast = self.disk.forecast(shape, [suite], kind=mode)
-            if active and (running := self.live_record(active)):
-                if self.disk._counted(running):
-                    machine = self.disk._machine(running)
+            if active and rec and self.disk._counted(rec):
+                machine = self.disk._machine(rec)
+        forked = resource_key[2] == disk_usage.FORK
+        template = (
+            self.templates.get(self.fork_ready.get(self.fork_group(j), ""))
+            if forked
+            else None
+        )
+        if template is not None:
+            mem = template.working_mb
+        elif forked and rec is not None:
+            mem = int(rec.get("fork_working_mb") or mem)
+        source = active in self.fork_sources or (
+            active is None and self.fork_group(j) in self.fork_pending
+        )
         demand = self.capacity.demand(
             kind,
             nodes,
-            mem // nodes,
+            math.ceil(mem / nodes),
             vcpus,
-            unmerged(self.cfg, kind),
+            forked or source or unmerged(self.cfg, kind),
             machine,
             forecast,
         )
         mount = suite_plan.MOUNT_JOB_SECONDS
         reuse = mount - float(j.get("setup", mount))
-        rec = self.live_record(vm) if vm else None
-        if rec and rec.get("mounted") == run_key(j):
+        if vm and rec and rec.get("mounted") == run_key(j):
             reuse -= mount - suite_plan.KEPT_MOUNT_JOB_SECONDS
         setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
+        if forked:
+            startup = 8.0 if kind == suite_shape.CLUSTER else 3.0
+            setup += startup + suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
+            if not vm:
+                setup -= suite_schedule.BRING_UP[kind]
         key = (j["suite"], *sorted(j.get("env") or []))
         return suite_schedule.Job(
             j,
@@ -4050,7 +4077,8 @@ class Queue:
             demand,
             setup,
             reuse,
-            key if keeps_mounted(self.cfg, spec) else (),
+            key if not forked and keeps_mounted(self.cfg, spec) else (),
+            reusable=not forked,
         )
 
     def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
@@ -4066,15 +4094,24 @@ class Queue:
             if entry["state"] == "running" and att.get("vm") == name:
                 since = att["started"]
                 j.setup = 0.0
-            left = j.reserve - (t - since)
+            reserve = (
+                suite_schedule.BRING_UP[j.demand.kind]
+                + suite_plan.MOUNT_JOB_SECONDS
+                if name in self.fork_sources
+                else j.reserve
+            )
+            left = reserve - (t - since)
             # An overrun is still holding its entire machine.
             active.append(
                 suite_schedule.Allocation(
-                    j.demand, left if left > 0 else j.reserve
+                    j.demand, left if left > 0 else reserve
                 )
             )
         usable = (
-            {id(j) for j in self.pending_for(vm, self.shape_of(vm))}
+            {
+                id(j)
+                for j in self.pending_for(vm, self.shape_of(vm), ordinary=True)
+            }
             if vm
             else set()
         )
@@ -4089,6 +4126,7 @@ class Queue:
                 or self.unavailable.get(job_shape(j), (0.0, ""))[0] <= retry_at
             )
             and self.max_of(self.kind_of(job_shape(j))) > 0
+            and not self.over_limit(self.kind_of(job_shape(j)))
         ]
         return suite_schedule.choose(
             pending, active, self.capacity, reusable=usable
@@ -4104,7 +4142,7 @@ class Queue:
         with self.lock:
             selected = self.select_job(vm)
             if selected is None or selected.entry not in self.pending_for(
-                vm, shape
+                vm, shape, ordinary=True
             ):
                 return None
             self.reserve_job(vm, selected.entry)
@@ -7440,7 +7478,12 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
     ]
 
 
-def plan_forks(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> str | None:
+def plan_forks(
+    jobs: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    check: Callable[[], str | None] | None = None,
+) -> str | None:
     pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
     for job in pending:
         job.pop("fork_group", None)
@@ -7448,7 +7491,7 @@ def plan_forks(jobs: list[dict[str, Any]], cfg: dict[str, Any]) -> str | None:
         job.pop("fork_fallback", None)
     if not cfg.get("fork") or not pending:
         return None
-    if host := suite_fork.host_problem():
+    if host := (check or suite_fork.host_problem)():
         return f"Using ordinary VMs for this queue because {host}."
 
     specs = cfg.get("shapes") or {}
@@ -7909,7 +7952,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             ]
             return float(statistics.median(values)) if values else 1.0
 
+        fork_note = None
+        fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
+
         def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
+            nonlocal fork_note
             result = suite_plan.plan(
                 fitted,
                 tree,
@@ -7931,6 +7978,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 ),
             )
             mark_fresh(result, headers)
+            fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
 
         jobs = cut({})
@@ -7940,6 +7988,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         planning = timing
         planning.state["jobs"] = jobs
         planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
+        planning.plan_pending_forks(expire=False)
         planning.refresh_resources()
         jobs = cut_for_resources(cut, jobs, planning)
         for j in jobs if random_seed(cfg) is not None else []:
@@ -7985,10 +8034,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     record = dial.record if dial else None
     cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
     projection = project_queue(planning, jobs)
+    planning.close_forks()
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
-    fork_note = plan_forks(jobs, cfg)
     if args.dry_run:
         if fork_note:
             print(fork_note, file=sys.stderr)

@@ -264,6 +264,7 @@ test_7() { :; }
             "--lustre-tree",
             str(tree),
             "--dry-run",
+            "--no-fork",
             "--no-ci",
             "--json",
         ]
@@ -442,6 +443,7 @@ test_2() { :; }
             "--lustre-tree",
             str(tree),
             "--dry-run",
+            "--no-fork",
             "--no-ci",
             "--json",
         ]

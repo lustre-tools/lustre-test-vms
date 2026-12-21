@@ -212,6 +212,7 @@ class Job:
     setup: float
     reuse_setup: float = 0.0
     mount_key: tuple[Any, ...] = ()
+    reusable: bool = True
 
     @property
     def estimate(self) -> float:
@@ -290,14 +291,14 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
     idle: list[Job] = []
     timeline: list[dict[str, Any]] = []
     while waiting or active:
-        idle.extend(j for end, j in active if end <= time)
+        idle.extend(j for end, j in active if end <= time and j.reusable)
         active = [(end, j) for end, j in active if end > time]
         while waiting:
             reusable = {}
             choices = []
             for j in waiting:
                 same = [i for i, x in enumerate(idle) if x.shape == j.shape]
-                if j.entry.get("fresh") or not same:
+                if j.entry.get("fresh") or not j.reusable or not same:
                     choices.append(j)
                     continue
                 mounted = next(
@@ -339,14 +340,20 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
                     start = max(start, next_cluster)
                     next_cluster = start + CLUSTER_CREATE_SECONDS
             active.append((start + max(1.0, chosen.estimate), j))
-            wanted = {j.shape for j in waiting if not j.entry.get("fresh")}
+            wanted = {
+                j.shape
+                for j in waiting
+                if j.reusable and not j.entry.get("fresh")
+            }
             idle = [j for j in idle if j.shape in wanted]
             running = [j.demand for _, j in active]
             while idle and not capacity.fits(
                 [*running, *(j.demand for j in idle)]
             ):
                 idle.pop()
-        reusable_shapes = {j.shape for j in waiting if not j.entry.get("fresh")}
+        reusable_shapes = {
+            j.shape for j in waiting if j.reusable and not j.entry.get("fresh")
+        }
         idle = [j for j in idle if j.shape in reusable_shapes]
         shapes = dict(
             sorted(

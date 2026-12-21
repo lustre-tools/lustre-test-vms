@@ -129,11 +129,18 @@ class FakeOps(sq.Ops):
         return 2, 3072, None, 1
 
     def start(
-        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+        self,
+        vm: str,
+        job: dict[str, Any],
+        run_id: str,
+        reuse: bool = False,
+        fork_mount: str | None = None,
     ) -> None:
         self._call(f"start {job['id']}", vm)
         if reuse:
             self._call(f"reuse {job['id']}", vm)
+        if fork_mount is not None:
+            self._call(f"fork {job['id']}", vm)
         self.started.set()
         with self.cond:
             self.n_started += 1

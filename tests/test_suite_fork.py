@@ -298,6 +298,113 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     assert sorted(launches) == ["replay", "sanity"]
 
 
+@pytest.mark.parametrize(
+    "mode", ["fork", "ordinary", "build-fails", "clone-fails"]
+)
+def test_resource_dispatch_admits_template_then_reserves_worker(
+    tmp_path,
+    monkeypatch,
+    mode,
+):
+    from tests.test_suite_queue import FakeOps, _job, _pass, _queue
+
+    job = _job("sanity", ["1"], 60)
+    ops = FakeOps({"sanity": [_pass(["1"])]})
+    q = _queue(
+        tmp_path,
+        [job],
+        ops,
+        fork=mode != "ordinary",
+        resource_target=85,
+        max_vms=1,
+        lustre_tree=str(tmp_path),
+    )
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text("test_1() { true; }\n")
+    suite_queue.plan_forks([job], q.cfg, check=lambda: None)
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.disk = suite_queue.DiskWatch(q, 0)
+    forecast_kinds = []
+    monkeypatch.setattr(
+        q.disk.history,
+        "forecast",
+        lambda *a, kind: forecast_kinds.append(kind) or {},
+    )
+    monkeypatch.setattr(
+        suite_queue.suite_schedule,
+        "host",
+        lambda target, owner, disk, caps: suite_queue.suite_schedule.Host(
+            2000, 10, 24, disk, caps
+        ),
+    )
+    key = {"shape": "single"}
+    digest = vm_fork.template_id(key)
+    monkeypatch.setattr(q, "_template_inputs", lambda j: key)
+
+    def build(name, entry, _key):
+        assert q.allocations[name][0] is entry
+        assert q.scheduled_job(entry, active=name).demand.mem > 512
+        assert q.resource_key(entry, name)[2] == "ordinary"
+        assert entry["state"] == "pending"
+        assert not q.select_job()
+        if mode == "build-fails":
+            return False
+        path = q.fork_cache.root / digest
+        path.mkdir(parents=True)
+        (path / vm_fork.MANIFEST).write_text(
+            json.dumps(
+                {
+                    "key": key,
+                    "sources": [],
+                    "budgets": [512],
+                    "seconds": 1,
+                    "cluster": None,
+                }
+            )
+        )
+        return True
+
+    def fork(template, name, owner, wait, **kwargs):
+        assert job["state"] == "assigned"
+        assert q.allocations[name][0] is job
+        assert q.scheduled_job(job, active=name).demand.mem == 512
+        assert q.resource_key(job, name)[2] == "fork"
+        if mode == "clone-fails":
+            raise RuntimeError("restore failed")
+        ops.vms.add(name)
+        return [VMInfo(name, "10.77.0.15", fork_mb=512)]
+
+    monkeypatch.setattr(q, "_prepare_fork", build)
+    monkeypatch.setattr(
+        q, "check_fork_mount", lambda *args: "export MOUNT=yes\n"
+    )
+    monkeypatch.setattr(vm_fork.Template, "launch", fork)
+    q.run()
+    q.close_forks()
+    assert job["state"] == "done"
+    fallback = mode.endswith("fails")
+    assert bool(job.get("fork_fallback")) == fallback
+    assert ("fork_group" in job) == (mode == "fork")
+    assert job["attempts"][0]["start"]["from"] == (
+        "fork" if mode == "fork" else "format"
+    )
+    assert sum(what == "create" for what, _ in ops.calls) == (mode != "fork")
+    assert "ordinary" in forecast_kinds
+    assert ("fork" in forecast_kinds) == (mode in {"fork", "clone-fails"})
+    if fallback:
+        log = (tmp_path / "queue.log").read_text()
+        assert (
+            log.count(
+                "using ordinary VMs"
+                if mode == "build-fails"
+                else "requeueing on an ordinary VM"
+            )
+            == 1
+        )
+    assert not q.allocations
+
+
 def test_cluster_template_releases_create_lock_after_nodes_start(
     tmp_path, monkeypatch
 ):
