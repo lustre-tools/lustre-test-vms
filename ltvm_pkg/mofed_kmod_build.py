@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import build_timeout
+from . import build_budget, build_timeout
 from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
@@ -202,16 +202,6 @@ def build_mofed_kmods(
         return out_dir
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Before the RPMs: a build cut short must not leave the previous
-    # meta.json vouching for part of a set.
-    (out_dir / "meta.json").unlink(missing_ok=True)
-    marker = out_dir / BUILT_MARKER
-    marker.unlink(missing_ok=True)
-    # Wipe stale RPMs from a prior incompatible build before we drop
-    # new ones in -- otherwise dnf could pick up an old kmod for a
-    # mismatched kernel.
-    for rpm in out_dir.glob("*.rpm"):
-        rpm.unlink()
 
     log.info(
         "Building MOFED kmods for %s (kernel=%s, mofed=%s)...",
@@ -219,7 +209,6 @@ def build_mofed_kmods(
         kver,
         mofed_version,
     )
-    t0 = time.monotonic()
 
     # Bind-mount the inner script + the kernel build-tree + the output
     # directory.  Run as bash because the inner script uses bash-isms.
@@ -242,13 +231,27 @@ def build_mofed_kmods(
         "--entrypoint",
         "bash",
         container_tag,
-        # Outside the inner script, whose bytes are in every MOFED kmod
-        # input hash.
+        # rpm's %_smp_mflags, which mlnx-ofa_kernel builds with, counts
+        # the host's CPUs unless told otherwise.  Outside the inner
+        # script, whose bytes are in every MOFED kmod input hash.
         "-c",
-        "bash /mofed-kmod-build-inner.sh"
+        "export RPM_BUILD_NCPUS=$JOBS; bash /mofed-kmod-build-inner.sh"
         f" && touch /mofed-kmods-out/{BUILT_MARKER}",
     ]
-    r = run_podman_with_cleanup(cmd)
+    marker = out_dir / BUILT_MARKER
+    with build_budget.slot("mofed", what=f"{mofed_version} {kver}") as slot:
+        # Only once the wait is over: stopping it must not cost the last
+        # good set.  meta.json first: a build cut short must not leave
+        # it vouching for part of a set.
+        (out_dir / "meta.json").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        # Wipe stale RPMs from a prior incompatible build before we drop
+        # new ones in -- otherwise dnf could pick up an old kmod for a
+        # mismatched kernel.
+        for rpm in out_dir.glob("*.rpm"):
+            rpm.unlink()
+        t0 = time.monotonic()
+        r = slot.run(cmd, run_podman_with_cleanup)
     if r.returncode != 0:
         if getattr(r, "cleanup_eof", False) and marker.exists():
             log.warning(
@@ -259,6 +262,8 @@ def build_mofed_kmods(
             )
         else:
             why = build_timeout.explain(timeout, time.monotonic() - t0)
+            if r.returncode == build_budget.OOM_EXIT:
+                why = slot.out_of_memory()
             raise RuntimeError(
                 f"MOFED kmod build failed (rc={r.returncode})"
                 + (f": {why}" if why else "")
