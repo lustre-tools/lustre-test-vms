@@ -331,6 +331,34 @@ def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
     return {k: statistics.mean(v) for k, v in by.items() if len(v) >= 3}
 
 
+def guest_estimate(
+    mem: int,
+    kind: str,
+    ksm: bool,
+    reclaim: bool = False,
+    *,
+    history: resource_estimate.Estimate | None = None,
+    share: float | None = None,
+) -> resource_estimate.Estimate:
+    """One evictable guest's expected held memory, in MiB."""
+    if history is not None:
+        return resource_estimate.Estimate(
+            min(history.mean, mem),
+            min(history.spread, mem),
+            min(history.peak, mem),
+        )
+    mean, spread = prior(kind, ksm, reclaim)
+    held = expected_share(mean if share is None else share, mem) * mem
+    return resource_estimate.Estimate(held, spread * basis(mem), mem)
+
+
+def margin(spreads: Iterable[float], packing: Packing) -> int:
+    spreads = list(spreads)
+    sigma = resource_estimate.pool_margin((s**2 for s in spreads), packing.k)
+    rise = RISE_MB_S * packing.react * math.sqrt(len(spreads))
+    return math.ceil(math.nextafter(sigma + rise, 0))
+
+
 def plan(
     available: int,
     reserve: int,
@@ -364,7 +392,7 @@ def plan(
         kind = kind if kind in (SINGLE, NODE) else SINGLE
         return shares[_label(kind, r and ksm)]
 
-    variances = []
+    spreads = []
     growth = 0
     pooled = 0
     breakdown = {
@@ -373,22 +401,25 @@ def plan(
     }
     owners: dict[str, Usage] = {}
     for g in guests:
-        _, sd = prior(g.kind, ksm, g.reclaim)
-        share = expected_share(share_of(g.kind, g.reclaim), g.mem)
+        share = share_of(g.kind, g.reclaim)
         if g.unmerged:
             expect = g.mem
         elif g.evictable:
-            mean = min(g.memory.mean, g.mem) if g.memory else share * g.mem
-            spread = (
-                min(g.memory.spread, g.mem) if g.memory else sd * basis(g.mem)
+            use = guest_estimate(
+                g.mem, g.kind, ksm, g.reclaim, history=g.memory, share=share
             )
-            expect = max(g.held, math.ceil(mean))
-            variances.append(spread**2)
+            expect = max(g.held, math.ceil(use.mean))
+            spreads.append(use.spread)
             pooled += 1
         else:
             peak = packing.others
             if peak is None:
-                peak = fixed_share(g.kind, ksm, share, packing.overcommit)
+                peak = fixed_share(
+                    g.kind,
+                    ksm,
+                    expected_share(share, g.mem),
+                    packing.overcommit,
+                )
             expect = max(g.held, math.ceil(peak * g.mem))
         growth += max(0, expect - g.held)
         b = breakdown["evictable" if g.evictable else "fixed"]
@@ -414,32 +445,31 @@ def plan(
     need = 0
     fixed = 0
     for mem, kind, unmerged, evict in new:
-        _, sd = prior(kind, ksm, reclaim)
         if unmerged:
             need += mem
             fixed += 0 if evict else mem
             continue
-        mean = expected_share(share_of(kind, reclaim), mem)
+        share = share_of(kind, reclaim)
         if not evict:
-            share = fixed_share(kind, ksm, mean, packing.overcommit)
-            worst = math.ceil(share * mem)
+            mean = expected_share(share, mem)
+            worst = math.ceil(
+                fixed_share(kind, ksm, mean, packing.overcommit) * mem
+            )
             need += worst
             fixed += worst
             continue
-        expected = min(new_memory.mean, mem) if new_memory else mean * mem
-        spread = min(new_memory.spread, mem) if new_memory else sd * basis(mem)
-        need += math.ceil(expected)
-        variances.append(spread**2)
-        pooled += 1
-    margin = resource_estimate.pool_margin(variances, packing.k)
-    margin += RISE_MB_S * packing.react * math.sqrt(pooled)
+        use = guest_estimate(
+            mem, kind, ksm, reclaim, history=new_memory, share=share
+        )
+        need += math.ceil(use.mean)
+        spreads.append(use.spread)
     return Room(
         available=available,
         reserve=reserve,
         growth=growth + others,
         tenants=others,
         need=need,
-        margin=math.ceil(math.nextafter(margin, 0)),
+        margin=margin(spreads, packing),
         ksm=ksm,
         shares={k: round(v, 3) for k, v in shares.items()},
         fixed=fixed,

@@ -52,7 +52,21 @@ class History:
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or suite_plan.timings_path().with_suffix(".disk.json")
-        self.samples = self._load()
+        self.samples: dict[str, Any] = {}
+        self._stamp: tuple[int, int] | None = None
+        self._refresh()
+
+    def _refresh(self) -> None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            self.samples = {}
+            self._stamp = None
+            return
+        stamp = (st.st_ino, st.st_mtime_ns)
+        if stamp != self._stamp:
+            self.samples = self._load()
+            self._stamp = stamp
 
     def _load(self) -> dict[str, Any]:
         try:
@@ -62,6 +76,7 @@ class History:
         return data if isinstance(data, dict) else {}
 
     def estimate(self, key: str, suites: Iterable[str]) -> Growth | None:
+        self._refresh()
         groups = self.samples.get(key, {})
         if not isinstance(groups, dict):
             return None
@@ -95,6 +110,7 @@ class History:
         self, key: str, suites: Iterable[str], *, kind: str = ORDINARY
     ) -> dict[str, resource_estimate.Estimate]:
         """Read usage by suite, falling back to the shape in the same kind."""
+        self._refresh()
         shapes = self.samples.get(JOB_SAMPLES, {})
         shape = shapes.get(key, {}) if isinstance(shapes, dict) else {}
         groups = shape.get(kind, {}) if isinstance(shape, dict) else {}
@@ -198,3 +214,4 @@ class History:
             finally:
                 tmp.unlink(missing_ok=True)
             self.samples = data
+            self._stamp = None

@@ -28,7 +28,7 @@ def test_time_weighted_jobs_and_intervals(tmp_path: Path) -> None:
     first, second = disk_usage.History(path), disk_usage.History(path)
     first.record_job("shape", "sanity", usage)
     second.record_job("shape", "quota", {"root": re.Estimate(50, 0, 50)})
-    forecasts = disk_usage.History(path)
+    forecasts = first
     assert forecasts.forecast("shape", ["sanity"]) == usage
     fallback = forecasts.forecast("shape", ["other"])
     assert fallback["root"].mean == pytest.approx(200 / 3)

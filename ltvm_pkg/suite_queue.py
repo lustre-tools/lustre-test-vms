@@ -55,7 +55,7 @@ import textwrap
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -106,7 +106,7 @@ CONTROL = "control.json"
 # How often the disk watch measures free space and asks the queue's
 # guests whether QEMU paused them on a write error.
 DISK_POLL_S = 10
-DISK_GUARD = disk_floor.GIB
+DISK_GUARD = disk_floor.GUARD
 # One blocking wait in the guest lasts this long, so the runner looks at
 # the job's time limit in between.
 WAIT_WINDOW = 120
@@ -3678,7 +3678,16 @@ class DiskWatch:
         *,
         kind: str = disk_usage.ORDINARY,
     ) -> dict[str, Any]:
-        forecast = self.forecast(shape, suites, kind=kind)
+        return self._forecast_fields(
+            name, shape, self.forecast(shape, suites, kind=kind)
+        )
+
+    def _forecast_fields(
+        self,
+        name: str,
+        shape: str,
+        forecast: dict[str, resource_estimate.Estimate],
+    ) -> dict[str, Any]:
         return {
             "resource_nodes": self._nodes(name, shape),
             "resource_forecast": {
@@ -3687,42 +3696,59 @@ class DiskWatch:
         }
 
     def _budget(
-        self, shape: str, kind: str = disk_usage.ORDINARY
+        self,
+        shape: str,
+        kind: str = disk_usage.ORDINARY,
+        *,
+        suites: list[str] | None = None,
+        forecast: dict[str, resource_estimate.Estimate] | None = None,
     ) -> tuple[disk_floor.Growth, disk_floor.Growth | None]:
         spec = self.q.ops.spec(shape)
         prior = disk_floor.Growth.of(spec)
-        estimate = None
-        if kind == disk_usage.ORDINARY:
-            estimate = self.history.estimate(
-                self._key(shape), self.suites.get(shape, ())
-            )
-        else:
-            forecast = self.forecast(shape, kind=kind)
-            if (
-                resource_estimate.ROOT in forecast
-                and resource_estimate.DATA in forecast
-            ):
-                estimate = disk_floor.Growth(
-                    math.ceil(forecast[resource_estimate.ROOT].peak),
-                    math.ceil(forecast[resource_estimate.DATA].peak),
-                )
-        if estimate is None:
-            return prior, None
         try:
             limit = disk_floor.Growth.capacity(spec, self.q.cfg)
         except (TypeError, ValueError):
             return prior, None
+        if forecast is None:
+            forecast = self.forecast(shape, suites, kind=kind)
+        thresholds = self._thresholds(forecast, limit)
+        if thresholds is not None:
+            return thresholds, limit
+        if kind == disk_usage.ORDINARY:
+            legacy = self.history.estimate(
+                self._key(shape),
+                self.suites.get(shape, ()) if suites is None else suites,
+            )
+            if legacy is not None:
+                return disk_floor.Growth(
+                    min(legacy.root, limit.root), min(legacy.data, limit.data)
+                ), limit
+        return prior, None
+
+    @staticmethod
+    def _thresholds(
+        forecast: dict[str, resource_estimate.Estimate],
+        limit: disk_floor.Growth,
+    ) -> disk_floor.Growth | None:
+        root = forecast.get(resource_estimate.ROOT)
+        data = forecast.get(resource_estimate.DATA)
+        if root is None or data is None:
+            return None
+        k = disk_floor.packing_k()
         return disk_floor.Growth(
-            min(estimate.root, limit.root), min(estimate.data, limit.data)
-        ), limit
+            disk_floor.outlier(root, limit.root, k),
+            disk_floor.outlier(data, limit.data, k),
+        )
 
     def _shared_bases(self) -> set[disk_reserve.SharedBase]:
         # A cache lease can exist before the first fork and after the last one.
         with self.q.lock:
             templates = getattr(self.q, "templates", {})
+            leases = getattr(self.q, "fork_leases", {})
             return {
                 disk_reserve.SharedBase(key, template.path)
                 for key, template in templates.items()
+                if template.references or key in leases
             }
 
     def _machine(self, rec: dict[str, Any]) -> disk_reserve.Machine:
@@ -3730,11 +3756,14 @@ class DiskWatch:
         shape = str(rec.get("shape") or "single")
         estimate = rec.get("disk_estimate")
         limit = None
+        forecast = {}
         if estimate:
             growth = disk_floor.Growth(*estimate)
             limit = disk_floor.Growth(*rec["disk_capacity"])
             if rec.get("disk_overrun"):
                 growth = limit
+            else:
+                forecast = rec.get("disk_forecast", {})
         else:
             growth = disk_floor.Growth.of(self.q.ops.spec(shape))
         snap_dir, snap = self.snapshot_room(name, shape)
@@ -3749,6 +3778,8 @@ class DiskWatch:
             snap,
             limit,
             disk_reserve.SharedBase.of(rec),
+            resource_estimate.Estimate.of(forecast.get(resource_estimate.ROOT)),
+            resource_estimate.Estimate.of(forecast.get(resource_estimate.DATA)),
             evicted=bool(rec.get("disk_evicted")),
         )
 
@@ -3774,6 +3805,7 @@ class DiskWatch:
         with q.lock:
             if q.live_record(name) is not rec:
                 return None
+            rec["disk_held"] = [root, data]
             for row in (rec, att):
                 if row is not None:
                     old_root, old_data = row.get("disk_peak", (0, 0))
@@ -3812,6 +3844,7 @@ class DiskWatch:
                 )
             except (OSError, VMNotFound, ValueError):
                 pids = []
+            cpu = None
             if pids and pids[0] > 0:
                 pss = [mem_packing.pss_mb(pid) for pid in pids]
                 if all(value is not None for value in pss):
@@ -3834,6 +3867,8 @@ class DiskWatch:
                             sample["cpu"] = max(0.0, seconds - old_seconds) / (
                                 t - before
                             )
+            if cpu is None:
+                self._cpu_last.pop(name, None)
             with self.q.lock:
                 samples = att.setdefault("resource_samples", [])
                 samples.append(sample)
@@ -3945,7 +3980,7 @@ class DiskWatch:
             ]
             for rec in sorted(
                 candidates,
-                key=lambda r: sum(r.get("disk_peak", ())),
+                key=lambda r: self._held_on(r, low_paths),
                 reverse=True,
             ):
                 name, shape = rec["name"], rec["shape"]
@@ -3957,27 +3992,46 @@ class DiskWatch:
                 return True
         return False
 
+    def _held_on(self, rec: dict[str, Any], paths: set[Path]) -> int:
+        root, data = rec.get("disk_held", rec.get("disk_peak", (0, 0)))
+        return (root if self.root_dir in paths else 0) + (
+            data if self.data_dir(rec["shape"]) in paths else 0
+        )
+
     def room(self, new: disk_reserve.Machine | None = None) -> disk_floor.Room:
         """The room for one more machine, or the filesystems as they stand."""
+        return self._room([new] if new is not None else [])
+
+    def planning_room(
+        self, candidates: Iterable[disk_reserve.Machine]
+    ) -> disk_floor.Room:
+        """Evaluate a cohort against the live host without reserving it."""
+        with disk_reserve.host_lock(self.reserve_dir):
+            return self._room(list(candidates), planning=True)
+
+    def _room(
+        self, candidates: list[disk_reserve.Machine], *, planning: bool = False
+    ) -> disk_floor.Room:
         q = self.q
+        new_names = {m.name for m in candidates}
         with q.lock:
             recs = [
                 r.copy()
                 for r in q.state["vms"]
-                if self._counted(r) and (new is None or r["name"] != new.name)
+                if self._counted(r) and r["name"] not in new_names
             ]
         running: list[tuple[Path, int, list[Path]]] = []
         mine: set[str] = set()
         evicting: set[Path] = set()
+        claims: list[disk_floor.DiskClaim] = []
         bases = self._shared_bases()
-        if new is not None and new.base is not None:
-            bases.add(new.base)
+        bases.update(m.base for m in candidates if m.base is not None)
         for rec in recs:
             machine = self._machine(rec)
             roots, datas = self._files(
                 machine.name, rec.get("shape") or "single"
             )
-            running.extend(machine.running(roots, datas))
+            running.extend(machine.running(roots, datas, claims=claims))
             mine.update(machine.nodes)
             if machine.evicted:
                 evicting.update(machine.paths())
@@ -3992,19 +4046,28 @@ class DiskWatch:
         )
         running += other.running
         evicting.update(other.evicting)
+        claims += other.claims
         bases.update(other.bases)
         watch = [self.root_dir, *self.data_dirs.values()]
         if q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
             watch.append(snapshot_root())
+        guard = (
+            DISK_GUARD
+            if self.floor
+            and candidates
+            and (claims or any(m.capacity for m in candidates))
+            else 0
+        )
         room = disk_floor.room(
-            self.floor,
-            new.new() if new is not None else [],
+            self.floor + guard if planning else self.floor,
+            [part for m in candidates for part in m.new(claims)],
             running,
             watch=[*watch, *evicting],
             statvfs=self.statvfs,
-            guard=DISK_GUARD if self.floor and new and new.capacity else 0,
+            guard=0 if planning else guard,
+            claims=claims,
         )
         room.evicting = evicting
         room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
@@ -4058,32 +4121,69 @@ class DiskWatch:
             if self._errors <= 3:
                 q.log(f"disk: cannot write the queue's reservation: {e}")
 
+    def candidate(
+        self,
+        shape: str,
+        suite: str | None = None,
+        kind: str = disk_usage.ORDINARY,
+        name: str | None = None,
+    ) -> disk_reserve.Machine:
+        """Build one machine's claims with the same history and fallback as admit."""
+        name = name or uuid.uuid4().hex
+        return self._machine(
+            self._candidate_fields(
+                name, shape, kind, [suite] if suite else None
+            )
+        )
+
+    def _candidate_fields(
+        self, vm: str, shape: str, kind: str, suites: list[str] | None = None
+    ) -> dict[str, Any]:
+        forecast = self.forecast(shape, suites, kind=kind)
+        growth, limit = self._budget(
+            shape, kind, suites=suites, forecast=forecast
+        )
+        fields = {
+            "name": vm,
+            "shape": shape,
+            **self._forecast_fields(vm, shape, forecast),
+        }
+        if limit is not None:
+            fields.update(
+                disk_estimate=[growth.root, growth.data],
+                disk_capacity=[limit.root, limit.data],
+            )
+            if all(
+                metric in forecast
+                for metric in (resource_estimate.ROOT, resource_estimate.DATA)
+            ):
+                fields["disk_forecast"] = {
+                    metric: forecast[metric].row()
+                    for metric in (
+                        resource_estimate.ROOT,
+                        resource_estimate.DATA,
+                    )
+                }
+        return fields
+
     def admit(self, vm: str, shape: str) -> disk_floor.Room:
         """Room for machine *vm*; when there is, it counts from now,
         for every admitter on the host."""
         with self.q.lock:
             current = self.q.live_record(vm) or {}
             base = disk_reserve.SharedBase.of(current)
-        kind = self.job_kind(current)
-        growth, limit = self._budget(shape, kind)
-        fields: dict[str, Any] = {"name": vm, "shape": shape}
+        fields = self._candidate_fields(vm, shape, self.job_kind(current))
         if base is not None:
             fields.update(base.as_dict())
-        if limit is not None:
-            fields.update(
-                disk_estimate=[growth.root, growth.data],
-                disk_capacity=[limit.root, limit.data],
-            )
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
             if r.ok:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
                     if rec is not None:
-                        forecast = self.forecast_fields(vm, shape, kind=kind)
-                        rec.update(fields, **forecast)
+                        rec.update(fields)
                         rec["disk_admitted"] = True
-                        if forecast["resource_forecast"] or base is not None:
+                        if fields["resource_forecast"] or base is not None:
                             self.q.save()
                 self.publish()
             return r

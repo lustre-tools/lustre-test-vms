@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor
+from . import disk_floor, resource_estimate
 
 ADMIT_LOCK = "disk-admit.lock"
 PREFIX = "d-"
@@ -135,6 +135,8 @@ class Machine:
     snap: int = 0
     capacity: disk_floor.Growth | None = None
     base: SharedBase | None = None
+    root_estimate: resource_estimate.Estimate | None = None
+    data_estimate: resource_estimate.Estimate | None = None
     evicted: bool = field(default=False, kw_only=True)
 
     def paths(self) -> set[Path]:
@@ -143,28 +145,74 @@ class Machine:
             paths.add(self.snap_dir)
         return paths
 
-    def new(self) -> list[tuple[Path, int]]:
-        out = [(self.root_dir, self.root), (self.data_dir, self.data)]
+    def new(
+        self, claims: list[disk_floor.DiskClaim] | None = None
+    ) -> list[tuple[Path, int]]:
+        out = [
+            (path, grow)
+            for path, grow, _ in self._growth(None, None, claims=claims)
+        ]
         if self.snap_dir is not None and self.snap:
             out.append((self.snap_dir, self.snap))
         return out
 
     def running(
-        self, roots: list[Path], datas: list[Path], alive: bool = True
+        self,
+        roots: list[Path],
+        datas: list[Path],
+        alive: bool = True,
+        claims: list[disk_floor.DiskClaim] | None = None,
     ) -> list[tuple[Path, int, list[Path]]]:
-        root, data = self.root, self.data
-        if self.capacity is not None and (
-            not alive
-            or disk_floor.allocated(set(roots)) > root
-            or disk_floor.allocated(set(datas)) > data
-        ):
-            root = max(root, self.capacity.root)
-            data = max(data, self.capacity.data)
-        out = [(self.root_dir, root, roots), (self.data_dir, data, datas)]
+        out = self._growth(roots, datas, alive, claims)
         if self.snap_dir is not None and self.snap:
             out.append(
                 (self.snap_dir, self.snap, snapshot_files(self.snap_dir))
             )
+        return out
+
+    def _growth(
+        self,
+        roots: list[Path] | None,
+        datas: list[Path] | None,
+        alive: bool = True,
+        claims: list[disk_floor.DiskClaim] | None = None,
+    ) -> list[tuple[Path, int, list[Path]]]:
+        root, data = self.root, self.data
+        capacity = self.capacity
+        if capacity is not None and (
+            not alive
+            or disk_floor.allocated(set(roots or ())) > root
+            or disk_floor.allocated(set(datas or ())) > data
+        ):
+            return [
+                (self.root_dir, max(root, capacity.root), roots or []),
+                (self.data_dir, max(data, capacity.data), datas or []),
+            ]
+        out = []
+        for path, grow, files, estimate, limit in (
+            (
+                self.root_dir,
+                root,
+                roots,
+                self.root_estimate,
+                capacity.root if capacity else root,
+            ),
+            (
+                self.data_dir,
+                data,
+                datas,
+                self.data_estimate,
+                capacity.data if capacity else data,
+            ),
+        ):
+            if claims is not None and estimate is not None:
+                claims.append(
+                    disk_floor.DiskClaim(
+                        self.name, path, estimate, limit, files
+                    )
+                )
+            else:
+                out.append((path, grow, files or []))
         return out
 
     def as_dict(self) -> dict[str, Any]:
@@ -179,6 +227,10 @@ class Machine:
         if self.snap_dir is not None and self.snap:
             d["snap_dir"] = str(self.snap_dir)
             d["snap"] = self.snap
+        if self.root_estimate is not None:
+            d["root_estimate"] = self.root_estimate.row()
+        if self.data_estimate is not None:
+            d["data_estimate"] = self.data_estimate.row()
         if self.base is not None:
             d.update(self.base.as_dict())
         if self.capacity is not None:
@@ -211,6 +263,8 @@ class Machine:
                 snap,
                 capacity,
                 SharedBase.of(d),
+                resource_estimate.Estimate.of(d.get("root_estimate")),
+                resource_estimate.Estimate.of(d.get("data_estimate")),
                 evicted=d.get("evicted") is True,
             )
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -260,6 +314,7 @@ class Scan:
     live_nodes: set[str] = field(default_factory=set)
     evicting: set[Path] = field(default_factory=set)
     bases: set[SharedBase] = field(default_factory=set)
+    claims: list[disk_floor.DiskClaim] = field(default_factory=list)
 
 
 def _probe(fd: int) -> bool:
@@ -333,7 +388,7 @@ def scan(
                     out.evicting.update(m.paths())
             roots = [p for d in present for p in d.roots]
             datas = [p for d in present for p in d.datas]
-            out.running.extend(m.running(roots, datas, alive))
+            out.running.extend(m.running(roots, datas, alive, out.claims))
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -437,7 +492,12 @@ def admit(
         r = None
         if floor > 0:
             r = disk_floor.room(
-                floor, machine.new(), s.running, statvfs=statvfs
+                floor,
+                machine.new(s.claims),
+                s.running,
+                statvfs=statvfs,
+                claims=s.claims,
+                guard=disk_floor.GUARD if s.claims else 0,
             )
             r.read_shared_bases = lambda: shared_space(s.bases)
             if not r.ok:

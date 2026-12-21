@@ -22,6 +22,7 @@ whatever holds vm_state.OVERLAYS (LTVM_VM_DIR moves it) and a
 from __future__ import annotations
 
 import configparser
+import math
 import os
 import re
 import sys
@@ -31,7 +32,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from . import site_config, suite_shape
+from . import mem_packing, resource_estimate, site_config, suite_shape
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -39,6 +40,7 @@ MIB = 1 << 20
 # disks, unless --disk-floor or `[storage] vm_free_floor` says otherwise.
 # 0 turns the check off.
 DEFAULT_FLOOR = 15 * GIB
+GUARD = GIB
 SITE_SECTION = "storage"
 SITE_KEY = "vm_free_floor"
 # What a node's root overlay is expected to grow to: the deployed
@@ -352,6 +354,57 @@ def device_of(path: Path) -> int | None:
         return None
 
 
+@dataclass(frozen=True)
+class DiskClaim:
+    machine: str
+    path: Path
+    estimate: resource_estimate.Estimate
+    capacity: int
+    files: list[Path] | None = None
+
+
+@dataclass
+class Remaining:
+    mean: float = 0
+    spread: float = 0
+    capacity: int = 0
+
+    def add(
+        self, estimate: resource_estimate.Estimate, capacity: int, held: int
+    ) -> None:
+        left = max(0, capacity - held)
+        self.mean += min(left, max(0, estimate.mean - held))
+        self.spread += min(left, estimate.spread)
+        self.capacity += left
+
+
+def packing_k() -> float:
+    packing = mem_packing.settings()
+    return (
+        packing.k
+        if packing is not None and packing.pooled
+        else mem_packing.DEFAULT_K
+    )
+
+
+def outlier(
+    estimate: resource_estimate.Estimate, capacity: int, k: float
+) -> int:
+    return min(
+        capacity,
+        math.ceil(
+            max(estimate.peak + 128 * MIB, estimate.mean + k * estimate.spread)
+        ),
+    )
+
+
+def pooled_growth(claims: Iterable[Remaining], k: float) -> int:
+    claims = list(claims)
+    mean = math.fsum(c.mean for c in claims)
+    margin = resource_estimate.pool_margin((c.spread**2 for c in claims), k)
+    return min(sum(c.capacity for c in claims), math.ceil(mean + margin))
+
+
 def room(
     floor: int,
     new: list[tuple[Path, int]],
@@ -361,6 +414,7 @@ def room(
     device: Callable[[Path], int | None] = device_of,
     *,
     guard: int = 0,
+    claims: Iterable[DiskClaim] = (),
 ) -> Room:
     """Whether a new machine fits: *new* is what it will write, per
     directory; *running* what each running machine is expected to hold
@@ -393,6 +447,13 @@ def room(
         mine = set(files) - counted
         counted.update(mine)
         owed.append((d, max(0, grow - allocated(mine))))
+    pooled: dict[int, dict[str, Remaining]] = {}
+    incoming: dict[int, dict[str, Remaining]] = {}
+    claimed = []
+    for claim in claims:
+        mine = set(claim.files or ()) - counted
+        counted.update(mine)
+        claimed.append((claim, allocated(mine)))
     # Sample free space after the allocations used to discount growth.
     for d in watch:
         fs_for(d)
@@ -404,6 +465,23 @@ def room(
         f = fs_for(d)
         if f is not None:
             need[id(f)] = need.get(id(f), 0) + grow
+    for claim, held in claimed:
+        f = fs_for(claim.path)
+        if f is not None:
+            group = incoming if claim.files is None else pooled
+            machine = group.setdefault(id(f), {}).setdefault(
+                claim.machine, Remaining()
+            )
+            machine.add(claim.estimate, claim.capacity, held)
+    if pooled or incoming:
+        k = packing_k()
+        for f in fss.values():
+            key = id(f)
+            live = list(pooled.get(key, {}).values())
+            total = [*live, *incoming.get(key, {}).values()]
+            growth = pooled_growth(live, k)
+            f.owed += growth
+            need[key] = need.get(key, 0) + pooled_growth(total, k) - growth
     filesystems = list(fss.values())
     low = [f for f in filesystems if f.free < floor]
     short = []
