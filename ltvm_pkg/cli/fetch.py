@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -59,6 +60,32 @@ def _cli_attr(name: str) -> Any:
 # ------------------------------------------------------------------
 
 
+def _gh_curl(url: str, token: str = "") -> subprocess.CompletedProcess[str]:
+    # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
+    # The token goes in on stdin: argv is readable by every user.
+    auth = ["-H", "@-"] if token else []
+    return subprocess.run(
+        ["curl", "-fsSL", "--max-time", "30", "-D", "-", *auth, url],
+        input=f"Authorization: Bearer {token}\n" if token else None,
+        capture_output=True,
+        text=True,
+        timeout=35,
+    )
+
+
+def _rate_limited(r: subprocess.CompletedProcess[str]) -> bool:
+    return (
+        r.returncode != 0
+        and re.search(r"^HTTP/\S+ (403|429)", r.stdout, re.M) is not None
+        and re.search(
+            r"^(x-ratelimit-remaining: *0$|retry-after:)",
+            r.stdout,
+            re.M | re.I,
+        )
+        is not None
+    )
+
+
 def _gh_api(endpoint: str) -> dict | list:
     """Call GitHub API and return parsed JSON.
 
@@ -68,6 +95,9 @@ def _gh_api(endpoint: str) -> dict | list:
     Without this, anything past the first 30 releases vanished from
     `ltvm target fetch --list` and produced "no release found" for older
     targets.
+
+    Calls are anonymous until GitHub's rate limit refuses one; from
+    there on they carry the token in GH_TOKEN or GITHUB_TOKEN, if set.
     """
     import ltvm_pkg.cli as _cli
 
@@ -77,19 +107,32 @@ def _gh_api(endpoint: str) -> dict | list:
     )
     aggregated: list = []
     first_result: dict | list | None = None
+    token = (
+        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    ).strip()
+    limited = False
 
     while url:
-        # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
         try:
-            r = subprocess.run(
-                ["curl", "-fsSL", "--max-time", "30", "-D", "-", url],
-                capture_output=True,
-                text=True,
-                timeout=35,
-            )
+            r = _gh_curl(url, token if limited else "")
+            if not limited and _rate_limited(r):
+                limited = True
+                if token:
+                    r = _gh_curl(url, token)
         except subprocess.TimeoutExpired as e:
             raise RuntimeError(
                 f"GitHub API timed out after {e.timeout}s: {url}"
+            )
+        if r.returncode != 0 and limited:
+            raise RuntimeError(
+                f"GitHub API rate limit reached: {url}\n"
+                + (
+                    f"  and the call with the token in GH_TOKEN or "
+                    f"GITHUB_TOKEN failed: {r.stderr.strip()}"
+                    if token
+                    else "  Set GH_TOKEN to a GitHub token, or try again "
+                    "within the hour."
+                )
             )
         if r.returncode != 0:
             raise RuntimeError(
@@ -710,7 +753,7 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
     config or image fix), so the tag alone cannot tell the local copy
     from the release.  GitHub moves an asset's ``updated_at`` when it is
     uploaded again; the tag file's mtime is when it was fetched.  Any
-    failure reads as "not republished", the tag-only answer.
+    failure warns and reads as "not republished", the tag-only answer.
     """
     from datetime import datetime, timezone
 
@@ -722,7 +765,12 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
             for a in rel.get("assets", [])
             if a.get("updated_at")
         ]
-    except Exception:
+    except Exception as e:
+        print(
+            f"warning: could not check whether {release_tag} was "
+            f"republished since it was fetched: {e}",
+            file=sys.stderr,
+        )
         return ""
     newest = max(uploads, default=None)
     if newest is None or newest <= fetched:
