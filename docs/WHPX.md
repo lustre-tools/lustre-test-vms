@@ -26,25 +26,20 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    then `wsl --shutdown`.  `wslinfo --networking-mode` prints the mode.
 
    In NAT mode, WSL's 127.0.0.1 reaches WSL listeners. The mutual TLS
-   QMP monitor and crash watcher listen on Windows 127.0.0.1, as does
-   the switch's authenticated TAP relay listener. QEMU can still
-   reach the Windows Unix socket used by its NICs. The Linux relay
-   cannot connect to the switch. Without that relay, the
-   guests lose their path to the bridge for DHCP, DNS and SSH.
-   Start and doctor report the mode when `wslinfo` can read it.
-2. QEMU needs no installing.  The first whpx VM downloads ltvm's own
-   QEMU for Windows (about 60 MB, checksum pinned in `whpx.py`) into
-   `<store>/qemu-<version>`.  It is upstream QEMU plus the patches in
-   `ltvm_pkg/host-config/whpx/qemu/`, which let it give guest memory
-   back to Windows and deliver an NMI (see "ltvm's QEMU" below).  To
-   use the expanded WHPX features in this document, install bundle
-   `11.2.0-3` or a newer bundle with the required feature markers. This
-   includes memory snapshots, Windows shared-memory devices, nested
-   virtualization controls, direct file I/O and freeze failover. To
-   run another QEMU, name its directory in `[whpx] qemu`; 9.2 is the
-   oldest with the `reconnect-ms` option the NICs use, and a stock one
-   lacks those two features. A custom build needs GnuTLS for the
-   monitors. WSL needs the `openssl` command to create credentials.
+   QMP monitor and crash watcher still listen on Windows 127.0.0.1, so
+   WSL cannot reach them. The interop pipe relay can use Windows loopback
+   directly through its Windows helper. The older TCP uplink requires
+   mirrored loopback. Start and doctor report unsupported networking
+   modes when `wslinfo` can read them.
+2. The first WHPX VM fetches ltvm's Windows QEMU bundle into
+   `<store>/qemu-<version>` and checks the SHA256 pinned in `whpx.py`.
+   Bundle `11.2.0-5` includes the x86_64 and aarch64 system emulators,
+   snapshots, shared-memory devices, nesting controls, preferred NUMA
+   placement, file-backed RAM, Windows file I/O changes and freeze
+   failover. ltvm checks individual feature markers in `LTVM-QEMU`.
+   For a local archive, set `qemu_url` to its `file:///` URL. A custom
+   build needs GnuTLS for the monitors. WSL needs `openssl` to create
+   launch credentials.
 3. Tell ltvm where things are, in `/etc/ltvm.conf` or the environment
    (`sudo` drops the environment, and cluster nodes are created under
    it, so prefer the file):
@@ -52,7 +47,7 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `[whpx]` key | Environment | Default | |
    |---|---|---|---|
    | `store` | `LTVM_WHPX_STORE` | `/mnt/c/ltvm` | where the guests' disks and ltvm's QEMU live; must be on a Windows drive |
-   | `qemu` | `LTVM_WHPX_QEMU` | (ltvm's own) | directory holding another `qemu-system-x86_64.exe` to run |
+   | `qemu` | `LTVM_WHPX_QEMU` | (ltvm's own) | directory containing the Windows QEMU executables and feature marker |
    | `qemu_url` | `LTVM_WHPX_QEMU_URL` | the GitHub release | where to fetch ltvm's QEMU from: a mirror, or `file:///path` |
    | `commit_check` | `LTVM_WHPX_COMMIT_CHECK` | `on` | `off` skips Windows memory admission |
    | `commit_reserve_mb` | `LTVM_WHPX_COMMIT_RESERVE_MB` | 2048 | Windows commit to keep free, in MiB |
@@ -63,7 +58,6 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    | `pin` | `LTVM_WHPX_PIN` | `auto` | `off` disables automatic preference for fast cores |
    | `switch_port` | `LTVM_WHPX_SWITCH_PORT` | 44900 | loopback port for the switch's authenticated WSL uplink |
    | `qmp_base` | `LTVM_WHPX_QMP_BASE` | 44000 | a VM's QMP port is this plus the last octet of its address |
-   | `accel_options` | `LTVM_WHPX_ACCEL_OPTIONS` | (empty) | additional WHPX accelerator options, for example `snapshot=off` |
 
 4. `ltvm create co1-single --backend whpx`, or `ltvm cluster create
    ... --backend whpx`.  `--backend native` overrides a site default.
@@ -109,11 +103,9 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   `win32-file-sparse-zeroes` can discard and zero ranges of sparse
   raw disks through NTFS. Zero writes can reclaim runs containing an
   aligned 64 KiB allocation unit. Smaller writes and writes that must
-  preserve allocation still write the data. With this feature ltvm
-  disables zero detection for ordinary writes to raw data disks,
-  because automatic NTFS hole punching slows buffered I/O. Explicit
-  discard and zero requests can still reclaim space. Preallocated
-  data disks continue to ignore discards and zero detection.
+  preserve allocation still write the data. Sparse data disks use
+  `discard=unmap,detect-zeroes=unmap`. Preallocated data disks use
+  `discard=ignore,detect-zeroes=off` to preserve their allocation.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
@@ -186,7 +178,7 @@ See [SoftRoCE setup](SOFTROCE_SETUP.md) for the verbs test.
 The `shmrdma` QEMU feature and its bundled `shmrdmad.exe` enable
 `--nic shmnet`, `--nic shmrdma` and `--shmrdma`. For a bundle built
 locally, set `[whpx] qemu` to its directory or use `LTVM_WHPX_QEMU`
-for a single VM. The standard 11.2.0-1 bundle predates this feature.
+for a single VM.
 
 ```sh
 ltvm cluster create co1 rocky9 mgs+mds+oss:co1-s:1:1 client:co1-c \
@@ -217,7 +209,8 @@ QEMU's vCPU threads at startup and restore when `--pin` did not get a
 placement. It supports caches that span processor groups. `ltvm list`
 and `L3_CPUS` report Windows CPU numbers as the processor group times
 64 plus the CPU's index within that group. The i7-14700KF has one L3
-group shared by its performance and efficiency cores.
+group shared by its performance and efficiency cores. When the selected
+L3 contains enough fast CPUs for the guest, ltvm uses those CPUs.
 
 `--numa-nodes` and `--numa-dist` set the guest topology independently of
 host placement. For example, a two-vCPU, 2 GiB guest with
@@ -226,9 +219,21 @@ on each node. Check `/sys/devices/system/node/node*/distance` in the
 guest.
 
 `--host-node` selects a preferred Windows NUMA node for private and
-shared guest RAM with a QEMU bundle that lists `win32-numa`. Windows can
-allocate from other nodes if the preferred node runs out. Node 0 also
-works on single-node hosts with earlier bundles. [Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
+shared guest RAM with a QEMU bundle that lists `win32-numa`. A mapping
+can prefer one node. Windows can allocate from another node if memory
+on the preferred node runs out. Check QMP `qom-get` for `policy` and
+`host-nodes` on `/objects/ram0` or each simulated guest NUMA object.
+Node 0 also works on single-node hosts with earlier bundles.
+[Windows NUMA support](https://learn.microsoft.com/en-us/windows/win32/procthread/numa-support)
+
+## ARM guests
+
+On x86 Windows, `--backend whpx` can run an aarch64 guest with the
+bundle's `aarch64-tcg` emulator. Use a matching kernel and Lustre image
+from a target such as `rocky9-64k`. The VM uses the Windows switch, disks,
+monitor and snapshot commands. For example, use
+`ltvm create co1-arm rocky9-64k --backend whpx` and then
+`ltvm vm llmount co1-arm`. For crash tests use guest SysRq over SSH.
 
 ## Nested virtualization
 
@@ -290,6 +295,13 @@ them after QEMU unmaps the RAM and closes the backing file. Use a
 directory on a fast local volume and account for paging I/O and guest
 memory data on that volume.
 
+File-backed RAM lowers commit use. A busy guest still needs physical
+RAM. Under Windows memory pressure, the file-backed tests added several
+GiB of host disk writes per minute compared with paired defaults. The
+host counters include other writes to that volume. Snapshot saves can
+take longer because QEMU reads guest memory from the mapping.
+Use file-backed RAM when commit is the limit and physical RAM is available.
+
 Both modes check measured free Windows commit and available physical
 RAM. A cluster checks the combined startup budget, and each node
 rechecks under the host launch lock. Use `--wait` with `create` or
@@ -323,20 +335,28 @@ Native Linux KSM can merge identical guest RAM across processes.
 Size the Windows page file for observed peak commit plus the reserve.
 Use a system-managed page file on a volume with room to grow, or set
 a minimum that provides the required commit before starting guests.
-If most guests use WHPX, a lower `[wsl2] memory` cap in `.wslconfig`
-can leave more RAM for Windows. Choose the cap from WSL's peak build
-and native-VM use. A smaller WSL cap also lowers the native VM
-budget. [Windows page file sizing](https://learn.microsoft.com/windows/client-management/introduction-page-file)
+On a 32 GiB host used mainly for WHPX, setting `[wsl2] memory` in
+`.wslconfig` to `12GB` or `16GB` instead of `24GB` leaves physical RAM
+for more Windows guests. Choose the cap from WSL's peak build and
+native-VM use. A smaller WSL cap also lowers the native VM budget.
+[Windows page file sizing](https://learn.microsoft.com/windows/client-management/introduction-page-file)
 and [WSL configuration](https://learn.microsoft.com/windows/wsl/wsl-config).
+
+Give WHPX guests at least 2 GiB for timed metadata tests. For example,
+in `ost-pools` test 18, the WHPX guest created about 42,000 files in 17
+seconds, compared with roughly 5,500 to 8,100 over 15 seconds in nested
+KVM. That extra work exhausted the 1 GiB WHPX guest. The unmodified
+test passed at 2 GiB, and a control that capped creates passed at 1 GiB.
 
 ## Multiple users
 
-Use the same switch port for all users of a host bridge. The relay
-belongs to the user who started it. Linux users need the usual ltvm
-permissions for VM state and access to their Windows store. Windows
-ACLs govern QEMU's file access. New VMs save their store path and QMP
-port in their ltvm state so a caller's overrides do not move an
-existing VM. Older VMs continue to use the configured defaults.
+Users sharing one trusted Windows account can share the switch and
+relay for a host bridge. The relay belongs to the user who started it.
+Separate Windows accounts running WHPX concurrently need their own
+stores, switch ports and nonoverlapping QMP port ranges. Linux users
+need the usual ltvm permissions for VM state. Windows ACLs govern QEMU's
+file access. New VMs save their store path and QMP port in ltvm state.
+Older VMs continue to use the configured defaults.
 
 ## PCI devices and peer-to-peer memory
 
@@ -379,8 +399,8 @@ stage EL9 dependencies from the host when guest package access is slow.
 `--snapshots` work with a Windows QEMU whose `LTVM-QEMU` file lists
 `snapshot`. Start the VMs with that build before taking a snapshot.
 Windows aarch64 guests save RAM and CPU state through TCG.
-ltvm enables `snapshot=auto` with this build. The Windows hypervisor
-must provide dirty page tracking, partition time control, and VP
+ltvm enables `snapshot=auto` for WHPX-accelerated x86 guests. The Windows
+hypervisor must provide dirty page tracking, partition time control, and VP
 state APIs with the in-kernel interrupt controller enabled.
 `snapshot=off` in `accel_options` disables the mode.
 
@@ -407,11 +427,10 @@ Windows commit admission uses a native query with a PowerShell
 fallback.
 
 Standalone WHPX P2P memory backed by private RAM can travel with a
-snapshot when QEMU has the `ivshmem-plain` feature. Shared-memory NICs
-and RDMA devices also have state in shmrdmad, which the snapshot
-cannot rewind. CPU placement is a host setting reapplied when QEMU
-starts. Restore resumes the guest after all nodes have loaded their
-state.
+snapshot when QEMU has the `ivshmem-plain` feature. Ordinary and
+file-backed RAM can be saved. CPU placement is a host setting reapplied
+when QEMU starts. Restore resumes the guest after all nodes have loaded
+their state.
 
 ## Crashes
 
@@ -453,6 +472,9 @@ The patches are meant for upstream QEMU:
 | `0021`, `0024` target/i386/whpx | Keep PMU state available for ordinary guests and let snapshot jobs choose a migratable CPU. |
 | `0022`, `0023` Windows shared memory | Track discarded pages and expose shared BARs, guest NUMA RAM and multiple Ethernet queues to the daemon. |
 | `0025` monitor/WHPX | Stops vCPUs while partition time advances for the failover freeze fault. |
+| `0026` Windows shared memory | Backs guest RAM with a temporary file and holds the file open for the mapping's lifetime. |
+| `0027` Windows host memory | Passes a preferred NUMA node to Windows for private and shared allocations. |
+| `0028` Windows block I/O | Coalesces vectored requests and deallocates aligned sparse ranges when requested. |
 
 With the `pause-clock` feature, a guest keeps its Hyper-V clock and timers across
 an ordinary QMP pause. When using a Windows QEMU build without it, a
@@ -463,16 +485,31 @@ and Ubuntu 26.04 server.
 
 ## Current limits
 
-- Host PCI passthrough.
-- Memory snapshots with Windows shared-memory NICs or shmrdma.
-- KSM on Windows.
-- Guest hardware performance counters require PMU support from the Windows
-  Hypervisor Platform. When WHP reports no PMU, `perf stat -e
-  instructions,cycles true` reports both events as unsupported. The
-  `.wslconfig` hardware performance counter setting applies to the WSL VM.
-- Sharing data disks with a native VM.
-- On x86 Windows, aarch64 guests run in TCG with the
-  `aarch64-tcg` bundle. They use the same switch, storage and QMP
-  as x86 guests. TCG has no WHPX acceleration, hardware PMU, x86
-  NMI, or nested KVM. Use a target such as `rocky9-64k` for a
-  matching ARM kernel, image and Lustre packages.
+- Host PCI assignment needs QEMU VPCI support and an assignable device.
+  The nested VFIO test uses an emulated VF inside the outer guest.
+- Memory snapshot migration excludes shmnet, shmrdma, and local NVMe
+  including OST PI. The shared-memory daemon owns device state outside
+  QEMU. Windows WHPX snapshots also require the WHP capabilities above.
+- Windows shared RAM supports up to 24 guest NUMA nodes. External
+  shmrdma daemons use Windows named pipes, and the bundle needs
+  `shmrdma-control` to select one.
+- The Windows backend lacks KSM-style guest page sharing. Live ballooning
+  stays within the boot-time size. Both RAM modes require Windows physical
+  headroom and preflight checks cannot reserve against subsequent host load.
+- Guest hardware performance counters need WHP PMU support. When WHP
+  reports no PMU, guest `perf stat -e instructions,cycles true` reports
+  unsupported events. Snapshot mode disables PMU and LBR because WHP
+  does not expose their state for migration. The `.wslconfig`
+  `hardwarePerformanceCounters` setting controls the WSL VM's PMU and
+  operates independently of a Windows QEMU WHP partition.
+- Shared data disks require members on the same backend. Windows guest
+  disks and RAM backing files must be available on Windows drives.
+- The Windows launcher supports x86_64 and aarch64. Its aarch64 TCG mode
+  lacks WHPX acceleration, hardware PMU, nested KVM, x86 NMI, timewarp
+  and the WHPX freeze failover command.
+- On Windows hosts with multiple processor groups, L3 CPU sets can span
+  groups. Per-core `--pin` and automatic fast-core process affinity are
+  limited to a single processor group. Preferred NUMA placement has been
+  exercised live on a single-node Windows host.
+- WSL mirrored networking is required. The Windows account is the access
+  boundary for QEMU processes and Windows storage.
