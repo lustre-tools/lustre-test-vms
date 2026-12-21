@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -13,8 +14,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -222,12 +224,43 @@ def _freeze_base(image: str, base: Path) -> None:
     except OSError as e:
         if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
             raise
-        subprocess.run(
-            ["cp", "--sparse=always", "--reflink=auto", image, str(base)],
-            check=True,
-            timeout=120,
-        )
-        base.chmod(0o400)
+    source = Path(image)
+    ident = file_id(source)
+    with _base_store(base.parent.parent) as bases:
+        cached = bases / template_id({"image": ident})
+        if not cached.exists():
+            with tempfile.TemporaryDirectory(prefix=".new-", dir=bases) as tmp:
+                copy = Path(tmp) / "image"
+                _copy_disk(source, copy, reflink="auto")
+                if file_id(source) != ident:
+                    raise RuntimeError(f"{source} changed during the copy")
+                copy.chmod(0o400)
+                copy.rename(cached)
+        os.link(cached, base)
+
+
+@contextlib.contextmanager
+def _base_store(cache: Path) -> Iterator[Path]:
+    bases = cache / "bases"
+    bases.mkdir(exist_ok=True)
+    with (bases / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield bases
+
+
+def expire_bases(cache: Path) -> None:
+    if not (cache / "bases").is_dir():
+        return
+    with _base_store(cache) as bases:
+        for image in bases.iterdir():
+            if image.name.startswith(".new-") and image.is_dir():
+                shutil.rmtree(image)
+            elif (
+                len(image.name) == 64
+                and image.is_file()
+                and image.stat().st_nlink == 1
+            ):
+                image.unlink()
 
 
 def _freeze_disks(vm: VMInfo, partial: Path, base: Path) -> None:

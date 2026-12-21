@@ -82,6 +82,7 @@ class Cache:
                     and (partial or self._stale(path, stages))
                 ):
                     shutil.rmtree(path, ignore_errors=False)
+        vm_fork.expire_bases(self.root)
 
     @staticmethod
     def _in_use(path: Path) -> bool:

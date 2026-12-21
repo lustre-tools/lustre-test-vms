@@ -542,6 +542,40 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     assert not directory.exists()
 
 
+def test_cache_copies_a_base_once_when_the_original_cannot_be_linked(
+    tmp_path, monkeypatch
+):
+    import errno
+    import os
+    import shutil
+    from pathlib import Path
+
+    image = tmp_path / "original"
+    image.write_bytes(b"base image")
+    cache = fork_cache.Cache(tmp_path / "cache")
+    link = os.link
+
+    def protected_link(src, dst):
+        if Path(src) == image:
+            raise PermissionError(errno.EPERM, "protected hardlink")
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", protected_link)
+    first, second = (cache.root / key for key in ("first", "second"))
+    for template in (first, second):
+        template.mkdir(parents=True)
+        vm_fork._freeze_base(str(image), template / "base1.ext4")
+
+    copies = list((cache.root / "bases").glob("[0-9a-f]*"))
+    assert len(copies) == 1
+    for template in (first, second):
+        assert (template / "base1.ext4").samefile(copies[0])
+        shutil.rmtree(template)
+        cache.expire()
+        assert copies[0].exists() == (template == first)
+    assert image.read_bytes() == b"base image"
+
+
 def test_private_cluster_segments_forward_only_to_their_members(
     tmp_path, monkeypatch
 ):
