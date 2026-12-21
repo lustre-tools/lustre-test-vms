@@ -1564,11 +1564,13 @@ def _build_in_container(
             # time.  For cross-arch we have to repeat that build into the
             # cross sysroot so configure's `pkg-config ext2fs >= 1.47.3-wc2`
             # check finds the .pc file under {sysroot}/usr/lib64/pkgconfig.
-            # Skip if already present (incremental Lustre rebuilds).
+            # Skip in a finished sysroot (incremental Lustre rebuilds); an
+            # ext2fs.pc an interrupted fill left must not pass for one.
             # e2fsprogs's autotools default puts .pc under lib/pkgconfig
             # (not lib64) regardless of host arch.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
             f"2>&1 | tail -5; "

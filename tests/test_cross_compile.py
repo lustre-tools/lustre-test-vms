@@ -480,3 +480,45 @@ if false; then :
     def test_one_build_fills_it_at_a_time(self, tmp_path) -> None:
         self._run(tmp_path)
         assert (tmp_path / "locks").read_text().split() == ["9"]
+
+
+def test_an_interrupted_rpm_sysroot_is_not_marked_ready(tmp_path) -> None:
+    """A fill cut short in the e2fsprogs install leaves its ext2fs.pc,
+    which must not stand for the libraries installed after it."""
+    import subprocess
+
+    from tests.test_zfs_wiring import _capture_container_build
+
+    with patch("platform.machine", return_value="x86_64"):
+        cmd = _capture_container_build(tmp_path / "build", arch="aarch64")
+    script = cmd[-1]
+    dnf = script[script.index("if command -v dnf") :]
+    dnf = dnf[: dnf.index("elif command -v zypper")] + "fi"
+    sysroot = tmp_path / "sysroot"
+    dnf = dnf.replace("/sysroot-aarch64", str(sysroot))
+    lib = sysroot / "usr" / "lib"
+
+    def run(after_pc: str) -> int:
+        stubs = f"""\
+set -e
+dnf() {{ :; }}
+rpm() {{ echo 9; }}
+flock() {{ :; }}
+bash() {{
+  mkdir -p {lib}/pkgconfig
+  touch {lib}/pkgconfig/ext2fs.pc
+  {after_pc}
+  touch {lib}/libext2fs.so
+}}
+"""
+        return subprocess.run(["bash", "-c", stubs + dnf]).returncode
+
+    ready = sysroot / ".ltvm-ready"
+    assert run("kill -9 $$; exit") != 0
+    assert (lib / "pkgconfig" / "ext2fs.pc").exists() and not ready.exists()
+    assert run("") == 0
+    assert (lib / "libext2fs.so").exists() and ready.exists()
+    # and a finished one is not built again
+    (lib / "libext2fs.so").unlink()
+    assert run("") == 0
+    assert not (lib / "libext2fs.so").exists()
