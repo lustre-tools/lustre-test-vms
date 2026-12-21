@@ -4657,7 +4657,8 @@ class QueueWatch:
 
 def template_disk_bytes(spec: dict[str, Any]) -> int:
     nodes, _, memory = suite_shape.size(spec)
-    return (memory + 768 * nodes) * disk_floor.MIB
+    ram = memory if nodes == 1 else math.ceil(memory * 0.75)
+    return (ram + 576 * nodes) * disk_floor.MIB
 
 
 class DiskWatch:
@@ -4765,13 +4766,17 @@ class DiskWatch:
         *,
         kind: str = disk_usage.ORDINARY,
     ) -> dict[str, resource_estimate.Estimate]:
+        key = self._key(shape)
+        selected = self.suites.get(shape, ()) if suites is None else suites
         learned = self.history.forecast(
-            self._key(shape),
-            self.suites.get(shape, ()) if suites is None else suites,
+            key,
+            selected,
             kind=disk_usage.ORDINARY if kind == disk_usage.TEMPLATE else kind,
         )
         if kind == disk_usage.FORK:
             return {**disk_usage.fork_prior(self.q.ops.spec(shape)), **learned}
+        if not learned and self.history.estimate(key, selected) is None:
+            return disk_usage.queue_prior(self.q.ops.spec(shape), self.q.cfg)
         return learned
 
     def forecast_fields(
@@ -5416,6 +5421,18 @@ class DiskWatch:
         self._sample_running()
         with disk_reserve.host_lock(self.reserve_dir):
             r = self.room()
+            cache = getattr(q, "fork_cache", None)
+            if cache is not None and self.floor:
+                short = max(
+                    (
+                        self.floor + DISK_GUARD - fs.free
+                        for fs in r.filesystems
+                        if self.root_dir in fs.paths
+                    ),
+                    default=0,
+                )
+                if short > 0 and cache.trim(reclaim=short):
+                    r = self.room()
             evicted = self._protect(r)
             self.publish()
         if evicted:

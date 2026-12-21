@@ -67,12 +67,8 @@ class TestTwoAdmitters:
     def test_two_queues_do_not_take_the_same_room(
         self, tmp_path: Path, rdir: Path
     ) -> None:
-        """22G free and a 15G floor: each queue alone has room for one
-        default single VM (about 4.5G), not both together."""
-        grow = qd.Growth.of(suite_shape.single_default({}))
-        assert 22 * G - (grow.root + grow.data) >= 15 * G
-        assert 22 * G - 2 * (grow.root + grow.data) < 15 * G
-        st = _statvfs(22 * G)
+        """19G free and a 15G floor fit one queue's VM."""
+        st = _statvfs(19 * G)
         (tmp_path / "a").mkdir()
         (tmp_path / "b").mkdir()
         qa = _queue(tmp_path / "a", [], HookOps({}))
@@ -805,6 +801,26 @@ def test_planning_baseline_credits_only_this_queues_files(
         other.release()
 
 
+def test_unseen_standard_queue_counts_sparse_disks_with_a_margin(
+    tmp_path, rdir
+):
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(37 * G))
+    watch.history = disk_usage.History(tmp_path / "empty.json")
+    machines = [watch.candidate("single", "sanity") for _ in range(12)]
+
+    assert all(
+        m.root_estimate and m.root_estimate.mean == 512 * M for m in machines
+    )
+    room = watch.planning_room(machines)
+    assert room.ok
+    [fs] = room.filesystems
+    assert room.need[str(fs.path)] > 12 * (512 + 700) * M
+    assert room.need[str(fs.path)] < 21 * G
+    q.cfg["create_opts"] = ["--disk-prealloc"]
+    assert watch.candidate("single", "sanity").root_estimate is None
+
+
 def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
     from ltvm_pkg import fork_cache
 
@@ -823,6 +839,7 @@ def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
     minimum = (
         initial.floor + initial.guard + fs.owed + initial.need[str(fs.path)]
     )
+    minimum = (minimum + 4095) // 4096 * 4096
     watch.statvfs = lambda p: _statvfs(
         minimum + (0 if path.exists() else size)
     )(p)

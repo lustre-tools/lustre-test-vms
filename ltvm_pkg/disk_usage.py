@@ -20,6 +20,40 @@ FORK = "fork"
 TEMPLATE = "template"
 
 
+def queue_prior(
+    spec: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, resource_estimate.Estimate]:
+    """Cold forecasts for the standard sparse ldiskfs queue layouts."""
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    opts = cfg.get("cluster_create_opts" if cluster else "create_opts")
+    size = disk_floor.disk_size(spec)
+    if (
+        opts
+        or cfg.get("disk_size")
+        or cfg.get("root_size")
+        or cfg.get("zfs")
+        or spec.get("nvme")
+        or size > 5 * disk_floor.GIB
+        or suite_shape.uses_snapshots(cfg, spec)
+    ):
+        return {}
+    nodes = suite_shape.size(spec)[0]
+    disks = disk_floor.data_disks(spec)
+    mib = disk_floor.MIB
+    # Review roots clustered around 440 MiB per node. Formatted target
+    # allocation grows with disk size, even in the absence of test I/O.
+    root = 512 * mib * nodes
+    data = disks * min(size, 64 * mib + size * 0.14)
+    return {
+        resource_estimate.ROOT: resource_estimate.Estimate(
+            root, 128 * mib * math.sqrt(nodes), root
+        ),
+        resource_estimate.DATA: resource_estimate.Estimate(
+            data, max(128 * mib, size * 0.04) * math.sqrt(disks), data
+        ),
+    }
+
+
 def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
     nodes = suite_shape.size(spec)[0]
 
