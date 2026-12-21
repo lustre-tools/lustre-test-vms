@@ -303,9 +303,48 @@ public static class LtvmVswitch
         return guest;
     }
 
+    static int RunUplink(int port)
+    {
+        using (TcpClient client = new TcpClient(AddressFamily.InterNetwork))
+        {
+            client.Connect(IPAddress.Loopback, port);
+            client.NoDelay = true;
+            NetworkStream network = client.GetStream();
+            Thread send = new Thread(delegate()
+            {
+                try
+                {
+                    Console.OpenStandardInput().CopyTo(network, 256 * 1024);
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+                finally { client.Close(); }
+            });
+            send.IsBackground = true;
+            send.Start();
+            try
+            {
+                network.CopyTo(Console.OpenStandardOutput(), 256 * 1024);
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+        return 0;
+    }
+
     public static int Main(string[] args)
     {
         int port;
+        if (args.Length == 2 && args[0] == "--stdio-uplink" &&
+            int.TryParse(args[1], out port) && port > 0 && port <= 65535)
+        {
+            try { return RunUplink(port); }
+            catch (SocketException e)
+            {
+                Console.Error.WriteLine("cannot connect uplink: " + e.Message);
+                return 1;
+            }
+        }
 #if LTVM_TEST_TCP
         if (args.Length == 1 && int.TryParse(args[0], out port))
         {

@@ -410,6 +410,13 @@ def _mask(cpus: list[int] | tuple[int, ...]) -> str:
 
 
 def set_process_affinity(pid: int, mask: int) -> None:
+    try:
+        whpx._host_tool(
+            "affinity", str(pid), f"{mask:X}", timeout=10, build=False
+        )
+        return
+    except _PLACEMENT_ERRORS:
+        pass
     whpx.powershell(
         "$ErrorActionPreference = 'Stop'\n"
         f"$p = Get-Process -Id {pid}\n"

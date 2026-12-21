@@ -1421,19 +1421,30 @@ def smp_args(
 
 
 def _disk_arg(
-    drive_id: str, disk: Path, cache: str, prealloc: str, fmt: str = "raw"
+    drive_id: str,
+    disk: Path,
+    cache: str,
+    prealloc: str,
+    fmt: str = "raw",
+    *,
+    detect_zeroes: bool = True,
 ) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
-    zeroes = (
-        "discard=ignore,detect-zeroes=off"
-        if prealloc
-        else "discard=unmap,detect-zeroes=unmap"
+    discard = "ignore" if prealloc else "unmap"
+    zeroes = "unmap" if detect_zeroes and not prealloc else "off"
+    drive = (
+        f"id={drive_id},file={disk},format={fmt},if=none,"
+        f"discard={discard},detect-zeroes={zeroes}"
     )
-    drive = f"id={drive_id},file={disk},format={fmt},if=none,{zeroes}"
     return f"{drive},cache={cache}" if cache else drive
 
 
-def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
+def data_disk_args(
+    vm: VMInfo,
+    blk_driver: str = "virtio-blk-pci",
+    *,
+    detect_zeroes: bool = True,
+) -> list[str]:
     """The -device/-drive pairs for *vm*'s data disks (vdb, vdc, ...).
 
     A failover partner (``disks_from``) has no disks of its own and
@@ -1487,12 +1498,18 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         device = f"{blk_driver},drive=disk{n}"
         if shared:
             device += ",share-rw=on"
-        drive = _disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
+        drive = _disk_arg(
+            f"disk{n}",
+            disk,
+            cache,
+            source.disk_prealloc,
+            detect_zeroes=detect_zeroes,
+        )
         args += ["-device", device, "-drive", drive]
     return args
 
 
-def nvme_disk_args(vm: VMInfo) -> list[str]:
+def nvme_disk_args(vm: VMInfo, *, detect_zeroes: bool = True) -> list[str]:
     """Attach each local NVMe disk to its own PCI controller."""
     args: list[str] = []
     for n, disk in enumerate(vm.nvme_paths()):
@@ -1506,7 +1523,13 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
+        drive = _disk_arg(
+            drive_id,
+            disk,
+            vm.cache_mode,
+            vm.disk_prealloc,
+            detect_zeroes=detect_zeroes,
+        )
         args += [
             "-drive",
             drive,
@@ -2739,7 +2762,12 @@ def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
         )
     whpx.qmp_port(vm)
     kernel = whpx.win_path(whpx.cached_kernel(vm.kernel))
-    disk_args = data_disk_args(vm) + nvme_disk_args(vm)
+    features = whpx.qemu_features()
+    # NTFS range deallocation can block a buffered write on file metadata.
+    detect_zeroes = "win32-file-sparse-zeroes" not in features
+    disk_args = data_disk_args(
+        vm, detect_zeroes=detect_zeroes
+    ) + nvme_disk_args(vm, detect_zeroes=detect_zeroes)
     standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
     shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
     if vm.shmrdma:

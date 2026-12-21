@@ -24,6 +24,14 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
    ```
 
    then `wsl --shutdown`.  `wslinfo --networking-mode` prints the mode.
+
+   In NAT mode, WSL's 127.0.0.1 reaches WSL listeners. The mutual TLS
+   QMP monitor and crash watcher listen on Windows 127.0.0.1, as does
+   the switch's authenticated TAP relay listener. QEMU can still
+   reach the Windows Unix socket used by its NICs. The Linux relay
+   cannot connect to the switch. Without that relay, the
+   guests lose their path to the bridge for DHCP, DNS and SSH.
+   Start and doctor report the mode when `wslinfo` can read it.
 2. QEMU needs no installing.  The first whpx VM downloads ltvm's own
    QEMU for Windows (about 60 MB, checksum pinned in `whpx.py`) into
    `<store>/qemu-<version>`.  It is upstream QEMU plus the patches in
@@ -96,6 +104,16 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   `--disk-cache none` and `directsync` on the root disk require the
   Windows QEMU build with `direct-file-io`. Windows QEMU needs aligned
   I/O buffers when it bypasses the host page cache.
+  Builds with `win32-file-vector-io` transfer each threaded block
+  request with one Windows file I/O call. Builds with
+  `win32-file-sparse-zeroes` can discard and zero ranges of sparse
+  raw disks through NTFS. Zero writes can reclaim runs containing an
+  aligned 64 KiB allocation unit. Smaller writes and writes that must
+  preserve allocation still write the data. With this feature ltvm
+  disables zero detection for ordinary writes to raw data disks,
+  because automatic NTFS hole punching slows buffered I/O. Explicit
+  discard and zero requests can still reclaim space. Preallocated
+  data disks continue to ignore discards and zero detection.
 - **Shared data disks.**  A failover partner (`--failover`,
   `--disks-from`) opens its primary's disks in the store, with the
   host cache bypassed as for native VMs.  Both must be whpx VMs.
@@ -132,7 +150,11 @@ the bridge, dnsmasq and ssh setup are shared with native VMs.
   sources are `ltvm_pkg/host-config/whpx/`.  They keep running after
   the last VM stops. Each switch port has its own relay and TAP. The
   relay opens the TAP after it and the switch authenticate with a
-  per-switch key kept in WSL.
+  per-switch key kept in WSL. The relay uses Windows interop pipes to
+  a helper that connects to the switch over Windows loopback. This
+  avoids the throughput limit in the Windows to WSL direction of
+  mirrored TCP loopback. The guest sockets and relay authentication
+  are the same for both transports.
   Starting a WHPX VM checks the switch and relay on its configured
   port. If TCP guests are still running, ltvm recovers missing TCP
   helpers using the original binaries in the store. These guests can
@@ -222,17 +244,29 @@ feature. The option is fixed at creation.
 
 Users of one WSL distro can run Windows programs as the same Windows
 account through interop. Those users share control of that account's
-WHPX processes and its files on Windows drives. A second WSL user on
-the same Windows account can terminate QEMU with `taskkill.exe` and
-access a writable overlay in that account's store.
+WHPX processes and its files on Windows drives, including overlays,
+data disks and memory snapshots. Different Linux UIDs, store
+directories and switch ports still use the same Windows access token.
+Windows ACLs that grant this token access apply equally to both users.
+Linux permissions on ltvm state and credentials govern Linux-side
+access. The shared Windows account can still open Windows files and
+stop its Windows QEMU processes directly.
 
 A different unprivileged Windows account can attempt a loopback connection. It
 needs this launch's client credential to issue QMP commands, and the
 client requires the same launch's trusted server certificate.
 Windows account permissions on the WSL distro and its storage
 protect the credentials. Keep mutually untrusted users in separate
-Windows accounts. A local process can still occupy a monitor while
-it waits for a TLS handshake.
+Windows accounts with separate WSL distributions and stores and the
+usual Windows account permissions. Windows administrators can take
+control of either account's files and processes. A local process can
+still occupy a monitor while it waits for a TLS handshake.
+
+A broker that runs QEMU under the shared interop account inherits
+the same boundary. A broker for mutually untrusted Linux users
+would need a separate Windows identity for QEMU and the store, a
+Linux-side service that authenticates the caller's UID, and a
+Windows service endpoint that only that service can reach.
 
 ## Memory
 

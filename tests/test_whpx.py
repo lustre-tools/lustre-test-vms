@@ -145,6 +145,23 @@ class TestFastCores:
         monkeypatch.setenv("LTVM_WHPX_PIN", "off")
         assert whpx.fast_core_mask() == 0
 
+    def test_process_mask_uses_windows_helper(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+
+        def helper(*args: str, timeout: float, build: bool) -> str:
+            calls.append((args, timeout, build))
+            return ""
+
+        def unexpected(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("process affinity fell back to PowerShell")
+
+        monkeypatch.setattr(whpx, "_host_tool", helper)
+        monkeypatch.setattr(whpx, "powershell", unexpected)
+        whpx_placement.set_process_affinity(4321, 1 << 63 | 3)
+        assert calls == [(("affinity", "4321", "8000000000000003"), 10, False)]
+
     def test_mask_is_cached_until_reboot(
         self, topology_cache: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -567,6 +584,23 @@ class TestHostProblem:
         problem = whpx.host_problem()
         assert problem and "no Windows QEMU at /mnt/c/no-such-qemu" in problem
 
+    def test_nat_explains_unreachable_listeners_at_start_and_in_doctor(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(whpx, "is_wsl2", _returns(True))
+        monkeypatch.setattr(whpx, "networking_mode", _returns("nat"))
+        monkeypatch.setattr(whpx, "site_default", _returns(True))
+        message = (
+            "Windows QMP and the switch uplink listen on Windows 127.0.0.1"
+        )
+        with pytest.raises(whpx.WhpxError, match=message):
+            qemu_run.prepare_whpx_launch(_vm(), incoming=False)
+        assert vm_commands._check_whpx([]) == 1
+        assert message in capsys.readouterr().out
+
 
 def _bundle(store: Path, features: str = "ram-discard nmi") -> Path:
     """A stand-in for ltvm's unpacked QEMU for Windows."""
@@ -839,6 +873,20 @@ def test_uplink_requires_relay_for_that_port(
     assert not whpx._uplink_up(44901, tap, "old")
     carrier.write_text("0\n")
     assert not whpx._uplink_up(44901, tap, "new")
+
+
+def test_previous_uplink_accepts_authenticated_pipe_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = ["relay", "ltvm-whpx44901", "44901", "key", "switch.exe", "old"]
+    monkeypatch.setattr(
+        whpx,
+        "_uplink_up",
+        lambda port, tap, rev: (
+            (port, tap.name, rev) == (44901, "ltvm-whpx44901", "old")
+        ),
+    )
+    assert whpx._previous_uplink(44901, (123, args))
 
 
 @pytest.mark.parametrize("busy", [True, False])
@@ -1576,18 +1624,16 @@ class TestLaunch:
         request: pytest.FixtureRequest,
     ) -> tuple[VMInfo, list[str]]:
         seen: list[str] = []
-        incoming = getattr(request, "param", False) is True
-        file_ram = getattr(request, "param", False) == "file"
+        mode = getattr(request, "param", False)
+        incoming = mode is True
+        file_ram = mode == "file"
+        features = {"ivshmem-plain"}
+        if incoming:
+            features.add("snapshot")
+        elif mode == "sparse-zeroes":
+            features.add("win32-file-sparse-zeroes")
         monkeypatch.setattr(
-            whpx,
-            "qemu_features",
-            _returns(
-                frozenset(
-                    {"ivshmem-plain", "snapshot"}
-                    if incoming
-                    else {"ivshmem-plain"}
-                )
-            ),
+            whpx, "qemu_features", _returns(frozenset(features))
         )
         monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
 
@@ -1672,6 +1718,15 @@ class TestLaunch:
             "id=rootfs,file=C:/s/overlays/co1-single.qcow2,format=qcow2"
         )
         assert "file=C:/s/overlays/co1-single-disk1.img" in drives[1]
+        assert "discard=unmap,detect-zeroes=unmap" in drives[1]
+
+    @pytest.mark.parametrize("launched", ["sparse-zeroes"], indirect=True)
+    def test_windows_sparse_disk_preserves_buffered_zero_writes(
+        self, launched: tuple[VMInfo, list[str]]
+    ) -> None:
+        _, argv = launched
+        disk = next(arg for arg in argv if arg.startswith("id=disk1,"))
+        assert "discard=unmap,detect-zeroes=off" in disk
 
     @pytest.mark.parametrize("launched", ["file"], indirect=True)
     def test_disk_backed_ram_argv(

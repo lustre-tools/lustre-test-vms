@@ -383,6 +383,14 @@ def host_problem() -> str | None:
     """Why this host cannot run WHPX guests, or None."""
     if not is_wsl2():
         return "the whpx backend needs WSL2"
+    mode = networking_mode()
+    if mode and mode != "mirrored":
+        return (
+            f"WSL networking is {mode}. Windows QMP and the switch uplink "
+            "listen on Windows 127.0.0.1, which is unreachable from WSL in "
+            f"{mode} mode. Set networkingMode=mirrored under [wsl2] in "
+            ".wslconfig and restart WSL with wsl --shutdown."
+        )
     if not on_windows_drive(store()):
         return (
             f"the whpx store, {store()}, is not on a Windows drive "
@@ -395,14 +403,6 @@ def host_problem() -> str | None:
         return "powershell.exe is not on PATH (is WSL interop off?)"
     if not shutil.which("openssl"):
         return "the whpx backend needs openssl for QMP authentication"
-    mode = networking_mode()
-    if mode and mode != "mirrored":
-        return (
-            f"WSL networking is {mode}; the whpx backend needs mirrored "
-            f"networking, where WSL and Windows share 127.0.0.1 "
-            f"(networkingMode=mirrored under [wsl2] in .wslconfig, "
-            f"then wsl --shutdown)"
-        )
     return None
 
 
@@ -1648,8 +1648,10 @@ def _previous_uplink(port: int, relay: tuple[int, list[str]] | None) -> bool:
     if relay is None:
         return False
     pid, args = relay
+    tap = Path("/sys/class/net") / args[1]
+    if len(args) >= 5:
+        return _uplink_up(port, tap, args[-1])
     try:
-        tap = Path("/sys/class/net") / args[1]
         if (tap / "carrier").read_text().strip() != "1":
             return False
         links = Path(f"/proc/{pid}/fd").iterdir()
@@ -1909,6 +1911,7 @@ def ensure_network() -> str | None:
                 )
             if relay_exe is not None:
                 _set_uplink_tap(tap)
+                uplink_exe = switch_exe or build_switch(port)
                 started.append(
                     _detached(
                         [
@@ -1916,6 +1919,7 @@ def ensure_network() -> str | None:
                             tap.name,
                             str(port),
                             str(key),
+                            str(uplink_exe),
                             revision,
                         ],
                         relay_log,
