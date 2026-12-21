@@ -2062,6 +2062,22 @@ def qemu_macos_users_own() -> Path | None:
     return binary
 
 
+def _qemu_macos_problem(binary: Path) -> str | None:
+    """Why *binary* is not a working QEMU of ltvm's, or None if it is."""
+    try:
+        r = _run_quiet(
+            [str(binary), "-M", "none", "-device", "help"], check=False
+        )
+    except OSError as e:
+        return str(e)
+    if '"vhost-user-fs-pci"' in r.stdout:
+        return None
+    return (
+        f"{binary} does not run, or lacks vhost-user-fs-pci: "
+        f"{(r.stderr or r.stdout).strip()[:300]}"
+    )
+
+
 def install_qemu_macos_vhost(force: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
 
@@ -2077,14 +2093,15 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
             "Homebrew's (no --shmrdma or --nic shmnet on this Mac)"
         )
         return
-    if qemu_macos_installed() and not force:
+    dest = qemu_macos_dir()
+    target = dest / "bin" / "qemu-system-aarch64"
+    works = target.is_file() and _qemu_macos_problem(target) is None
+    if qemu_macos_installed() and works and not force:
         log.info(
             "ltvm's QEMU %s for macOS already installed", QEMU_MACOS_VERSION
         )
         return
-    dest = qemu_macos_dir()
-    target = dest / "bin" / "qemu-system-aarch64"
-    if force or not target.is_file():
+    if force or not works:
         url = (
             f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
             f"{_QEMU_MACOS_TAG}/{_QEMU_MACOS_ASSET}"
@@ -2094,6 +2111,10 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
         # Hashed and extracted from a copy in QEMU_PREFIX, which the
         # user's other processes cannot change once root owns it.
         staged = QEMU_PREFIX / f".{_QEMU_MACOS_ASSET}.{os.getpid()}"
+        # Unpacked and tried here, and only then moved into place: dest
+        # may be the QEMU in use.
+        fresh = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.new"
+        previous = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.old"
         try:
             local = tmpdir / _QEMU_MACOS_ASSET
             r = _run(
@@ -2117,21 +2138,23 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
                     f"  actual   {actual}\n"
                     f"Refusing to extract it into {QEMU_PREFIX}."
                 )
-            _prefix_run(["rm", "-rf", str(dest)])
-            _prefix_run(["mkdir", "-p", str(dest)])
+            _prefix_run(["mkdir", "-p", str(fresh)])
             _prefix_run(
-                ["tar", "xf", str(staged), "-C", str(dest), "--no-same-owner"]
+                ["tar", "xf", str(staged), "-C", str(fresh), "--no-same-owner"]
             )
+            problem = _qemu_macos_problem(fresh / target.relative_to(dest))
+            if problem:
+                raise RuntimeError(problem)
+            if dest.exists():
+                _prefix_run(["mv", str(dest), str(previous)])
+            _prefix_run(["mv", str(fresh), str(dest)])
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            if staged.exists():
-                _prefix_run(["rm", "-f", str(staged)])
-    r = _run_quiet([str(target), "-M", "none", "-device", "help"], check=False)
-    if '"vhost-user-fs-pci"' not in r.stdout:
-        raise RuntimeError(
-            f"{target} does not run, or lacks vhost-user-fs-pci: "
-            f"{(r.stderr or r.stdout).strip()[:300]}"
-        )
+            if previous.exists() and not dest.exists():
+                _prefix_run(["mv", str(previous), str(dest)])
+            for left in (staged, fresh, previous):
+                if left.exists():
+                    _prefix_run(["rm", "-rf", str(left)])
     _prefix_run(["mkdir", "-p", str(QEMU_PREFIX / "bin")])
     _prefix_run(
         [
@@ -2193,8 +2216,10 @@ def _install_brew_qemu_macos() -> None:
 
     for tool in ("qemu-system-x86_64", "qemu-system-aarch64", "qemu-img"):
         src = brew_prefix / "bin" / tool
-        if src.exists():
-            link = QEMU_PREFIX / "bin" / tool
+        link = QEMU_PREFIX / "bin" / tool
+        # ltvm's own QEMU stays until install_qemu_macos_vhost has its
+        # replacement, whose download may fail.
+        if src.exists() and not _qemu_macos_release(link):
             _sudo_run(["rm", "-f", str(link)], quiet=True)
             _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
 

@@ -270,6 +270,59 @@ def _link_aarch64(prefix: Path, target: Path) -> Path:
     return link
 
 
+@pytest.mark.parametrize("version", [hs.QEMU_MACOS_VERSION, "0.0.0-1"])
+def test_failed_download_keeps_our_qemu(
+    prefix: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+) -> None:
+    """Regression: `install --force` pointed all three tools at Homebrew
+    first, so when the download then failed the host was left on
+    Homebrew's aarch64 QEMU with ltvm's still on disk."""
+    ours = prefix / f"macos-{version}" / "bin" / "qemu-system-aarch64"
+    link = _link_aarch64(prefix, ours)
+    brew = tmp_path / "brew"
+    (brew / "bin").mkdir(parents=True)
+    for tool in ("qemu-system-x86_64", "qemu-system-aarch64", "qemu-img"):
+        (brew / "bin" / tool).write_text("#!/bin/sh\n")
+        (brew / "bin" / tool).chmod(0o755)
+    real = hs._run
+
+    def run(cmd, check=True, quiet=False, cwd=None, env=None):
+        if cmd[0] == "curl":
+            return subprocess.CompletedProcess(cmd, 6, "", "")
+        return real(cmd, check=check, quiet=quiet, cwd=cwd, env=env)
+
+    monkeypatch.setattr(hs, "_brew_qemu_prefix", lambda: brew)
+    monkeypatch.setattr(hs, "_run", run)
+    monkeypatch.setattr(hs, "_sudo_run", run)
+    hs.install_qemu_macos(force=True)
+    assert link.resolve() == ours.resolve()
+    img = prefix / "bin" / "qemu-img"
+    assert img.resolve() == (brew / "bin" / "qemu-img").resolve()
+
+
+def test_brew_replaces_a_dangling_link_to_ours(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = prefix / "macos-0.0.0-1" / "bin" / "qemu-system-aarch64"
+    link = _link_aarch64(prefix, ours)
+    ours.unlink()
+    brew = tmp_path / "brew"
+    (brew / "bin").mkdir(parents=True)
+    (brew / "bin" / "qemu-system-aarch64").write_text("")
+    monkeypatch.setattr(hs, "_brew_qemu_prefix", lambda: brew)
+    monkeypatch.setattr(hs, "_sudo_run", hs._run)
+    monkeypatch.setattr(
+        hs,
+        "_run_quiet",
+        lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""),
+    )
+    hs._install_brew_qemu_macos()
+    assert link.resolve() == (brew / "bin" / "qemu-system-aarch64").resolve()
+
+
 def test_outdated_names_what_is_linked(
     prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -357,3 +410,87 @@ def test_ltvm_and_homebrew_qemu_are_not_the_users(
         link = _link_aarch64(prefix, target)
         assert hs.qemu_macos_users_own() is None
         link.unlink()
+
+
+@pytest.mark.parametrize("unpacked", [[], ["bin"]])
+def test_failed_unpack_keeps_our_qemu(
+    prefix: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unpacked: list[str],
+) -> None:
+    """Regression: a reinstall deleted the linked QEMU and unpacked over
+    it, so a full disk left nothing, or half a QEMU that install and
+    doctor both took for a whole one."""
+    run, _ = _downloads(_tarball(tmp_path), monkeypatch)
+    with patch.object(hs, "_run", side_effect=run):
+        hs.install_qemu_macos_vhost()
+    dest = hs.qemu_macos_dir()
+    (dest / "lib" / "ours").touch()
+
+    def full(cmd, check=True, quiet=False, cwd=None, env=None):
+        if cmd[0] == "tar":
+            if unpacked:
+                run(["tar", "xf", cmd[2], "-C", cmd[4], *unpacked])
+            raise subprocess.CalledProcessError(1, cmd)
+        return run(cmd, check=check, quiet=quiet, cwd=cwd, env=env)
+
+    with (
+        patch.object(hs, "_run", side_effect=full),
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        hs.install_qemu_macos_vhost(force=True)
+    assert hs.qemu_macos_installed() and (dest / "lib" / "ours").exists()
+    assert sorted(p.name for p in prefix.iterdir()) == ["bin", dest.name]
+
+
+def test_reinstall_that_does_not_run_keeps_our_qemu(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = hs.qemu_macos_dir() / "bin" / "qemu-system-aarch64"
+    _link_aarch64(prefix, ours)
+    pkg = _tarball(tmp_path, script="#!/bin/sh\nexit 134\n")
+    run, _ = _downloads(pkg, monkeypatch)
+    with (
+        patch.object(hs, "_run", side_effect=run),
+        pytest.raises(RuntimeError, match="does not run"),
+    ):
+        hs.install_qemu_macos_vhost(force=True)
+    assert ours.read_text() == FAKE_QEMU
+
+
+def test_failed_swap_puts_our_qemu_back(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = hs.qemu_macos_dir() / "bin" / "qemu-system-aarch64"
+    _link_aarch64(prefix, ours)
+    run, _ = _downloads(_tarball(tmp_path), monkeypatch)
+    moves = 0
+
+    def second_fails(cmd, check=True, quiet=False, cwd=None, env=None):
+        nonlocal moves
+        if cmd[0] == "mv":
+            moves += 1
+            if moves == 2:
+                raise subprocess.CalledProcessError(1, cmd)
+        return run(cmd, check=check, quiet=quiet, cwd=cwd, env=env)
+
+    with (
+        patch.object(hs, "_run", side_effect=second_fails),
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        hs.install_qemu_macos_vhost(force=True)
+    assert hs.qemu_macos_installed()
+
+
+def test_install_replaces_one_that_does_not_run(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What an interrupted reinstall by an older ltvm left behind."""
+    ours = hs.qemu_macos_dir() / "bin" / "qemu-system-aarch64"
+    _link_aarch64(prefix, ours)
+    ours.write_text("#!/bin/sh\nexit 134\n")
+    run, fetched = _downloads(_tarball(tmp_path), monkeypatch)
+    with patch.object(hs, "_run", side_effect=run):
+        hs.install_qemu_macos_vhost()
+    assert len(fetched) == 1 and ours.read_text() == FAKE_QEMU
