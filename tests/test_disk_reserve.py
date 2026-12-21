@@ -228,6 +228,37 @@ def test_disk_history_uses_shape_and_suite_quantiles(tmp_path: Path) -> None:
         history.estimate(disk_usage.profile({**single, "fs2": 1}, {}), [])
         is None
     )
+    assert (
+        history.estimate(disk_usage.profile(single, {"snapshots": True}), [])
+        is None
+    )
+    assert (
+        qd.Growth.capacity(single, {"snapshots": True}).root
+        == 2 * qd.Growth.capacity(single, {}).root
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg, shape_options",
+    [
+        ({"keep_mounted": False}, {}),
+        ({"create_opts": ["--nvme", "1G"]}, {}),
+        ({}, {"ost_pi": "type1"}),
+        ({}, {"failover": True}),
+    ],
+)
+def test_refused_snapshot_preserves_capacity_and_history_key(
+    cfg: dict[str, Any], shape_options: dict[str, Any]
+) -> None:
+    shape = {**suite_shape.single_default(cfg), **shape_options}
+    requested = {**cfg, "snapshots": True}
+
+    assert qd.Growth.capacity(shape, requested) == qd.Growth.capacity(
+        shape, cfg
+    )
+    assert disk_usage.profile(shape, requested) == disk_usage.profile(
+        shape, cfg
+    )
 
 
 def test_queue_records_disk_end_and_peak(

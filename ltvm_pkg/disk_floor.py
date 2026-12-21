@@ -256,8 +256,11 @@ class Growth:
                 (values("--ost-disks") or [str(ost)])[-1]
             )
         nvme = sum(parse_size(size) for size in values("--nvme"))
+        # The queue's internal snapshot can pin a second copy of the root.
+        root_copies = 2 if suite_shape.uses_snapshots(cfg, spec) else 1
         return cls(
-            nodes * (root + root // 64 + 16 * MIB), disks * size + nodes * nvme
+            nodes * root_copies * (root + root // 64 + 16 * MIB),
+            disks * size + nodes * nvme,
         )
 
 

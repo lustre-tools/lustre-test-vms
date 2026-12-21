@@ -19,6 +19,8 @@ KEEP = 64
 def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
     """Use the actual shape settings so two queue defaults do not mix."""
     shape = {k: v for k, v in spec.items() if k != "lustre_tree"}
+    if suite_shape.uses_snapshots(cfg, spec):
+        shape["snapshots"] = True
     cluster = shape["kind"] == suite_shape.CLUSTER
     opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
     return json.dumps(

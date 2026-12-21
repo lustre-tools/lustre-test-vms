@@ -304,6 +304,54 @@ class ShapeError(ValueError):
     pass
 
 
+def keeps_mounted(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
+    """Does a run on this shape leave Lustre mounted for the next run of
+    its suite?  Not with failover partners, whose targets may be on the
+    other node of the pair."""
+    return bool(cfg.get("keep_mounted", True)) and not spec.get("failover")
+
+
+# What --snapshots cannot save (mem_snapshot.unsupported), as `ltvm
+# create` options a queue passes through --create-opt.
+_SNAPSHOT_OPTS = {
+    "shmrdma": "shmrdma devices or NICs",
+    "shmnet": "shmnet NICs",
+    "passthrough": "passthrough NICs",
+    "--p2pmem": "--p2pmem",
+    "--nvme": "local NVMe disks",
+    "--ost-pi": "NVMe PI disks",
+}
+
+
+def snapshot_shape_refusal(
+    cfg: dict[str, Any], spec: dict[str, Any]
+) -> str | None:
+    """Why machines of shape *spec* cannot run from a memory snapshot,
+    by the queue's settings alone, or None."""
+    if spec.get("ost_pi"):
+        return "NVMe PI disks"
+    if not keeps_mounted(cfg, spec):
+        if spec.get("failover"):
+            return "failover pairs (a target may be on either node)"
+        return "--no-keep-mounted"
+    opts = (
+        cfg.get("cluster_create_opts")
+        if spec["kind"] == CLUSTER
+        else cfg.get("create_opts")
+    ) or []
+    for opt in opts:
+        for word, what in _SNAPSHOT_OPTS.items():
+            if word in str(opt):
+                return what
+    return None
+
+
+def uses_snapshots(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
+    return (
+        bool(cfg.get("snapshots")) and snapshot_shape_refusal(cfg, spec) is None
+    )
+
+
 def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": SINGLE,
