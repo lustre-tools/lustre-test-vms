@@ -940,7 +940,14 @@ def _validate_linux_qemu(prefix: Path) -> None:
 
 
 def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
-    expected = QEMU_LINUX_SHA256.get(QEMU_VERSION, {}).get(asset)
+    pins = QEMU_LINUX_SHA256.get(QEMU_VERSION)
+    if pins is None:
+        raise RuntimeError(
+            f"ltvm's Linux QEMU {QEMU_VERSION} is not published yet: "
+            "ltvm_pkg/qemu_config.py has no pinned SHA-256 for any of its "
+            f"archives. Nothing was installed into {QEMU_PREFIX}."
+        )
+    expected = pins.get(asset)
     if expected is None:
         raise RuntimeError(
             f"No pinned SHA-256 for {asset} in ltvm_pkg/qemu_config.py; "

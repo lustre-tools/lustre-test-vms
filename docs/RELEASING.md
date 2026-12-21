@@ -422,10 +422,17 @@ when the builder can run it. The build runs inside Podman. EL8 links GLib and PC
 because the system libraries are older than QEMU and GLib require.
 
 Upload both files for each distro and host architecture to the
-`qemu-<version>` GitHub release before shipping the ltvm update. The
-installer checks the companion digest and tests the staged binaries before
-activating the package. When bumping Linux QEMU, update the version and
-the upstream tarball digest together in `ltvm_pkg/qemu_config.py`. Bump
-the package revision for changes to the Linux patches or build options.
-The private RAM page reporting patch is Linux specific and is enabled
-only for forked suite workers.
+`qemu-<version>` GitHub release before shipping the ltvm update. When
+bumping Linux QEMU, update the version and the upstream tarball digest
+together in `ltvm_pkg/qemu_config.py`, and add an entry for the new
+version to `QEMU_LINUX_SHA256` there with the SHA-256 of every archive.
+Take the digests from the build output, not from the GitHub release.
+The installer checks each download against that table, refuses an
+archive with no entry, and tests the staged binaries before activating
+the package. Rebuilding an archive changes its digest, so never replace
+one under a published version. The `.sha256` companions are still
+needed by older ltvm versions, which check against them.
+
+Bump the package revision (the `-1` in `11.2.0-1`) for changes to the
+Linux patches or build options. The private RAM page reporting patch is
+Linux specific and is enabled only for forked suite workers.
