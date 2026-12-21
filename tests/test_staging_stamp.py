@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -213,3 +215,34 @@ class TestInstallCutShort:
         with pytest.raises(RuntimeError, match="Container build failed"):
             tree.build(lambda cmd: 2)
         assert tree.fresh()
+
+
+class TestBuildInterrupted:
+    def test_make_can_report_the_targets_it_deletes(self, tree: _Tree) -> None:
+        """make's stderr filter outlives the SIGINT that make gets, or
+        make dies of SIGPIPE before it deletes what it was writing."""
+        scripts = []
+
+        def podman(cmd: list[str]) -> int:
+            scripts.append(cmd[-1])
+            tree.install()
+            return 0
+
+        tree.build(podman)
+        filters = re.findall(r"^make .*( 2> >\(.*\))$", scripts[0], re.M)
+        assert len(filters) == 2
+        for stderr_filter in filters:
+            p = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    "trap : INT; { echo up >&2; sleep 30; echo kept >&2; }"
+                    + stderr_filter,
+                ],
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            time.sleep(0.5)
+            os.killpg(p.pid, signal.SIGINT)
+            _, err = p.communicate(timeout=20)
+            assert err == b"up\nkept\n"
