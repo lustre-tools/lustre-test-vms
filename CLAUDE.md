@@ -2681,8 +2681,11 @@ the packing mode) until each filesystem its disks go on -- the one
 holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 `--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
 new machine and the queue's running ones have grown to what they are
-expected to hold (`Growth`: 3 GiB of root overlay per node, half the
-size of each data disk), less what their files hold now (st_blocks).
+expected to hold, less what their files hold now (`st_blocks`).
+The queue uses disk history when available and pooled forecasts for
+standard sparse ldiskfs layouts without history. Custom layouts fall
+back to the standalone `Growth` estimate. The disk watcher tries to
+reclaim idle fork templates before evicting a running job near the floor.
 A machine let through is marked `disk_admitted` and counts from then,
 so two creates never take the same room.  Once its gates let it through
 (and again after the cluster create lock), a create checks that it
