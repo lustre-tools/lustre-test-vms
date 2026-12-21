@@ -123,8 +123,13 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
     present but still be impossible to run locally.
     """
     from ltvm_pkg.cross_compile import normalize_arch
+    from ltvm_pkg.target_config import DEFAULT_VARIANT
 
     tag = tc.container_tag
+    command = f"ltvm build container {tc.name} --arch {tc.arch}"
+    variant = tc.container_variant()
+    if variant != DEFAULT_VARIANT:
+        command += f" --variant {variant}"
 
     def inspect() -> subprocess.CompletedProcess[str]:
         # Fails for a missing image, so it doubles as `image exists`.
@@ -155,7 +160,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"build container {tag} not found",
             use_json,
-            hint=f"Run: ltvm build container {tc.name}",
+            hint=f"Run: {command}",
         )
 
     actual_arch = inspected.stdout.strip()
@@ -163,7 +168,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"could not determine architecture for build container {tag}",
             use_json,
-            hint=f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}",
+            hint=f"Rebuild it: {command}",
         )
 
     host_arch = normalize_arch(platform.machine())
@@ -175,7 +180,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
             use_json,
             hint=(
                 "Build containers must run natively even for cross builds. "
-                f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}"
+                f"Rebuild it: {command}"
             ),
         )
     return None
