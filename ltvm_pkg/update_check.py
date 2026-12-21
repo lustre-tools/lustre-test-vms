@@ -120,7 +120,7 @@ def _load_config() -> dict[str, Any]:
         return _default_config()
     # Merge defaults so a partial config still works.
     out = _default_config()
-    uc = data.get("update_check")
+    uc = data.get("update_check") if isinstance(data, dict) else None
     if isinstance(uc, dict):
         out["update_check"].update(uc)
     return out
@@ -228,12 +228,16 @@ def _clear_pending(state: dict[str, Any]) -> None:
 
 
 def _is_interactive() -> bool:
-    """True if stdin+stdout are TTYs and we're not in --json mode.
+    """Check for a terminal outside CI. The caller handles CLI flags."""
+    return (
+        os.environ.get("CI", "").lower() in ("", "0", "false")
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
 
-    The --json check is done by the caller (we don't reach into argv
-    from here), but stdin/stdout TTYs we can check directly.
-    """
-    return sys.stdin.isatty() and sys.stdout.isatty()
+
+def is_disabled(no_update: bool) -> bool:
+    return no_update or os.environ.get("LTVM_NO_UPDATE", "") not in ("", "0")
 
 
 def _elapsed_since(stamp: Any, interval: timedelta) -> bool:
@@ -373,7 +377,9 @@ A newer ltvm is available (local={local}, remote={remote}).
 Your choice [y/a/N/x]: """
 
 
-def run_install(repo: Path, *, stdout: Any = None) -> bool:
+def run_install(
+    repo: Path, *, stdout: Any = None, qemu_only: bool = False
+) -> bool:
     """Run ``ltvm install`` from *repo* in a fresh process.  True on success.
 
     A new process, so the freshly pulled code does the installing.  The
@@ -385,17 +391,21 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
 
     macOS install runs as the invoking user (Homebrew refuses root) and
     sudos for the operations that need it, so under ``sudo ltvm update``
-    it drops back to ``SUDO_UID``.  Linux install needs root throughout:
-    root runs it directly, anyone else through sudo.
+    it drops back to ``SUDO_UID``. Linux install runs as root except for
+    QEMU-only installs at a private prefix.
     """
     import platform
+
+    from .qemu_config import DEFAULT_QEMU_PREFIX, QEMU_PREFIX
 
     installer = repo / "ltvm"
     if not installer.exists():
         return False
-    cmd = [sys.executable, str(installer), "install"]
+    install_args = ["install", "--qemu"] if qemu_only else ["install"]
+    cmd = [sys.executable, str(installer), *install_args]
+    operation = " ".join(install_args)
     kwargs: dict[str, Any] = {}
-    say = f"  Running {installer} install..."
+    say = f"  Running {installer} {operation}..."
     if platform.system() == "Darwin":
         if os.geteuid() == 0:
             from .priv import invoking_user
@@ -422,8 +432,10 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
             # Not subprocess's extra_groups: it setgroups() the whole
             # list, and macOS refuses more than 16.
             kwargs = {"preexec_fn": functools.partial(become, pw), "env": env}
-    elif os.geteuid() != 0:
-        say = f"  Running {installer} install (will sudo)..."
+    elif os.geteuid() != 0 and (
+        not qemu_only or QEMU_PREFIX == DEFAULT_QEMU_PREFIX
+    ):
+        say = f"  Running {installer} {operation} (will sudo)..."
         preserve = (
             ["--preserve-env=LTVM_QEMU_PREFIX"]
             if "LTVM_QEMU_PREFIX" in os.environ
@@ -434,7 +446,11 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
     try:
         subprocess.run(cmd, check=True, stdout=stdout, **kwargs)
     except (subprocess.CalledProcessError, OSError):
-        print("  `ltvm install` failed; update incomplete.", file=sys.stderr)
+        print(
+            f"  `ltvm {operation}` failed"
+            + ("." if qemu_only else "; update incomplete."),
+            file=sys.stderr,
+        )
         return False
     return True
 
