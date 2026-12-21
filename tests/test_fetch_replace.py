@@ -266,3 +266,17 @@ def test_complete_divergent_copy_still_refuses(
     assert rc == EXIT_ERROR
     assert not ft.called
     assert "incomplete" not in capsys.readouterr().err
+
+
+def test_variant_replace_clears_its_lustre_only(root: Path) -> None:
+    _fetched(root, K7)
+    _fetched(root, K7, "mofed-24")
+    lustre = root / "kernels" / K7 / "lustre-artifacts"
+    (lustre / "base.ko").write_text("base")
+    (lustre / "mofed-24" / "dropped.ko").write_text("old build")
+
+    rc, _ = _fetch(root, K7, "mofed-24", replace=True, force=True)
+
+    assert rc == EXIT_OK
+    assert not (lustre / "mofed-24" / "dropped.ko").exists()
+    assert (lustre / "base.ko").exists()

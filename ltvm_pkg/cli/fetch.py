@@ -829,6 +829,8 @@ def _replace_scope(
             # for a base fetch, which is what re-extracts it.
             if variant == DEFAULT_VARIANT:
                 victims.append(kdir)
+            else:
+                victims.append(kdir / "lustre-artifacts" / variant)
             img = root / "images" / kdir.name
             victims.append(img if variant == DEFAULT_VARIANT else img / variant)
     return victims
