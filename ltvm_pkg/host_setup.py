@@ -3894,6 +3894,8 @@ def _run_setup_macos(
         else:
             log.info("ltvm launcher already current at %s", link)
 
+    _install_completion()
+
     if all_steps:
         _record_host_setup()
         log.info("")
@@ -3907,6 +3909,47 @@ def _run_setup_macos(
         log.info("")
         log.info("Next:")
         log.info("  ltvm target fetch rocky9")
+
+
+def _install_completion() -> None:
+    """Install tab completion for every shell this host has.
+
+    The shellcode is baked into the system completion directory rather
+    than loaded via `register-python-argcomplete` at shell startup:
+    that script lives in the venv's bin/, which `sudo ltvm install`
+    does not have on PATH, and baking it keeps completion working if
+    the venv is later rebuilt or moved.
+
+    Never fatal.  Tab completion is a convenience, and an install
+    that otherwise succeeded should not report failure because a
+    completion directory was read-only.
+    """
+    from ltvm_pkg import shell_completion
+
+    advice = shell_completion.argcomplete_missing()
+    if advice:
+        # One line of advice beats one raw ImportError per shell.
+        log.warning(
+            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
+            advice,
+        )
+    else:
+        for result in shell_completion.install():
+            if result.status in ("installed", "unchanged"):
+                log.info("Tab completion (%s): %s", result.shell, result.path)
+            elif result.status == "failed":
+                log.warning(
+                    "Tab completion (%s) failed at %s: %s",
+                    result.shell,
+                    result.path,
+                    result.detail,
+                )
+            else:
+                log.debug(
+                    "Tab completion (%s) skipped: %s",
+                    result.shell,
+                    result.detail,
+                )
 
 
 def _record_host_setup() -> None:
@@ -3997,42 +4040,7 @@ def run_setup(
         if sudoers_d.is_dir():
             _install_sudoers_fragment(sudoers_d / "ltvm")
 
-    # Install tab completion for every shell this host has.  The
-    # shellcode is baked into the system completion directory rather
-    # than loaded via `register-python-argcomplete` at shell startup:
-    # that script lives in the venv's bin/, which `sudo ltvm install`
-    # does not have on PATH, and baking it keeps completion working if
-    # the venv is later rebuilt or moved.
-    #
-    # Never fatal.  Tab completion is a convenience, and an install
-    # that otherwise succeeded should not report failure because a
-    # completion directory was read-only.
-    from ltvm_pkg import shell_completion
-
-    advice = shell_completion.argcomplete_missing()
-    if advice:
-        # One line of advice beats one raw ImportError per shell.
-        log.warning(
-            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
-            advice,
-        )
-    else:
-        for result in shell_completion.install():
-            if result.status in ("installed", "unchanged"):
-                log.info("Tab completion (%s): %s", result.shell, result.path)
-            elif result.status == "failed":
-                log.warning(
-                    "Tab completion (%s) failed at %s: %s",
-                    result.shell,
-                    result.path,
-                    result.detail,
-                )
-            else:
-                log.debug(
-                    "Tab completion (%s) skipped: %s",
-                    result.shell,
-                    result.detail,
-                )
+    _install_completion()
 
     from ltvm_pkg import host_cpufreq, site_config
 

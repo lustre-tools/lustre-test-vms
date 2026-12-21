@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ltvm_pkg import host_setup as hs
+from ltvm_pkg import shell_completion, vm_claim
 
 
 @pytest.fixture
@@ -50,3 +51,50 @@ def test_socket_vmnet_left_alone_when_complete(vmnet: MagicMock) -> None:
     hs.install_socket_vmnet_launchd_macos()
     vmnet.assert_not_called()
     vmnet.replace.assert_not_called()
+
+
+@pytest.fixture
+def mac_install(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """_run_setup_macos with its steps stubbed; returns the completion
+    installer."""
+    for name in (
+        "install_qemu_macos",
+        "install_image_tools_macos",
+        "_setup_shared_vm_dirs_macos",
+        "install_socket_vmnet_macos",
+        "install_socket_vmnet_launchd_macos",
+        "install_sshpass_macos",
+        "install_dnsmasq_macos",
+        "install_dnsmasq_reload_macos",
+        "install_podman_macos",
+        "_check_stale_ltvm_launcher",
+        "_install_ltvm_launcher",
+        "_sudo_prime",
+        "_record_host_setup",
+    ):
+        monkeypatch.setattr(hs, name, MagicMock())
+    monkeypatch.setattr(hs, "_ltvm_launcher_needs_write", lambda *a: False)
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    monkeypatch.setattr(hs.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(vm_claim, "ensure_claims_dir", MagicMock())
+    monkeypatch.setattr(shell_completion, "argcomplete_missing", lambda: None)
+    install = MagicMock(return_value=[])
+    monkeypatch.setattr(shell_completion, "install", install)
+    return install
+
+
+def test_install_sets_up_tab_completion(mac_install: MagicMock) -> None:
+    """Regression: the macOS install returned before the completion step,
+    so doctor reported it missing right after a clean install."""
+    hs.run_setup()
+    mac_install.assert_called_once_with()
+
+
+def test_completion_failure_does_not_fail_install(
+    mac_install: MagicMock,
+) -> None:
+    mac_install.return_value = [
+        shell_completion.Result("zsh", Path("/x/_ltvm"), "failed", "denied")
+    ]
+    hs.run_setup()
+    assert hs._record_host_setup.called  # type: ignore[attr-defined]
