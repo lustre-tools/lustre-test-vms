@@ -29,6 +29,21 @@ def _config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "ltvm"
 
 
+def test_empty_xdg_variables_count_as_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    import importlib
+
+    import ltvm_pkg.update_check as uc
+
+    importlib.reload(uc)
+    assert uc._CONFIG_DIR == tmp_path / ".config" / "ltvm"
+    assert uc._STATE_DIR == tmp_path / ".local" / "state" / "ltvm"
+
+
 def test_default_mode_is_prompt(_config_dir: Path) -> None:
     import ltvm_pkg.update_check as uc
 

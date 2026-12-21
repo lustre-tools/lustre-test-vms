@@ -77,12 +77,12 @@ CHECK_INTERVAL = timedelta(days=7)
 NOTICE_INTERVAL = timedelta(hours=24)
 
 _CONFIG_DIR = (
-    Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ltvm"
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ltvm"
 )
 _CONFIG_FILE = _CONFIG_DIR / "config.json"
 
 _STATE_DIR = (
-    Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     / "ltvm"
 )
 _STATE_FILE = _STATE_DIR / "update_cache.json"
