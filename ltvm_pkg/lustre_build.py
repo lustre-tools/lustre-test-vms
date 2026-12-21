@@ -24,6 +24,7 @@ import os
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1021,6 +1022,48 @@ def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
         pass
 
 
+def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
+    """A source file modified after *since_ns*, if any.  Only files git
+    tracks count: the build writes many others in the tree."""
+    from .staging_sources import tracked_files
+
+    for rel in sorted(tracked_files(lustre_tree) or ()):
+        try:
+            st = (lustre_tree / rel).lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and st.st_mtime_ns > since_ns:
+            return rel
+    return None
+
+
+@contextlib.contextmanager
+def _edits_outdate_output(lustre_tree: Path, since_ns: int) -> Iterator[None]:
+    """Keep make from passing over a source saved during the build.
+
+    An object whose compiler had read the old text can still be written
+    after the save, so it looks up to date.  When a source was edited,
+    the ignored files written since are dated back to *since_ns*, before
+    the edit.  The sources' own times are left alone.
+    """
+    from .staging_sources import _git_ls
+
+    try:
+        yield
+    finally:
+        if _source_edited_since(lustre_tree, since_ns):
+            ignored = ("--others", "--ignored", "--exclude-standard")
+            for rel in _git_ls(lustre_tree, *ignored) or ():
+                path = lustre_tree / rel
+                with contextlib.suppress(OSError):
+                    if path.lstat().st_mtime_ns > since_ns:
+                        os.utime(
+                            path,
+                            ns=(since_ns, since_ns),
+                            follow_symlinks=False,
+                        )
+
+
 def _hit_clock_skew(lustre_tree: Path, since: float) -> bool:
     """configure aborts with "newly created file is older than
     distributed files!" when the host clock steps backwards mid-run
@@ -1735,6 +1778,8 @@ def _build_in_container(
     if not need_reconf and not force:
         # configure is skipped, so it will not bring the version along
         need_reconf = refresh_configured_version(lustre_tree, version)
+    # After the refresh, which touches sources itself.
+    sources_read = time.time_ns()
     if need_reconf:
         # Drop the stamp before any run that will reconfigure: if the
         # build dies between configure and the success-path stamp
@@ -2048,9 +2093,12 @@ fi""")
     # to host root in rootful podman.  We chown the whole tree back to
     # SUDO_USER after the build so the user can git pull, edit, and
     # rerun the build without sudo if they want.
-    with build_budget.slot(
-        "lustre", what=str(lustre_tree), want=jobs
-    ) as build_slot:
+    with (
+        _edits_outdate_output(lustre_tree, sources_read),
+        build_budget.slot(
+            "lustre", what=str(lustre_tree), want=jobs
+        ) as build_slot,
+    ):
         print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
         build_start = time.time()
         skew_retried = False
@@ -2198,7 +2246,15 @@ fi""")
     # in-place rewrite of an existing .ko file under
     # lib/modules/.../extra/ (which doesn't update the staging dir's
     # own mtime) still gets a fresh "newer than this" comparison.
-    (host_staging / ".ltvm-staging-stamp").write_text(kver + "\n")
+    # A source saved while the build ran may have missed its compile, so
+    # the stamp must then be older than it.
+    stamp = host_staging / ".ltvm-staging-stamp"
+    stamp.write_text(kver + "\n")
+    if edited := _source_edited_since(lustre_tree, sources_read):
+        print(
+            f"  {edited} was saved during the build; the next deploy rebuilds"
+        )
+        os.utime(stamp, ns=(sources_read, sources_read))
     # Per-kernel meta so build-image --with-lustre can invalidate its
     # cache when a rebuilt Lustre lands new modules.  Two separate
     # signals, because they answer different questions:
