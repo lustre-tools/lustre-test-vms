@@ -33,20 +33,23 @@ jump is limited to the next tick. On the published kernels that can
 mean a thousand jumps per guest second. Create a new VM with the option
 for longer jumps. Both options default to off.
 
-A single VM queue sets the create and run options together. Each job
-starts a new clock, even if it reuses the previous job's mount. The
-queue saves the setting for resume. For example, to run a few subtests,
-use the following command.
+A queue sets the create and run options together for eligible jobs.
+Each timewarp job starts a new clock, even if it reuses the previous
+job's mount. Clusters and unsupported single VMs run in ordinary time.
+The queue chooses the clock from the job's shape and effective target
+and saves the decision for resume. The dry run labels each job with its
+clock mode. The JSON plan lists eligible shapes in
+`config.timewarp_shapes`.
 
 ```bash
-ltvm suite queue recovery-small --lustre-tree ~/lustre-release \
-        --subtests 'recovery-small=1,4,5' --timewarp
+ltvm suite queue --review --subtests-key split --timewarp --dry-run \
+        --lustre-tree ~/lustre-release
 ```
 
-A queue containing any cluster job is refused. So are a cluster target,
-a member VM of an ltvm cluster and a VM using shared data disks. Do not
-use this with other clients, external targets, or workloads that rely on
-time passing at the same rate as on the host.
+NVMe PI and shared data disks require ordinary time. `suite run
+--timewarp` requires a standalone VM. Do not use timewarp with other
+clients, external targets, or workloads that rely on time passing at
+the same rate as on the host.
 
 ## Build and lifetime
 
@@ -170,15 +173,15 @@ seconds.
 The guest owns cleanup even for a detached run or a failed test.
 Ctrl-C or SIGTERM during the host's wait requests ordinary time while
 the detached suite continues. The separate `suite run --wait --timeout`
-limits the host wait only. A queue timeout requests a clock stop before
-collecting partial results and replacing the VM.
+limits the host wait only. A timewarp job that times out requests a
+clock stop before collecting partial results and replacing the VM.
 
-Stopping a queue saves the stop request for each running attempt before
-contacting the guests. On resume the queue repeats the request, waits
-for the guest to acknowledge it and retries lost contact up to the
-queue's lost VM limit. A cancellation that reserves the run directory
-before launch consumes no attempt. New attempts use the saved queue
-setting.
+Stopping a queue saves the stop request for each running timewarp
+attempt before contacting the guests. On resume the queue repeats the
+request, waits for the guest to acknowledge it and retries lost
+contact up to the queue's lost VM limit. A cancellation that reserves
+the run directory before launch consumes no attempt. Ordinary jobs
+continue when the queue stops. New attempts use the saved plan.
 
 To stop jumps mid-run in the guest, create
 `/root/ltvm-suite/RUN_ID/clock-stop`. The supervisor writes

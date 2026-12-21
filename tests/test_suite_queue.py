@@ -168,7 +168,8 @@ class FakeOps(sq.Ops):
                 "done",
                 rc=s.get("rc", 0),
                 clock_stopped=bool(
-                    self.cfg.get("timewarp") and s.get("clock_stopped", True)
+                    sq.suite_run.is_timewarp_run_id(run_id)
+                    and s.get("clock_stopped", True)
                 ),
             )
         if v == "crash":

@@ -4409,8 +4409,9 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
-        "VMs only, requires the kernel build tree and build container)",
+        help="Skip idle guest time on supported single x86_64 Rocky 9 or 10 "
+        "VMs (requires the kernel build tree and build container). "
+        "Other jobs run in ordinary time",
     )
     sqp.add_argument(
         "--timewarp-budget",
@@ -4420,6 +4421,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --timewarp: guest seconds one setup, subtest or cleanup "
         "may skip before the clock returns to ordinary time (default 1800, "
         "0 for no limit)",
+    )
+    sqp.add_argument(
+        "--timewarp-vcpus",
+        dest="timewarp_vcpus",
+        type=int,
+        metavar="N",
+        help="With --timewarp: vCPUs for the VMs of jobs that run under "
+        "time warp (default --vcpus). 2 uses about a third less host CPU "
+        "than 4 at nearly the same speed, but fewer vCPUs can hide races",
     )
     sqp.add_argument(
         "--short-timeouts",

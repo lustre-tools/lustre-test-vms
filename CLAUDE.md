@@ -2441,8 +2441,15 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
 ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2
+ltvm suite queue --review --subtests-key split --timewarp --dry-run
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
+
+Queue `--timewarp` applies to jobs on supported single x86_64 Rocky 9
+or 10 VMs. Clusters and unsupported single VMs, including NVMe PI
+shapes, use ordinary time. The dry run labels each job with its clock
+mode. Resume keeps the plan, and ordinary jobs still train the
+timing store. The option defaults to off.
 
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
