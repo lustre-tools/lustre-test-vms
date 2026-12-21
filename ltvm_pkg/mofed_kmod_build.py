@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 INNER_SCRIPT = Path(__file__).parent / "mofed-kmod-build-inner.sh"
+# Written beside the RPMs once the inner script has succeeded.
+BUILT_MARKER = ".ltvm-built"
 
 
 def mofed_kmod_dir(tc: TargetConfig, kernel: str | None = None) -> Path:
@@ -140,9 +142,9 @@ def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
         meta, load_meta_safe(tc.meta_path("kernel", kernel))
     ):
         return True
-    # A failed build wipes the RPMs but leaves the matching meta.json,
-    # so the hash alone would report "up to date" over an empty
-    # directory and hand the caller no RPMs while exiting 0.
+    # The RPMs can be gone from under a matching meta.json; the hash
+    # alone would report "up to date" over an empty directory and hand
+    # the caller no RPMs while exiting 0.
     return not any(out_dir.glob("*.rpm"))
 
 
@@ -200,6 +202,11 @@ def build_mofed_kmods(
         return out_dir
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Before the RPMs: a build cut short must not leave the previous
+    # meta.json vouching for part of a set.
+    (out_dir / "meta.json").unlink(missing_ok=True)
+    marker = out_dir / BUILT_MARKER
+    marker.unlink(missing_ok=True)
     # Wipe stale RPMs from a prior incompatible build before we drop
     # new ones in -- otherwise dnf could pick up an old kmod for a
     # mismatched kernel.
@@ -235,12 +242,15 @@ def build_mofed_kmods(
         "--entrypoint",
         "bash",
         container_tag,
-        "/mofed-kmod-build-inner.sh",
+        # Outside the inner script, whose bytes are in every MOFED kmod
+        # input hash.
+        "-c",
+        "bash /mofed-kmod-build-inner.sh"
+        f" && touch /mofed-kmods-out/{BUILT_MARKER}",
     ]
     r = run_podman_with_cleanup(cmd)
     if r.returncode != 0:
-        have_rpms = any(out_dir.glob("*.rpm"))
-        if getattr(r, "cleanup_eof", False) and have_rpms:
+        if getattr(r, "cleanup_eof", False) and marker.exists():
             log.warning(
                 "MOFED kmod build finished but podman cleanup exited %d "
                 "with an EOF (macOS podman-machine socket drop).  RPMs "
