@@ -978,6 +978,10 @@ Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,
 Lustre build and mount settings. A fork-enabled queue prunes templates
 whose builds have changed once no workers use them.
+The cache limit defaults to a quarter of its filesystem size, up to
+128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
+the limit. The queue evicts the least recently used idle templates to
+make room for new templates or to satisfy disk admission.
 
 ### Several suite queues on one host
 

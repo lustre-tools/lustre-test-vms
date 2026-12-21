@@ -576,6 +576,30 @@ def test_cache_copies_a_base_once_when_the_original_cannot_be_linked(
     assert image.read_bytes() == b"base image"
 
 
+def test_cache_reclaims_the_oldest_template_without_a_worker(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
+    vm_state.SOCKETS.mkdir()
+    cache = fork_cache.Cache(tmp_path / "cache")
+    paths = [cache.root / (str(i) * 64) for i in (1, 2, 3)]
+    for i, path in enumerate(paths):
+        path.mkdir(parents=True)
+        (path / vm_fork.RAM).write_bytes(b"a" * 4096)
+        os.utime(path, (i + 1, i + 1))
+    monkeypatch.setenv("LTVM_FORK_CACHE_LIMIT", "8K")
+    worker = cache.lock(paths[0].name, fork_cache.fcntl.LOCK_SH)
+    assert worker is not None
+    with worker:
+        assert set(cache.reclaimable()) == {p / vm_fork.RAM for p in paths[1:]}
+        assert cache.trim() >= 4096
+        assert paths[0].exists() and paths[2].exists()
+        assert not paths[1].exists()
+    assert cache.trim(reclaim=1) >= 4096
+    assert not paths[0].exists()
+    assert paths[2].exists()
+
+
 def test_private_cluster_segments_forward_only_to_their_members(
     tmp_path, monkeypatch
 ):

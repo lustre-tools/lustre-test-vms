@@ -799,3 +799,42 @@ def test_planning_baseline_credits_only_this_queues_files(
         assert not own.get("disk_admitted")
     finally:
         other.release()
+
+
+def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
+    from ltvm_pkg import fork_cache
+
+    q = _queue(tmp_path, [], HookOps({}))
+    q.fork_cache = fork_cache.Cache(tmp_path / "fork-cache")
+    directory = q.fork_cache.root / ("a" * 64)
+    directory.mkdir(parents=True)
+    path = _write(directory / "guest.ram", 8 * M)
+    size = qd.allocated([path])
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.disk = watch
+    q.vm_record("tt-q1", 1)
+    machine = watch.candidate("single", "sanity", name="tt-q1")
+    initial = watch.room(machine)
+    [fs] = initial.filesystems
+    minimum = (
+        initial.floor + initial.guard + fs.owed + initial.need[str(fs.path)]
+    )
+    watch.statvfs = lambda p: _statvfs(
+        minimum + (0 if path.exists() else size)
+    )(p)
+    actual = watch.room(machine)
+    watch.statvfs = lambda p: _statvfs(
+        minimum - 4096 + (0 if path.exists() else size)
+    )(p)
+    before = watch.room(machine)
+    assert actual.ok
+    assert not before.ok
+    assert (
+        watch.planning_baseline().filesystems[0].free
+        == before.filesystems[0].free + size
+    )
+    try:
+        assert watch.admit("tt-q1", "single", "sanity").ok
+        assert not directory.exists()
+    finally:
+        watch.stop()

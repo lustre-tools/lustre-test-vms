@@ -1645,6 +1645,8 @@ class Queue:
         shape = job_shape(job)
         started = time.monotonic()
         cache = self.fork_cache
+        nodes_count, _, memory = suite_shape.size(self.ops.spec(shape))
+        cache.trim(extra=memory * disk_floor.MIB + nodes_count * disk_floor.GIB)
         digest = vm_fork.template_id(key)
         partial = Path(
             tempfile.mkdtemp(prefix=f".new-{digest}-", dir=cache.root)
@@ -1722,6 +1724,7 @@ class Queue:
                     {},
                     cancelled=lambda: self.stopping,
                 )
+                cache.trim()
                 self.log(
                     f"{vm}: fork template ready in {_fmt(template.seconds)} "
                     f"({template.working_mb} MiB for the first launch)"
@@ -1747,11 +1750,13 @@ class Queue:
         with self.lock:
             if self.stopping:
                 return False
-            if digest not in self.templates:
+            if digest not in self.fork_leases:
                 borrowed = self.fork_cache.borrow(digest)
                 if borrowed is None:
                     return False
-                self.templates[digest], self.fork_leases[digest] = borrowed
+                template, lease = borrowed
+                self.templates[digest] = template
+                lease.close()
             self.fork_ready[group] = digest
         return True
 
@@ -1855,10 +1860,16 @@ class Queue:
             if needed:
                 self.log(f"{name}: preparing the fork template for {job['id']}")
                 made = self._prepare_fork(name, job, key)
-            if made and not self.borrow_template(
-                group, self._template_inputs(job)
-            ):
-                raise RuntimeError("prepared template is unavailable")
+            if made:
+                fresh_key = self._template_inputs(job)
+                if not self.borrow_template(group, fresh_key):
+                    final = self.fork_cache.root / vm_fork.template_id(
+                        fresh_key
+                    )
+                    if (final / vm_fork.MANIFEST).exists():
+                        raise RuntimeError("prepared template is unavailable")
+                    with self.lock:
+                        self.fork_pending[group] = (index, job, fresh_key)
         except Retire:
             with self.lock:
                 self.fork_pending[group] = task
@@ -1959,7 +1970,9 @@ class Queue:
                 os.close(writer)
                 os.close(reader)
 
-    def bring_up_fork(self, vm: str, idx: int, job: dict[str, Any]) -> bool:
+    def bring_up_fork(
+        self, vm: str, idx: int, job: dict[str, Any]
+    ) -> bool | None:
         shape = job_shape(job)
         group = job.get("fork_group")
         if not isinstance(group, str):
@@ -1972,6 +1985,18 @@ class Queue:
                 )
                 return False
             template = self.templates[digest]
+            if digest not in self.fork_leases:
+                borrowed = self.fork_cache.borrow(digest)
+                if borrowed is None:
+                    self.fork_ready.pop(group, None)
+                    self.fork_pending[group] = (
+                        self.jobs().index(job) + 1,
+                        job,
+                        template.key,
+                    )
+                    self.resource_dirty = True
+                    return None
+                self.fork_leases[digest] = borrowed[1]
             template.references += 1
             rec = self.vm_record(vm, idx, shape)
             rec["fork_key"] = digest
@@ -2054,6 +2079,10 @@ class Queue:
             template = self.templates.get(key)
             if template is not None and template.references:
                 template.references -= 1
+                if not template.references and (
+                    lease := self.fork_leases.pop(key, None)
+                ):
+                    lease.close()
 
     def close_forks(self) -> None:
         with self.lock:
@@ -3663,11 +3692,13 @@ class Queue:
                         if not self.dynamic():
                             self.unclaim(shape)
                         job = fork_job
-                        if not self.bring_up_fork(vm, idx, job):
+                        restored = self.bring_up_fork(vm, idx, job)
+                        if not restored:
                             with self.lock:
                                 if not self.stopping:
-                                    job.pop("fork_group", None)
-                                    job["fork_fallback"] = True
+                                    if restored is False:
+                                        job.pop("fork_group", None)
+                                        job["fork_fallback"] = True
                                     self.release(job)
                             job = None
                             if self.dynamic():
@@ -5052,6 +5083,8 @@ class DiskWatch:
             ]
         running: list[tuple[Path, int, list[Path]]] = []
         freed: list[tuple[Path, list[Path]]] = []
+        if release_ours and (cache := getattr(q, "fork_cache", None)):
+            freed.append((self.root_dir, cache.reclaimable()))
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -5228,6 +5261,23 @@ class DiskWatch:
             fields.update(base.as_dict())
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
+            cache = getattr(self.q, "fork_cache", None)
+            while not r.ok and cache is not None:
+                short = max(
+                    (
+                        r.floor
+                        + r.guard
+                        + fs.owed
+                        + r.need[str(fs.path)]
+                        - fs.free
+                        for fs in r.filesystems
+                        if self.root_dir in fs.paths
+                    ),
+                    default=0,
+                )
+                if short <= 0 or not cache.trim(reclaim=short):
+                    break
+                r = self.room(self._machine(fields))
             if r.ok:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
