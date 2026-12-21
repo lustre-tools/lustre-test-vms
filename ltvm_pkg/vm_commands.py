@@ -2338,10 +2338,6 @@ def cmd_create(args: argparse.Namespace) -> None:
             whpx.ensure_qemu()
         except whpx.WhpxError as exc:
             die(str(exc))
-        if problem := whpx.qemu_arch_problem(
-            os_arts.arch, whpx.qemu_features()
-        ):
-            die(problem)
 
     wait = getattr(args, "wait", 0) or 0
     waited = _wait_for_disk(
@@ -3672,14 +3668,6 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     if not is_running(vm):
         return _handler_error(
             args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
-        )
-    if vm.backend and "nmi" not in whpx.qemu_features():
-        return _handler_error(
-            args,
-            f"'{args.name}' is a whpx guest on a QEMU that delivers no "
-            f"NMI under WHPX (ltvm's QEMU for Windows does); crash it "
-            f"from inside (ltvm vm crash-collect --trigger)",
-            EXIT_ERROR,
         )
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
     # the aarch64 'virt' machine has no NMI device (QMP inject-nmi replies
@@ -5178,32 +5166,31 @@ def _check_whpx(vms: list[VMInfo]) -> int:
         who = f" ({', '.join(users[:3])})" if users else ""
         print(f"whpx backend{who}: {problem}")
         issues += 1
-    elif "ram-discard" not in whpx.qemu_features():
-        # Not an issue: the site chose this QEMU.
-        print(
-            f"note: whpx guests run {whpx.qemu_binary()}, which cannot give "
-            f"guest memory back to Windows or deliver an NMI; ltvm's own "
-            f"QEMU for Windows can (leave [whpx] qemu unset)"
-        )
     print(
         "note: WSL users who share the Windows interop account can control "
         "each other's WHPX processes and Windows disks. Windows account "
         "permissions are the isolation boundary."
     )
-    selected = Path(whpx.qemu_binary())
+    selected = whpx.qemu_dir()
+    bundle_problem = None
     if not problem:
         if relay_problem := whpx.relay_build_problem():
             print(f"whpx backend: {relay_problem}")
             issues += 1
-        if selected.is_file() and selected.parent != whpx.bundled_qemu_dir():
+        if selected != whpx.bundled_qemu_dir() or selected.exists():
+            bundle_problem = whpx.qemu_bundle_problem(selected)
+        if bundle_problem:
+            print(f"whpx backend: {bundle_problem}")
+            issues += 1
+        elif selected != whpx.bundled_qemu_dir():
             if tls_problem := whpx.qemu_tls_problem():
                 print(f"whpx backend: {tls_problem}")
                 issues += 1
     for vm in vms:
         if not vm.backend:
             continue
-        if not problem and selected.is_file():
-            if launch_problem := whpx.launch_problem(vm):
+        if not problem and not bundle_problem:
+            if launch_problem := whpx.vm_problem(vm):
                 print(f"whpx backend ({vm.name}): {launch_problem}")
                 issues += 1
         if not is_running(vm):

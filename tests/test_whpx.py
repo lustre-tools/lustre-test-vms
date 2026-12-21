@@ -197,19 +197,11 @@ class TestAccel:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "hyperv=off")
-        monkeypatch.setattr(whpx, "qemu_features", _returns({"nested-virt"}))
-        assert whpx.accel() == "whpx,hyperv=off"
+        assert whpx.accel() == "whpx,hyperv=off,snapshot=auto"
         assert (
             whpx.accel(disable_nesting=True)
-            == "whpx,hyperv=off,nested-virt=off"
+            == "whpx,hyperv=off,snapshot=auto,nested-virt=off"
         )
-
-    def test_refuses_disable_nesting_on_older_qemu(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
-        with pytest.raises(whpx.WhpxError, match="--disable-nesting requires"):
-            whpx.accel(disable_nesting=True)
 
 
 class TestQmpEndpoint:
@@ -262,7 +254,7 @@ class TestVmProblem:
         ("fields", "why"),
         [
             ({"arch": "riscv64"}, "does not support riscv64 guests"),
-            ({"shmrdma": "x"}, "no shmrdma"),
+            ({"shmrdma": "x"}, "Windows named pipe"),
             ({"disk_dir": "/home/me/disks"}, "not on a Windows drive"),
             ({"nics": [NicSpec(type="o2ib")]}, "no o2ib NICs"),
             (
@@ -282,12 +274,8 @@ class TestVmProblem:
     ) -> None:
         vm = _vm(arch="aarch64", disable_nesting=True)
         assert whpx.vm_problem(vm) is None
-        assert "aarch64-tcg" in (whpx.launch_problem(vm) or "")
         monkeypatch.setenv("LTVM_WHPX_QEMU", str(store))
         monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "snapshot=off")
-        (store / "qemu-system-aarch64.exe").touch()
-        (store / "LTVM-QEMU").write_text("features=aarch64-tcg\n")
-        assert whpx.launch_problem(vm, incoming=True) is None
         assert whpx.qemu_binary(vm.arch) == str(
             store / "qemu-system-aarch64.exe"
         )
@@ -325,8 +313,8 @@ class TestVmProblem:
             ),
         )
         monkeypatch.setattr(whpx, "host_problem", _returns())
-        monkeypatch.setattr(whpx, "ensure_qemu", _returns())
-        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
+        _bundle(store, whpx.REQUIRED_QEMU_FEATURES - {"aarch64-tcg"})
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(whpx.bundled_qemu_dir()))
         with pytest.raises(SystemExit):
             vm_commands.cmd_create(
                 argparse.Namespace(
@@ -334,34 +322,21 @@ class TestVmProblem:
                 )
             )
         assert (
-            "aarch64 guests require the Windows QEMU bundle"
-            in capsys.readouterr().err
+            "missing required features: aarch64-tcg" in capsys.readouterr().err
         )
 
     @pytest.mark.parametrize("nic_type", ["tcp", "softroce"])
     def test_stream_nic_is_supported(self, store: Path, nic_type: str) -> None:
         assert whpx.vm_problem(_vm(nics=[NicSpec(type=nic_type)])) is None
 
-    @pytest.mark.parametrize("nic_type", ["shmnet", "shmrdma"])
-    def test_shared_nic_needs_feature(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch, nic_type: str
-    ) -> None:
-        vm = _vm(nics=[NicSpec(type=nic_type)])
-        assert "Windows shared RAM" in (whpx.vm_problem(vm) or "")
-        monkeypatch.setattr(whpx, "qemu_features", _returns({"shmrdma"}))
-        assert whpx.vm_problem(vm) is None
-
     @pytest.mark.parametrize(
         ("fields", "message"),
         [
             ({"shmrdma": "auto"}, None),
-            ({"shmrdma": "/tmp/rdma.sock"}, "Unix socket"),
-            ({"nics": [NicSpec.parse("shmnet:/tmp/net.sock")]}, "Unix socket"),
-            ({"nics": [NicSpec.parse("shmnet:queues=2")]}, "one queue pair"),
-            ({"shmrdma": "auto", "numa_nodes": 2}, "single guest RAM section"),
+            ({"shmrdma": "/tmp/rdma.sock"}, "Windows named pipe"),
             (
-                {"shmrdma": "auto", "p2pmem": "64M:near=eth0"},
-                "shared BAR mappings",
+                {"nics": [NicSpec.parse("shmnet:/tmp/net.sock")]},
+                "Windows named pipe",
             ),
             ({"nics": [NicSpec.parse("shmnet")], "p2pmem": "64M"}, None),
         ],
@@ -369,27 +344,16 @@ class TestVmProblem:
     def test_windows_daemon_limits(
         self,
         store: Path,
-        monkeypatch: pytest.MonkeyPatch,
         fields: dict[str, Any],
         message: str | None,
     ) -> None:
-        monkeypatch.setattr(whpx, "qemu_features", _returns({"shmrdma"}))
         why = whpx.vm_problem(_vm(**fields))
         if message is None:
             assert why is None
         else:
             assert why and message in why
 
-    def test_windows_shared_features(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            whpx,
-            "qemu_features",
-            _returns(
-                {"shmrdma", "shmrdma-regions", "shmnet-mq", "shmrdma-control"}
-            ),
-        )
+    def test_windows_shared_features(self, store: Path) -> None:
         vm = _vm(
             shmrdma="auto",
             numa_nodes=8,
@@ -476,17 +440,12 @@ class TestPlacement:
         ]
         monkeypatch.setattr(whpx_placement, "topology", _returns((2, cpus)))
         vm = _vm(host_node=2)
-        assert "win32-numa" in (whpx.vm_problem(vm) or "")
-        assert whpx.memory_node(vm, frozenset()) == -1
-        features = frozenset({"win32-numa"})
-        monkeypatch.setattr(whpx, "qemu_features", _returns(features))
         assert whpx.vm_problem(vm) is None
         assert "no supported NUMA node 1" in (
             whpx.vm_problem(_vm(host_node=1)) or ""
         )
-        assert whpx.memory_node(vm, features) == 2
-        assert whpx.machine(vm, features) == "q35,memory-backend=ram0"
-        assert whpx.machine(_vm(host_node=2, numa_nodes=2), features) == "q35"
+        assert whpx.machine(vm) == "q35,memory-backend=ram0"
+        assert whpx.machine(_vm(host_node=2, numa_nodes=2)) == "q35"
         args = qemu_run.smp_args(
             4,
             1024,
@@ -603,15 +562,6 @@ class TestHostProblem:
         problem = whpx.host_problem()
         assert problem and "is not on a Windows drive" in problem
 
-    def test_names_a_missing_qemu(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(whpx, "is_wsl2", _returns(True))
-        monkeypatch.setenv("LTVM_WHPX_STORE", "/mnt/c/ltvm")
-        monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/no-such-qemu")
-        problem = whpx.host_problem()
-        assert problem and "no Windows QEMU at /mnt/c/no-such-qemu" in problem
-
     def test_nat_explains_unreachable_listeners_at_start_and_in_doctor(
         self,
         store: Path,
@@ -625,17 +575,26 @@ class TestHostProblem:
             "Windows QMP and the switch uplink listen on Windows 127.0.0.1"
         )
         with pytest.raises(whpx.WhpxError, match=message):
-            qemu_run.prepare_whpx_launch(_vm(), incoming=False)
+            qemu_run.prepare_whpx_launch(_vm())
         assert vm_commands._check_whpx([]) == 1
         assert message in capsys.readouterr().out
 
 
-def _bundle(store: Path, features: str = "ram-discard nmi") -> Path:
+def _bundle(
+    store: Path, features: frozenset[str] = whpx.REQUIRED_QEMU_FEATURES
+) -> Path:
     """A stand-in for ltvm's unpacked QEMU for Windows."""
     bundle = store / f"qemu-{whpx.QEMU_VERSION}"
     bundle.mkdir()
-    (bundle / "qemu-system-x86_64.exe").write_text("")
-    (bundle / "LTVM-QEMU").write_text(f"version=1\nfeatures={features}\n")
+    for name in (
+        "qemu-system-x86_64.exe",
+        "qemu-system-aarch64.exe",
+        "shmrdmad.exe",
+    ):
+        (bundle / name).touch()
+    (bundle / "LTVM-QEMU").write_text(
+        f"version=1\nbuild-id=test-build\nfeatures={' '.join(sorted(features))}\n"
+    )
     return bundle
 
 
@@ -646,20 +605,45 @@ class TestQemuChoice:
     ) -> None:
         monkeypatch.delenv("LTVM_WHPX_QEMU")
 
-    def test_the_bundle_once_fetched(self, store: Path) -> None:
-        assert whpx.qemu_dir() == Path(whpx.DEFAULT_QEMU)
-        assert whpx.qemu_features() == frozenset()
+    def test_uses_the_pinned_bundle(self, store: Path) -> None:
+        assert whpx.qemu_dir() == whpx.bundled_qemu_dir()
+        assert not whpx.qemu_dir().exists()
         bundle = _bundle(store)
+        whpx.ensure_qemu()
         assert whpx.qemu_dir() == bundle
-        assert whpx.qemu_features() == {"ram-discard", "nmi"}
+        assert whpx.qemu_build_id() == "test-build"
 
-    def test_the_sites_qemu_wins(
+    def test_accepts_a_compatible_local_build(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _bundle(store)
-        monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/d/qemu")
-        assert whpx.qemu_dir() == Path("/mnt/d/qemu")
-        assert whpx.qemu_features() == frozenset()
+        other = store / "local"
+        _bundle(store).rename(other)
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(other))
+        whpx.ensure_qemu()
+        assert whpx.qemu_dir() == other
+
+    def test_local_build_reports_all_missing_features(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        local = _bundle(
+            store, whpx.REQUIRED_QEMU_FEATURES - {"nmi", "snapshot"}
+        )
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(local))
+        with pytest.raises(
+            whpx.WhpxError, match="missing required features: nmi, snapshot"
+        ):
+            whpx.ensure_qemu()
+
+    def test_refuses_unmarked_qemu(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = _bundle(store)
+        (bundle / "LTVM-QEMU").unlink()
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(bundle))
+        with pytest.raises(
+            whpx.WhpxError, match="missing required features: aarch64-tcg"
+        ):
+            whpx.ensure_qemu()
 
     def test_fetch_checks_the_sum(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -673,7 +657,6 @@ class TestQemuChoice:
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         monkeypatch.setattr(whpx.subprocess, "run", curl)
-        monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(store / "none"))
         with pytest.raises(whpx.WhpxError, match="checksum mismatch"):
             whpx.ensure_qemu()
         assert not whpx.bundled_qemu_dir().exists()
@@ -689,21 +672,14 @@ class TestQemuChoice:
             raise subprocess.TimeoutExpired(cmd, timeout)
 
         monkeypatch.setattr(whpx.subprocess, "run", curl)
-        monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(store / "none"))
         with pytest.raises(whpx.WhpxError, match="download.*timed out"):
             whpx.ensure_qemu()
         assert list(store.iterdir()) == [store / "overlays"]
 
-    def test_page_reporting_follows_the_qemu(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    def test_page_reporting_on_private_and_shared_ram(
+        self, store: Path
     ) -> None:
-        assert not page_reporting.wanted(_vm(page_reporting=True))
-        _bundle(store)
         assert page_reporting.wanted(_vm())
-        assert not page_reporting.wanted(_vm(shmrdma="auto"))
-        monkeypatch.setattr(
-            whpx, "qemu_features", _returns({"ram-discard", "shmrdma-reclaim"})
-        )
         assert page_reporting.wanted(_vm(shmrdma="auto"))
         vm = _vm(guest_reclaim=True)
         assert guest_reclaim.wanted(vm)
@@ -714,17 +690,14 @@ class TestQemuChoice:
 
 
 class TestWindowsMemory:
-    def test_disk_backing_requires_feature_and_a_windows_directory(
+    def test_disk_backing_requires_a_windows_directory(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LTVM_WHPX_RAM_DIR", str(store))
-        with pytest.raises(whpx.WhpxError, match="requires QEMU"):
-            whpx.file_ram_dir(frozenset())
-        features = frozenset({"file-backed-ram"})
         with pytest.raises(whpx.WhpxError, match="Windows directory"):
-            whpx.file_ram_dir(features)
+            whpx.file_ram_dir()
         monkeypatch.setattr(whpx, "on_windows_drive", _returns(True))
-        assert whpx.file_ram_dir(features) == store
+        assert whpx.file_ram_dir() == store
 
     def test_disk_backed_ram_keeps_startup_and_bar_commit(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -1288,23 +1261,9 @@ class TestFeatureGates:
         assert core.stat().st_mode & 0o200
         assert not staging.exists()
 
-    @pytest.mark.parametrize("snapshot", [False, True])
-    def test_memory_snapshot_feature(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch, snapshot: bool
-    ) -> None:
-        features = frozenset({"snapshot"} if snapshot else set())
-        monkeypatch.setattr(whpx, "qemu_features", _returns(features))
-        monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
-
-        assert bool(mem_snapshot.unsupported(_vm())) is not snapshot
-        assert ("snapshot=auto" in whpx.accel()) is snapshot
-
     def test_snapshot_opt_out(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(
-            whpx, "qemu_features", _returns(frozenset({"snapshot"}))
-        )
         monkeypatch.setenv("LTVM_WHPX_ACCEL_OPTIONS", "snapshot=off,hyperv=off")
 
         assert whpx.accel() == "whpx,snapshot=off,hyperv=off"
@@ -1313,11 +1272,6 @@ class TestFeatureGates:
     def test_only_a_snapshot_queue_opts_out_of_pmu_automatically(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(
-            whpx,
-            "qemu_features",
-            _returns(frozenset({"snapshot", "snapshot-pmu"})),
-        )
         monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
         monkeypatch.delenv(whpx.SNAPSHOT_QUEUE_ENV, raising=False)
         assert whpx.accel() == "whpx,snapshot=auto"
@@ -1338,14 +1292,7 @@ class TestFeatureGates:
         )
         assert vm_commands.run_state(vm) == "running"
 
-    def test_snapshot_device_support(
-        self, store: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            whpx,
-            "qemu_features",
-            _returns(frozenset({"snapshot", "ivshmem-plain"})),
-        )
+    def test_snapshot_device_support(self, store: Path) -> None:
         assert mem_snapshot.unsupported(_vm(pin=True, p2pmem="64M")) == []
         assert (
             "ivshmem on shared memory"
@@ -1399,9 +1346,6 @@ class TestFeatureGates:
         responses["qom-list"] = []
         assert mem_snapshot._version_problems([vm], {vm.name: effective}) == []
 
-        monkeypatch.setattr(
-            whpx, "qemu_features", _returns(frozenset({"snapshot-pmu"}))
-        )
         responses["qom-get"] = False
         responses["whpx-guest-pmu"] = True
 
@@ -1664,14 +1608,6 @@ class TestLaunch:
         mode = getattr(request, "param", False)
         incoming = mode is True
         file_ram = mode == "file"
-        features = {"ivshmem-plain"}
-        if incoming:
-            features.add("snapshot")
-        elif mode == "sparse-zeroes":
-            features.add("win32-file-sparse-zeroes")
-        monkeypatch.setattr(
-            whpx, "qemu_features", _returns(frozenset(features))
-        )
         monkeypatch.delenv("LTVM_WHPX_ACCEL_OPTIONS", raising=False)
 
         def start(
@@ -1731,7 +1667,7 @@ class TestLaunch:
             monkeypatch.setattr(
                 whpx, "file_ram_dir", _returns(Path("/mnt/c/ram,files"))
             )
-        plan = qemu_run.prepare_whpx_launch(vm, incoming=incoming)
+        plan = qemu_run.prepare_whpx_launch(vm)
         qemu_run._start_qemu_whpx(
             vm, plan, "C:/store/guest/s", incoming=incoming
         )
@@ -1741,7 +1677,7 @@ class TestLaunch:
         vm, argv = launched
         assert argv[0] == "/mnt/c/qemu/qemu-system-x86_64.exe"
         assert argv[argv.index("-machine") + 1] == "q35"
-        assert argv[argv.index("-accel") + 1] == "whpx"
+        assert argv[argv.index("-accel") + 1] == "whpx,snapshot=auto"
         assert "-incoming" not in argv
         assert argv[argv.index("-kernel") + 1] == "C:/s/kernels/vmlinuz-1"
         assert argv[argv.index("-qmp") + 1] == (
@@ -1816,19 +1752,6 @@ class TestLaunch:
         assert "memory-backend-ram,id=p2pmem0,size=64M" in argv
         assert "ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0,master=on" in argv
 
-    def test_p2pmem_requires_build_feature(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setattr(whpx, "host_problem", _returns(None))
-        monkeypatch.setattr(whpx, "ensure_qemu", _returns(None))
-        monkeypatch.setattr(whpx, "qemu_features", _returns(frozenset()))
-        with pytest.raises(
-            whpx.WhpxError,
-            match="--p2pmem requires WHPX QEMU with ivshmem-plain",
-        ):
-            qemu_run.prepare_whpx_launch(_vm(p2pmem="64M"), incoming=False)
-
     def test_shared_preparation_does_not_take_launch_lock(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1857,7 +1780,7 @@ class TestLaunch:
 
         def prepare(*_args: Any, **_kwargs: Any) -> qemu_run.WhpxLaunch:
             step("prepare", False)()
-            return qemu_run.WhpxLaunch("whpx", frozenset(), "", "", [], "", {})
+            return qemu_run.WhpxLaunch("whpx", "", "", [], "", {})
 
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
@@ -2018,9 +1941,10 @@ class TestDoctor:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         vm = _vm(p2pmem="64M", backend_qmp_tls=".co1-single.qmp-missing")
-        executable = store / "qemu-system-x86_64.exe"
-        executable.touch()
-        monkeypatch.setenv("LTVM_WHPX_QEMU", str(store))
+        local = store / "local-qemu"
+        _bundle(store).rename(local)
+        executable = local / "qemu-system-x86_64.exe"
+        monkeypatch.setenv("LTVM_WHPX_QEMU", str(local))
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
         monkeypatch.setattr(vm_commands, "is_running", _returns(True))
         commands = []
@@ -2041,11 +1965,10 @@ class TestDoctor:
 
         monkeypatch.setattr(whpx.shutil, "which", _returns("/usr/bin/cc"))
         monkeypatch.setattr(whpx.subprocess, "run", run)
-        assert vm_commands._check_whpx([vm]) == 4
+        assert vm_commands._check_whpx([vm]) == 3
         out = capsys.readouterr().out
         assert "OpenSSL development headers and libcrypto" in out
         assert "needs GnuTLS" in out
-        assert "--p2pmem requires WHPX QEMU with ivshmem-plain" in out
         assert "missing or unreadable QMP credentials" in out
         assert "server-key.pem" in out
         assert len(commands) == 2

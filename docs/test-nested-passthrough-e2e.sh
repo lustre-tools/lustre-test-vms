@@ -71,7 +71,7 @@ mkdir -p "$WORK"
 echo "[1/7] preflight"
 command -v sshpass >/dev/null || { echo "need sshpass on host"; exit 1; }
 if [[ "$BACKEND" == whpx ]]; then
-    NESTED_PCI_NEEDS_MMIO=1 nested_whpx_start 8G
+    nested_whpx_start 8G
 else
     QEMU_BIN=$(nested_qemu_bin)
     QEMU="$QEMU_BIN/qemu-system-x86_64"

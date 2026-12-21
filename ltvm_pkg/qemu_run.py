@@ -1867,7 +1867,7 @@ def launch_qemu(
         from . import disk_reserve
 
         try:
-            prepared = whpx_launch or prepare_whpx_launch(vm, incoming=incoming)
+            prepared = whpx_launch or prepare_whpx_launch(vm)
         except (OSError, whpx.WhpxError) as exc:
             die(f"{vm.name}: {exc}")
         deadline = time.monotonic() + wait_seconds
@@ -2745,7 +2745,6 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
 @dataclass(frozen=True)
 class WhpxLaunch:
     accel: str
-    features: frozenset[str]
     boot_args: str
     kernel: str
     disk_args: list[str]
@@ -2754,11 +2753,11 @@ class WhpxLaunch:
     ram_dir: Path | None = None
 
 
-def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
+def prepare_whpx_launch(vm: VMInfo) -> WhpxLaunch:
     if problem := whpx.host_problem():
         raise whpx.WhpxError(problem)
     whpx.ensure_qemu()
-    if problem := whpx.launch_problem(vm, incoming=incoming):
+    if problem := whpx.vm_problem(vm):
         raise whpx.WhpxError(problem)
     if vm.shared_ram:
         _shmrdma_preflight(vm)
@@ -2778,16 +2777,14 @@ def prepare_whpx_launch(vm: VMInfo, *, incoming: bool) -> WhpxLaunch:
         sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
     }
     whpx.prepare_memory_check()
-    features = whpx.qemu_features()
     return WhpxLaunch(
         whpx.accel(disable_nesting=vm.disable_nesting, arch=vm.arch),
-        features,
         boot_args,
         kernel,
         disk_args,
         standalone_pipe,
         shm_endpoints,
-        whpx.file_ram_dir(features),
+        whpx.file_ram_dir(),
     )
 
 
@@ -2801,7 +2798,7 @@ def _start_qemu_whpx(
     from . import p2pmem, whpx_placement
     from .vm_commands import qmp_execute
 
-    features, shm_endpoints = plan.features, plan.shm_endpoints
+    shm_endpoints = plan.shm_endpoints
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     backend = "memory-backend-win32-shared"
     ram_options = ""
@@ -2811,10 +2808,7 @@ def _start_qemu_whpx(
 
     def shm_device(socket: str) -> str:
         pipe, pid = shm_endpoints[socket]
-        device = f"virtio-win32-shm-pci,pipe={pipe},daemon-pid={pid}"
-        if "shmrdma-regions" not in features:
-            device += ",memdev=ram0"
-        return device
+        return f"virtio-win32-shm-pci,pipe={pipe},daemon-pid={pid}"
 
     shared_bar = bool(vm.p2pmem and p2pmem.rdma_nics(vm.shmrdma, vm.nics))
     p2p = p2pmem.qemu_plan(
@@ -2829,7 +2823,7 @@ def _start_qemu_whpx(
         "-name",
         vm.name,
         "-machine",
-        whpx.machine(vm, features, plan.ram_dir),
+        whpx.machine(vm, plan.ram_dir),
         "-accel",
         plan.accel,
         "-cpu",
@@ -2841,11 +2835,11 @@ def _start_qemu_whpx(
             vm.numa_dist,
             shared=bool(shm_endpoints),
             shared_backend=backend,
-            host_node=whpx.memory_node(vm, features),
+            host_node=vm.host_node,
             host_policy="preferred",
             ram_backend=backend if ram_options else "memory-backend-ram",
             ram_options=ram_options,
-            ram_id=whpx.memory_id(vm, features),
+            ram_id=whpx.memory_id(vm),
         ),
         *(p2p.args if p2p else []),
         "-kernel",
@@ -2880,9 +2874,10 @@ def _start_qemu_whpx(
     for idx, nic, _tap, mac in vm.extra_nics():
         if nic.on_switch:
             tso = "on" if nic.tso else "off"
-            device = f"{shm_device(nic.socket)},id=shmnet{idx},net=on,mac={mac},tso={tso}"
-            if "shmnet-mq" in features:
-                device += f",queues={nic.queues}"
+            device = (
+                f"{shm_device(nic.socket)},id=shmnet{idx},net=on,mac={mac},tso={tso},"
+                f"queues={nic.queues}"
+            )
             qemu_args += ["-device", device]
             if nic.type == "shmrdma":
                 qemu_args += [
@@ -2913,7 +2908,7 @@ def _start_qemu_whpx(
         qemu_args += ["-incoming", "defer"]
     _prepare_log(vm)
     shm_control = ("", "")
-    if shm_endpoints and "shmrdma-control" in features:
+    if shm_endpoints:
         shm_control = (
             str((whpx.qemu_dir() / "shmrdmad.exe").resolve()),
             shm_endpoints.get("", ("", 0))[0],

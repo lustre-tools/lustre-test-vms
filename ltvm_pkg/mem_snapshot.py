@@ -155,10 +155,9 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     from .vm_state import qemu_machine_for_arch
 
     windows = vm.backend == whpx.BACKEND
-    features = whpx.qemu_features() if windows else frozenset()
     result = {
         "machine": (
-            whpx.machine(vm, features, whpx.file_ram_dir(features))
+            whpx.machine(vm, whpx.file_ram_dir())
             if windows
             else qemu_machine_for_arch(vm.arch or "x86_64")
         ),
@@ -228,16 +227,13 @@ def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
     why = []
     windows = vm.backend == whpx.BACKEND
-    features = whpx.qemu_features() if windows else frozenset()
-    if windows and not whpx.uses_tcg(vm.arch):
-        if "snapshot" not in features:
-            why.append(
-                "a whpx guest whose Windows QEMU lacks the snapshot feature"
-            )
-        elif "snapshot=off" in whpx.accel(
-            disable_nesting=vm.disable_nesting
-        ).split(","):
-            why.append("a whpx guest with snapshots disabled in accel_options")
+    if (
+        windows
+        and not whpx.uses_tcg(vm.arch)
+        and "snapshot=off"
+        in whpx.accel(disable_nesting=vm.disable_nesting).split(",")
+    ):
+        why.append("a whpx guest with snapshots disabled in accel_options")
     transport = "Windows shared section" if windows else "vhost-user"
     if vm.shmrdma:
         why.append(f"a shmrdma device ({transport}, state in shmrdmad)")
@@ -246,11 +242,8 @@ def unsupported(vm: VMInfo) -> list[str]:
         why.append(
             f"shmrdmad NICs {', '.join(on_switch)} ({transport}, state in shmrdmad)"
         )
-    if vm.p2pmem:
-        if not windows or vm.shared_ram:
-            why.append("--p2pmem (ivshmem on shared memory)")
-        elif "ivshmem-plain" not in features:
-            why.append("--p2pmem (Windows QEMU lacks ivshmem-plain)")
+    if vm.p2pmem and (not windows or vm.shared_ram):
+        why.append("--p2pmem (ivshmem on shared memory)")
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
     if passthrough:
         why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
@@ -543,13 +536,10 @@ def _version_problems(
                     "qom-get",
                     {"path": "/machine", "property": "whpx-snapshot"},
                 ):
-                    if (
-                        "snapshot-pmu" in whpx.qemu_features()
-                        and qmp.default_qmp(
-                            vm,
-                            "qom-get",
-                            {"path": "/machine", "property": "whpx-guest-pmu"},
-                        )
+                    if qmp.default_qmp(
+                        vm,
+                        "qom-get",
+                        {"path": "/machine", "property": "whpx-guest-pmu"},
                     ):
                         out.append(
                             f"{vm.name}: WHPX cannot save the guest performance monitor; "
@@ -1087,7 +1077,7 @@ def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, WhpxLaunch]:
         if vm.backend != whpx.BACKEND:
             continue
         try:
-            plan = prepare_whpx_launch(vm, incoming=True)
+            plan = prepare_whpx_launch(vm)
             _prepare_log(vm)
             active = is_running(vm)
             monitors = [False] if host_dump.kdump_wanted(vm) else [False, True]

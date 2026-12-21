@@ -315,7 +315,7 @@ and cannot use these features.
 
 ### Windows (WHPX)
 
-Use a Windows QEMU bundle with `shmrdma` in `LTVM-QEMU` and its
+Use ltvm's Windows QEMU bundle and its
 matching `shmrdmad.exe`. The WHPX launch path starts a daemon for the
 user and bundle automatically. It logs under the WHPX store's `log/`
 and exits on its next 30-second idle check after the VMs disconnect. Management NICs still connect to

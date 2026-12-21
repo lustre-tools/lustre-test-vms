@@ -236,7 +236,6 @@ def _isolate_user_state(
             monkeypatch.delenv(var)
     monkeypatch.delenv("LTVM_BACKEND", raising=False)
     monkeypatch.setattr(whpx, "DEFAULT_STORE", str(root / "whpx"))
-    monkeypatch.setattr(whpx, "DEFAULT_QEMU", str(root / "qemu"))
     # Memory snapshots: destroy deletes a VM's, so never the host's.
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(root / "snapshots"))
     # Whether the host has /dev/vhost-net must not change QEMU's args;

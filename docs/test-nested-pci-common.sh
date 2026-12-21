@@ -35,7 +35,6 @@ nested_whpx_start() {
     (
         cd "$REPO"
         python3 - "${args[@]}" <<'PY'
-import os
 import runpy
 import sys
 from pathlib import Path
@@ -47,12 +46,6 @@ from ltvm_pkg.vm_state import SOCKETS
 # the image, IP reservation, switch connection and Windows process.
 if (SOCKETS / f"{sys.argv[2]}.info").exists():
     sys.exit(f"outer VM {sys.argv[2]} already exists")
-if os.environ.get("NESTED_PCI_NEEDS_MMIO") == "1":
-    if problem := whpx.host_problem():
-        sys.exit(problem)
-    whpx.ensure_qemu()
-    if "nested-mmio" not in whpx.qemu_features():
-        sys.exit("the WHPX outer VM needs a QEMU build with nested-mmio")
 start = whpx.start
 
 def start_with_pci(vm, argv, log, **kwargs):

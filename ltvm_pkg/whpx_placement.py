@@ -160,8 +160,6 @@ def host_node_problem(node: int) -> str | None:
         return None
     if node >= 128 or node not in {cpu.node for cpu in cpus}:
         return f"--host-node {node}: Windows has no supported NUMA node {node} with CPUs"
-    if "win32-numa" not in whpx.qemu_features():
-        return f"--host-node {node}: the Windows QEMU bundle needs win32-numa"
     return None
 
 

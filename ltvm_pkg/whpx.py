@@ -61,7 +61,6 @@ MACHINE = "q35"
 SNAPSHOT_QUEUE_ENV = "LTVM_WHPX_SNAPSHOT_QUEUE"
 
 DEFAULT_STORE = "/mnt/c/ltvm"
-DEFAULT_QEMU = "/mnt/c/Program Files/qemu"
 DEFAULT_SWITCH_PORT = 44900
 DEFAULT_QMP_BASE = 44000
 
@@ -70,9 +69,9 @@ DEFAULT_QMP_BASE = 44000
 # Built and packed by build-qemu.sh there and published as the GitHub
 # release qemu-windows-<version>; bump this and the zip's sha256 with a
 # new one.
-QEMU_VERSION = "11.2.0-5"
+QEMU_VERSION = "11.2.0-6"
 _QEMU_SHA256 = (
-    "c8628fc5f0c2edd607122326a9ba0d3d17349dd4d7e7a62a5cb4a950450fb91c"
+    "9f6b261110d4ffd2dd3d85f1342ddeacc3c602c2e56427faa76ebe9e83abd38b"
 )
 _QEMU_ASSET = f"qemu-{QEMU_VERSION}-windows-x86_64.zip"
 _QEMU_URL = (
@@ -80,6 +79,15 @@ _QEMU_URL = (
     f"qemu-windows-{QEMU_VERSION}/{_QEMU_ASSET}"
 )
 _QEMU_EXE = "qemu-system-x86_64.exe"
+_ARM_QEMU_EXE = "qemu-system-aarch64.exe"
+REQUIRED_QEMU_FEATURES = frozenset(
+    (
+        "ram-discard nmi ivshmem-plain nested-virt nested-mmio snapshot "
+        "snapshot-pmu shmrdma pause-clock direct-file-io shmrdma-regions "
+        "shmrdma-reclaim shmnet-mq shmrdma-control freeze-failover "
+        "aarch64-tcg win32-numa file-backed-ram"
+    ).split()
+)
 
 # What a guest charges Windows beyond its -m (QEMU itself, firmware,
 # device memory), and what a start leaves free for everything else.
@@ -132,24 +140,13 @@ def accel(*, disable_nesting: bool = False, arch: str = "x86_64") -> str:
         return "tcg"
     extra = _setting("LTVM_WHPX_ACCEL_OPTIONS", "accel_options", "")
     options = extra.split(",") if extra else []
-    features = qemu_features()
-    if "snapshot" in features and not any(
-        option.startswith("snapshot=") for option in options
-    ):
+    if not any(option.startswith("snapshot=") for option in options):
         options.append("snapshot=auto")
-    if (
-        "snapshot-pmu" in features
-        and os.environ.get(SNAPSHOT_QUEUE_ENV) == "1"
-        and not any(
-            option.startswith("snapshot-disable-pmu=") for option in options
-        )
+    if os.environ.get(SNAPSHOT_QUEUE_ENV) == "1" and not any(
+        option.startswith("snapshot-disable-pmu=") for option in options
     ):
         options.append("snapshot-disable-pmu=on")
     if disable_nesting:
-        if "nested-virt" not in features:
-            raise WhpxError(
-                "--disable-nesting requires WHPX QEMU with nested-virt"
-            )
         options.append("nested-virt=off")
     return ",".join([BACKEND, *options])
 
@@ -179,46 +176,33 @@ def bundled_qemu_dir() -> Path:
 
 
 def qemu_dir() -> Path:
-    """The directory of the QEMU to run: the one the site names, else
-    ltvm's own once fetched, else a QEMU installed on Windows."""
+    """The selected Windows QEMU directory."""
     explicit = _setting("LTVM_WHPX_QEMU", "qemu", "")
-    if explicit:
-        return Path(explicit)
-    bundled = bundled_qemu_dir()
-    if (bundled / _QEMU_EXE).exists():
-        return bundled
-    return Path(DEFAULT_QEMU)
+    return Path(explicit) if explicit else bundled_qemu_dir()
 
 
 def qemu_binary(arch: str = "x86_64") -> str:
-    exe = "qemu-system-aarch64.exe" if uses_tcg(arch) else _QEMU_EXE
-    return str(qemu_dir() / exe)
+    return str(qemu_dir() / (_ARM_QEMU_EXE if uses_tcg(arch) else _QEMU_EXE))
 
 
-def memory_node(vm: vm_state.VMInfo, features: frozenset[str]) -> int:
-    return vm.host_node if "win32-numa" in features else -1
-
-
-def memory_id(vm: vm_state.VMInfo, features: frozenset[str]) -> str:
-    if vm.shared_ram or memory_node(vm, features) >= 0:
+def memory_id(vm: vm_state.VMInfo) -> str:
+    if vm.shared_ram or vm.host_node >= 0:
         return "ram0"
     return "mach-virt.ram" if uses_tcg(vm.arch) else "pc.ram"
 
 
-def machine(
-    vm: vm_state.VMInfo, features: frozenset[str], ram_dir: Path | None = None
-) -> str:
+def machine(vm: vm_state.VMInfo, ram_dir: Path | None = None) -> str:
     model = "virt,gic-version=max" if uses_tcg(vm.arch) else MACHINE
     if vm.numa_nodes <= 1 and (
-        ram_dir is not None or vm.shared_ram or memory_node(vm, features) >= 0
+        ram_dir is not None or vm.shared_ram or vm.host_node >= 0
     ):
-        model += f",memory-backend={memory_id(vm, features)}"
+        model += f",memory-backend={memory_id(vm)}"
     return model
 
 
-def _qemu_marker() -> dict[str, str]:
+def _qemu_marker(directory: Path) -> dict[str, str]:
     try:
-        lines = (qemu_dir() / "LTVM-QEMU").read_text().splitlines()
+        lines = (directory / "LTVM-QEMU").read_text().splitlines()
     except (OSError, UnicodeError):
         return {}
     return {
@@ -229,50 +213,53 @@ def _qemu_marker() -> dict[str, str]:
     }
 
 
-def qemu_features() -> frozenset[str]:
-    """The ltvm features listed by the selected Windows QEMU."""
-    return frozenset(_qemu_marker().get("features", "").split())
-
-
 def qemu_build_id() -> str:
-    return _qemu_marker().get("build-id", "")
+    return _qemu_marker(qemu_dir()).get("build-id", "")
+
+
+def qemu_bundle_problem(directory: Path) -> str | None:
+    marker = _qemu_marker(directory)
+    missing = REQUIRED_QEMU_FEATURES.difference(
+        marker.get("features", "").split()
+    )
+    problems = []
+    if missing:
+        problems.append(
+            f"LTVM-QEMU is missing required features: {', '.join(sorted(missing))}"
+        )
+    if not marker.get("build-id"):
+        problems.append("LTVM-QEMU is missing build-id")
+    files = [
+        name
+        for name in (_QEMU_EXE, _ARM_QEMU_EXE, "shmrdmad.exe")
+        if not (directory / name).is_file()
+    ]
+    if files:
+        problems.append(f"missing files: {', '.join(files)}")
+    if problems:
+        return f"Incompatible Windows QEMU bundle at {directory}. " + ". ".join(
+            problems
+        )
+    return None
 
 
 def ensure_qemu() -> None:
-    """Fetch ltvm's QEMU for Windows into the store, once.
-
-    Not when the site names a QEMU.  If the download fails and Windows
-    has a QEMU installed, that one is used, without the features above.
-    """
-    explicit = _setting("LTVM_WHPX_QEMU", "qemu", "")
-    if explicit:
-        path = Path(explicit)
-        if path.parent == store() and path.name.startswith("qemu-"):
-            with _lock("qemu"):
-                if not (path / _QEMU_EXE).is_file():
-                    raise WhpxError(f"no Windows QEMU in {path}")
-                _touch(path)
-        return
-    dest = bundled_qemu_dir()
-    with _lock("qemu"):
-        if (dest / _QEMU_EXE).exists():
-            _touch(dest)
-            return
-        try:
-            _fetch_qemu(dest)
-            _touch(dest)
-        except (WhpxError, OSError, zipfile.BadZipFile) as e:
-            if not (Path(DEFAULT_QEMU) / _QEMU_EXE).exists():
+    """Resolve and validate the Windows QEMU bundle before launch."""
+    dest = qemu_dir()
+    explicit = bool(_setting("LTVM_WHPX_QEMU", "qemu", ""))
+    managed = dest.parent == store() and dest.name.startswith("qemu-")
+    with _lock("qemu") if managed else contextlib.nullcontext():
+        if not explicit and not dest.exists():
+            try:
+                _fetch_qemu(dest)
+            except (WhpxError, OSError, zipfile.BadZipFile) as exc:
                 raise WhpxError(
-                    f"could not fetch ltvm's QEMU for Windows: {e}"
-                ) from e
-            print(
-                f"warning: could not fetch ltvm's QEMU for Windows ({e}); "
-                f"using {DEFAULT_QEMU}, which cannot give guest memory "
-                f"back to Windows or deliver an NMI",
-                file=sys.stderr,
-            )
-            return
+                    f"could not fetch ltvm's QEMU for Windows: {exc}"
+                ) from exc
+        elif problem := qemu_bundle_problem(dest):
+            raise WhpxError(problem)
+        if managed:
+            _touch(dest)
 
 
 def _fetch_qemu(dest: Path) -> None:
@@ -308,6 +295,8 @@ def _fetch_qemu(dest: Path) -> None:
             )
         with zipfile.ZipFile(archive) as z:
             z.extractall(staging)
+        if problem := qemu_bundle_problem(staging):
+            raise WhpxError(problem)
         os.replace(staging, dest)
     finally:
         with contextlib.suppress(OSError):
@@ -397,9 +386,6 @@ def host_problem() -> str | None:
             f"the whpx store, {store()}, is not on a Windows drive "
             f"(/mnt/<letter>/...)"
         )
-    explicit = _setting("LTVM_WHPX_QEMU", "qemu", "")
-    if explicit and not Path(qemu_binary()).exists():
-        return f"no Windows QEMU at {qemu_binary()} ([whpx] qemu)"
     if not shutil.which("powershell.exe"):
         return "powershell.exe is not on PATH (is WSL interop off?)"
     if not shutil.which("openssl"):
@@ -428,31 +414,15 @@ def shm_problem(
     shared_nics = [nic for nic in nics if nic.on_switch]
     if not shmrdma and not shared_nics:
         return None
-    features = qemu_features()
-    if "shmrdma" not in features:
-        return (
-            "the whpx backend has no shmrdma or shmnet with this QEMU: "
-            "a build with the shmrdma feature is required for Windows shared RAM"
-        )
     sockets = [nic.socket for nic in shared_nics if nic.socket]
     if shmrdma not in ("", "auto"):
         sockets.append(shmrdma)
     for name in sockets:
-        if "shmrdma-control" not in features or not _LOCAL_SHM_PIPE.fullmatch(
-            name
-        ):
+        if not _LOCAL_SHM_PIPE.fullmatch(name):
             return (
                 "WHPX uses a Windows named pipe such as //./pipe/my-daemon "
-                "with a matching Windows QEMU bundle; Unix sockets are native only"
+                "for an external shmrdma daemon"
             )
-    if "shmnet-mq" not in features and any(
-        nic.queues > 1 for nic in shared_nics
-    ):
-        return "this WHPX QEMU supports only one queue pair per shmnet NIC"
-    if "shmrdma-regions" not in features and (
-        numa_nodes > 1 or any(nic.node is not None for nic in shared_nics)
-    ):
-        return "WHPX shared-memory devices need a single guest RAM section"
     # The 32 protocol slots include six Q35 low RAM splits, the PCI
     # hole and a shared P2P BAR.
     if numa_nodes > 24:
@@ -500,14 +470,6 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     problem = shm_problem(vm.shmrdma, vm.nics, vm.numa_nodes)
     if problem:
         return problem
-    if (
-        vm.p2pmem
-        and p2pmem.rdma_nics(vm.shmrdma, vm.nics)
-        and "shmrdma-regions" not in qemu_features()
-    ):
-        return (
-            "--p2pmem with shmrdma needs QEMU support for shared BAR mappings"
-        )
     if vm.p2pmem and (
         problem := p2pmem.problem(vm.p2pmem, vm.shmrdma, vm.nics)
     ):
@@ -525,38 +487,6 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
                 f"whpx VM: a Windows QEMU and a Linux one cannot share them"
             )
     return None
-
-
-def qemu_arch_problem(arch: str, features: frozenset[str]) -> str | None:
-    if uses_tcg(arch) and (
-        "aarch64-tcg" not in features or not Path(qemu_binary(arch)).is_file()
-    ):
-        return "aarch64 guests require the Windows QEMU bundle with aarch64-tcg"
-    return None
-
-
-def launch_problem(
-    vm: vm_state.VMInfo, *, incoming: bool = False
-) -> str | None:
-    features = qemu_features()
-    if problem := qemu_arch_problem(vm.arch, features):
-        return problem
-    tcg = uses_tcg(vm.arch)
-    if vm.disable_nesting and not tcg and "nested-virt" not in features:
-        return "--disable-nesting requires ltvm's Windows QEMU with nested-virt support"
-    if vm.p2pmem and "ivshmem-plain" not in features:
-        return "--p2pmem requires WHPX QEMU with ivshmem-plain"
-    if incoming and not tcg and "snapshot" not in features:
-        return "its Windows QEMU lacks the snapshot feature"
-    if (
-        vm.cache_mode in ("none", "directsync")
-        and "direct-file-io" not in features
-    ):
-        return (
-            f"cache={vm.cache_mode} needs ltvm's Windows QEMU "
-            "with direct-file-io support for the qcow2 root disk"
-        )
-    return vm_problem(vm)
 
 
 def qemu_tls_problem() -> str | None:
@@ -725,15 +655,10 @@ def _reserve_mb(name: str, default: int) -> int:
     return default
 
 
-def file_ram_dir(features: frozenset[str] | None = None) -> Path | None:
+def file_ram_dir() -> Path | None:
     value = _setting("LTVM_WHPX_RAM_DIR", "ram_dir", "").strip()
     if not value:
         return None
-    if features is None:
-        ensure_qemu()
-        features = qemu_features()
-    if "file-backed-ram" not in features:
-        raise WhpxError("[whpx] ram_dir requires QEMU with file-backed-ram")
     path = Path(value).resolve()
     if not on_windows_drive(path) or not path.is_dir():
         raise WhpxError("[whpx] ram_dir must be an existing Windows directory")

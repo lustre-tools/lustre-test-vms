@@ -344,11 +344,6 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     if args.how == "freeze" and pair.primary.backend:
         if whpx.uses_tcg(pair.primary.arch):
             die("--how freeze needs WHPX acceleration on the Windows backend")
-        if "freeze-failover" not in whpx.qemu_features():
-            die(
-                "--how freeze on WHPX needs the Windows QEMU freeze-failover "
-                "feature to keep guest time running while the guest is stopped"
-            )
         if pair.primary.name == pair.client.name:
             die("--how freeze needs the first client on a node that stays up")
     for vm in (pair.primary, pair.partner, pair.client):

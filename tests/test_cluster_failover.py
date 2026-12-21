@@ -307,19 +307,20 @@ def test_whpx_failback_continues_a_completed_reset_on_retry(
 
 
 @pytest.mark.parametrize(
-    ("features", "message"),
+    ("arch", "message"),
     [
-        (frozenset(), "needs the Windows QEMU freeze-failover feature"),
-        (frozenset({"freeze-failover"}), "needs the first client on a node"),
+        ("aarch64", "needs WHPX acceleration"),
+        ("x86_64", "needs the first client on a node"),
     ],
 )
 def test_whpx_freeze_checks_requirements_before_faulting(
-    features: frozenset[str], message: str, capsys: pytest.CaptureFixture[str]
+    arch: str, message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import argparse
 
     pair = _pair_with_primary()
     pair.primary.backend = "whpx"
+    pair.primary.arch = arch
     pair.client = pair.primary
     args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
     with (
@@ -327,9 +328,6 @@ def test_whpx_freeze_checks_requirements_before_faulting(
         patch.object(ClusterInfo, "load"),
         patch.object(cluster_failover, "_require"),
         patch.object(cluster_failover, "_Pair", return_value=pair),
-        patch.object(
-            cluster_failover.whpx, "qemu_features", return_value=features
-        ),
         patch.object(cluster_failover, "_fault") as fault,
         pytest.raises(SystemExit),
     ):

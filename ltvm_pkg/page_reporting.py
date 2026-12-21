@@ -58,25 +58,7 @@ def wanted(vm: VMInfo) -> bool:
     if not on:
         return False
     if vm.backend:
-        from . import whpx
-
-        features = whpx.qemu_features()
-        if vm.shared_ram and "shmrdma-reclaim" not in features:
-            if vm.page_reporting:
-                print(
-                    "note: Windows shared RAM page reporting needs a newer ltvm QEMU",
-                    file=sys.stderr,
-                )
-            return False
-        if "ram-discard" in features:
-            return True
-        if vm.page_reporting:
-            print(
-                "note: --page-reporting needs ltvm's QEMU for Windows; the one in "
-                "use cannot give memory back",
-                file=sys.stderr,
-            )
-        return False
+        return True
     if is_macos():
         if vm.page_reporting:
             print(

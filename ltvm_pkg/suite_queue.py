@@ -1206,9 +1206,7 @@ def snapshot_shape_refusal(
             if word == "--p2pmem":
                 from . import whpx
 
-                if _create_backend(opts) == whpx.BACKEND and (
-                    "ivshmem-plain" in whpx.qemu_features()
-                ):
+                if _create_backend(opts) == whpx.BACKEND:
                     continue
             return what
     return None

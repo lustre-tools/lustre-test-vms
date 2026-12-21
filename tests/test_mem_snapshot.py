@@ -547,9 +547,6 @@ class TestRestore:
         node["config"]["backend"] = "whpx"
         node["effective"] = {"machine": saved}
         monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
-        monkeypatch.setattr(
-            ms.whpx, "qemu_features", lambda: frozenset({"snapshot"})
-        )
         monkeypatch.setattr(ms.whpx, "machine", lambda *args: current)
         problems = ms.restore_problems(manifest, vms)
         if compatible:
