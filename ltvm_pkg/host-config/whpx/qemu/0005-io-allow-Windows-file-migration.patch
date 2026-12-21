@@ -1,7 +1,7 @@
 From 47f52fb18b488fa1f965e18d2863a69099a299e0 Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:02:22 -0600
-Subject: [PATCH 05/25] io: allow Windows file migration
+Subject: [PATCH 05/28] io: allow Windows file migration
 
 Working message for human revision. Use binary I/O and accept blocking mode changes for seekable Windows files.
 ---

@@ -1,7 +1,7 @@
-From fe9f132132c10a62f88accbe5554396e3b1629fe Mon Sep 17 00:00:00 2001
+From 9a7a8942e0a8dfaa21c1e6b471bd46e344e623cc Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 13:42:48 -0600
-Subject: [PATCH] hostmem: support a preferred Windows NUMA node
+Subject: [PATCH 27/28] hostmem: support a preferred Windows NUMA node
 
 Use the same single-node preferred policy for private RAM and shared sections. Windows can satisfy the allocation from another node under memory pressure.
 ---
@@ -13,27 +13,28 @@ Use the same single-node preferred policy for private RAM and shared sections. W
  5 files changed, 84 insertions(+), 7 deletions(-)
 
 diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
-index b42ed18..c171e84 100644
+index aae8a55..450ff0e 100644
 --- a/backends/hostmem-win32-shared.c
 +++ b/backends/hostmem-win32-shared.c
-@@ -61,14 +61,19 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+@@ -70,6 +70,7 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
      g_autofree char *name = host_memory_backend_get_name(backend);
      uint64_t size = backend->size;
      uint64_t allocation = size + sizeof(WinShmTrim);
 +    DWORD node = NUMA_NO_PREFERRED_NODE;
- 
-     if (!size || size % qemu_real_host_page_size() || allocation < size) {
-         error_setg(errp, "memory size must be a multiple of host page size");
-         return false;
+
+     if (!size || size % qemu_real_host_page_size() || allocation > INT64_MAX ||
+         allocation < size) {
+@@ -101,8 +102,12 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+             return false;
+         }
      }
- 
--    s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
--                                    allocation >> 32, (DWORD)allocation, NULL);
+-    s->section = CreateFileMappingW(s->file, NULL, PAGE_READWRITE,
+-                                   allocation >> 32, (DWORD)allocation, NULL);
 +    if (backend->policy == HOST_MEM_POLICY_PREFERRED) {
 +        node = find_first_bit(backend->host_nodes, MAX_NODES);
 +    }
-+    s->section = CreateFileMappingNumaW(INVALID_HANDLE_VALUE, NULL,
-+                                       PAGE_READWRITE, allocation >> 32,
++    s->section = CreateFileMappingNumaW(s->file, NULL, PAGE_READWRITE,
++                                       allocation >> 32,
 +                                       (DWORD)allocation, NULL, node);
      if (!s->section) {
          error_setg_win32(errp, GetLastError(),
@@ -45,7 +46,7 @@ index 173d042..10fdb0b 100644
 @@ -26,6 +26,10 @@
  #include "qemu/cutils.h"
  #include "hw/core/qdev.h"
- 
+
 +#ifdef _WIN32
 +#include "system/hostmem-win32-shared.h"
 +#endif
@@ -61,11 +62,11 @@ index 173d042..10fdb0b 100644
 +#if defined(CONFIG_NUMA) || defined(_WIN32)
      HostMemoryBackend *backend = MEMORY_BACKEND(obj);
      uint16List *l, *host_nodes = NULL;
- 
+
 @@ -155,7 +159,7 @@ host_memory_backend_set_policy(Object *obj, int policy, Error **errp)
      HostMemoryBackend *backend = MEMORY_BACKEND(obj);
      backend->policy = policy;
- 
+
 -#ifndef CONFIG_NUMA
 +#if !defined(CONFIG_NUMA) && !defined(_WIN32)
      if (policy != HOST_MEM_POLICY_DEFAULT) {
@@ -74,7 +75,7 @@ index 173d042..10fdb0b 100644
 @@ -332,6 +336,38 @@ size_t host_memory_backend_pagesize(HostMemoryBackend *memdev)
      return pagesize;
  }
- 
+
 +#ifdef _WIN32
 +static bool host_memory_backend_validate_numa(HostMemoryBackend *backend,
 +                                               Error **errp)
@@ -128,7 +129,7 @@ index b27d159..9bfcfa2 100644
 +++ b/include/qemu/osdep.h
 @@ -557,6 +557,8 @@ void qemu_anon_ram_free(void *ptr, size_t size);
  int qemu_shm_alloc(size_t size, Error **errp);
- 
+
  #ifdef _WIN32
 +void *qemu_anon_ram_alloc_node(size_t size, uint64_t *align, bool noreserve,
 +                             int node);
@@ -136,7 +137,7 @@ index b27d159..9bfcfa2 100644
  #define HAVE_CHARDEV_PARALLEL 1
  #else
 diff --git a/system/physmem.c b/system/physmem.c
-index a5d5845..42d4a2b 100644
+index 8e09747..e1f6178 100644
 --- a/system/physmem.c
 +++ b/system/physmem.c
 @@ -46,6 +46,7 @@
@@ -188,18 +189,18 @@ index 5f3e8f4..0352b56 100644
 @@ -44,8 +44,8 @@ static int get_allocation_granularity(void)
      return system_info.dwAllocationGranularity;
  }
- 
+
 -void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
 -                          bool noreserve)
 +void *qemu_anon_ram_alloc_node(size_t size, uint64_t *align, bool noreserve,
 +                             int node)
  {
      void *ptr;
- 
+
 @@ -58,7 +58,13 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
          return NULL;
      }
- 
+
 -    ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
 +    if (node < 0) {
 +        ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
@@ -209,12 +210,12 @@ index 5f3e8f4..0352b56 100644
 +                                 node);
 +    }
      trace_qemu_anon_ram_alloc(size, ptr);
- 
+
      if (ptr && align) {
 @@ -67,6 +73,12 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
      return ptr;
  }
- 
+
 +void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
 +                          bool noreserve)
 +{
@@ -224,6 +225,3 @@ index 5f3e8f4..0352b56 100644
  void qemu_anon_ram_free(void *ptr, size_t size)
  {
      trace_qemu_anon_ram_free(ptr, size);
--- 
-2.43.0
-

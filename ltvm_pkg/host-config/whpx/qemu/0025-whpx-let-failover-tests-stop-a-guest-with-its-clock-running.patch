@@ -1,7 +1,7 @@
 From 2f49ebfe5841640e5ec68ad7512b400c93eb338b Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 12:13:26 -0600
-Subject: [PATCH 25/25] whpx: let failover tests stop a guest with its clock
+Subject: [PATCH 25/28] whpx: let failover tests stop a guest with its clock
  running
 
 Add a QMP stop operation that keeps partition time running for

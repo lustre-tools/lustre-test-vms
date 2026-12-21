@@ -1,7 +1,7 @@
 From 584585fbcc39f4d71d5a2f38ca6a6e5c237a8a6b Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:37:23 -0600
-Subject: [PATCH 10/25] target/i386/whpx: preserve guest MTRRs in snapshots
+Subject: [PATCH 10/28] target/i386/whpx: preserve guest MTRRs in snapshots
 
 Working message for human revision. Save fixed and variable range
 registers and the default type in a versioned VP subsection.

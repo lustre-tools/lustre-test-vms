@@ -1,8 +1,8 @@
-From 11e884901e534332e78e9e798aead97b16798e42 Mon Sep 17 00:00:00 2001
+From 5effec6532a703475241c723351fc190595b708a Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 14:27:50 -0600
-Subject: [PATCH] block: batch Windows file I/O and deallocate sparse zero
- ranges
+Subject: [PATCH 28/28] block: batch Windows file I/O and deallocate sparse
+ zero ranges
 
 Transfer each threaded request with one Windows read or write. Bounce
 scattered buffers once, as the overlapped path already does.

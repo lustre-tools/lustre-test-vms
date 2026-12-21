@@ -1,7 +1,7 @@
 From 5f27b4e6a32ffeea9bbc41ca0dbe2294117088df Mon Sep 17 00:00:00 2001
 From: Patrick Farrell <patrick@thelustrecollective.com>
 Date: Sun, 20 Dec 2026 10:43:31 -0600
-Subject: [PATCH 16/25] target/i386/whpx: use WHP translation for MMIO operands
+Subject: [PATCH 16/28] target/i386/whpx: use WHP translation for MMIO operands
 
 The x86 software page walker cannot resolve nested mappings.
 Use the translated address already provided by a matching WHP
