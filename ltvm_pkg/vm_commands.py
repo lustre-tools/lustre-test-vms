@@ -3766,17 +3766,25 @@ def _triage_vmcore(
 
     if not vm.os_id:
         raise RuntimeError(f"VM '{vm.name}' has no os_id; recreate it")
-    vmlinux: Path | None = None
-    if vm.kernel:
-        neighbor = Path(vm.kernel).parent / "vmlinux"
-        if neighbor.exists():
-            vmlinux = neighbor
+
+    def symbols_for(kernel: Path) -> Path | None:
+        current = kernel.with_name("vmlinux")
+        if current.exists():
+            return current
+        if running_build_id:
+            archived = kernel.with_name(f"vmlinux-{running_build_id}")
+            if (
+                archived.is_file()
+                and _elf_build_id(archived) == running_build_id
+            ):
+                return archived
+        return None
+
+    vmlinux = symbols_for(Path(vm.kernel)) if vm.kernel else None
     if vmlinux is None:
         try:
             arts = resolve_os_artifacts(vm.os_id, arch=vm.arch)
-            candidate = arts.kernel.parent / "vmlinux"
-            if candidate.exists():
-                vmlinux = candidate
+            vmlinux = symbols_for(arts.kernel)
         except FileNotFoundError as e:
             print(
                 f"warning: kernel artifacts not found for os_id={vm.os_id}: {e}",
@@ -3806,7 +3814,7 @@ def _triage_vmcore(
         # (kernel_build.archive_outgoing_vmlinux); prefer that when it
         # is the build this vmcore came from.
         archived = vmlinux.parent / f"vmlinux-{running_build_id}"
-        if archived.exists():
+        if archived.is_file() and _elf_build_id(archived) == running_build_id:
             print(
                 f"note: {vmlinux.name} is from a later build; using "
                 f"{archived.name}, which matches this vmcore"
@@ -3818,11 +3826,8 @@ def _triage_vmcore(
                 f"warning: {vmlinux} does not match this vmcore\n"
                 f"  vmcore kernel build ID:  {running_build_id}\n"
                 f"  vmlinux  build ID:       {vmlinux_build_id}\n"
-                "  Same kernel version, different build -- the kernel\n"
-                "  was rebuilt after this VM booted.  Symbol-aware\n"
-                "  triage cannot work with it; read vmcore-dmesg.txt in\n"
-                "  the crash dir instead, or recreate the VM so it runs\n"
-                "  the current kernel.",
+                "  Fetch matching kernel symbols for symbol-aware triage.\n"
+                "  The crash directory also contains vmcore-dmesg.txt.",
                 file=sys.stderr,
             )
     # Record what this dump was paired with, so the mismatch is still
