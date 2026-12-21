@@ -162,6 +162,57 @@ class TestAllocIp:
     is the mgmt IP, remaining elements are for extra --nic NICs.
     """
 
+    def test_detects_only_legacy_qemu_bridge_nics(self, tmp_path: Path) -> None:
+        proc = tmp_path / "21"
+        proc.mkdir()
+        (proc / "cmdline").write_bytes(
+            b"\0".join(
+                [
+                    b"qemu-system-x86_64",
+                    b"-append",
+                    b"fc_ip=192.168.100.77 fc_nics=tcp,tcp fc_nic_ips=172.16.100.7,172.16.100.8",
+                    b"-netdev",
+                    b"bridge,id=net0,br=fcbr0",
+                    b"-netdev",
+                    b"vhost-user,id=net1,chardev=char1",
+                    b"-netdev",
+                    b"tap,id=net2,br=fcbr0",
+                ]
+            )
+        )
+        assert bridge_addresses._booting_addresses(tmp_path) == {
+            "192.168.100.77",
+            "172.16.100.8",
+        }
+
+    def test_ping_fallback_checks_arp_only_peers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: None)
+
+        def probe(argv, **kwargs):
+            if argv[0] == "ping":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            assert argv == [
+                "ip",
+                "-j",
+                "neigh",
+                "show",
+                "to",
+                "192.168.100.77",
+                "dev",
+                "fcbr0",
+            ]
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                '[{"lladdr":"aa:fc:00:00:00:01","state":["REACHABLE"]}]',
+                "",
+            )
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert bridge_addresses._answers("192.168.100.77")
+
     def test_shared_bridge_lease_survives_until_destroy(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

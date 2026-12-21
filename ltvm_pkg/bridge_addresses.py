@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import functools
 import ipaddress
+import json
 import logging
 import os
 import shutil
@@ -43,33 +44,40 @@ def vm_ips(vm: VMInfo) -> list[str]:
     ]
 
 
-def _booting_addresses() -> set[str]:
+def _booting_addresses(proc: Path = Path("/proc")) -> set[str]:
     """Find addresses of older QEMUs that may be too early to answer ARP."""
     addresses = set()
-    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+    for cmdline in proc.glob("[0-9]*/cmdline"):
         try:
             argv = cmdline.read_bytes().split(b"\0")
         except OSError:
             continue
         if b"qemu-system-" not in argv[0] or b"-append" not in argv:
             continue
-        if any(arg.startswith(b"user,id=net0,") for arg in argv):
+        bridge_ids = {
+            item[3:]
+            for flag, netdev in zip(argv, argv[1:])
+            if flag == b"-netdev" and netdev.startswith((b"tap,", b"bridge,"))
+            for item in netdev.split(b",")
+            if item.startswith(b"id=")
+        }
+        if not bridge_ids:
             continue
         idx = argv.index(b"-append") + 1
         if idx < len(argv):
             settings = dict(
                 arg.decode("ascii", errors="ignore").split("=", 1)
                 for arg in argv[idx].split()
-                if arg.startswith((b"fc_ip=", b"fc_nics=", b"fc_nic_ips="))
+                if arg.startswith((b"fc_ip=", b"fc_nic_ips="))
             )
-            addresses.add(settings.get("fc_ip", ""))
+            if b"net0" in bridge_ids:
+                addresses.add(settings.get("fc_ip", ""))
             addresses.update(
                 ip
-                for nic, ip in zip(
-                    settings.get("fc_nics", "").split(","),
-                    settings.get("fc_nic_ips", "").split(","),
+                for idx, ip in enumerate(
+                    settings.get("fc_nic_ips", "").split(","), 1
                 )
-                if nic in NIC_TYPES and ip
+                if f"net{idx}".encode() in bridge_ids and ip
             )
     addresses.discard("")
     return addresses
@@ -104,7 +112,25 @@ def _answers(address: str) -> bool:
         raise AddressError(
             f"Cannot probe {address} on {BRIDGE}: {result.stderr.strip() or result.returncode}"
         )
-    return result.returncode == reply
+    if arping or result.returncode == reply:
+        return result.returncode == reply
+    try:
+        neighbors = subprocess.run(
+            ["ip", "-j", "neigh", "show", "to", address, "dev", BRIDGE],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+        return any(
+            entry.get("lladdr")
+            and {"REACHABLE", "PERMANENT"}.intersection(entry["state"])
+            for entry in json.loads(neighbors.stdout)
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise AddressError(
+            f"Cannot read the neighbor for {address} on {BRIDGE}: {exc}"
+        ) from exc
 
 
 @functools.cache
