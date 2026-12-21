@@ -245,7 +245,10 @@ The offset advances to the earliest programmed event, with a maximum
 step of one second and never past the runaway guard's ceiling. Intervals shorter than 100 microseconds run normally.
 A required tick, disk timeout or kernel housekeeping timer can still
 be the first event. Each jump clears all idle indications and raises
-the local timer vector on every CPU, including the caller. A pending
+the timer interrupt on every CPU, including the caller: the local APIC
+timer vector under KVM, the synthetic timer's own vector under WHPX.
+The module refuses a Hyper-V guest whose synthetic timer has no vector
+of its own (no direct mode). A pending
 interrupt wakes a halted CPU so its ordinary timer handler runs due
 timers and programs the next event. An idle VM can keep a host core
 busy doing this.
