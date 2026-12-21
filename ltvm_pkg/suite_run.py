@@ -52,6 +52,7 @@ from . import (
     random_order,
     run_record,
     suite_require,
+    suite_trim,
     vm_claim,
     wait_census,
 )
@@ -310,11 +311,16 @@ DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
 # Sourced by the run's copy of auster after setup_if_needed, before the
 # suite: the modules are loaded and Lustre mounted, so the deployed
 # files in the page cache are not read again (deploy.DROP_PAGE_CACHE).
+# Trim once per boot to reclaim root blocks freed before discard was enabled.
 # $1 is the file to write.  It never fails auster, which runs set -e.
 DROP_CACHE_HOOK = r"""(
 	t0=$(date +%s%N)
 	do_nodes $(comma_list $(all_nodes)) \
-		"sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+		"if [[ ! -e /run/ltvm-root-trimmed ]]; then
+			timeout 10 fstrim / >/dev/null 2>&1 || true
+			touch /run/ltvm-root-trimmed
+		fi
+		sync -f /; echo 1 > /proc/sys/vm/drop_caches"
 	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
 ) > $1 2>&1 || true
 """
@@ -344,6 +350,7 @@ def run_script(
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
     census: bool = False,
+    trim_targets: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -478,7 +485,10 @@ def run_script(
         if random_seed is not None
         else []
     )
-    run = [*assigns, *ordered, "bash", shlex.join(auster)]
+    if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+        lines += suite_trim.install_lines()
+        assigns.append(f"{suite_trim.ENV}=1")
+    run = [*assigns, *ordered, shlex.join(["bash", *auster])]
     if timewarp:
         lines.append(
             f"exec python3 {d}/guest.py --budget {int(timewarp_budget)} "
@@ -1554,10 +1564,10 @@ def start(
     if census and timewarp:
         raise RuntimeError("--wait-census cannot be used with --timewarp")
     exec_vm = VMInfo.load(t.exec_node)
-    check_pi = bool(exec_vm.ost_pi) or (
-        t.kind == "cluster"
-        and any(VMInfo.load(n).ost_pi for n in t.nodes if n != t.exec_node)
-    )
+    vms = {t.exec_node: exec_vm}
+    if t.kind == "cluster":
+        vms.update((n, VMInfo.load(n)) for n in t.nodes if n != t.exec_node)
+    check_pi = any(vm.ost_pi for vm in vms.values())
     if check_pi:
         from . import nvme_pi
 
@@ -1589,8 +1599,23 @@ def start(
         from .cluster_failover import require_no_moved_facets
 
         require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+    trim_targets = not any(vm.disk_prealloc for vm in vms.values())
     if t.kind == "cluster":
         env = cluster_race_env(suite, env, only)
+        if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+            for node, vm in vms.items():
+                if node == t.exec_node:
+                    continue
+                family = _os_family_for_vm(vm, "libdir")
+                tests = shlex.quote(f"{lustre_libdir(family)}/tests")
+                hook = "\n".join(suite_trim.install_lines())
+                r = _ssh(
+                    node, f"{_CHECK_CLOCK}\ncd {tests} &&\n{hook}", timeout=30
+                )
+                if r.returncode:
+                    raise RuntimeError(
+                        f"could not install trim hook on {node}: {r.stderr.strip()}"
+                    )
     script = run_script(
         run_id,
         libdir,
@@ -1616,6 +1641,7 @@ def start(
         random_seed=random_seed,
         random_record=random_record,
         census=census,
+        trim_targets=trim_targets,
     )
     if census:
         start_census(t, run_id, libdir)

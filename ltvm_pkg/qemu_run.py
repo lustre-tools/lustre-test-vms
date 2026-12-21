@@ -2087,7 +2087,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
-        f"root=/dev/vda rw fc_ip={vm.ip} fc_gw={GATEWAY} "
+        f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={GATEWAY} "
         f"fc_name={vm.name}"
         f"{fc_nics_fragment}"
         f"{fc_nic_ips_fragment}"
@@ -2374,7 +2374,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"{blk_driver},drive=rootfs",
         "-drive",
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
-        f"cache={vm.cache_mode}",
+        f"discard=unmap,cache={vm.cache_mode}",
         "-netdev",
         (
             f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
