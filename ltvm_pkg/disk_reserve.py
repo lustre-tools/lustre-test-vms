@@ -87,11 +87,37 @@ class Machine:
     # directory, and what its snapshots are expected to hold there.
     snap_dir: Path | None = None
     snap: int = 0
+    capacity: disk_floor.Growth | None = None
+    evicted: bool = field(default=False, kw_only=True)
+
+    def paths(self) -> set[Path]:
+        paths = {self.root_dir, self.data_dir}
+        if self.snap_dir is not None:
+            paths.add(self.snap_dir)
+        return paths
 
     def new(self) -> list[tuple[Path, int]]:
         out = [(self.root_dir, self.root), (self.data_dir, self.data)]
         if self.snap_dir is not None and self.snap:
             out.append((self.snap_dir, self.snap))
+        return out
+
+    def running(
+        self, roots: list[Path], datas: list[Path], alive: bool = True
+    ) -> list[tuple[Path, int, list[Path]]]:
+        root, data = self.root, self.data
+        if self.capacity is not None and (
+            not alive
+            or disk_floor.allocated(set(roots)) > root
+            or disk_floor.allocated(set(datas)) > data
+        ):
+            root = max(root, self.capacity.root)
+            data = max(data, self.capacity.data)
+        out = [(self.root_dir, root, roots), (self.data_dir, data, datas)]
+        if self.snap_dir is not None and self.snap:
+            out.append(
+                (self.snap_dir, self.snap, snapshot_files(self.snap_dir))
+            )
         return out
 
     def as_dict(self) -> dict[str, Any]:
@@ -106,6 +132,11 @@ class Machine:
         if self.snap_dir is not None and self.snap:
             d["snap_dir"] = str(self.snap_dir)
             d["snap"] = self.snap
+        if self.capacity is not None:
+            d["root_limit"] = self.capacity.root
+            d["data_limit"] = self.capacity.data
+        if self.evicted:
+            d["evicted"] = True
         return d
 
     @classmethod
@@ -113,6 +144,11 @@ class Machine:
         try:
             nodes = tuple(str(n) for n in d["nodes"])
             snap = max(0, int(d.get("snap") or 0))
+            capacity = (
+                disk_floor.Growth(int(d["root_limit"]), int(d["data_limit"]))
+                if "root_limit" in d and "data_limit" in d
+                else None
+            )
             return cls(
                 str(d["name"]),
                 nodes,
@@ -124,6 +160,8 @@ class Machine:
                 if snap and d.get("snap_dir")
                 else None,
                 snap,
+                capacity,
+                evicted=d.get("evicted") is True,
             )
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -170,6 +208,7 @@ class Scan:
     running: list[tuple[Path, int, list[Path]]] = field(default_factory=list)
     # VMs a live owner has reserved.
     live_nodes: set[str] = field(default_factory=set)
+    evicting: set[Path] = field(default_factory=set)
 
 
 def _probe(fd: int) -> bool:
@@ -232,14 +271,11 @@ def scan(
             seen |= set(m.nodes)
             if alive:
                 out.live_nodes |= set(m.nodes)
+                if m.evicted:
+                    out.evicting.update(m.paths())
             roots = [p for d in present for p in d.roots]
             datas = [p for d in present for p in d.datas]
-            out.running.append((m.root_dir, m.root, roots))
-            out.running.append((m.data_dir, m.data, datas))
-            if m.snap_dir is not None and m.snap:
-                out.running.append(
-                    (m.snap_dir, m.snap, snapshot_files(m.snap_dir))
-                )
+            out.running.extend(m.running(roots, datas, alive))
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()

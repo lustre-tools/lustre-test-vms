@@ -218,6 +218,48 @@ class Growth:
     def where(self, root_dir: Path, data_dir: Path) -> list[tuple[Path, int]]:
         return [(root_dir, self.root), (data_dir, self.data)]
 
+    @classmethod
+    def capacity(cls, spec: dict[str, Any], cfg: dict[str, Any]) -> Growth:
+        """The provisioned disks, with room for qcow2 metadata."""
+        from .vm_state import ROOT_SIZE_BYTES
+
+        cluster = spec["kind"] == suite_shape.CLUSTER
+        opts = (
+            cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+        )
+
+        def values(flag: str) -> list[str]:
+            return [
+                arg.partition("=")[2] if "=" in arg else opts[i + 1]
+                for i, arg in enumerate(opts)
+                if arg.startswith(flag + "=")
+                or (arg == flag and i + 1 < len(opts))
+            ]
+
+        nodes = len(suite_shape.node_names("x", spec))
+        root_args = values("--root-size")
+        root = parse_size(
+            root_args[-1]
+            if root_args
+            else cfg.get("root_size") or ROOT_SIZE_BYTES
+        )
+        size_args = values("--disk-size")
+        size = parse_size(
+            size_args[-1]
+            if size_args
+            else spec.get("disk") or cfg.get("disk_size") or CREATE_DISK
+        )
+        disks = data_disks(spec)
+        if not cluster:
+            mdt, ost = suite_shape.single_disks(spec)
+            disks = int((values("--mdt-disks") or [str(mdt)])[-1]) + int(
+                (values("--ost-disks") or [str(ost)])[-1]
+            )
+        nvme = sum(parse_size(size) for size in values("--nvme"))
+        return cls(
+            nodes * (root + root // 64 + 16 * MIB), disks * size + nodes * nvme
+        )
+
 
 def allocated(paths: Iterable[Path]) -> int:
     """Bytes the files hold on disk (sparse holes not counted)."""
@@ -252,10 +294,13 @@ class Room:
     # Filesystems below the floor now, before anything new.
     low: list[Fs]
     reason: str = ""
+    guard: int = 0
+    evicting: set[Path] = field(default_factory=set)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "floor": self.floor,
+            "guard": self.guard,
             "ok": self.ok,
             "reason": self.reason,
             "filesystems": [
@@ -302,6 +347,8 @@ def room(
     watch: Iterable[Path] = (),
     statvfs: Callable[[str], Any] | None = None,
     device: Callable[[Path], int | None] = device_of,
+    *,
+    guard: int = 0,
 ) -> Room:
     """Whether a new machine fits: *new* is what it will write, per
     directory; *running* what each running machine is expected to hold
@@ -326,20 +373,21 @@ def room(
             f.paths.append(d)
         return f
 
-    for d in watch:
-        fs_for(d)
     # A file listed twice (a failover pair's shared disks) is
     # subtracted once.
     counted: set[Path] = set()
+    owed = []
     for d, grow, files in running:
+        mine = set(files) - counted
+        counted.update(mine)
+        owed.append((d, max(0, grow - allocated(mine))))
+    # Sample free space after the allocations used to discount growth.
+    for d in watch:
+        fs_for(d)
+    for d, amount in owed:
         f = fs_for(d)
         if f is not None:
-            mine = []
-            for p in files:
-                if p not in counted:
-                    counted.add(p)
-                    mine.append(p)
-            f.owed += max(0, grow - allocated(mine))
+            f.owed += amount
     for d, grow in new:
         f = fs_for(d)
         if f is not None:
@@ -348,9 +396,11 @@ def room(
     low = [f for f in filesystems if f.free < floor]
     short = []
     for f in filesystems:
-        want = floor + f.owed + need.get(id(f), 0)
+        want = floor + guard + f.owed + need.get(id(f), 0)
         if f.free < want:
             parts = [f"floor {fmt(floor)}"]
+            if guard:
+                parts.append(f"guard {fmt(guard)}")
             if f.owed:
                 parts.append(f"running machines' growth {fmt(f.owed)}")
             if need.get(id(f)):
@@ -366,4 +416,5 @@ def room(
         need={str(f.path): need.get(id(f), 0) for f in filesystems},
         low=low,
         reason="; ".join(short),
+        guard=guard,
     )

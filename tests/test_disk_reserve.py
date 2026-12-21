@@ -17,9 +17,9 @@ import pytest
 
 from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
+from ltvm_pkg import disk_usage, suite_shape
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_shape
-from tests.test_suite_queue import _queue
+from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
 G = qd.GIB
@@ -208,6 +208,247 @@ def _write(path: Path, nbytes: int) -> Path:
         f.flush()
         os.fsync(f.fileno())
     return path
+
+
+def test_disk_history_uses_shape_and_suite_quantiles(tmp_path: Path) -> None:
+    path = tmp_path / "history.json"
+    history = disk_usage.History(path)
+    single = suite_shape.single_default({})
+    shape = disk_usage.profile(single, {})
+    for _ in range(19):
+        history.record(shape, "sanity", qd.Growth(512 * M, 128 * M))
+    history.record(shape, "conf-sanity", qd.Growth(2 * G, G))
+    history = disk_usage.History(path)
+
+    assert history.estimate(shape, ["sanity"]) == qd.Growth(768 * M, 256 * M)
+    assert history.estimate(shape, ["conf-sanity"]) == qd.Growth(
+        2560 * M, 1280 * M
+    )
+    assert (
+        history.estimate(disk_usage.profile({**single, "fs2": 1}, {}), [])
+        is None
+    )
+
+
+def test_queue_records_disk_end_and_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    job = _job("sanity", ["1"], 60)
+    ops = HookOps({"sanity": [_pass(["1"])]})
+    q = _queue(tmp_path, [job], ops, max_vms=1)
+    root = _write(tmp_path / "root", 4 * M)
+    data = _write(tmp_path / "data", 3 * M)
+    ops.disk_files = lambda vm, shape: ([root], [data, data])  # type: ignore[method-assign]
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.run()
+
+    att = job["attempts"][0]
+    assert (
+        att["disk_end"]
+        == att["disk_peak"]
+        == [qd.allocated([root]), qd.allocated([data])]
+    )
+    assert (
+        q.disk.history.estimate(q.disk._key("single"), [job["suite"]])
+        is not None
+    )
+
+
+def test_learned_admission_and_an_overrun_on_the_host(
+    tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    q = _queue(tmp_path, [], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(22 * G))
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.disk.history.record(
+        q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
+    )
+    names = ["tt-q1", "tt-q2"]
+    for index, vm in enumerate(names, 1):
+        q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+    overlay = _write(tmp_path / "root", M)
+    root_bytes = 900 * M
+    capacity = qd.Growth.capacity(q.ops.spec("single"), q.cfg)
+
+    # Model a larger allocated file without actually writing a gigabyte.
+    original = qd.allocated
+    monkeypatch.setattr(
+        qd,
+        "allocated",
+        lambda paths: root_bytes if overlay in paths else original(paths),
+    )
+    scan = dr.scan(
+        rdir,
+        nodes_of=lambda n: dr.NodeDisks(
+            True, [overlay] if n == names[0] else [], []
+        ),
+    )
+    assert (q.disk.root_dir, capacity.root, [overlay]) in scan.running
+    room = qd.room(15 * G, [], scan.running, statvfs=_statvfs(22 * G))
+    assert not room.ok
+
+
+def _start_attempt(
+    job: dict[str, Any], vm: str, **fields: Any
+) -> dict[str, Any]:
+    attempt = {"started": sq.now(), "only": job["only"], **fields}
+    job["attempts"].append(attempt)
+    job.update(state="running", vm=vm)
+    return attempt
+
+
+def test_near_floor_evicts_only_a_measured_running_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops = HookOps({})
+    job = _job("sanity", ["1"], 1)
+    q = _queue(tmp_path, [job], ops)
+    free = 100 * G
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=lambda path: _statvfs(free)(path))
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.vm_record("tt-q1", 1)
+    assert q.disk.admit("tt-q1", "single").ok
+    q.disk.history.record(
+        q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
+    )
+    for index in (2, 3):
+        vm = f"tt-q{index}"
+        rec = q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+        rec["disk_peak"] = [index * M, 0]
+    ops.vms.update(("tt-q1", "tt-q2", "tt-q3"))
+    killed: list[str] = []
+
+    def kill(name: str, shape: str) -> bool:
+        killed.append(name)
+        return True
+
+    monkeypatch.setattr(ops, "kill", kill, raising=False)
+    free = 15 * G + 512 * M
+    q.disk.tick()
+    assert not q.disk.low
+    assert not killed
+    assert not q.evicted("tt-q3")
+
+    attempt = _start_attempt(job, "tt-q2")
+    q.disk.tick()
+    assert killed == ["tt-q2"]
+    assert q.evicted("tt-q2")
+    assert attempt["disk_eviction"]
+    assert not q.evicted("tt-q3")
+
+
+def test_disk_eviction_waits_for_the_other_queues_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    free = 100 * G
+    queues = []
+    killed = []
+
+    def kill(name: str, shape: str) -> bool:
+        killed.append(name)
+        return True
+
+    for index in (1, 2):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        job = _job("sanity", ["1"], 1)
+        ops = HookOps({})
+        q = _queue(folder, [job], ops)
+        q.disk = sq.DiskWatch(
+            q, 15 * G, statvfs=lambda path: _statvfs(free)(path)
+        )
+        q.disk.history = disk_usage.History(folder / "usage.json")
+        q.disk.history.record(
+            q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
+        )
+        vm = f"tt-q{index}"
+        rec = q.vm_record(vm, index)
+        assert q.disk.admit(vm, "single").ok
+        _start_attempt(job, vm)
+        ops.vms.add(vm)
+        monkeypatch.setattr(ops, "kill", kill, raising=False)
+        queues.append((q.disk, rec))
+
+    (first, victim), (second, _) = queues
+    free = 15 * G + 512 * M
+    first.tick()
+    first.tick()
+    second.tick()
+    assert killed == ["tt-q1"]
+
+    victim["destroyed"] = sq.now()
+    first.tick()
+    second.tick()
+    assert killed == ["tt-q1", "tt-q2"]
+
+
+def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
+    tmp_path: Path,
+) -> None:
+    job = _job("sanity", ["1"], 1)
+    q = _queue(tmp_path, [job], HookOps({}))
+    q.disk = sq.DiskWatch(q, 15 * G)
+    q.disk.history = disk_usage.History(tmp_path / "usage.json")
+    q.disk.eviction_limit = 2
+    key = q.disk._key("single")
+
+    for index, state in enumerate(("pending", "failed"), 1):
+        vm = f"tt-q{index}"
+        q.vm_record(vm, index)
+        att = _start_attempt(
+            job, vm, disk_eviction=True, disk_peak=[512 * M, index * G]
+        )
+        outcome = q.finish_attempt(vm, job, "evicted", None, None)
+        assert outcome.rebuild
+        assert job["state"] == state
+        assert job["disk_evictions"] == job["evictions"] == index
+        assert not job.get("no_evict")
+        assert (
+            q.disk.history.estimate(key, ["sanity"]).data == index * 5 * G // 4
+        )
+        assert "disk_end" not in att
+
+
+def test_old_single_record_is_sampled_without_nodes_field(
+    tmp_path: Path,
+) -> None:
+    job = _job("sanity", ["1"], 1)
+    ops = HookOps({})
+    q = _queue(tmp_path, [job], ops)
+    root = _write(tmp_path / "root", 4 * M)
+    ops.disk_files = lambda vm, shape: ([root], [])  # type: ignore[method-assign]
+    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    vm = "tt-q1"
+    rec = q.vm_record(vm, 1)
+    rec.update(up=sq.now())
+    rec.pop("nodes")
+    att = _start_attempt(job, vm)
+
+    q.disk.tick()
+
+    assert att["disk_peak"] == [qd.allocated([root]), 0]
+    assert q.disk.reservation is not None
+
+
+def test_admission_guard_does_not_change_the_reported_floor(
+    tmp_path: Path,
+) -> None:
+    room = qd.room(
+        15 * G,
+        [(tmp_path, M)],
+        [],
+        statvfs=_statvfs(16 * G),
+        guard=G,
+    )
+
+    assert not room.ok
+    assert room.floor == 15 * G
+    assert room.guard == G
+    assert not room.low
+    assert "floor 15.0G, guard 1.0G" in room.reason
 
 
 class TestNoDoubleCount:
