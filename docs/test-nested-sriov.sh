@@ -25,7 +25,9 @@ KVER="${KVER:-5.14-rhel9.7-5.14.0-611.13.1.el9_7}"
 OUT="$REPO/artifacts/$TARGET/x86_64"
 VMLINUZ="$OUT/kernels/$KVER/vmlinuz"
 BASE_IMG="$OUT/images/$KVER/base.ext4"
-QEMU=/opt/qemu/bin/qemu-system-x86_64
+QEMU_BIN=$(PYTHONPATH="$REPO" python3 -c \
+    'from ltvm_pkg.qemu_config import QEMU_PREFIX, qemu_bin_dir; print(qemu_bin_dir(QEMU_PREFIX))')
+QEMU="$QEMU_BIN/qemu-system-x86_64"
 
 WORK="${WORK:-/tmp/nested-sriov}"
 OUTER_IP="${OUTER_IP:-192.168.100.99}"

@@ -1383,7 +1383,7 @@ class TestHostToolsAreFormatSpecific:
 
         with (
             patch.object(
-                ie.shutil, "which", side_effect=self._which("qemu-img")
+                ie.shutil, "which", side_effect=self._which(ie.QEMU_IMG)
             ),
             patch.object(ie, "_check_gnu_tar"),
         ):
@@ -1393,7 +1393,7 @@ class TestHostToolsAreFormatSpecific:
         import ltvm_pkg.image_export as ie
 
         with patch.object(
-            ie.shutil, "which", side_effect=self._which("qemu-img")
+            ie.shutil, "which", side_effect=self._which(ie.QEMU_IMG)
         ):
             ie._check_host_tools("raw")  # no raise
 
@@ -1401,7 +1401,7 @@ class TestHostToolsAreFormatSpecific:
         import ltvm_pkg.image_export as ie
 
         with patch.object(
-            ie.shutil, "which", side_effect=self._which("qemu-img")
+            ie.shutil, "which", side_effect=self._which(ie.QEMU_IMG)
         ):
             with pytest.raises(RuntimeError, match="qemu-img"):
                 ie._check_host_tools("qcow2")

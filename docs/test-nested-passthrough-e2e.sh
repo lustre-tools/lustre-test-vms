@@ -31,7 +31,9 @@ KVER="${KVER:-5.14-rhel9.7-5.14.0-611.13.1.el9_7}"
 OUT="$REPO/artifacts/$TARGET/x86_64"
 VMLINUZ="$OUT/kernels/$KVER/vmlinuz"
 BASE_IMG="$OUT/images/$KVER/base.ext4"
-QEMU=/opt/qemu/bin/qemu-system-x86_64
+QEMU_BIN=$(PYTHONPATH="$REPO" python3 -c \
+    'from ltvm_pkg.qemu_config import QEMU_PREFIX, qemu_bin_dir; print(qemu_bin_dir(QEMU_PREFIX))')
+QEMU="$QEMU_BIN/qemu-system-x86_64"
 
 WORK="${WORK:-/tmp/nested-pt-e2e}"
 OUTER_IP="${OUTER_IP:-192.168.100.99}"
@@ -82,7 +84,7 @@ echo "[2/7] clone base.ext4 -> $WORK/root.ext4"
 cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
 # Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
 # is just truncate; e2fsck + resize2fs expand the inner ext4.
-qemu-img resize -f raw "$WORK/root.ext4" 6G
+"$QEMU_BIN/qemu-img" resize -f raw "$WORK/root.ext4" 6G
 e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
 resize2fs "$WORK/root.ext4" >/dev/null 2>&1
 
@@ -158,31 +160,14 @@ $SCP "$BASE_IMG" "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/bas
 $SCP "$OUT/images/$KVER/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/meta.json"
 
-echo "  downloading el9 QEMU pre-built tarball inside outer VM"
-# Host's /opt/qemu is linked against Debian/Ubuntu libs (host is WSL2),
-# so it won't run inside rocky9.  Pull the el9-built QEMU from the
-# published release instead -- same one ltvm install would fetch.
-$SSH '
-set -eu
-mkdir -p /opt/qemu
-cd /opt/qemu
-if [ ! -x bin/qemu-system-x86_64 ]; then
-    curl -fsSL -o /tmp/qemu-el9.tar.gz \
-        https://github.com/lustre-tools/lustre-test-vms/releases/download/qemu-9.2.2/qemu-9.2.2-el9.tar.gz
-    tar -xzf /tmp/qemu-el9.tar.gz -C /opt/qemu
-    rm /tmp/qemu-el9.tar.gz
-fi
-/opt/qemu/bin/qemu-img --version | head -1
-' >"$WORK/outer-qemu-fetch.log" 2>&1 \
-    || fail "failed to fetch el9 QEMU inside outer VM (see $WORK/outer-qemu-fetch.log)"
-
-echo "  installing sshpass + python3-pyyaml + dnsmasq (via host NAT)"
-# dnsmasq is needed because provision_vm_ssh -> register_ssh_name ->
-# reload_dns() sends SIGHUP to dnsmasq; without it that raises and
-# the whole create rolls back before we get to assert anything.
-$SSH 'dnf install -y --setopt=install_weak_deps=False sshpass python3-pyyaml dnsmasq' \
+echo "  installing QEMU, sshpass, PyYAML and dnsmasq inside outer VM"
+# dnsmasq must be running when inner VM provisioning registers its name.
+$SSH 'dnf install -y --setopt=install_weak_deps=False \
+        sshpass python3.11 python3.11-pyyaml dnsmasq &&
+    cd /ltvm &&
+    python3.11 -c "from ltvm_pkg.host_setup import HostInfo, install_qemu; install_qemu(HostInfo())"' \
     >"$WORK/outer-dnf.log" 2>&1 \
-    || fail "dnf install inside outer VM failed (see $WORK/outer-dnf.log)"
+    || fail "install inside outer VM failed (see $WORK/outer-dnf.log)"
 
 echo "  creating inner fcbr0 bridge on $INNER_SUBNET.0/24 + dnsmasq"
 $SSH "
@@ -264,10 +249,7 @@ INNER_SSH_TIMEOUT=45
 INNER_NAME="inner-pt"
 
 echo "  driving: ltvm create $INNER_NAME --nic passthrough:$VF0_BDF"
-# Export PATH to include /opt/qemu/bin so ltvm's qemu_binary_for_arch
-# picks up QEMU 9.2 with microvm.
 $SSH "
-export PATH=/opt/qemu/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PYTHONPATH=/ltvm
 export LTVM_VM_DIR=/opt/qemu-vms
 export LTVM_SUBNET=$INNER_SUBNET
@@ -275,7 +257,7 @@ export LTVM_SSH_TIMEOUT=$INNER_SSH_TIMEOUT
 cd /ltvm
 # The ltvm script self-bootstraps into .venv if present; we deleted .venv
 # above by excluding it, so it runs directly under the system python.
-python3 /ltvm/ltvm create $INNER_NAME \\
+python3.11 /ltvm/ltvm create $INNER_NAME \\
     --target rocky9 \\
     --kernel $KVER \\
     --ip $INNER_IP \\
@@ -317,7 +299,7 @@ fi
 # --- A3: ltvm list shows inner-pt running --------------------------
 list_out=$($SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
-python3 /ltvm/ltvm list --json 2>/dev/null" || true)
+python3.11 /ltvm/ltvm list --json 2>/dev/null" || true)
 echo "$list_out" > "$WORK/inner-ltvm-list.json"
 if echo "$list_out" | grep -q "\"$INNER_NAME\""; then
     echo "  A3 OK: ltvm list shows $INNER_NAME"
@@ -366,9 +348,8 @@ fi
 # --- A6: ltvm destroy rebinds VF to igbvf --------------------------
 echo "  destroying inner VM"
 $SSH "
-export PATH=/opt/qemu/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
-python3 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
+python3.11 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
     || fail "ltvm destroy $INNER_NAME failed (see $WORK/inner-destroy.log)"
 
 drv_after=$($SSH "basename \$(readlink /sys/bus/pci/devices/$VF0_BDF/driver) 2>/dev/null || echo none")

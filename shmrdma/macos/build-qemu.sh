@@ -32,18 +32,19 @@
 #   gh release create qemu-macos-$VERSION-$REVISION \
 #       -R lustre-tools/lustre-test-vms <tarball> <tarball>.sha256
 #
-# then, in ltvm_pkg/host_setup.py, bump QEMU_MACOS_VERSION and set
-# _QEMU_MACOS_SHA256 to the digest in <tarball>.sha256: ltvm refuses a
-# download that does not match it.  Bump REVISION whenever the patch or
-# the configure flags change.
+# Set QEMU_MACOS_VERSION in ltvm_pkg/qemu_config.py before building.
+# Bump its revision when the patches or configure flags change. Set
+# _QEMU_MACOS_SHA256 in ltvm_pkg/host_setup.py to the built digest.
 #
 # Needs: Xcode command line tools, and from Homebrew ninja, pkg-config,
 # glib, pixman, libslirp and zstd (at build time only).
 set -eu
 
-VERSION=v11.1.3
-REVISION=2
 here=$(cd "$(dirname "$0")" && pwd)
+release=$(PYTHONPATH="$here/../.." python3 -c \
+	'from ltvm_pkg.qemu_config import QEMU_MACOS_VERSION; print(QEMU_MACOS_VERSION)')
+VERSION=v${release%-*}
+REVISION=${release##*-}
 outdir=$(cd "${1:-.}" && pwd)
 src=${QEMU_SRC:-$PWD/qemu-$VERSION}
 name=qemu-${VERSION#v}-$REVISION-macos-arm64
