@@ -169,7 +169,8 @@ def build_mofed_kmods(
     if not build_tree.is_dir():
         raise FileNotFoundError(
             f"Kernel build-tree not found: {build_tree} -- "
-            f"run: ltvm build kernel {tc.name}"
+            f"run: ltvm build kernel {tc.name} --arch {tc.arch} "
+            f"--kernel {build_tree.parent.name} --variant {tc.variant_name}"
         )
 
     container_tag = tc.container_tag

@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from ltvm_pkg import mofed_kmod_build as mk
 from tests.test_build_commands import _add_mofed_variant, _make_tc
 
@@ -22,6 +24,18 @@ def _mofed_tc(tmp_targets: Path):
     """A rocky9 TargetConfig bound to the mofed-24 variant."""
     _add_mofed_variant(tmp_targets)
     return _make_tc(tmp_targets, variant="mofed-24")
+
+
+def test_missing_kernel_hint_uses_pinned_kernel(tmp_targets: Path) -> None:
+    tc = _mofed_tc(tmp_targets)
+
+    with pytest.raises(FileNotFoundError) as err:
+        mk.build_mofed_kmods(tc)
+
+    assert (
+        "ltvm build kernel rocky9 --arch x86_64 --kernel 5.14-rhel9.5 "
+        "--variant mofed-24"
+    ) in str(err.value)
 
 
 def _seed_kernel(tc, kernel: str | None, input_hash: str) -> Path:
