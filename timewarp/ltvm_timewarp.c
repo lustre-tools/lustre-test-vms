@@ -5,6 +5,9 @@
 #include <linux/context_tracking_state.h>
 #include <linux/hashtable.h>
 #include <linux/hrtimer.h>
+#if __has_include(<linux/hrtimer_bases.h>)
+#include <linux/hrtimer_bases.h>
+#endif
 #include <linux/interrupt.h>
 #include <linux/kprobes.h>
 #include <linux/llist.h>
