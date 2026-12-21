@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
@@ -286,6 +287,24 @@ class TestSlotLocks:
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+    def test_admission_opens_another_users_lock(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """fs.protected_regular: in a sticky shared directory O_CREAT is
+        refused on a file another user made, and a plain open is not."""
+        lock = tmp_path / bb.ADMIT_LOCK
+        lock.touch()
+        real = os.open
+
+        def protected(path, flags, *a, **kw):
+            if Path(path) == lock and flags & os.O_CREAT:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real(path, flags, *a, **kw)
+
+        monkeypatch.setattr(bb.os, "open", protected)
+        with bb._admission(tmp_path):
+            pass
 
     def test_unlocked_file_is_stale(self, tmp_path: Path) -> None:
         d = tmp_path / "slots"
