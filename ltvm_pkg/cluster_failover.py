@@ -431,19 +431,25 @@ def _unfault(vm: VMInfo, timeout: int, *, frozen: bool = False) -> None:
 
     running = is_running(vm)
     if running and vm.backend:
-        state = _qmp(vm, "query-status")["status"]
-        if frozen or state == "paused":
-            try:
-                if state != "paused":
-                    raise RuntimeError(f"expected paused QEMU, found {state}")
+        recovering = frozen
+        try:
+            state = _qmp(vm, "query-status")["status"]
+            recovering = frozen or state in ("paused", "prelaunch")
+            if state == "prelaunch":
+                _qmp(vm, "cont")
+            elif state == "paused":
                 _reset_paused(vm, timeout)
-            except (OSError, RuntimeError) as exc:
-                print(
-                    f"{vm.name}: reset failed, restarting QEMU: {exc}",
-                    file=sys.stderr,
-                )
-                kill_qemu(vm)
-                running = False
+            elif frozen:
+                raise RuntimeError(f"expected paused QEMU, found {state}")
+        except (OSError, RuntimeError) as exc:
+            if not recovering:
+                raise
+            print(
+                f"{vm.name}: reset failed, restarting QEMU: {exc}",
+                file=sys.stderr,
+            )
+            kill_qemu(vm)
+            running = False
     if not running:
         cmd = [*_sudo_prefix(), *_ltvm(), "start", vm.name]
         if vm.backend:

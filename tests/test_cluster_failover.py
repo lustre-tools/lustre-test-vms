@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -250,18 +250,24 @@ def test_whpx_failback_resets_a_held_guest_without_a_new_allocation(
     ]
 
 
+@pytest.mark.parametrize(
+    "failing_command", ["query-status", "system_reset", "cont"]
+)
 def test_whpx_failback_waits_for_admission_when_reset_fails(
     monkeypatch: pytest.MonkeyPatch,
+    failing_command: str,
 ) -> None:
     vm = _pair_with_primary().primary
     vm.backend = "whpx"
     calls = []
 
     def qmp(_vm: object, command: str, **_kwargs: Any) -> dict[str, str]:
-        if command == "query-status":
-            return {"status": "paused"}
-        assert command == "system_reset"
-        raise TimeoutError("reset timed out")
+        if command == failing_command:
+            raise TimeoutError(f"{command} timed out")
+        assert command == "query-status"
+        return {
+            "status": "prelaunch" if failing_command == "cont" else "paused"
+        }
 
     def start(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess:
         calls.append(argv[-4:])
@@ -279,6 +285,24 @@ def test_whpx_failback_waits_for_admission_when_reset_fails(
     cluster_failover._unfault(vm, 60, frozen=True)
 
     assert calls == ["kill", ["start", vm.name, "--wait", "60"], "ssh"]
+
+
+def test_whpx_failback_continues_a_completed_reset_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    commands = Mock(side_effect=[{"status": "prelaunch"}, {}, {}])
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(cluster_failover, "_qmp", commands)
+    monkeypatch.setattr(cluster_failover, "_wait_ssh", Mock())
+    cluster_failover._unfault(vm, 60)
+
+    assert commands.call_args_list == [
+        call(vm, "query-status"),
+        call(vm, "cont"),
+        call(vm, "set_link", name="net0", up=True),
+    ]
 
 
 @pytest.mark.parametrize(
