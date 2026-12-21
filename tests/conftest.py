@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -172,6 +174,52 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     from ltvm_pkg import disk_floor
 
     monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
+@pytest.fixture(autouse=True)
+def _block_guest_launches(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require unit tests to fake VM launches at the subprocess boundary."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        return
+    popen_init = subprocess.Popen.__init__
+
+    def guarded(popen, args, *pos, **kw):
+        if isinstance(args, str):
+            argv = shlex.split(args) if kw.get("shell") else [args]
+        elif isinstance(args, (bytes, os.PathLike)):
+            argv = [os.fsdecode(args)]
+        else:
+            argv = [os.fsdecode(arg) for arg in args]
+        if kw.get("executable"):
+            argv = [os.fsdecode(kw["executable"]), *argv[1:]]
+        for idx, arg in enumerate(argv):
+            tool = Path(arg).name
+            rest = argv[idx + 1 :]
+            if tool == "ltvm" and not {"--help", "--dry-run"}.intersection(
+                rest
+            ):
+                if {"create", "ensure", "start"}.intersection(rest) or {
+                    "suite",
+                    "queue",
+                }.issubset(rest):
+                    raise AssertionError(
+                        "Unit test attempted a real ltvm guest launch"
+                    )
+            if tool.startswith("qemu-system-") and rest not in (
+                ["--version"],
+                ["-version"],
+                ["--help"],
+                ["-help"],
+                ["-machine", "help"],
+                ["-accel", "help"],
+                ["-device", "help"],
+            ):
+                raise AssertionError("Unit test attempted a real QEMU launch")
+        return popen_init(popen, args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
 
 
 @pytest.fixture(autouse=True)

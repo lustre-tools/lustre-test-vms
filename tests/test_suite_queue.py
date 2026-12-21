@@ -1576,14 +1576,22 @@ class TestCommand:
         assert out["schedule"]["timeline"][0]["shapes"] == {"single": 1}
 
     def test_refuses_an_existing_vm_name(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         from tests.test_suite_plan import _script, _tree
 
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
         monkeypatch.setattr(
-            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q2"
+            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q1"
         )
+
+        def unexpected_run(*args):
+            pytest.fail("Queue started despite a conflicting initial VM")
+
+        monkeypatch.setattr(sq, "_run", unexpected_run)
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(
@@ -1602,8 +1610,22 @@ class TestCommand:
                 str(tmp_path / "q"),
             ]
         )
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             sq.cmd_suite_queue(args)
+        assert exc.value.code == 1
+        assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
+        assert not (tmp_path / "q" / sq.STATE).exists()
+
+    @pytest.mark.parametrize(
+        "argv, error",
+        [
+            (["/missing/ltvm", "create", "unused"], "ltvm guest launch"),
+            (["/missing/qemu-system-x86_64", "-nographic"], "QEMU launch"),
+        ],
+    )
+    def test_unit_guest_launch_guard(self, argv: list[str], error: str) -> None:
+        with pytest.raises(AssertionError, match=error):
+            sq.subprocess.run(argv, check=True)
 
     def test_create_argv_passes_the_shape_through(self) -> None:
         ops = sq.Ops(
