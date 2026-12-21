@@ -829,7 +829,11 @@ def _qemu_installed_version(
     try:
         r = _run_quiet([str(qemu), "--version"], check=False)
         m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        return m.group(1) if m else "unknown"
+        if m is None:
+            return "unknown"
+        base = m.group(1)
+        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
+        return f"{base}-{revision.group(1)}" if revision else base
     except OSError:
         return None
 
@@ -883,9 +887,12 @@ def linux_qemu_update() -> str | None:
     version = _qemu_installed_version(arch, binary=binary)
     if version is None or version == "unknown":
         return None
-    if tuple(map(int, version.split("."))) < tuple(
-        map(int, QEMU_VERSION.split("."))
-    ):
+
+    def key(value: str) -> tuple[int, ...]:
+        source, _, revision = value.partition("-")
+        return (*map(int, source.split(".")), int(revision or "0"))
+
+    if key(version) < key(QEMU_VERSION):
         return version
     return None
 
