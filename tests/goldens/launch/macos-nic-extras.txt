@@ -39,7 +39,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/var/run/socket_vmnet,server=off
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
   virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
   -daemonize
@@ -48,15 +48,15 @@ QEMU
   -qmp
   unix:@ROOT@/vms/sockets/co1-vm.qmp,server,nowait
   -netdev
-  stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/var/run/socket_vmnet,server=off
+  stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
   virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,speed=25000,duplex=full
   -netdev
-  stream,id=net2,addr.type=unix,addr.path=/opt/homebrew/var/run/socket_vmnet,server=off
+  stream,id=net2,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
   virtio-net-pci,netdev=net2,mac=AA:FC:00:08:71:91,speed=100000,duplex=full
   -netdev
-  stream,id=net3,addr.type=unix,addr.path=/opt/homebrew/var/run/socket_vmnet,server=off
+  stream,id=net3,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
   virtio-net-pci,netdev=net3,mac=AA:FC:00:1a:fa:18
   -qmp

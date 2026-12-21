@@ -53,7 +53,8 @@ USER = "golden-user"
 # their owner with its own user.
 UID = os.getuid() or 1000
 BRIDGE_HELPER = Path("/usr/lib/qemu/qemu-bridge-helper")
-VMNET_SOCKET = Path("/opt/homebrew/var/run/socket_vmnet")
+# Homebrew's prefix for the package, from which ltvm derives the socket.
+VMNET_PREFIX = Path("/opt/homebrew/opt/socket_vmnet")
 KVER = "5.14.0-611.13.1.el9_7_lustre"
 QEMU_VERSION = (10, 1, 0)
 
@@ -844,8 +845,12 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(vm_state, "_nested_kvm_on_apple", _returns(kind.nested_apple))
     mp.setattr(qemu_run, "hvf_el2_supported", _returns(kind.hvf_el2))
     mp.setattr(qemu_run, "qemu_supports_hvf_vgic", _returns(True))
-    mp.setattr(qemu_run, "socket_vmnet_socket_path", _returns(VMNET_SOCKET))
-    mp.setattr(host_setup, "socket_vmnet_socket_path", _returns(VMNET_SOCKET))
+    mp.setattr(
+        host_setup,
+        "_brew_socket_vmnet_prefix",
+        _returns(VMNET_PREFIX if kind.macos else None),
+    )
+    mp.delenv("LTVM_VMNET_SOCKET", raising=False)
     mp.setattr(host_setup, "ensure_socket_vmnet_running", _returns(None))
     for var in ("LTVM_FORCE_TCG", "LTVM_QEMU_PREFIX", "SUDO_USER", "SUDO_UID"):
         mp.delenv(var, raising=False)
