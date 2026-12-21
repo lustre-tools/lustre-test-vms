@@ -22,15 +22,17 @@ whatever holds vm_state.OVERLAYS (LTVM_VM_DIR moves it) and a
 from __future__ import annotations
 
 import configparser
+import math
 import os
 import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from . import site_config, suite_shape
+from . import mem_packing, resource_estimate, site_config, suite_shape
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -38,6 +40,7 @@ MIB = 1 << 20
 # disks, unless --disk-floor or `[storage] vm_free_floor` says otherwise.
 # 0 turns the check off.
 DEFAULT_FLOOR = 15 * GIB
+GUARD = GIB
 SITE_SECTION = "storage"
 SITE_KEY = "vm_free_floor"
 # What a node's root overlay is expected to grow to: the deployed
@@ -226,6 +229,54 @@ class Growth:
             data=int(data_disks(spec) * disk_size(spec) * DATA_FILL),
         )
 
+    def where(self, root_dir: Path, data_dir: Path) -> list[tuple[Path, int]]:
+        return [(root_dir, self.root), (data_dir, self.data)]
+
+    @classmethod
+    def capacity(cls, spec: dict[str, Any], cfg: dict[str, Any]) -> Growth:
+        """The provisioned disks, with room for qcow2 metadata."""
+        from .vm_state import ROOT_SIZE_BYTES
+
+        cluster = spec["kind"] == suite_shape.CLUSTER
+        opts = (
+            cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+        )
+
+        def values(flag: str) -> list[str]:
+            return [
+                arg.partition("=")[2] if "=" in arg else opts[i + 1]
+                for i, arg in enumerate(opts)
+                if arg.startswith(flag + "=")
+                or (arg == flag and i + 1 < len(opts))
+            ]
+
+        nodes = len(suite_shape.node_names("x", spec))
+        root_args = values("--root-size")
+        root = parse_size(
+            root_args[-1]
+            if root_args
+            else cfg.get("root_size") or ROOT_SIZE_BYTES
+        )
+        size_args = values("--disk-size")
+        size = parse_size(
+            size_args[-1]
+            if size_args
+            else spec.get("disk") or cfg.get("disk_size") or CREATE_DISK
+        )
+        disks = data_disks(spec)
+        if not cluster:
+            mdt, ost = suite_shape.single_disks(spec)
+            disks = int((values("--mdt-disks") or [str(mdt)])[-1]) + int(
+                (values("--ost-disks") or [str(ost)])[-1]
+            )
+        nvme = sum(parse_size(size) for size in values("--nvme"))
+        # The queue's internal snapshot can pin a second copy of the root.
+        root_copies = 2 if suite_shape.uses_snapshots(cfg, spec) else 1
+        return cls(
+            nodes * root_copies * (root + root // 64 + 16 * MIB),
+            disks * size + nodes * nvme,
+        )
+
 
 def allocated(paths: Iterable[Path]) -> int:
     """Bytes the files hold on disk (sparse holes not counted)."""
@@ -260,12 +311,23 @@ class Room:
     # Filesystems below the floor now, before anything new.
     low: list[Fs]
     reason: str = ""
+    guard: int = 0
+    evicting: set[Path] = field(default_factory=set)
+    read_shared_bases: Callable[[], dict[str, int]] = field(
+        default=dict, repr=False, compare=False
+    )
+
+    @cached_property
+    def shared_bases(self) -> dict[str, int]:
+        return self.read_shared_bases()
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "floor": self.floor,
+            "guard": self.guard,
             "ok": self.ok,
             "reason": self.reason,
+            "shared_bases": self.shared_bases,
             "filesystems": [
                 {
                     "path": str(f.path),
@@ -303,6 +365,57 @@ def device_of(path: Path) -> int | None:
         return None
 
 
+@dataclass(frozen=True)
+class DiskClaim:
+    machine: str
+    path: Path
+    estimate: resource_estimate.Estimate
+    capacity: int
+    files: list[Path] | None = None
+
+
+@dataclass
+class Remaining:
+    mean: float = 0
+    spread: float = 0
+    capacity: int = 0
+
+    def add(
+        self, estimate: resource_estimate.Estimate, capacity: int, held: int
+    ) -> None:
+        left = max(0, capacity - held)
+        self.mean += min(left, max(0, estimate.mean - held))
+        self.spread += min(left, estimate.spread)
+        self.capacity += left
+
+
+def packing_k() -> float:
+    packing = mem_packing.settings()
+    return (
+        packing.k
+        if packing is not None and packing.pooled
+        else mem_packing.DEFAULT_K
+    )
+
+
+def outlier(
+    estimate: resource_estimate.Estimate, capacity: int, k: float
+) -> int:
+    return min(
+        capacity,
+        math.ceil(
+            max(estimate.peak + 128 * MIB, estimate.mean + k * estimate.spread)
+        ),
+    )
+
+
+def pooled_growth(claims: Iterable[Remaining], k: float) -> int:
+    claims = list(claims)
+    mean = math.fsum(c.mean for c in claims)
+    margin = resource_estimate.pool_margin((c.spread**2 for c in claims), k)
+    return min(sum(c.capacity for c in claims), math.ceil(mean + margin))
+
+
 def room(
     floor: int,
     new: list[tuple[Path, int]],
@@ -310,6 +423,10 @@ def room(
     watch: Iterable[Path] = (),
     statvfs: Callable[[str], Any] | None = None,
     device: Callable[[Path], int | None] = device_of,
+    *,
+    guard: int = 0,
+    claims: Iterable[DiskClaim] = (),
+    freed: Iterable[tuple[Path, list[Path]]] = (),
 ) -> Room:
     """Whether a new machine fits: *new* is what it will write, per
     directory; *running* what each running machine is expected to hold
@@ -334,31 +451,68 @@ def room(
             f.paths.append(d)
         return f
 
-    for d in watch:
-        fs_for(d)
     # A file listed twice (a failover pair's shared disks) is
     # subtracted once.
     counted: set[Path] = set()
+    owed = []
     for d, grow, files in running:
+        mine = set(files) - counted
+        counted.update(mine)
+        owed.append((d, max(0, grow - allocated(mine))))
+    pooled: dict[int, dict[str, Remaining]] = {}
+    incoming: dict[int, dict[str, Remaining]] = {}
+    claimed = []
+    for claim in claims:
+        mine = set(claim.files or ()) - counted
+        counted.update(mine)
+        claimed.append((claim, allocated(mine)))
+    credits = []
+    released: set[Path] = set()
+    for path, files in freed:
+        mine = set(files) - released
+        released.update(mine)
+        credits.append((path, allocated(mine)))
+    # Sample free space after the allocations used to discount growth.
+    for d in watch:
+        fs_for(d)
+    for path, amount in credits:
+        f = fs_for(path)
+        if f is not None:
+            f.free += amount
+    for d, amount in owed:
         f = fs_for(d)
         if f is not None:
-            mine = []
-            for p in files:
-                if p not in counted:
-                    counted.add(p)
-                    mine.append(p)
-            f.owed += max(0, grow - allocated(mine))
+            f.owed += amount
     for d, grow in new:
         f = fs_for(d)
         if f is not None:
             need[id(f)] = need.get(id(f), 0) + grow
+    for claim, held in claimed:
+        f = fs_for(claim.path)
+        if f is not None:
+            group = incoming if claim.files is None else pooled
+            machine = group.setdefault(id(f), {}).setdefault(
+                claim.machine, Remaining()
+            )
+            machine.add(claim.estimate, claim.capacity, held)
+    if pooled or incoming:
+        k = packing_k()
+        for f in fss.values():
+            key = id(f)
+            live = list(pooled.get(key, {}).values())
+            total = [*live, *incoming.get(key, {}).values()]
+            growth = pooled_growth(live, k)
+            f.owed += growth
+            need[key] = need.get(key, 0) + pooled_growth(total, k) - growth
     filesystems = list(fss.values())
     low = [f for f in filesystems if f.free < floor]
     short = []
     for f in filesystems:
-        want = floor + f.owed + need.get(id(f), 0)
+        want = floor + guard + f.owed + need.get(id(f), 0)
         if f.free < want:
             parts = [f"floor {fmt(floor)}"]
+            if guard:
+                parts.append(f"guard {fmt(guard)}")
             if f.owed:
                 parts.append(f"running machines' growth {fmt(f.owed)}")
             if need.get(id(f)):
@@ -374,4 +528,5 @@ def room(
         need={str(f.path): need.get(id(f), 0) for f in filesystems},
         low=low,
         reason="; ".join(short),
+        guard=guard,
     )

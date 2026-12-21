@@ -262,8 +262,9 @@ class TestDataDiskArgs:
     def test_root_overlay_is_unsafe_by_default(self, vm_dirs: Any) -> None:
         argv = self._launch_argv(vm_dirs, ost=1)
         assert self._root_drive(argv).endswith(
-            ",format=qcow2,if=none,cache=unsafe"
+            ",format=qcow2,if=none,discard=unmap,cache=unsafe"
         )
+        assert "rootflags=discard" in argv[argv.index("-append") + 1].split()
         assert any(
             a.startswith("id=disk1,") and a.endswith(",cache=unsafe")
             for a in argv

@@ -729,6 +729,7 @@ def pooled_room(
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
+    forecast = mem_watch.forecasts(owner).get(skip) if evict else None
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
@@ -738,6 +739,7 @@ def pooled_room(
         packing,
         ksm,
         reclaim,
+        new_memory=forecast.memory if forecast else None,
     )
     return room, live
 
@@ -753,19 +755,29 @@ def pooled_inputs(
     pids = {os.getpid()}
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
+    forecasts: dict[Path, dict[str, mem_watch.Forecast]] = {}
     for o in _memory_vms(skip=skip):
         pids.add(o.pid)
+        evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
+        forecast = (
+            mem_watch.forecasts(o.owner_id, forecasts).get(o.name)
+            if evict
+            else None
+        )
         guests.append(
             mem_pool.Guest(
                 o.name,
                 o.mem,
                 mem_pool.held_mb(o.pid, counters),
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
-                mem_watch.evictable(o.owner_id, o.name, now, seen),
+                evict,
                 o.unmerged_ram,
                 now - float(o.last_boot or now),
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid),
+                memory=forecast.memory if forecast else None,
+                cpu=forecast.cpu if forecast else None,
+                forked=bool(forecast and forecast.forked),
             )
         )
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
@@ -1146,7 +1158,15 @@ def _pooled_cpu_shortfall(
     under packing_vcpu_ratio times the CPUs, far above the others."""
     cpus = mem_packing.host_cpus()
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
-    expect = mem_pool.CPU_PRIORS[kind]
+    forecast = (
+        mem_watch.forecasts(vm.owner_id).get(vm.name) if evictable else None
+    )
+    cpu = forecast.cpu if forecast else None
+    expect = (
+        min(cpu.mean, vm.vcpus)
+        if cpu is not None
+        else mem_pool.CPU_PRIORS[kind]
+    )
     burned = None if busy is None or not evictable else busy * cpus
     over_busy = (
         burned is not None and burned + expect > packing.cpu_target * cpus
@@ -2192,7 +2212,7 @@ def _boot_args(vm: VMInfo) -> str:
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
-        f"root=/dev/vda rw fc_ip={vm.ip} fc_gw={GATEWAY} "
+        f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={GATEWAY} "
         f"fc_name={vm.name}"
         f"{fc_nics_fragment}"
         f"{fc_nic_ips_fragment}"
@@ -2486,7 +2506,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"{blk_driver},drive=rootfs",
         "-drive",
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
-        f"cache={vm.cache_mode}",
+        f"discard=unmap,cache={vm.cache_mode}",
         "-netdev",
         (
             f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"

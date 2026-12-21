@@ -19,9 +19,19 @@
 #include <asm/apic.h>
 #include <asm/cpufeature.h>
 #include <asm/irq_vectors.h>
+#if __has_include(<asm/cpuid/api.h>)
+#include <asm/cpuid/api.h>
+#define hypervisor_cpuid_base cpuid_base_hypervisor
+#else
 #include <asm/cpuid.h>
+#endif
 #include <asm/kvm_para.h>
 #include <asm/msr.h>
+
+#ifndef rdmsrl
+#define rdmsrl(msr, val) rdmsrq(msr, val)
+#define wrmsrl(msr, val) wrmsrq(msr, val)
+#endif
 
 static struct clocksource *base;
 static ktime_t (*next_event)(void);

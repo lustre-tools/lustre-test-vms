@@ -2348,11 +2348,11 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 `# ltvm short timeouts`), which keeps the default profile's durations.
 
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
-queue` (one x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04 server
-VM, off by default) skips guest time while every vCPU is idle and nothing is in
-flight, so sleeps and recovery windows cost little wall time while the
-guest sees them pass in full.  The guest module is `timewarp/ltvm_timewarp.c`, built
-on first use against the kernel artifact's build tree and cached per
+queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
+server VMs only, off by default) skips guest time while every vCPU is
+idle and nothing is in flight, so sleeps and recovery windows cost
+little wall time while the guest sees them pass in full.  The guest
+module is `timewarp/ltvm_timewarp.c`, built on first use against the kernel artifact's build tree and cached per
 user; `timewarp/guest.py` runs the suite under it and undoes every
 guest change afterwards.  Without the option the ordinary paths are as
 before, apart from two file tests in `/run` before a launch and one
@@ -2466,9 +2466,9 @@ ltvm suite queue --review --subtests-key split --timewarp --dry-run
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
 
-Queue `--timewarp` applies to jobs on supported single x86_64 Rocky 9
-or 10 VMs. Clusters and unsupported single VMs, including NVMe PI
-shapes, use ordinary time. The dry run labels each job with its clock
+Queue `--timewarp` applies to jobs on single VMs of the targets
+`--timewarp` supports. Clusters and unsupported single VMs, including
+NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
@@ -2585,20 +2585,20 @@ dealing mostly absorbs.
 
 The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
-`sort_key`), cuts them into contiguous jobs of about `--chunk-minutes`
-(or, with `--target-minutes T`, `chunk_for_target`'s length: T less
-`BRING_UP_SECONDS` less each machine's share of the estimated work,
-since longest first ends within that share plus the longest job; it
-cuts again until the length settles, and when T cannot be met it keeps
-the default length and says how many machines T needs)
-without splitting a bare number from its lettered subtests (ONLY=56
-runs every 56*; 32a and 32b with no bare 32 split like any others),
-and estimates each subtest from CI's mean time in
-`ltvm_pkg/suite-data/ci-timings.json` times the suite's local/CI ratio
-(0.5 without one; skipped with `--no-ci`), else from the store (new
-subtests, suites Autotest does not run), else 10 s.  CI comes first
-because it rests on a month of runs, where the store holds a few local
-ones; the store does not record skips.  That file
+`sort_key`). It cuts contiguous jobs without splitting a bare number
+from its lettered subtests (ONLY=56 runs every 56*). With neither
+option given, `cut_for_resources` compares cuts up to the default
+40-minute chunk length and chooses the earliest projected finish.
+`--target-minutes M` takes the first cut projected to finish within M,
+starting with the coarsest. If none meets M, it takes the fastest.
+Use `--chunk-minutes` separately to fix a nominal chunk length.
+The projection uses the shared resource estimates, measured bring-up
+overhead, and reuse of machines and mounts.
+
+The requested shape's local median comes first. For unseen subtests
+the planner uses the bundled CI mean times a local/CI ratio, then
+single-VM timings if available, then 10 s. `--no-ci` skips CI.
+The timing store omits skips. `ltvm_pkg/suite-data/ci-timings.json`
 is a snapshot that ships with ltvm; ltvm never asks a CI service at
 run time.  `suite-data/cluster-subsets.json` is the subtests file for
 `--subtests-key split` (each suite's `single` and `cluster` lists and
@@ -2618,16 +2618,17 @@ out, since ONLY=185 runs 185a too); for a suite run whole, the
 selection goes to auster as options, since auster clears those
 variables from the environment.
 
-Workers are threads, at most `--max-vms` and never more than the jobs.
-Each makes its VM with the checkout's own `ltvm create` and
-`deploy-lustre` (subprocesses, as `cluster create` makes its nodes, each
-logged to `vms/<vm>.log`; create's `--wait` keeps the host memory
-check) while pending jobs outnumber the VMs being made, takes the
-longest pending job once the VM is up (so the longest goes to the first
-VM ready, not to one still waiting for memory), starts it with
-`suite_run.start`
-(the `suite run` recipe), waits with `wait_for`, collects, and destroys
-its VM as soon as no job is left.  A crash (died with a new boot_id), a
+The dispatcher reserves the longest job that fits the host resource
+target and gives a blocked head cluster an estimated reservation.
+It starts single VMs and clusters up to 85% of the memory and CPU room
+remaining after host admission, adjustable with `--resource-target`.
+`--max-vms` and `--max-clusters` add optional caps. New queues have no
+default count. Workers make machines with this checkout's `ltvm create`
+and `deploy-lustre`, or `cluster create` and `cluster deploy`. The create
+waits still use host admission. Each worker starts its assigned job with
+`suite_run.start`, waits with `wait_for`, collects and reuses the machine
+when its next job fits. A saved queue from before resource scheduling
+keeps its fixed worker behavior when resumed. A crash (died with a new boot_id), a
 VM that does not answer for 10 minutes, a run that dies, or one past
 its limit (`--job-timeout`, default 4x the estimate and at least an hour
 over it) saves the crash dmesg, the VM's dumps (the host's and the
@@ -2666,16 +2667,15 @@ with the other queues running there by `--weight` (Fair share between
 queues, above), and `--status` reports its progress.
 
 **Limits while it runs: `--set DIR`.**  `ltvm suite queue --set DIR
---max-vms N [--max-clusters M] [--disk-floor SIZE]` writes
+--resource-target PERCENT` or a cap or disk floor option writes
 `control.json` in the queue dir (`CONTROL`); the runner's main loop
 (`Queue.run`, which looks once a second) renames it aside, checks it
 (`control_values`), applies it to the config, saves and logs `--set:
 max_vms 36 -> 20`.  Worker slots are tracked per kind in `Queue.slots`:
-a raised limit starts slots at once (`fill_slots`, never more than the
-pending jobs of the kind); a lowered one starts nothing, lets running
-jobs finish, and a slot over the limit (`retire`) destroys its machine
-when its job ends instead of taking the next, or gives up a machine it
-is still waiting to make (`Retire`, raised from the gate's waits).
+a raised cap or target lets the dispatcher start more machines as room
+allows. After a decrease, running jobs finish before excess machines
+return their room. A worker waiting to create can retire when above its
+machine cap.
 With no runner, `--set` writes queue.json itself under the runner lock,
 for `--resume`, which still takes `--max-vms` too.  `--status` shows
 `limits` and `pending_set` (asked, not yet taken).
@@ -2769,7 +2769,8 @@ nothing, and a `label` of their releases, `s2.17.60-c2.15.8`).  Every
 job runs on a cluster: the default shape is the `interop` preset
 (`servers=combined,clients=1`, one server holding the 2 MDTs and 4
 OSTs, and a client), a split's `single` list goes to it, and a job left
-on a single shape is refused; `--max-clusters` defaults to `--max-vms`.
+on a single shape is refused. An explicit `--max-vms` caps clusters
+unless `--max-clusters` is supplied.
 `cluster_default` puts the label in every cluster shape as `interop`, a
 setting no SPEC may give, which keys the timings
 (`ldiskfs@cluster:clients=1,servers=combined,interop=s2.17.60-c2.15.8`),
@@ -2936,13 +2937,11 @@ its own timings (`cluster:clients=1,servers=combined`).  SOFT failover
 others up; HARD failover powers the host off, so subtests that use it
 stay on separate hosts.
 
-Workers are per kind: `--max-vms` single slots, `--max-clusters` (default
-1) cluster slots, VMs `PREFIX<n>`, clusters `PREFIX-cl<n>` with nodes
-`PREFIX-cl<n>-mds1`...  A slot makes a machine of the shape of the
-longest pending job of its kind (`claim_machine`, the same
-pending-over-being-made rule per shape), runs that shape's jobs on it
-one after another, and when none is left destroys it and makes one of
-another shape of the kind if that has jobs.  A cluster is made with
+Single VMs are named `PREFIX<n>`. Cluster names use `PREFIX-cl<n>`,
+with nodes such as `PREFIX-cl<n>-mds1`. The resource dispatcher counts
+a whole cluster before starting it and can run multiple cluster shapes
+alongside single VMs. A VM or cluster can run later jobs of its shape
+on the same machine until its capacity is needed elsewhere. A cluster is made with
 `cluster create --wait` (the host memory check covers every node) and
 `cluster deploy`, run from its local node like `suite run`, and on a
 crash, timeout or loss every node's crash dump and console tail go to

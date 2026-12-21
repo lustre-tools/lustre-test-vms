@@ -222,7 +222,10 @@ class TestStartAndCollect:
             suite_run.VMInfo,
             "load",
             lambda name: SimpleNamespace(
-                ip=f"10.0.0.{len(name)}", os_id="rocky9", ost_pi=False
+                ip=f"10.0.0.{len(name)}",
+                os_id="rocky9",
+                ost_pi=False,
+                disk_prealloc="",
             ),
         )
         return suite_run.SuiteTarget(

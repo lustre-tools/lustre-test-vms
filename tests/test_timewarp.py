@@ -9,7 +9,7 @@ import fcntl
 import io
 import json
 import os
-import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -319,7 +319,13 @@ def test_launch_and_interrupt(
         assert text.index("flock -n") < text.index(
             suite_run.SHORT_TIMEOUTS_CONF
         )
-        assert re.search(r"run\.sh env X='a b' bash \S+/auster -k", text)
+        line = next(line for line in text.splitlines() if "/auster -k" in line)
+        argv = shlex.split(line)
+        assert argv[argv.index("env") + 1] == "X=a b"
+        auster = next(
+            i for i, arg in enumerate(argv) if arg.endswith("/auster")
+        )
+        assert argv[auster - 1] == "bash" and argv[auster + 1] == "-k"
 
 
 def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -559,6 +565,57 @@ def test_mixed_queue_summary_and_learning(
     assert learn.call_args.args[0] == tmp_path / ordinary["attempts"][0]["dir"]
 
 
+def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job("sanity", ["1"], 160)
+    job.update(setup=60, weights={"1": 100})
+    ops = FakeOps({"sanity": [_pass(["1"])]})
+    q = _queue(tmp_path, [job], ops, resource_target=85, timewarp=True)
+    collect = ops.collect
+    tick = 1000.0
+
+    def copy(
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: suite_run.RunStatus | None = None,
+    ) -> bool:
+        nonlocal tick
+        assert collect(vm, run_id, dest, terminal=terminal)
+        (dest / "timewarp-requested").write_text(run_id)
+        (dest / "timewarp.json").write_text(
+            json.dumps(
+                dict(
+                    run_id=run_id,
+                    enabled=True,
+                    jumps=4,
+                    skipped_ns=5000,
+                    longest_ns=1000,
+                    vetoes=0,
+                    nudges=0,
+                    wall_ahead_ns=0,
+                    overflow=False,
+                )
+            )
+        )
+        tick += 160.0
+        return True
+
+    monkeypatch.setattr(suite_queue, "now", lambda: tick)
+    monkeypatch.setattr(ops, "collect", copy)
+    record = Mock(side_effect=TypeError("invalid timing history"))
+    monkeypatch.setattr(q.timing, "record_timewarp_rate", record)
+    assert q.launch("tt-q1", job) is None
+    assert q.follow("tt-q1", job).verdict == "done"
+    assert job["state"] == "done" and len(job["attempts"]) == 1
+    record.assert_called_once_with(q.timewarp_key(job, 2), 1.0)
+    assert (
+        "cannot record timewarp wall time"
+        in (tmp_path / suite_queue.LOG).read_text()
+    )
+
+
 @pytest.mark.parametrize(
     "field",
     [
@@ -777,6 +834,43 @@ def test_restore_only_active_services(monkeypatch: pytest.MonkeyPatch) -> None:
     assert guest.sync_units() == saved
 
 
+class KernelClock:
+    """What adjtimex() changes in the kernel, as in kernel/time/ntp.c."""
+
+    def __init__(self) -> None:
+        self.nominal = 1_000_000 // os.sysconf("SC_CLK_TCK")
+        self.freq = self.offset = self.adjust = 0
+        self.tick = self.nominal
+        self.status = 0x40
+
+    def discipline(self) -> None:
+        self.freq = 6553600
+        self.tick = self.nominal - 1
+        self.offset = 500
+        self.adjust = 300
+        self.status = 0x2011  # STA_NANO | STA_INS | STA_PLL
+
+    def adjtimex(self, ptr: Any) -> int:
+        tx = ptr._obj
+        if tx.modes & 0x8000:
+            assert tx.modes == 0x8001
+            tx.offset, self.adjust = self.adjust, tx.offset
+            return 0
+        if tx.modes & 0x10:
+            if self.status & 1 and not tx.status & 1:
+                self.status = 0x40
+            self.status = self.status & 0xFF00 | tx.status & 0xFF
+        if tx.modes & 0x2:
+            self.freq = tx.freq
+        if tx.modes & 0x1 and self.status & 1:
+            self.offset = tx.offset
+        if tx.modes & 0x4000:
+            self.tick = tx.tick
+        tx.freq, tx.tick = self.freq, self.tick
+        tx.offset, tx.status = self.offset, self.status
+        return 5 if self.status & 0x40 else 0
+
+
 @pytest.fixture
 def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     for key, name in (
@@ -818,7 +912,8 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     monkeypatch.setattr(guest, "command", command)
     monkeypatch.setattr(guest, "sync_units", dict)
-    monkeypatch.setattr(guest, "check_rate", Mock())
+    kernel = KernelClock()
+    monkeypatch.setattr(guest.ctypes, "CDLL", lambda *a, **kw: kernel)
     monkeypatch.setattr(guest, "check_timers", Mock())
     monkeypatch.setattr(guest, "lustre_live", lambda: False)
     monkeypatch.setattr(guest.signal, "signal", Mock())
@@ -828,6 +923,20 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     settime = Mock()
     monkeypatch.setattr(guest.time, "clock_settime_ns", settime)
     return settime
+
+
+@guest_side
+def test_enable_resets_the_stopped_service_correction(
+    tmp_path: Path, machine: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = guest.ctypes.CDLL(None)
+    # The last correction stays in the kernel when the service stops.
+    monkeypatch.setattr(guest, "suspend_sync", kernel.discipline)
+    guest.enable(tmp_path)
+    assert guest.SOURCE.read_text() == "ltvm"
+    assert (kernel.freq, kernel.tick) == (0, kernel.nominal)
+    assert (kernel.offset, kernel.adjust) == (0, 0)
+    assert kernel.status == 0x40
 
 
 @guest_side

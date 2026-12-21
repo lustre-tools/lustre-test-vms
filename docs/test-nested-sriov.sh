@@ -10,8 +10,8 @@
 #   3. Verify VFs appear in lspci and land in distinct IOMMU groups.
 #   4. Bind one VF to vfio-pci as the ltvm `--nic passthrough` prep.
 #
-# Requires: /dev/kvm (nested), passwordless sudo, the rocky9 ltvm
-# artifacts in artifacts/ already built, and fcbr0 bridge up from
+# Requires: /dev/kvm (nested), passwordless sudo, the ltvm artifacts of
+# $TARGET (rocky9) already built, and fcbr0 bridge up from
 # `ltvm install`.  Uses 192.168.100.99 -- pick another free IP if it
 # clashes with an active VM (check `ltvm list`).
 #
@@ -19,27 +19,18 @@
 # Cleans up on exit.
 set -euo pipefail
 
-REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
-KVER="${KVER:-}"
-BACKEND="${BACKEND:-native}"
-WORK="${WORK:-$(mktemp -d /tmp/nested-sriov.XXXXXXXX)}"
-OUTER_MANAGED=false
-OUTER_STARTED=false
-OUTER_TAP_CREATED=false
-
-if [[ "$BACKEND" == whpx ]]; then
-    OUTER_IP="${OUTER_IP:-}"
-    OUTER_MEM="${OUTER_MEM:-1024}"
-elif [[ "$BACKEND" == native ]]; then
-    OUTER_IP="${OUTER_IP:-192.168.100.99}"
-    OUTER_MEM="${OUTER_MEM:-2048}"
-else
-    echo "unknown outer backend $BACKEND" >&2
-    exit 1
-fi
-source "$(dirname "${BASH_SOURCE[0]}")/test-nested-pci-common.sh"
+KVER="${KVER:-}"            # default: the target's default kernel
+BACKEND="${BACKEND:-native}" # or whpx, see docs/WHPX.md
+source "$HERE/test-nested-pci-common.sh"
 nested_artifacts
+QEMU_BIN=$(nested_qemu_bin)
+QEMU="$QEMU_BIN/qemu-system-x86_64"
+
+WORK="${WORK:-/tmp/nested-sriov}"
+OUTER_IP="${OUTER_IP:-192.168.100.99}"
 OUTER_NAME="${OUTER_NAME:-outer-sriov}"
 OUTER_TAP="${OUTER_TAP:-tap-outer-sriov}"
 OUTER_MAC="${OUTER_MAC:-52:54:00:99:00:01}"
@@ -48,20 +39,23 @@ ROOT_PW="initial0"          # matches ltvm_pkg/vm_state.py
 NUMVFS="${NUMVFS:-4}"
 
 cleanup() {
-    local rc=$?
     set +e
-    nested_outer_cleanup
-    exit "$rc"
+    [[ "$BACKEND" == whpx ]] && { nested_whpx_cleanup; return; }
+    echo "[cleanup] tearing down outer VM + tap"
+    if sudo test -f "$WORK/qemu.pid"; then
+        sudo kill "$(sudo cat "$WORK/qemu.pid")" 2>/dev/null
+    fi
+    sudo pkill -f "name $OUTER_NAME" 2>/dev/null
+    sudo ip link del "$OUTER_TAP" 2>/dev/null
+    sudo ip neigh flush "$OUTER_IP" dev "$BRIDGE" 2>/dev/null
 }
 trap cleanup EXIT
 
 mkdir -p "$WORK"
 echo "[1/5] preflight"
-command -v sshpass >/dev/null || { echo "need sshpass on host"; exit 1; }
 if [[ "$BACKEND" == whpx ]]; then
-    nested_whpx_start 4G
+    nested_whpx_start 1024 4G
 else
-    QEMU="$(nested_qemu_bin)/qemu-system-x86_64"
     [[ -e /dev/kvm ]]                            || { echo "no /dev/kvm"; exit 1; }
     [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
         || { echo "nested KVM disabled"; exit 1; }
@@ -69,14 +63,15 @@ else
     [[ -r "$BASE_IMG" ]]                         || { echo "no base.ext4: $BASE_IMG"; exit 1; }
     "$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
         || { echo "qemu has no igb model"; exit 1; }
+    command -v sshpass >/dev/null                || { echo "need sshpass"; exit 1; }
     ip -br link show "$BRIDGE" >/dev/null        || { echo "need bridge $BRIDGE (run ltvm install)"; exit 1; }
 
     echo "[2/5] clone base.ext4 -> $WORK/root.ext4"
     cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
 
     echo "[3/5] create TAP $OUTER_TAP on $BRIDGE"
+    sudo ip link del "$OUTER_TAP" 2>/dev/null || true
     sudo ip tuntap add dev "$OUTER_TAP" mode tap
-    OUTER_TAP_CREATED=true
     sudo ip link set "$OUTER_TAP" master "$BRIDGE"
     sudo ip link set "$OUTER_TAP" up
 
@@ -92,7 +87,7 @@ else
         -name "$OUTER_NAME" \
         -machine q35,kernel-irqchip=split \
         -cpu host -accel kvm \
-        -smp 2 -m "$OUTER_MEM" \
+        -smp 2 -m 2048 \
         -kernel "$VMLINUZ" \
         -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
 intel_iommu=on iommu=pt net.ifnames=0 biosdevname=0 \
@@ -108,7 +103,6 @@ fc_ip=$OUTER_IP fc_gw=192.168.100.1 fc_name=$OUTER_NAME" \
         -device "igb,bus=rp1,id=igb0" \
         -daemonize -pidfile "$WORK/qemu.pid" \
         -monitor none
-    OUTER_STARTED=true
 fi
 
 echo "  waiting for SSH on $OUTER_IP ..."
@@ -135,8 +129,7 @@ grep -q intel_iommu=on /proc/cmdline && echo 'intel_iommu=on: OK'
 echo '=== lspci (before VFs) ==='
 lspci -nn | grep -iE 'igb|ethernet' || true
 
-PF=\$(lspci -Dn | awk '/8086:10c9/{print \$1; exit}')
-[ -n "\$PF" ] || { echo "FAIL: no igb PF"; exit 9; }
+PF=\$(lspci -D | awk '/Ethernet.*82576|Ethernet.*Gigabit/{print \$1; exit}')
 echo "PF BDF: \$PF"
 
 echo '=== sriov sysfs ==='

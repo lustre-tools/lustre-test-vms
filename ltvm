@@ -700,9 +700,9 @@ _NO_UPDATE_KWARGS: dict[str, Any] = {
 
 def _update_check_disabled(args: argparse.Namespace) -> bool:
     """True when --no-update or LTVM_NO_UPDATE turns the check off."""
-    if getattr(args, "no_update", False):
-        return True
-    return os.environ.get("LTVM_NO_UPDATE", "") not in ("", "0")
+    from ltvm_pkg.update_check import is_disabled
+
+    return is_disabled(bool(getattr(args, "no_update", False)))
 
 
 def _speed_arg(value: str) -> int:
@@ -4009,9 +4009,9 @@ def build_parser() -> argparse.ArgumentParser:
     srp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time during tests (one x86_64 Rocky 8/9/10, "
-        "Debian 13, mainline or Ubuntu 26.04 server VM, with its kernel build "
-        "tree and container)",
+        help="Skip idle guest time during tests (single x86_64 Rocky 8/9/10, "
+        "Debian 13, mainline or Ubuntu 26.04 server VMs only, requires the "
+        "kernel build tree and build container)",
     )
     srp.add_argument(
         "--timewarp-budget",
@@ -4151,7 +4151,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Cut each suite into contiguous jobs of about --chunk-minutes "
             "(local timings, else CI's scaled, else a flat guess), and run "
-            "them on up to --max-vms VMs and --max-clusters clusters made "
+            "them on VMs and clusters admitted to a host resource target, made "
             "for the purpose: each worker makes a machine of the shape the "
             "longest pending job wants, runs the jobs of that shape, and "
             "destroys it when none is left.  A machine that crashes or "
@@ -4292,7 +4292,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="VMs at once (default 4; never more than there are jobs); "
+        help="Optional cap on single VMs; "
         "with --set, the new limit for a queue that is running",
     )
     sqp.add_argument(
@@ -4301,8 +4301,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Clusters at once (default 1; never more than there are "
-        "cluster jobs); with --set, the new limit",
+        help="Optional cap on clusters; with --set, the new limit",
+    )
+    sqp.add_argument(
+        "--resource-target",
+        type=float,
+        metavar="PERCENT",
+        help="Percent of the host admission room in memory and CPU to aim "
+        "to fill (default 85); with --set, the new target",
     )
     sqp.add_argument(
         "--disk-floor",
@@ -4369,9 +4375,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="M",
-        help="Aim to finish in M minutes: jobs as long as that allows on "
-        "--max-vms VMs and --max-clusters clusters, so fewer jobs pay the "
-        "setup (instead of --chunk-minutes)",
+        help="Try cuts up to the default chunk length (40 minutes). Choose "
+        "the first projected to finish within M minutes, or the fastest cut "
+        "if none meets M. Use separately from --chunk-minutes.",
     )
     sqp.add_argument(
         "--prefix",
@@ -4435,9 +4441,10 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time on supported single x86_64 Rocky 8/9/10, "
-        "Debian 13, mainline or Ubuntu 26.04 server VMs (requires the kernel "
-        "build tree and build container). Other jobs run in ordinary time",
+        help="Skip idle guest time on single x86_64 Rocky 8/9/10, Debian 13, "
+        "mainline or Ubuntu 26.04 server VMs (requires the kernel build tree "
+        "and build container). "
+        "Other jobs run in ordinary time",
     )
     sqp.add_argument(
         "--timewarp-budget",
@@ -4645,7 +4652,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="set_dir",
         default=None,
         metavar="DIR",
-        help="Change --max-vms, --max-clusters or --disk-floor of the queue "
+        help="Change --max-vms, --max-clusters, --resource-target or --disk-floor of the queue "
         "in DIR while it runs.  A raised limit makes machines at once; a "
         "lowered one makes no new machine, lets running jobs finish and "
         "then destroys the machines over it.  With no runner, the values "

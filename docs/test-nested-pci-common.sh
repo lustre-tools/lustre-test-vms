@@ -1,4 +1,5 @@
-# Shared by the nested SR-IOV and VFIO tests. Sourced by the test scripts.
+# Shared by test-nested-sriov.sh and test-nested-passthrough-e2e.sh, which
+# set REPO, TARGET and KVER and source this file.
 
 nested_qemu_bin() {
     PYTHONPATH="$REPO" python3 -c '
@@ -7,6 +8,8 @@ print(qemu_bin_dir(QEMU_PREFIX))
 '
 }
 
+# Set VMLINUZ, BASE_IMG and the full KVER for TARGET. KVER may be a kernel
+# name or prefix; empty means the target's default kernel.
 nested_artifacts() {
     local paths
     paths=$(cd "$REPO" && python3 - "$TARGET" "$KVER" <<'PY'
@@ -14,7 +17,10 @@ import sys
 
 from ltvm_pkg.vm_state import resolve_os_artifacts
 
-art = resolve_os_artifacts(sys.argv[1], kernel=sys.argv[2] or None)
+try:
+    art = resolve_os_artifacts(sys.argv[1], kernel=sys.argv[2] or None)
+except FileNotFoundError as e:
+    sys.exit(str(e))
 print(art.kernel)
 print(art.image)
 PY
@@ -24,17 +30,14 @@ PY
     KVER=$(basename "$(dirname "$VMLINUZ")")
 }
 
+# Create the outer VM on WHPX with MEM MiB of RAM and a ROOT-sized disk.
 nested_whpx_start() {
-    local -a args=(create "$OUTER_NAME" "$TARGET" --backend whpx
-        --kernel "$KVER" --vcpus 2 --mem "$OUTER_MEM" --root-size "$1"
-        --mdt-disks 0 --ost-disks 0 --no-update
-        --kernel-args 'intel_iommu=on iommu=pt')
-    if [[ -n "$OUTER_IP" ]]; then
-        args+=(--ip "$OUTER_IP")
-    fi
-    (
-        cd "$REPO"
-        python3 - "${args[@]}" <<'PY'
+    local mem=$1 root=$2
+
+    (cd "$REPO" && python3 - create "$OUTER_NAME" "$TARGET" --backend whpx \
+        --kernel "$KVER" --ip "$OUTER_IP" --vcpus 2 --mem "$mem" \
+        --root-size "$root" --mdt-disks 0 --ost-disks 0 --no-update \
+        --kernel-args 'intel_iommu=on iommu=pt' <<'PY'
 import runpy
 import sys
 from pathlib import Path
@@ -42,11 +45,11 @@ from pathlib import Path
 from ltvm_pkg import whpx
 from ltvm_pkg.vm_state import SOCKETS
 
-# Keep the emulated PCI devices specific to these tests. Use ltvm for
-# the image, IP reservation, switch connection and Windows process.
+# ltvm makes the VM; only its PCI devices are special to these tests.
 if (SOCKETS / f"{sys.argv[2]}.info").exists():
     sys.exit(f"outer VM {sys.argv[2]} already exists")
 start = whpx.start
+
 
 def start_with_pci(vm, argv, log, **kwargs):
     return start(vm, [
@@ -56,34 +59,21 @@ def start_with_pci(vm, argv, log, **kwargs):
         "-device", "igb,bus=rp1,id=igb0",
     ], log, **kwargs)
 
+
 whpx.start = start_with_pci
-entry = str(Path("ltvm").resolve())
-sys.argv[0] = entry
-sys.exit(runpy.run_path(entry)["main"]())
+sys.argv[0] = str(Path("ltvm").resolve())
+sys.exit(runpy.run_path(sys.argv[0])["main"]())
 PY
     ) || return
-    OUTER_MANAGED=true
-    OUTER_IP=$(cd "$REPO" && python3 -c '
-import sys
-from ltvm_pkg.vm_state import VMInfo
-print(VMInfo.load(sys.argv[1]).ip)
-' "$OUTER_NAME")
+    OUTER_CREATED=true
 }
 
-nested_outer_cleanup() {
-    if [[ "$OUTER_MANAGED" == true ]]; then
-        (
-            cd "$REPO"
-            ./ltvm vm console-log --no-update --lines 10000 "$OUTER_NAME" > "$WORK/console.log"
-            ./ltvm destroy --no-update "$OUTER_NAME"
-        )
-    elif [[ "$BACKEND" == native ]]; then
-        if [[ "$OUTER_STARTED" == true ]] && sudo test -f "$WORK/qemu.pid"; then
-            sudo kill "$(sudo cat "$WORK/qemu.pid")" 2>/dev/null
-        fi
-        if [[ "$OUTER_TAP_CREATED" == true ]]; then
-            sudo ip link del "$OUTER_TAP" 2>/dev/null
-            sudo ip neigh flush "$OUTER_IP" dev fcbr0 2>/dev/null
-        fi
-    fi
+nested_whpx_cleanup() {
+    [[ -n "${OUTER_CREATED:-}" ]] || return 0
+    (
+        cd "$REPO"
+        ./ltvm vm console-log --no-update --lines 10000 "$OUTER_NAME" \
+            > "$WORK/console.log"
+        ./ltvm destroy --no-update "$OUTER_NAME"
+    )
 }

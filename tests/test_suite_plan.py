@@ -336,16 +336,16 @@ class TestTimingStore:
 
 
 class TestEstimate:
-    def test_ci_then_local_then_default(self) -> None:
+    def test_local_then_ci_then_default(self) -> None:
         secs, src = sp.estimate(
             ["1", "2", "3"], {"1": [10, 30, 20], "2": [7]}, {"1": 100.0}
         )
         assert secs == {
-            "1": 100 * sp.CI_SCALE,
+            "1": 20.0,
             "2": 7.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert src == {"1": "ci", "2": "local", "3": "default"}
+        assert src == {"1": "local", "2": "local", "3": "default"}
 
     def test_scale_learned_from_the_suite(self) -> None:
         local = {str(i): [10] for i in range(5)}
@@ -441,7 +441,9 @@ class TestPlan:
         assert len(jobs) == 3
         assert {j["setup"] for j in jobs} == {sp.MOUNT_JOB_SECONDS}
 
-    def test_ci_comes_first_and_is_asked_once(self, tmp_path: Path) -> None:
+    def test_local_comes_first_and_ci_is_asked_once(
+        self, tmp_path: Path
+    ) -> None:
         tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3"])})
         asked: list[str] = []
 
@@ -454,10 +456,27 @@ class TestPlan:
         assert asked == ["sanity"]
         assert jobs[0]["weights"] == {
             "1": 5.0,
-            "2": 60.0 * sp.CI_SCALE,
+            "2": 5.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert jobs[0]["sources"] == {"local": 1, "ci": 1, "default": 1}
+        assert jobs[0]["sources"] == {"local": 2, "default": 1}
+
+    def test_wall_clock_factor_changes_slice_lengths(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3", "4"])})
+        specs = [sp.SuiteSpec("sanity")]
+
+        def ci(suite: str) -> dict[str, float]:
+            return dict.fromkeys(["1", "2", "3", "4"], 120.0)
+
+        ordinary = sp.plan(specs, tree, 90, ci=ci)
+        warp = sp.plan(
+            specs, tree, 90, ci=ci, wall_factor=lambda suite, shape: 0.5
+        )
+        assert len(ordinary) == 3
+        assert len(warp) == 2
+        assert sum(sum(j["weights"].values()) for j in warp) == 120
 
     def test_selection_keeps_order_and_passes_only(
         self, tmp_path: Path

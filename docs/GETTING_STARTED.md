@@ -22,18 +22,25 @@ sudo ltvm install
 This installs ltvm's Linux QEMU package, configures the network bridge
 and dnsmasq, sets up SSH keys, and puts `ltvm` on your PATH.
 
-`ltvm update` reruns setup when needed. A QEMU upgrade activates a separate
-installation for future launches, so guests that are already running
-keep their current QEMU. On their next start they use the new QEMU and
-boot from their existing disks. Memory snapshots require the QEMU build
+`ltvm update` reruns setup when needed. On supported Linux hosts, `ltvm
+doctor` offers to install the recommended QEMU package when the emulator
+is older. Press Enter to accept. Doctor uses the existing `update_check`
+mode. The `auto` mode applies the update at a terminal and `never` gives
+the manual command. In CI, without a terminal, or with `--json`, `--fix`
+or `--no-update`, the QEMU offer gives the manual command.
+
+A QEMU upgrade activates a separate installation for future launches, so
+guests that are already running keep their current QEMU. On their next
+start they use the new QEMU and boot from their existing disks. Memory
+snapshots require the QEMU build
 that saved them. Restore with the old installation or cold boot and
 create a new memory snapshot. For a private installation,
 run `LTVM_QEMU_PREFIX=/your/qemu/prefix ./ltvm install --qemu` and set the
 same prefix when running ltvm. The directory must be writable, and the
 host must already have the package's runtime libraries.
 
-It also sets the host up so VMs need no sudo: it creates an
-`ltvm` group, adds you to it (and to `kvm`), and makes QEMU's
+A full `ltvm install` also sets the host up so VMs need no sudo. It creates
+an `ltvm` group, adds you to it (and to `kvm`), and makes QEMU's
 bridge helper usable by that group.  **Log in again** for the
 group to take effect. Add other users the same way:
 

@@ -36,6 +36,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -43,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor
+from . import disk_floor, resource_estimate
 
 ADMIT_LOCK = "disk-admit.lock"
 PREFIX = "d-"
@@ -74,6 +75,51 @@ def host_lock(directory: Path) -> Iterator[None]:
 
 
 @dataclass(frozen=True)
+class SharedBase:
+    key: str
+    path: Path
+
+    @classmethod
+    def of(cls, row: Any) -> SharedBase | None:
+        if not isinstance(row, dict):
+            return None
+        key, path = row.get("fork_key"), row.get("fork_path")
+        if not isinstance(key, str) or not isinstance(path, str):
+            return None
+        p = Path(path)
+        if not p.is_absolute() or not key or p.name != key:
+            return None
+        return cls(key, p)
+
+    def as_dict(self) -> dict[str, str]:
+        return {"fork_key": self.key, "fork_path": str(self.path)}
+
+
+def shared_space(bases: Iterable[SharedBase]) -> dict[str, int]:
+    """Allocated template bytes already reflected in filesystem free space."""
+    seen: set[tuple[int, int]] = set()
+    held = {}
+    for path in sorted({base.path for base in bases}):
+        total = 0
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            for file in path.rglob("*"):
+                try:
+                    st = file.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                inode = (st.st_dev, st.st_ino)
+                if stat.S_ISREG(st.st_mode) and inode not in seen:
+                    seen.add(inode)
+                    total += st.st_blocks * 512
+        except OSError:
+            continue
+        held[str(path)] = total
+    return held
+
+
+@dataclass(frozen=True)
 class Machine:
     """One reserved machine: a VM or a cluster, admitted as a unit."""
 
@@ -87,11 +133,29 @@ class Machine:
     # directory, and what its snapshots are expected to hold there.
     snap_dir: Path | None = None
     snap: int = 0
-    ram_dir: Path | None = None
-    ram: dict[str, int] = field(default_factory=dict)
+    capacity: disk_floor.Growth | None = None
+    base: SharedBase | None = None
+    root_estimate: resource_estimate.Estimate | None = None
+    data_estimate: resource_estimate.Estimate | None = None
+    evicted: bool = field(default=False, kw_only=True)
+    ram_dir: Path | None = field(default=None, kw_only=True)
+    ram: dict[str, int] = field(default_factory=dict, kw_only=True)
 
-    def new(self) -> list[tuple[Path, int]]:
-        out = [(self.root_dir, self.root), (self.data_dir, self.data)]
+    def paths(self) -> set[Path]:
+        paths = {self.root_dir, self.data_dir}
+        if self.snap_dir is not None:
+            paths.add(self.snap_dir)
+        if self.ram_dir is not None:
+            paths.add(self.ram_dir)
+        return paths
+
+    def new(
+        self, claims: list[disk_floor.DiskClaim] | None = None
+    ) -> list[tuple[Path, int]]:
+        out = [
+            (path, grow)
+            for path, grow, _ in self._growth(None, None, claims=claims)
+        ]
         if self.snap_dir is not None and self.snap:
             out.append((self.snap_dir, self.snap))
         if self.ram_dir is not None and self.ram:
@@ -106,6 +170,65 @@ class Machine:
             n: (path, size) for n, size in self.ram.items() if n not in active
         }
 
+    def running(
+        self,
+        roots: list[Path],
+        datas: list[Path],
+        alive: bool = True,
+        claims: list[disk_floor.DiskClaim] | None = None,
+    ) -> list[tuple[Path, int, list[Path]]]:
+        out = self._growth(roots, datas, alive, claims)
+        if self.snap_dir is not None and self.snap:
+            out.append(
+                (self.snap_dir, self.snap, snapshot_files(self.snap_dir))
+            )
+        return out
+
+    def _growth(
+        self,
+        roots: list[Path] | None,
+        datas: list[Path] | None,
+        alive: bool = True,
+        claims: list[disk_floor.DiskClaim] | None = None,
+    ) -> list[tuple[Path, int, list[Path]]]:
+        root, data = self.root, self.data
+        capacity = self.capacity
+        if capacity is not None and (
+            not alive
+            or disk_floor.allocated(set(roots or ())) > root
+            or disk_floor.allocated(set(datas or ())) > data
+        ):
+            return [
+                (self.root_dir, max(root, capacity.root), roots or []),
+                (self.data_dir, max(data, capacity.data), datas or []),
+            ]
+        out = []
+        for path, grow, files, estimate, limit in (
+            (
+                self.root_dir,
+                root,
+                roots,
+                self.root_estimate,
+                capacity.root if capacity else root,
+            ),
+            (
+                self.data_dir,
+                data,
+                datas,
+                self.data_estimate,
+                capacity.data if capacity else data,
+            ),
+        ):
+            if claims is not None and estimate is not None:
+                claims.append(
+                    disk_floor.DiskClaim(
+                        self.name, path, estimate, limit, files
+                    )
+                )
+            else:
+                out.append((path, grow, files or []))
+        return out
+
     def as_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "name": self.name,
@@ -118,6 +241,17 @@ class Machine:
         if self.snap_dir is not None and self.snap:
             d["snap_dir"] = str(self.snap_dir)
             d["snap"] = self.snap
+        if self.root_estimate is not None:
+            d["root_estimate"] = self.root_estimate.row()
+        if self.data_estimate is not None:
+            d["data_estimate"] = self.data_estimate.row()
+        if self.base is not None:
+            d.update(self.base.as_dict())
+        if self.capacity is not None:
+            d["root_limit"] = self.capacity.root
+            d["data_limit"] = self.capacity.data
+        if self.evicted:
+            d["evicted"] = True
         if self.ram_dir is not None and self.ram:
             d["ram_dir"] = str(self.ram_dir)
             d["ram"] = self.ram
@@ -128,6 +262,11 @@ class Machine:
         try:
             nodes = tuple(str(n) for n in d["nodes"])
             snap = max(0, int(d.get("snap") or 0))
+            capacity = (
+                disk_floor.Growth(int(d["root_limit"]), int(d["data_limit"]))
+                if "root_limit" in d and "data_limit" in d
+                else None
+            )
             return cls(
                 str(d["name"]),
                 nodes,
@@ -139,8 +278,13 @@ class Machine:
                 if snap and d.get("snap_dir")
                 else None,
                 snap,
-                Path(str(d["ram_dir"])) if d.get("ram_dir") else None,
-                {
+                capacity,
+                SharedBase.of(d),
+                resource_estimate.Estimate.of(d.get("root_estimate")),
+                resource_estimate.Estimate.of(d.get("data_estimate")),
+                evicted=d.get("evicted") is True,
+                ram_dir=Path(str(d["ram_dir"])) if d.get("ram_dir") else None,
+                ram={
                     n: max(0, int(size))
                     for n, size in (d.get("ram") or {}).items()
                     if n in nodes
@@ -192,6 +336,21 @@ class Scan:
     # VMs a live owner has reserved.
     live_nodes: set[str] = field(default_factory=set)
     ram: dict[str, tuple[Path, int]] = field(default_factory=dict)
+    evicting: set[Path] = field(default_factory=set)
+    bases: set[SharedBase] = field(default_factory=set)
+    claims: list[disk_floor.DiskClaim] = field(default_factory=list)
+
+    def keep_only(self, paths: Iterable[Path]) -> None:
+        """Drop what is on none of the filesystems *paths* are on, so a
+        full WSL disk does not hold back a guest on a Windows drive."""
+
+        def fs(path: Path) -> int | Path:
+            return disk_floor.device_of(path) or path
+
+        keep = {fs(path) for path in paths}
+        self.running = [r for r in self.running if fs(r[0]) in keep]
+        self.claims = [c for c in self.claims if fs(c.path) in keep]
+        self.evicting = {path for path in self.evicting if fs(path) in keep}
 
 
 def _probe(fd: int) -> bool:
@@ -242,6 +401,11 @@ def scan(
             data.get("machines"), list
         ):
             continue
+        raw_bases = data.get("bases")
+        if alive and isinstance(raw_bases, list):
+            out.bases.update(
+                base for row in raw_bases if (base := SharedBase.of(row))
+            )
         exists = False
         for raw in data["machines"]:
             m = Machine.of(raw)
@@ -260,14 +424,13 @@ def scan(
             if not alive and not any(d.running for d in present):
                 continue
             seen |= set(m.nodes)
+            if m.base is not None:
+                out.bases.add(m.base)
+            if alive and m.evicted:
+                out.evicting.update(m.paths())
             roots = [p for d in present for p in d.roots]
             datas = [p for d in present for p in d.datas]
-            out.running.append((m.root_dir, m.root, roots))
-            out.running.append((m.data_dir, m.data, datas))
-            if m.snap_dir is not None and m.snap:
-                out.running.append(
-                    (m.snap_dir, m.snap, snapshot_files(m.snap_dir))
-                )
+            out.running.extend(m.running(roots, datas, alive, out.claims))
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -292,13 +455,14 @@ def ram_room(
             new.append((path, size))
     if not new:
         return None
-    devices = {disk_floor.device_of(path) or path for path, _ in new}
-    running = [
-        entry
-        for entry in s.running
-        if (disk_floor.device_of(entry[0]) or entry[0]) in devices
-    ]
-    return disk_floor.room(disk_floor.floor_of({}), new, running)
+    s.keep_only(path for path, _ in new)
+    return disk_floor.room(
+        disk_floor.floor_of({}),
+        new,
+        s.running,
+        claims=s.claims,
+        guard=disk_floor.GUARD if s.claims else 0,
+    )
 
 
 _seq_lock = threading.Lock()
@@ -321,13 +485,18 @@ class Reservation:
         self.user = _user()
         self.started = time.time()
         self.machines: dict[str, Machine] = {}
+        self.bases: set[SharedBase] = set()
         self.write()
 
-    def set(self, machines: Iterable[Machine]) -> None:
+    def set(
+        self, machines: Iterable[Machine], bases: Iterable[SharedBase] = ()
+    ) -> None:
         """Reserve exactly *machines*.  Call with host_lock held."""
         new = {m.name: m for m in machines}
-        if new != self.machines:
+        shared = set(bases)
+        if new != self.machines or shared != self.bases:
             self.machines = new
+            self.bases = shared
             self.write()
 
     def add(self, m: Machine) -> None:
@@ -344,6 +513,7 @@ class Reservation:
                 "pid": os.getpid(),
                 "started": self.started,
                 "machines": [m.as_dict() for m in self.machines.values()],
+                "bases": [base.as_dict() for base in self.bases],
             }
         ).encode()
         os.ftruncate(self.fd, 0)
@@ -391,14 +561,17 @@ def admit(
             return None
         r = None
         if floor > 0:
-            new = machine.new()
-            devices = {disk_floor.device_of(path) or path for path, _ in new}
-            running = [
-                entry
-                for entry in s.running
-                if (disk_floor.device_of(entry[0]) or entry[0]) in devices
-            ]
-            r = disk_floor.room(floor, new, running, statvfs=statvfs)
+            new = machine.new(s.claims)
+            s.keep_only(path for path, _ in machine.new())
+            r = disk_floor.room(
+                floor,
+                new,
+                s.running,
+                statvfs=statvfs,
+                claims=s.claims,
+                guard=disk_floor.GUARD if s.claims else 0,
+            )
+            r.read_shared_bases = lambda: shared_space(s.bases)
             if not r.ok:
                 return r
         try:

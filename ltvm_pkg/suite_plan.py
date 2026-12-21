@@ -586,6 +586,27 @@ class TimingStore:
     def durations(self, fstype: str, suite: str) -> dict[str, list[int]]:
         return dict(self.load()["fstypes"].get(fstype, {}).get(suite, {}))
 
+    def timewarp_rates(self) -> dict[str, list[float]]:
+        return dict(self.load().get("timewarp_rates", {}))
+
+    def record_timewarp_rate(self, key: str, value: float) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock = self.path.with_name(self.path.name + ".lock")
+        with _STORE_LOCK, open(lock, "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            data = self.load()
+            rates = data.setdefault("timewarp_rates", {})
+            rates[key] = (rates.get(key, []) + [round(value, 3)])[-KEEP:]
+            self._write(data)
+
+    def _write(self, data: dict[str, Any]) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(data, sort_keys=True))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
     def record(self, fstype: str, suites: list[dict[str, Any]]) -> int:
         """Add the subtests of parsed results.yml suites; returns how
         many durations were added."""
@@ -625,12 +646,7 @@ class TimingStore:
                     suite[name] = (suite.get(name, []) + [d])[-KEEP:]
                     added += 1
             data["seen"] = seen[-SEEN_MAX:]
-            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
-            with open(tmp, "w") as f:
-                f.write(json.dumps(data, sort_keys=True))
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            self._write(data)
         return added
 
 
@@ -661,29 +677,31 @@ def estimate(
     fallback: dict[str, list[int]] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Seconds per subtest and where each figure came from (ci, local,
-    single, default).  Autotest's mean comes first, since it rests on
-    many runs where the local store has a few, some of them odd; it is
-    scaled by this suite's own local/CI ratio where five or more
-    subtests have both, else by CI_SCALE.  Local times cover what CI
-    lacks (new subtests, suites Autotest does not run), then *fallback*,
-    a single VM's times for a cluster shape with none of its own."""
+    single, default). Use the local median for the requested shape.
+    Scale Autotest's timings for unseen tests using the ratio over
+    matched local tests. Use a single VM's history as a fallback for a
+    cluster with little history of its own."""
     med = {t: float(statistics.median(v)) for t, v in local.items() if v}
     fb = {
         t: float(statistics.median(v)) for t, v in (fallback or {}).items() if v
     }
-    both = [t for t in med if t in ci and ci[t] > 0]
+    reference = med if sum(ci.get(t, 0) > 0 for t in med) >= 5 else fb
+    both = [t for t in reference if ci.get(t, 0) > 0]
     scale = CI_SCALE
     if len(both) >= 5:
-        total_ci = sum(ci[t] for t in both)
-        if total_ci > 0:
-            scale = min(2.0, max(0.1, sum(med[t] for t in both) / total_ci))
+        scale = min(
+            2.0,
+            max(
+                0.1, sum(reference[t] for t in both) / sum(ci[t] for t in both)
+            ),
+        )
     secs: dict[str, float] = {}
     src: dict[str, str] = {}
     for t in tests:
-        if t in ci:
-            secs[t], src[t] = ci[t] * scale, "ci"
-        elif t in med:
+        if t in med:
             secs[t], src[t] = med[t], "local"
+        elif t in ci:
+            secs[t], src[t] = ci[t] * scale, "ci"
         elif t in fb:
             secs[t], src[t] = fb[t], "single"
         else:
@@ -731,6 +749,7 @@ class _Resolved:
     src: dict[str, str]
     isolated: dict[str, tuple[str, str]] = field(default_factory=dict)
     must_run: dict[str, list[str]] = field(default_factory=dict)
+    variances: dict[str, float] = field(default_factory=dict)
 
     def shape_of(self, test: str | None) -> str:
         placed = self.isolated.get(test or "")
@@ -752,6 +771,8 @@ def plan(
     | None = None,
     must_run: MustRun | None = None,
     keeps_mount: Callable[[str], bool] | None = None,
+    chunk_by_kind: Mapping[str, float] | None = None,
+    wall_factor: Callable[[str, str], float] | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -824,8 +845,12 @@ def plan(
             mounted.add(key)
         return MOUNT_JOB_SECONDS
 
+    limits = chunk_by_kind or {}
     for r in resolved:
         spec, env, listed, tests = r.spec, r.env, r.listed, r.tests
+        factor = (
+            wall_factor(spec.suite, r.shape_of(None)) if wall_factor else 1.0
+        )
         if tests is None:
             jobs.append(
                 _job(
@@ -836,11 +861,13 @@ def plan(
                     None,
                     None,
                     {},
-                    sum(r.secs.values()) or chunk_seconds,
+                    (sum(r.secs.values()) or chunk_seconds) * factor,
                     _count(r.src),
                     setup=setup(spec, env),
                 )
             )
+            if factor != 1.0:
+                jobs[-1]["wall_factor"] = factor
             continue
         if not tests:
             continue
@@ -854,12 +881,23 @@ def plan(
         if rest:
             pieces.extend(
                 (piece, None)
-                for piece in split(groups(rest), secs, chunk_seconds)
+                for piece in split(
+                    groups(rest),
+                    secs,
+                    limits.get(spec.kind, chunk_seconds) / factor,
+                )
             )
         for target, run_ in moved.items():
+            placed_factor = (
+                wall_factor(spec.suite, target[0]) if wall_factor else 1.0
+            )
             pieces.extend(
                 (piece, target)
-                for piece in split(groups(run_), secs, chunk_seconds)
+                for piece in split(
+                    groups(run_),
+                    secs,
+                    limits.get(target[1], chunk_seconds) / placed_factor,
+                )
             )
         for i, (piece, isolated) in enumerate(pieces):
             n = len(pieces)
@@ -870,7 +908,12 @@ def plan(
                 else spec
             )
             only = piece if (n > 1 or r.limited or isolated) else None
-            w = {t: round(secs[t], 1) for t in piece}
+            multiplier = (
+                wall_factor(spec.suite, job_spec.shape or "single")
+                if wall_factor
+                else 1.0
+            )
+            w = {t: round(secs[t] * multiplier, 1) for t in piece}
             bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
             extra = (
                 [
@@ -898,6 +941,13 @@ def plan(
                     setup=setup(job_spec, env),
                 )
             )
+            variance = sum(r.variances.get(t, 0.0) for t in piece)
+            if multiplier != 1.0:
+                jobs[-1]["wall_factor"] = multiplier
+            if variance:
+                jobs[-1]["spread"] = round(
+                    0.674 * math.sqrt(variance) * multiplier, 1
+                )
     return jobs
 
 
@@ -982,7 +1032,24 @@ def _resolve_specs(
             else list(local) or list(ci_s) or list(single)
         )
         secs, src = estimate(names, local, ci_s, single)
-        out.append(_Resolved(spec, env, listed, tests, limited, secs, src))
+        # Approximate job spread by treating available per-subtest variances as independent.
+        variances = {
+            t: statistics.variance(values)
+            for t in names
+            if len(values := local.get(t) or single.get(t) or []) > 1
+        }
+        out.append(
+            _Resolved(
+                spec,
+                env,
+                listed,
+                tests,
+                limited,
+                secs,
+                src,
+                variances=variances,
+            )
+        )
     return out
 
 

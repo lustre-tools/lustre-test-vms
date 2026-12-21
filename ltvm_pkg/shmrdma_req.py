@@ -676,6 +676,7 @@ def refusal(
         SHMRDMA: "--shmrdma or --nic shmrdma",
         SHMNET: "--nic shmnet",
         HOST_NODE: "--host-node",
+        P2PMEM: "--p2pmem",
     }
     asked = ", ".join(flags[f] for f in sorted(feats) if f in flags)
     target = ""

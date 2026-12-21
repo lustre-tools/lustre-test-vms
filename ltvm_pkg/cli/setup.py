@@ -118,7 +118,58 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             log.warning("%s -- repairs that need root will fail", e)
     from ltvm_pkg.vm_commands import cmd_doctor as _doctor
 
-    return _vm_call(_doctor, args, use_json)
+    rc = _vm_call(_doctor, args, use_json)
+    qemu_rc = _offer_linux_qemu_update(args)
+    return rc or qemu_rc
+
+
+def _offer_linux_qemu_update(args: argparse.Namespace) -> int:
+    version = host_setup.linux_qemu_update()
+    if version is None:
+        return EXIT_OK
+
+    from ltvm_pkg import update_check
+
+    recommended = host_setup.QEMU_VERSION
+    out = sys.stderr if args.json else sys.stdout
+    print(
+        f"QEMU {version} is out of date. ltvm packages QEMU {recommended} "
+        "with newer q35 and virt machine types.",
+        file=out,
+    )
+    sudo = (
+        "sudo "
+        if os.geteuid() != 0
+        and host_setup.QEMU_PREFIX == host_setup.DEFAULT_QEMU_PREFIX
+        else ""
+    )
+    advice = f"Run: {sudo}ltvm install --qemu"
+    mode = update_check._load_config()["update_check"]["mode"]
+    if (
+        args.json
+        or args.fix
+        or update_check.is_disabled(getattr(args, "no_update", False))
+        or mode == "never"
+        or not update_check._is_interactive()
+    ):
+        print(advice, file=out)
+        return EXIT_OK
+
+    if mode != "auto":
+        try:
+            answer = input(f"Update QEMU to {recommended} now? [Y/n] ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            answer = "n"
+        if answer.strip().lower() not in ("", "y", "yes"):
+            print(advice, file=out)
+            return EXIT_OK
+
+    if update_check.run_install(_ltvm_repo_root(), qemu_only=True):
+        print(f"Updated to QEMU {recommended} for future VM starts.")
+        return EXIT_OK
+    print(advice, file=out)
+    return EXIT_ERROR
 
 
 # ------------------------------------------------------------------
