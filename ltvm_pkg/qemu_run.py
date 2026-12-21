@@ -2120,16 +2120,22 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 "" if nic.node is None else str(nic.node)
                 for (_i, nic, _t, _m) in extra_nics
             )
+    boot_ip = vm.ip
+    boot_mac = vm.mac
     gateway = "10.77.0.2" if vm.fork_ram else GATEWAY
     if vm.fork_network:
+        # Images put LNet on the extra TCP interface.
+        boot_ip = vm.ip.replace("10.77.", "10.78.", 1)
+        boot_mac = "52:54:00:78:00:15"
+        gateway = "10.78.0.2"
         fc_nics_fragment = " fc_nics=tcp"
-        fc_nic_ips_fragment = " fc_nic_ips=10.78.0.15"
+        fc_nic_ips_fragment = f" fc_nic_ips={vm.ip}"
         fc_nic_prefixes_fragment = " fc_nic_prefixes=24"
     boot_args = (
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
-        f"root=/dev/vda rootflags=discard rw fc_ip={vm.ip} fc_gw={gateway} "
+        f"root=/dev/vda rootflags=discard rw fc_ip={boot_ip} fc_gw={gateway} "
         f"fc_name={vm.fork_hostname or vm.name}"
         f"{fc_nics_fragment}"
         f"{fc_nic_ips_fragment}"
@@ -2385,24 +2391,22 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         # starts with "qemu-system" and holds -enable-kvm.
         accel_args = ["-enable-kvm", *accel_args]
     network_args = []
-    if vm.fork_network:
+    if vm.fork_ram:
+        subnet = "10.78.0.0" if vm.fork_network else "10.77.0.0"
         netdev = (
-            "stream,id=net0,addr.type=unix,server=off,addr.path="
-            + vm.fork_network.replace(",", ",,")
+            f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
+            f"ipv6=off,dhcpstart={boot_ip},"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22"
         )
-        network_args = [
-            "-netdev",
-            "user,id=forkssh,restrict=on,net=10.78.0.0/24,ipv6=off,"
-            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-10.78.0.15:22",
-            "-device",
-            f"{net_driver},netdev=forkssh,mac=52:54:00:78:00:15",
-        ]
-    elif vm.fork_ram:
-        netdev = (
-            f"user,id=net0,restrict=on,net=10.77.0.0/24,host={gateway},"
-            f"ipv6=off,dhcpstart={vm.ip},"
-            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{vm.ip}:22"
-        )
+        if vm.fork_network:
+            network_args = [
+                "-netdev",
+                "stream,id=forklan,addr.type=unix,server=off,addr.path="
+                + vm.fork_network.replace(",", ",,"),
+                "-device",
+                f"{net_driver},netdev=forklan,mac={vm.mac}"
+                + speed_device_opts(vm.eth0_speed),
+            ]
     elif macos:
         netdev = (
             f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
@@ -2453,8 +2457,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         "-netdev",
         netdev,
         "-device",
-        f"{net_driver},netdev=net0,mac={vm.mac}"
-        + speed_device_opts(vm.eth0_speed),
+        f"{net_driver},netdev=net0,mac={boot_mac}"
+        + ("" if vm.fork_network else speed_device_opts(vm.eth0_speed)),
         *network_args,
         "-daemonize",
         "-pidfile",
