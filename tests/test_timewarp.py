@@ -211,6 +211,12 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         src = next(a for a in cmd if a.endswith(":/src"))
         path = Path(src.removesuffix(":/src"))
         assert (path / "Kbuild").is_file()
+        module = (path / "ltvm_timewarp.c").read_text()
+        assert (
+            "#if __has_include(<linux/hrtimer_bases.h>)\n"
+            "#include <linux/hrtimer_bases.h>\n"
+            "#endif"
+        ) in module
         (path / "ltvm_timewarp.ko").write_bytes(b"module")
         return subprocess.CompletedProcess(cmd, 0)
 
