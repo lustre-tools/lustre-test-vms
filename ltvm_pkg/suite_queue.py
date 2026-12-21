@@ -1141,7 +1141,7 @@ _SNAPSHOT_OPTS = {
 }
 
 
-def _snapshot_backend(opts: list[str]) -> str:
+def _create_backend(opts: list[str]) -> str:
     from . import whpx
 
     backend = whpx.BACKEND if whpx.site_default() else ""
@@ -1176,7 +1176,7 @@ def snapshot_shape_refusal(
             if word == "--p2pmem":
                 from . import whpx
 
-                if _snapshot_backend(opts) == whpx.BACKEND and (
+                if _create_backend(opts) == whpx.BACKEND and (
                     "ivshmem-plain" in whpx.qemu_features()
                 ):
                     continue
@@ -3563,6 +3563,29 @@ class QueueWatch:
                 self._resume(name, t)
 
 
+def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
+    from . import whpx
+
+    key = (
+        "cluster_create_opts" if kind == suite_shape.CLUSTER else "create_opts"
+    )
+    opts = cfg.get(key) or []
+    root = (
+        whpx.overlays()
+        if _create_backend(opts) == whpx.BACKEND
+        else disk_floor.overlays_dir()
+    )
+    return root, disk_floor.disk_dir_of(opts) or root
+
+
+def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
+    kinds = {
+        str(rec.get("kind") or suite_shape.SINGLE)
+        for rec in [*state.get("jobs", []), *state.get("vms", [])]
+    }
+    return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
+
+
 class DiskWatch:
     """Free disk space for the queue's machines (disk_floor), while the
     runner runs.  Creates ask `admit`, which holds a machine until every
@@ -3590,18 +3613,11 @@ class DiskWatch:
         self.q = q
         self.floor = floor
         self.statvfs = statvfs
-        self.root_dir = disk_floor.overlays_dir()
-        cfg = q.cfg
-        self.data_dirs = {
-            suite_shape.SINGLE: disk_floor.disk_dir_of(
-                cfg.get("create_opts") or []
-            )
-            or self.root_dir,
-            suite_shape.CLUSTER: disk_floor.disk_dir_of(
-                cfg.get("cluster_create_opts") or []
-            )
-            or self.root_dir,
+        self.paths = {
+            kind: queue_disk_paths(q.cfg, kind)
+            for kind in (suite_shape.SINGLE, suite_shape.CLUSTER)
         }
+        self.kinds = queue_disk_kinds(q.state)
         # Machine -> its nodes QEMU paused on a write error.
         self.io_error: dict[str, list[str]] = {}
         self.low = False
@@ -3618,15 +3634,12 @@ class DiskWatch:
     def for_queue(cls, q: Queue) -> DiskWatch:
         floor = disk_floor.floor_of(q.cfg)
         w = cls(q, floor)
-        dirs = sorted({str(w.root_dir), *map(str, w.data_dirs.values())})
+        dirs = sorted({str(path) for kind in w.kinds for path in w.paths[kind]})
         q.log(
             f"disk: keeping {disk_floor.fmt(floor)} free under "
             f"{' and '.join(dirs)}"
         )
         return w
-
-    def data_dir(self, shape: str) -> Path:
-        return self.data_dirs.get(self.q.kind_of(shape), self.root_dir)
 
     def _counted(self, rec: dict[str, Any]) -> bool:
         """A machine that holds room: up, booted, or let through."""
@@ -3654,8 +3667,9 @@ class DiskWatch:
                 roots, datas = q.ops.disk_files(name, sh)
             except (OSError, RuntimeError, ValueError):
                 roots, datas = [], []
-            running.append((self.root_dir, grow.root, roots))
-            running.append((self.data_dir(sh), grow.data, datas))
+            root_dir, data_dir = self.paths[q.kind_of(sh)]
+            running.append((root_dir, grow.root, roots))
+            running.append((data_dir, grow.data, datas))
             snap_dir, snap = self.snapshot_room(name, sh)
             if snap_dir is not None:
                 running.append(
@@ -3671,7 +3685,7 @@ class DiskWatch:
         ).running
         new = (
             disk_floor.Growth.of(q.ops.spec(shape)).where(
-                self.root_dir, self.data_dir(shape)
+                *self.paths[q.kind_of(shape)]
             )
             if shape is not None
             else []
@@ -3680,16 +3694,30 @@ class DiskWatch:
             snap_dir, snap = self.snapshot_room(exclude or "", shape)
             if snap_dir is not None:
                 new.append((snap_dir, snap))
-        watch = [self.root_dir, *self.data_dirs.values()]
-        if q.cfg.get("snapshots"):
+        watch = (
+            [path for kind in sorted(self.kinds) for path in self.paths[kind]]
+            if shape is None
+            else []
+        )
+        if shape is None and q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
-            for key in ("create_opts", "cluster_create_opts"):
-                watch.append(
-                    snapshot_root(
-                        backend=_snapshot_backend(q.cfg.get(key) or [])
-                    )
+            for kind in self.kinds:
+                key = (
+                    "cluster_create_opts"
+                    if kind == suite_shape.CLUSTER
+                    else "create_opts"
                 )
+                watch.append(
+                    snapshot_root(backend=_create_backend(q.cfg.get(key) or []))
+                )
+        devices = {disk_floor.device_of(path) or path for path in watch}
+        devices.update(disk_floor.device_of(path) or path for path, _ in new)
+        running = [
+            entry
+            for entry in running
+            if (disk_floor.device_of(entry[0]) or entry[0]) in devices
+        ]
         return disk_floor.room(
             self.floor,
             new,
@@ -3722,7 +3750,7 @@ class DiskWatch:
             )
             or []
         )
-        backend = _snapshot_backend(opts)
+        backend = _create_backend(opts)
         grow = disk_floor.Growth.of(spec)
         return mem_snapshot.scope_dir(
             kind, name, backend=backend
@@ -3751,13 +3779,14 @@ class DiskWatch:
         for name, sh in recs:
             grow = disk_floor.Growth.of(q.ops.spec(sh))
             snap_dir, snap = self.snapshot_room(name, sh)
+            root_dir, data_dir = self.paths[q.kind_of(sh)]
             machines.append(
                 disk_reserve.Machine(
                     name,
                     tuple(self._nodes(name, sh)),
-                    self.root_dir,
+                    root_dir,
                     grow.root,
-                    self.data_dir(sh),
+                    data_dir,
                     grow.data,
                     snap_dir,
                     snap,
@@ -6621,14 +6650,10 @@ def queue_status(
 def disk_status(cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """Free space on the filesystems the queue's disks go on, now, and
     the guests QEMU paused on a write error at the runner's last look."""
-    root = disk_floor.overlays_dir()
-    dirs = [root] + [
-        d
-        for d in (
-            disk_floor.disk_dir_of(cfg.get("create_opts") or []),
-            disk_floor.disk_dir_of(cfg.get("cluster_create_opts") or []),
-        )
-        if d is not None
+    dirs = [
+        path
+        for kind in sorted(queue_disk_kinds(state))
+        for path in queue_disk_paths(cfg, kind)
     ]
     try:
         floor = disk_floor.floor_of(cfg)
