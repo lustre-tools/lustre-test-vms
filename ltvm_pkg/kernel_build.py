@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, kernel_store
 from .cross_compile import host_podman_platform
+from .lustre_build import elf_build_id
 from .lustre_tree import kp_configs, kp_patches, kp_series, kp_targets
 from .paths import load_meta_safe
 from .podman_gc import Superseded
@@ -77,28 +78,6 @@ def archive_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> str | None:
         except OSError:
             pass
     return build_id
-
-
-def elf_build_id(path: Path) -> str | None:
-    """GNU build ID of an ELF file, or None if it cannot be read.
-
-    Used to tell two builds of the same kernel VERSION apart: a
-    rebuild keeps the version string and changes the build ID, and
-    drgn matches a vmcore to a vmlinux on the build ID alone.
-    """
-    try:
-        out = subprocess.run(
-            ["readelf", "-n", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        ).stdout
-    except Exception:
-        return None
-    for line in out.splitlines():
-        if "Build ID" in line:
-            return line.split(":")[-1].strip() or None
-    return None
 
 
 if TYPE_CHECKING:
@@ -1164,7 +1143,7 @@ def _finalize_kernel_build(
     if not krelease:
         raise RuntimeError(f"Build failed: {kr_file} is empty")
 
-    kernel_build_id = elf_build_id(vmlinux)
+    kernel_build_id = elf_build_id(vmlinux) or None
     vmlinux_size = vmlinux.stat().st_size
     vmlinuz_size = vmlinuz.stat().st_size
     log.info("vmlinux: %.1f MB", vmlinux_size / 1e6)

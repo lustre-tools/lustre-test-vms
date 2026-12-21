@@ -1186,3 +1186,13 @@ class TestArchiveOutgoingVmlinux:
             kernel_build.archive_outgoing_vmlinux(tmp_path)
         assert (tmp_path / "vmlinux-dddd").read_bytes() == b"already-kept"
         assert not (tmp_path / "vmlinux").exists()
+
+    def test_archives_without_readelf(self, tmp_path, monkeypatch):
+        """macOS hosts may have no binutils."""
+        from ltvm_pkg import kernel_build
+        from tests.test_gaps import fake_vmlinux
+
+        monkeypatch.setenv("PATH", str(tmp_path))
+        fake_vmlinux(tmp_path / "vmlinux", b"\xab" * 20)
+        assert kernel_build.archive_outgoing_vmlinux(tmp_path) == "ab" * 20
+        assert (tmp_path / f"vmlinux-{'ab' * 20}").exists()
