@@ -1070,10 +1070,6 @@ class VMInfo:
         self.pid = pid
         self._update_field("PID", pid)
 
-    def update_backend_pid(self, pid: int) -> None:
-        self.backend_pid = pid
-        self._update_field("BACKEND_PID", pid)
-
     def record_whpx_launch(
         self,
         pid: int,

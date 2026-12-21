@@ -270,13 +270,11 @@ class Qmp:
 
     def __init__(
         self,
-        addr: Path | tuple[str, int] | whpx_qmp.Address,
+        addr: Path | whpx_qmp.Address,
         timeout: float = 10,
     ) -> None:
         if isinstance(addr, whpx_qmp.Address):
             self.sock = addr.connect(timeout)
-        elif isinstance(addr, tuple):
-            self.sock = socket.create_connection(addr, timeout=timeout)
         else:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.settimeout(timeout)
@@ -547,9 +545,7 @@ def _log(msg: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
 
-def _connect(
-    path: Path | tuple[str, int] | whpx_qmp.Address, wait: float = 30
-) -> Qmp | None:
+def _connect(path: Path | whpx_qmp.Address, wait: float = 30) -> Qmp | None:
     deadline = time.monotonic() + wait
     while True:
         try:

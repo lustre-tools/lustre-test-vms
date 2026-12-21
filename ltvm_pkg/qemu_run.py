@@ -2503,18 +2503,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"unix:{vm.socket_path},server,nowait",
     ]
 
-    # Extra NICs: per-type dispatch.  The mgmt NIC (net0 / vm.tap /
-    # vm.mac) was already emitted above; here we append one netdev +
-    # one device for each entry in vm.nics.  IDs are net1, net2, ...
-    # so they correspond 1:1 to the guest's eth1, eth2, ... (QEMU
-    # assigns PCI slots in args order on q35 / aarch64 virt).
-    # The per-type dispatch shape is deliberate: softroce (-r55) will
-    # add a `softroce` branch that looks a lot like this tcp branch
-    # but with extra rxe-related guest-side setup; passthrough (-5a0)
-    # will add a `passthrough` branch that emits `-device vfio-pci,
-    # host=<BDF>` with no -netdev / no TAP.  The current CLI parser
-    # rejects both, so those branches aren't emitted today -- but the
-    # loop shape is what lets them slot in without reworking.
+    # Keep NICs in guest interface order because QEMU assigns PCI slots
+    # in argv order.
     if has_passthrough:
         # vfio-pci pins guest memory; QEMU needs -mem-prealloc up-front
         # so DMA translations are stable at launch time.  Harmless for

@@ -14,8 +14,8 @@ stays in WSL:
   live in a store on a Windows drive, reached from WSL under /mnt/<x>
   and named to QEMU as ``X:/...``.  The serial console is QEMU's
   standard output, which ltvm points at the VM's usual log file.
-- QMP is TCP on 127.0.0.1; ``VMInfo.socket_path`` is then a small file
-  holding ``tcp:HOST:PORT`` rather than a socket (see ``qmp_endpoint``).
+- QMP uses TLS on 127.0.0.1. Clients read the port and credentials from
+  the VM record beside its usual monitor path.
 - Every guest NIC connects to ltvm-vswitch, one small switch process on
   Windows, so traffic between guests stays there.  One tap on ltvm's
   bridge joins the switch through ltvm-taprelay, which puts the guests
@@ -807,11 +807,6 @@ def qmp_address(path: Path) -> whpx_qmp.Address | None:
     if not 0 < port <= 65535 or creds is None:
         raise old_network(f"Old WHPX launch record for {path.stem}")
     return whpx_qmp.Address(port, creds)
-
-
-def qmp_endpoint(path: Path) -> tuple[str, int] | None:
-    addr = qmp_address(path)
-    return ("127.0.0.1", addr.port) if addr else None
 
 
 def monitor_address(

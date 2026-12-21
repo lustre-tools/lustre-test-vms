@@ -3446,9 +3446,10 @@ def qmp_execute(
     arguments: dict[str, Any] | None = None,
     timeout: float = 5,
 ) -> Any:
-    """Run one QMP command over the VM's Unix socket; return its result.
+    """Run one QMP command and return its result.
 
-    A whpx VM's QMP is a TCP port instead (whpx.qmp_endpoint).
+    Native guests use a Unix socket. WHPX guests use the TLS monitor
+    saved in the VM record.
     """
     import socket as _socket
 

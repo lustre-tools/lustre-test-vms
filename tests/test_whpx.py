@@ -33,13 +33,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
-
-
-def _returns(value: object = None) -> Callable[..., object]:
-    def stub(*_a: object, **_k: object) -> object:
-        return value
-
-    return stub
+from tests.conftest import _returns
 
 
 @pytest.fixture
@@ -204,7 +198,7 @@ class TestAccel:
         )
 
 
-class TestQmpEndpoint:
+class TestQmpAddress:
     def test_saved_tls_port_wins_over_later_environment(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -233,11 +227,11 @@ class TestQmpEndpoint:
     def test_native_vm_keeps_its_socket(self, store: Path) -> None:
         vm = _vm(backend="")
         vm.info_path.write_text("IP=192.168.100.50\nBACKEND=\n")
-        assert whpx.qmp_endpoint(vm.socket_path) is None
+        assert whpx.qmp_address(vm.socket_path) is None
 
     def test_no_info(self, store: Path) -> None:
-        assert whpx.qmp_endpoint(_vm().socket_path) is None
-        assert whpx.qmp_endpoint(Path("/nowhere/x.watch.sock")) is None
+        assert whpx.qmp_address(_vm().socket_path) is None
+        assert whpx.qmp_address(Path("/nowhere/x.watch.sock")) is None
 
     def test_base_from_the_environment(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -1200,7 +1194,9 @@ class TestBackendChoice:
         vm = VMInfo.load(vm.name)
         assert vm.overlay_path == store / "overlays" / "co1-single.qcow2"
         assert whpx.qmp_port(vm) == 44123
-        assert whpx.qmp_endpoint(vm.socket_path) == ("127.0.0.1", 44123)
+        assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
+            44123, vm.socket_path.parent / vm.backend_qmp_tls
+        )
 
 
 class TestFeatureGates:
