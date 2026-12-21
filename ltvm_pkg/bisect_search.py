@@ -176,7 +176,6 @@ class Tally:
     def add(
         self,
         outcome: str,
-        trials: int = 1,
         crash: bool = False,
         reason: str | None = None,
     ) -> None:
@@ -225,7 +224,7 @@ def verdict(t: Tally, policy: Policy) -> str:
     return PENDING
 
 
-def runs_wanted(t: Tally, policy: Policy, iterations: int = 1) -> int:
+def runs_wanted(t: Tally, policy: Policy) -> int:
     """How many more runs a pending or untested commit should get: the
     rest of its first round's runs, or enough to reach ``needed``."""
     v = verdict(t, policy)
@@ -319,7 +318,6 @@ class CommitSearch:
         policy: Policy,
         tallies: dict[str, Tally] | None = None,
         check_ends: bool = True,
-        iterations: int = 1,
     ) -> None:
         if len(commits) < 2:
             raise ValueError("a bisect needs a good and a bad commit")
@@ -327,7 +325,6 @@ class CommitSearch:
         self.policy = policy
         self.tallies = tallies if tallies is not None else {}
         self.check_ends = check_ends
-        self.iterations = iterations
 
     def tally(self, i: int) -> Tally:
         """Commit *i*'s tally, read only (an empty one if untested)."""
@@ -404,7 +401,7 @@ class CommitSearch:
         plan: dict[int, int] = {}
         if not self.ends_decided():
             for i in (0, last):
-                want = runs_wanted(self.tally(i), self.policy, self.iterations)
+                want = runs_wanted(self.tally(i), self.policy)
                 if want:
                     plan[i] = want
             if self.ends_problem():
@@ -418,7 +415,7 @@ class CommitSearch:
         inside = range(b.lo + 1, b.hi)
         pending = [i for i in inside if self.verdict_of(i) == PENDING]
         for i in pending[:ways]:
-            plan[i] = runs_wanted(self.tally(i), self.policy, self.iterations)
+            plan[i] = runs_wanted(self.tally(i), self.policy)
         room = ways - min(len(pending), ways)
         untested = [i for i in inside if self.verdict_of(i) == UNTESTED]
         for i in split_points(untested, room):

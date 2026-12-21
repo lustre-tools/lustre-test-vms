@@ -516,7 +516,6 @@ class Bisect:
         for r in self.state.get("runs") or []:
             out.setdefault(r["commit"], Tally()).add(
                 r["outcome"],
-                1,
                 crash=bool(r.get("crash")),
                 reason=r.get("why"),
             )
@@ -528,7 +527,6 @@ class Bisect:
             self.policy(),
             self.tallies(),
             check_ends=bool(self.cfg.get("check_ends", True)),
-            iterations=int(self.cfg.get("iterations") or 1),
         )
 
     # -- the rounds
@@ -894,7 +892,7 @@ class Bisect:
         if not c.get("fresh_vm"):
             return "runs may share a VM"
         why = suite_queue.snapshot_shape_refusal(
-            {"keep_mounted": True, "create_opts": c.get("create_opts")},
+            {"keep_mounted": True},
             c["shape"],
         )
         if why:
@@ -969,7 +967,7 @@ class Bisect:
                 f"{h.name}: no memory snapshots ({no_snap}); each run "
                 "creates, deploys and mounts"
             )
-        cfg = {
+        cfg: dict[str, Any] = {
             # Deploys take each shape's own tree.  An ltvm that does not
             # know that deploys this, which does not exist, and fails.
             "lustre_tree": f"{qdir}/each-shape-has-its-own-tree",
@@ -983,7 +981,7 @@ class Bisect:
             "root_size": None,
             "disk_cache": None,
             "no_ksm": False,
-            "create_opts": list(c.get("create_opts") or []),
+            "create_opts": [],
             # The trees are built with --configure already; deploy given
             # it again would build again, and lose an installed --script.
             "deploy_opts": [],
@@ -1707,7 +1705,6 @@ def cmd_bisect_commits(args: argparse.Namespace) -> int:
             commits,
             Policy.from_dict(cfg["policy"]),
             check_ends=cfg["check_ends"],
-            iterations=cfg["iterations"],
         )
         plan = s.next_round(cfg["ways"])
         out = {
