@@ -732,8 +732,11 @@ def single_env(shape: dict[str, Any]) -> list[str]:
         out.append(f"MGSDEV={dev(mdts + 1)}")
     if fs2:
         last_mdt = single_disks(shape)[0]
+        # conf-sanity can remove the device for an extra primary OST.
         out += [
             f"OSTCOUNT={osts}",
+            f"ost{osts + 1}_dev=/tmp/ltvm-ost{osts + 1}",
+            f"ost{osts + 2}_dev=/tmp/ltvm-ost{osts + 2}",
             f"fs2mds_DEV={dev(last_mdt)}",
             f"fs2ost_DEV={dev(last_mdt + osts + 1)}",
             f"fs3ost_DEV={dev(last_mdt + osts + 2)}",

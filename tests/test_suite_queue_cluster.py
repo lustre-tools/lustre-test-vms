@@ -113,6 +113,8 @@ class TestShapes:
         assert ss.single_env(s) == [
             "MDSCOUNT=1",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vdc",
             "fs2ost_DEV=/dev/vdf",
             "fs3ost_DEV=/dev/vdg",
@@ -123,6 +125,8 @@ class TestShapes:
             "MDSCOUNT=2",
             "MGSDEV=/dev/vdd",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vde",
             "fs2ost_DEV=/dev/vdh",
             "fs3ost_DEV=/dev/vdi",
