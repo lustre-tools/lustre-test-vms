@@ -232,7 +232,7 @@ def short_timeouts_env(env: list[str] | None) -> list[str]:
 # Subtests skipped on clusters until their Lustre fix lands.  The image's
 # ssh connection sharing makes remote commands fast enough to expose
 # them.  replay-single 20b reads the OST's free space before orphan
-# cleanup has freed it (fix under LU-14773, on top of change 69318).
+# cleanup has freed it (fix: change 73091, LU-14773, on top of 69318).
 CLUSTER_RACES = {"replay-single": "20b"}
 
 
@@ -1943,15 +1943,30 @@ def _run_suite(args: argparse.Namespace) -> int:
             check_dest(dest, run_id, timewarp)
         else:
             check_dest(dest, run_id, check_marker=False)
-    requested = requested_subtests(t, args.suite, sel) if sel else None
     seed = random_order.from_args(args)
+    # auster also accepts patterns and uses 0 as the default start.
+    bounds = {
+        key: bound
+        for key in ("start_at", "stop_at")
+        if (bound := chosen[key])
+        and bound != "0"
+        and re.fullmatch(r"[0-9]+[a-zA-Z]*", bound)
+        and not suite_require.suite_vars(env, args.suite, key.upper())
+    }
+    listed = (
+        deployed_subtests(t, args.suite)
+        if sel or bounds or seed is not None
+        else None
+    )
+    if listed:
+        for key, bound in bounds.items():
+            if bound not in listed:
+                flag = key.replace("_", "-")
+                die(f"--{flag} {bound} does not name a subtest in {args.suite}")
+    requested = requested_subtests(t, args.suite, sel, listed) if sel else None
     order_rec = None
     if seed is not None:
-        names = (
-            requested["tests"]
-            if requested
-            else deployed_subtests(t, args.suite)
-        )
+        names = requested["tests"] if requested else listed
         order_rec = random_order.record(
             seed,
             args.suite,
@@ -2084,11 +2099,10 @@ def _warn(msg: str) -> None:
 
 
 def requested_subtests(
-    t: SuiteTarget, suite: str, sel: dict[str, str]
+    t: SuiteTarget, suite: str, sel: dict[str, str], listed: list[str] | None
 ) -> dict[str, Any]:
     """Resolve an explicit selection against the deployed scripts, and
     say at once what names no subtest."""
-    listed = deployed_subtests(t, suite)
     requested = suite_require.resolve(suite, sel, listed)
     if listed is None:
         _warn(

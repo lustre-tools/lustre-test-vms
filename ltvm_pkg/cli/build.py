@@ -55,6 +55,7 @@ from ltvm_pkg.image_build import image_status
 from ltvm_pkg.image_store import current_image
 from ltvm_pkg.kernel_build import kernel_status
 from ltvm_pkg.lustre_build import staging_path
+from ltvm_pkg.release_package import load_saved_container
 from ltvm_pkg.target_config import LustreMode, TargetConfig
 
 # A kernel build writes its debug-info objects into podman's storage,
@@ -112,26 +113,6 @@ def _preflight_podman(use_json: bool, check_store: bool = True) -> int | None:
     return None
 
 
-def _load_saved_container(tc: TargetConfig) -> bool:
-    """Load the build container a fetch or publish saved in artifacts.
-
-    podman storage is per user, so on a shared host a container someone
-    else fetched is on disk but not in this user's store.
-    """
-    image_tar = tc.container_output_dir() / "image.tar"
-    if not image_tar.is_file():
-        return False
-    from ltvm_pkg.release_package import load_container_archive
-
-    print(f"Loading build container from {image_tar}", file=sys.stderr)
-    try:
-        load_container_archive(image_tar, tc.container_tag)
-    except RuntimeError as e:
-        print(str(e), file=sys.stderr)
-        return False
-    return True
-
-
 def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
     """Return an error code if the build container is unusable, else None.
 
@@ -142,8 +123,13 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
     present but still be impossible to run locally.
     """
     from ltvm_pkg.cross_compile import normalize_arch
+    from ltvm_pkg.target_config import DEFAULT_VARIANT
 
     tag = tc.container_tag
+    command = f"ltvm build container {tc.name} --arch {tc.arch}"
+    variant = tc.container_variant()
+    if variant != DEFAULT_VARIANT:
+        command += f" --variant {variant}"
 
     def inspect() -> subprocess.CompletedProcess[str]:
         # Fails for a missing image, so it doubles as `image exists`.
@@ -162,7 +148,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
 
     try:
         inspected = inspect()
-        if inspected.returncode != 0 and _load_saved_container(tc):
+        if inspected.returncode != 0 and load_saved_container(tc):
             inspected = inspect()
     except FileNotFoundError:
         return _error(
@@ -174,7 +160,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"build container {tag} not found",
             use_json,
-            hint=f"Run: ltvm build container {tc.name}",
+            hint=f"Run: {command}",
         )
 
     actual_arch = inspected.stdout.strip()
@@ -182,7 +168,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"could not determine architecture for build container {tag}",
             use_json,
-            hint=f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}",
+            hint=f"Rebuild it: {command}",
         )
 
     host_arch = normalize_arch(platform.machine())
@@ -194,7 +180,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
             use_json,
             hint=(
                 "Build containers must run natively even for cross builds. "
-                f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}"
+                f"Rebuild it: {command}"
             ),
         )
     return None

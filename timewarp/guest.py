@@ -53,6 +53,9 @@ BASE_CLOCKS = {
 
 def check_source() -> str:
     source = SOURCE.read_text().strip()
+    if source == "tsc":
+        select("kvm-clock")
+        return "kvm-clock"
     if source not in BASE_CLOCKS:
         raise RuntimeError(
             f"--timewarp cannot use clocksource {source}; "

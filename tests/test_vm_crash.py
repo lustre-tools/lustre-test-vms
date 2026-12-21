@@ -5,7 +5,7 @@ The crash-collect flow is:
   1. If --trigger: echo c > /proc/sysrq-trigger, wait for kdump+reboot.
   2. Locate vmcore via `find /var/crash ...`.
   3. scp vmcore to local dir under --outdir (default ~/ltvm-crashes).
-  4. Resolve vmlinux (prefer fresh build artifacts, then next-to kernel).
+  4. Resolve vmlinux beside the booted kernel, then try the target default.
   5. If --mod-dir: run lustre_triage.py under the right user.
 
 Each branch has an error/timeout sub-path that returns a specific
@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -164,12 +166,29 @@ class TestCrashVmcoreResolution:
         tmp_path: Path,
     ) -> None:
         _seed_vm(tmp_vmdir, "no-core")
-        _build = self._build_mocks(tmp_path, vmcore_path="")
-        # Inject empty stdout so find returns nothing.
-        find_empty = MagicMock(returncode=0, stdout="", stderr="")
+        crash = tmp_path / "crash"
+        crash.mkdir()
+
+        def ssh(
+            _ip: str, cmd: str, **_kwargs: object
+        ) -> subprocess.CompletedProcess:
+            if "find /var/crash" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.run(
+                cmd.replace("/var/crash", shlex.quote(str(crash))),
+                cwd=tmp_path,
+                shell=True,
+                capture_output=True,
+                text=True,
+            )
+
+        def unexpected_copy(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("an empty crash directory should not start scp")
+
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=find_empty),
+            patch("ltvm_pkg.vm_commands.run_ssh", side_effect=ssh),
+            patch("ltvm_pkg.vm_commands.run", side_effect=unexpected_copy),
         ):
             rc = vm_commands.cmd_crash_collect(
                 _args("no-core", outdir=str(tmp_path / "out"))
@@ -465,6 +484,75 @@ class TestCrashTriageScript:
         (kdir / "vmlinux").write_bytes(b"ELF")
         _seed_vm(tmp_vmdir, "triage-vm", kernel=str(kdir / "vmlinuz"))
         return kdir, kdir / "vmlinux"
+
+    def test_prefers_the_booted_kernel_to_the_target_default(
+        self, tmp_vmdir: Path, tmp_path: Path
+    ) -> None:
+        _, vmlinux = self._setup_vm(tmp_vmdir, tmp_path)
+        default = tmp_path / "default"
+        default.mkdir()
+        (default / "vmlinux").write_bytes(b"ELF")
+        arts = SimpleNamespace(kernel=default / "vmlinuz")
+        vm = VMInfo.load("triage-vm")
+        with (
+            patch.object(
+                vm_commands, "resolve_os_artifacts", return_value=arts
+            ),
+            patch.object(
+                vm_commands,
+                "_elf_build_id",
+                side_effect=lambda path: (
+                    "booted" if path == vmlinux else "default"
+                ),
+            ),
+        ):
+            assert (
+                vm_commands._triage_vmcore(
+                    _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+                )
+                == EXIT_OK
+            )
+        assert (
+            f"vmlinux={vmlinux}\n"
+            in (tmp_path / "kernel-build-id.txt").read_text()
+        )
+
+    @pytest.mark.parametrize("archived_id", ["booted", "other"])
+    def test_finds_archived_symbols_without_current_vmlinux(
+        self,
+        archived_id: str,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        kdir, current = self._setup_vm(tmp_vmdir, tmp_path)
+        archived = current.rename(kdir / "vmlinux-booted")
+        default = tmp_path / "default"
+        default.mkdir()
+        default_vmlinux = default / "vmlinux"
+        default_vmlinux.write_bytes(b"ELF")
+        arts = SimpleNamespace(kernel=default / "vmlinuz")
+        monkeypatch.setattr(
+            vm_commands, "resolve_os_artifacts", lambda *_a, **_kw: arts
+        )
+        monkeypatch.setattr(
+            vm_commands,
+            "_elf_build_id",
+            lambda path: archived_id if path == archived else "default",
+        )
+        expected = archived if archived_id == "booted" else default_vmlinux
+        vm = VMInfo.load("triage-vm")
+
+        assert (
+            vm_commands._triage_vmcore(
+                _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+            )
+            == EXIT_OK
+        )
+        assert (
+            f"vmlinux={expected}\n"
+            in (tmp_path / "kernel-build-id.txt").read_text()
+        )
 
     def _ssh_side_effect(self):
         def _ssh(ip, cmd, **kw):
@@ -864,6 +952,38 @@ class TestHostDumps:
         ids = (got / "kernel-build-id.txt").read_text()
         assert "vmcore_kernel_build_id=unknown" in ids
         assert "crash-tool recipes lustre" in capsys.readouterr().out
+
+    def test_collects_host_dump_that_finishes_during_reboot(
+        self, tmp_vmdir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        arts = self._setup(tmp_path)
+        name = "hd-after-reboot"
+        _seed_vm(tmp_vmdir, name)
+
+        def build_id(_vm: object) -> None:
+            self._dump(name)
+
+        def unexpected_ssh(*_args: object, **_kwargs: object) -> None:
+            pytest.fail(
+                "the completed host dump should not be fetched from the guest"
+            )
+
+        monkeypatch.setattr(vm_commands, "is_running", lambda _: True)
+        monkeypatch.setattr(
+            vm_commands.host_dump, "booted_with", lambda _: True
+        )
+        monkeypatch.setattr(vm_commands, "_vm_kernel_build_id", build_id)
+        monkeypatch.setattr(vm_commands, "run_ssh", unexpected_ssh)
+        monkeypatch.setattr(
+            vm_commands, "resolve_os_artifacts", lambda *_a, **_kw: arts
+        )
+        outdir = tmp_path / "out"
+        assert (
+            vm_commands.cmd_crash_collect(_args(name, outdir=str(outdir)))
+            == EXIT_OK
+        )
+        (core,) = outdir.glob(f"crash-{name}-*/vmcore")
+        assert core.read_bytes() == b"KDUMP   core"
 
     def test_trigger_waits_for_the_host_dump(
         self,

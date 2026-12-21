@@ -1488,6 +1488,8 @@ class TestSeedKdumpBoot:
         # sysctl.* on the cmdline.
         assert "kernel.panic_on_unrecovered_nmi = 1" in cmd
         assert f"sysctl -q -p {vm_commands.NMI_SYSCTL_CONF}" in cmd
+        # io_uring on, where the kernel can turn it off.
+        assert vm_commands.IO_URING_SYSCTL_CONF in cmd
         # journald's info messages off the console from here on.
         assert vm_commands.JOURNALD_CONSOLE_CONF in cmd
 
@@ -1586,6 +1588,37 @@ class TestSeedKdumpBoot:
         else:
             assert conf.read_text() == want
             assert log.read_text() == f"-q -p {conf}\n"
+
+    @pytest.mark.parametrize("has_sysctl", [True, False])
+    def test_io_uring_is_enabled(
+        self, tmp_path: Path, has_sysctl: bool
+    ) -> None:
+        """The script itself, in a shell: where the kernel has
+        kernel.io_uring_disabled (EL9 and EL10 default it to 2) the
+        drop-in sets it to 0 and is applied now; a kernel without the
+        sysctl gets no drop-in and no error."""
+        knob = tmp_path / "io_uring_disabled"
+        if has_sysctl:
+            knob.write_text("2\n")
+        conf = tmp_path / "io-uring.conf"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log = tmp_path / "sysctl.log"
+        (bindir / "sysctl").write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        (bindir / "sysctl").chmod(0o755)
+        script = (
+            vm_commands._io_uring_script()
+            .replace(vm_commands._IO_URING_SYSCTL, str(knob))
+            .replace(vm_commands.IO_URING_SYSCTL_CONF, str(conf))
+        )
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        if has_sysctl:
+            assert conf.read_text() == "kernel.io_uring_disabled = 0\n"
+            assert log.read_text() == f"-q -p {conf}\n"
+        else:
+            assert not conf.exists()
+            assert not log.exists()
 
     def test_journald_console_level(self, tmp_path: Path) -> None:
         """The script itself, in a shell: a runtime drop-in, gone at the

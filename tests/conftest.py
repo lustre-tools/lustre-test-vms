@@ -221,6 +221,12 @@ def _isolate_user_state(
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     monkeypatch.setenv("LTVM_TELEMETRY", "0")
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "no-such-ltvm.conf"))
+    # [host] clock = auto follows the host's clock, so no host has one.
+    from ltvm_pkg import qemu_run
+
+    monkeypatch.setattr(
+        qemu_run, "HOST_CLOCKSOURCE", root / "no-such-clocksource"
+    )
     monkeypatch.delenv("LTVM_LOCAL_TARGETS", raising=False)
     # Memory snapshots: destroy deletes a VM's, so never the host's.
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(root / "snapshots"))

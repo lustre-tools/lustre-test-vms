@@ -70,10 +70,17 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   node idle (halted vCPU threads), the earliest timer of any node, and
   packets and disk I/O in flight.  It needs the module to ignore the
   inner bridge and to request a clock update on every inner VM after a
-  jump.  First measure nesting's cost: replay-single on a 2-node
-  cluster, plain against nested, no timewarp.  Under 2.5 times slower
-  makes it worth building.  It also gives a cluster that is one file to
-  copy, start many times, pause and snapshot as a unit.
+  jump.  It also gives a cluster that is one file to copy, start many
+  times, pause and snapshot as a unit.  Measured on Sookie (2026-12-20,
+  `~/astra-runs/nested-cost/results.md` on the measuring host):
+  replay-single on a 2-node cluster took 1.11 times as long nested
+  (threshold 2.5), with the same 181 passes, but 1.75 times the host
+  CPU, 1.54 with `-machine hpet=off` on the inner QEMUs.  Inner QEMU
+  9.2's 1 kHz HPET wakes the outer VM every millisecond, which would
+  cap every jump at about 1 ms, so the design must turn it off.  Busy
+  work runs 2 to 6 times slower nested (each inner exit is about five
+  outer exits; Sookie has no AVIC), so busier suites and timewarped
+  runs will lose more than replay-single did; not measured.
 - **Shared page and coordinator** (the "Clusters" section of
   `docs/TIMEWARP.md`).  The offset, each node's idle state and next
   deadline in a page shared by all nodes (ivshmem), one coordinator on

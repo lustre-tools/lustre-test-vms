@@ -113,6 +113,8 @@ class TestShapes:
         assert ss.single_env(s) == [
             "MDSCOUNT=1",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vdc",
             "fs2ost_DEV=/dev/vdf",
             "fs3ost_DEV=/dev/vdg",
@@ -123,6 +125,8 @@ class TestShapes:
             "MDSCOUNT=2",
             "MGSDEV=/dev/vdd",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vde",
             "fs2ost_DEV=/dev/vdh",
             "fs3ost_DEV=/dev/vdi",
@@ -2160,6 +2164,14 @@ class TestFileShapes:
             },
         ),
         (
+            "sanity",
+            ["--timewarp"],
+            {
+                "60": "single",
+                **dict.fromkeys(("77k", "77l", "77m", "77n", "77o"), "pi"),
+            },
+        ),
+        (
             "sanity@pi512",
             [],
             dict.fromkeys(("60", "77k", "77l", "77m", "77n", "77o"), "pi512"),
@@ -2213,6 +2225,7 @@ def test_pi_subtest_routing(
     for shape in set(expected.values()) - {"single"}:
         argv = ops.create_argv("sample-vm", shape)
         assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]
+        assert "--timewarp" not in argv
         assert (
             sq.snapshot_shape_refusal(data["config"], ops.spec(shape))
             == "NVMe PI disks"

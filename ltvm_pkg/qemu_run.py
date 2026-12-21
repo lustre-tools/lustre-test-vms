@@ -2019,6 +2019,44 @@ NMI_PANIC_ARGS = (
 KVM_TICK_ARGS = " nohz=off"
 TICK_SETTINGS = ("auto", "periodic", "tickless")
 
+# The TSC as the guest's clock (docs/VM_EXIT_OVERHEAD.md).  tsc=reliable
+# because the guest cannot see that the host's TSC is invariant: an AMD
+# guest with several CPUs otherwise takes the TSC out of the running.
+KVM_TSC_CLOCK_ARGS = " clocksource=tsc tsc=reliable"
+CLOCK_SETTINGS = ("auto", "tsc", "kvm-clock")
+HOST_CLOCKSOURCE = Path(
+    "/sys/devices/system/clocksource/clocksource0/current_clocksource"
+)
+
+
+def _host_setting(key: str, settings: tuple[str, ...]) -> str:
+    """``[host] key`` from /etc/ltvm.conf: one of *settings*, the first
+    when the file does not say or says something else."""
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(site_config.path())
+        setting = parser.get("host", key, fallback=settings[0]).strip()
+    except configparser.Error as e:
+        _warn_host_setting(key, str(e))
+        return settings[0]
+    if setting not in settings:
+        _warn_host_setting(
+            key,
+            f"{key} must be one of {', '.join(settings)}, not {setting!r}",
+        )
+        return settings[0]
+    return setting
+
+
+def _warn_host_setting(key: str, problem: str) -> None:
+    if (warned := f"{key}: {problem}") not in _site_config_warned:
+        _site_config_warned.add(warned)
+        print(
+            f"warning: ignoring [host] {key} in {site_config.path()}: "
+            f"{problem}",
+            file=sys.stderr,
+        )
+
 
 def periodic_tick() -> bool:
     """Whether an x86_64 KVM guest boots with ``nohz=off``.
@@ -2027,28 +2065,27 @@ def periodic_tick() -> bool:
     host CPU (docs/VM_EXIT_OVERHEAD.md), so ``auto`` is tickless.
     ``[host] tick = periodic`` in /etc/ltvm.conf turns the tick on.
     """
-    parser = configparser.ConfigParser()
+    return _host_setting("tick", TICK_SETTINGS) == "periodic"
+
+
+def tsc_clock() -> bool:
+    """Whether an x86_64 KVM guest boots with the TSC as its clock.
+
+    QEMU's ``-cpu host`` leaves out the invariant TSC flag, so a guest
+    chooses kvm-clock and every time read goes through the paravirtual
+    clock (docs/VM_EXIT_OVERHEAD.md).  ``auto`` gives it the TSC when
+    the host's own clock is the TSC, which is the host kernel saying
+    the counter is stable and the same on every CPU.  ``[host] clock =
+    kvm-clock`` in /etc/ltvm.conf keeps the guest kernel's choice, and
+    ``tsc`` does not look at the host.
+    """
+    setting = _host_setting("clock", CLOCK_SETTINGS)
+    if setting != "auto":
+        return setting == "tsc"
     try:
-        parser.read(site_config.path())
-        setting = parser.get("host", "tick", fallback="auto").strip()
-    except configparser.Error as e:
-        _warn_tick(str(e))
-        setting = "auto"
-    if setting not in TICK_SETTINGS:
-        _warn_tick(
-            f"tick must be one of {', '.join(TICK_SETTINGS)}, not {setting!r}"
-        )
-        setting = "auto"
-    return setting == "periodic"
-
-
-def _warn_tick(problem: str) -> None:
-    if problem not in _site_config_warned:
-        _site_config_warned.add(problem)
-        print(
-            f"warning: ignoring [host] tick in {site_config.path()}: {problem}",
-            file=sys.stderr,
-        )
+        return HOST_CLOCKSOURCE.read_text().strip() == "tsc"
+    except OSError:
+        return False
 
 
 def _boot_args(vm: VMInfo) -> str:
@@ -2126,12 +2163,11 @@ def _boot_args(vm: VMInfo) -> str:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if (
-            not vm.backend
-            and "accel=kvm" in qemu_machine_for_arch("x86_64")
-            and periodic_tick()
-        ):
-            boot_args += KVM_TICK_ARGS
+        if not vm.backend and "accel=kvm" in qemu_machine_for_arch("x86_64"):
+            if periodic_tick():
+                boot_args += KVM_TICK_ARGS
+            if tsc_clock():
+                boot_args += KVM_TSC_CLOCK_ARGS
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
     # every create.  journald still forwards to the console, so a boot

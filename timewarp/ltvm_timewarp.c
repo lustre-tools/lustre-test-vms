@@ -16,6 +16,9 @@
 #include <asm/apic.h>
 #include <asm/cpufeature.h>
 #include <asm/irq_vectors.h>
+#include <asm/cpuid.h>
+#include <asm/kvm_para.h>
+#include <asm/msr.h>
 
 static struct clocksource *base;
 static ktime_t (*next_event)(void);
@@ -459,6 +462,31 @@ static void unhook(int count)
 	}
 }
 
+static DEFINE_PER_CPU(u64, saved_poll_control);
+static bool poll_control;
+
+static bool host_has_poll_control(void)
+{
+	u32 leaf = hypervisor_cpuid_base(KVM_SIGNATURE, 1);
+
+	return leaf && (cpuid_eax(leaf | KVM_CPUID_FEATURES) &
+			BIT(KVM_FEATURE_POLL_CONTROL));
+}
+
+static void disable_host_haltpoll(void *unused)
+{
+	u64 control;
+
+	rdmsrl(MSR_KVM_POLL_CONTROL, control);
+	this_cpu_write(saved_poll_control, control);
+	wrmsrl(MSR_KVM_POLL_CONTROL, 0);
+}
+
+static void restore_host_haltpoll(void *unused)
+{
+	wrmsrl(MSR_KVM_POLL_CONTROL, this_cpu_read(saved_poll_control));
+}
+
 static int __init clock_init(void)
 {
 	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
@@ -502,8 +530,12 @@ static int __init clock_init(void)
 			goto fail;
 	}
 	rc = clocksource_register_hz(&source, NSEC_PER_SEC);
-	if (!rc)
+	if (!rc) {
+		poll_control = host_has_poll_control();
+		if (poll_control)
+			on_each_cpu(disable_host_haltpoll, NULL, 1);
 		return 0;
+	}
 fail:
 	unhook(i);
 	return rc;
@@ -511,6 +543,8 @@ fail:
 
 static void __exit clock_exit(void)
 {
+	if (poll_control)
+		on_each_cpu(restore_host_haltpoll, NULL, 1);
 	unhook(ARRAY_SIZE(hooks));
 	clocksource_unregister(&source);
 }

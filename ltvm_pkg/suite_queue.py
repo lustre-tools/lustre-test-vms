@@ -210,6 +210,19 @@ class Ops:
     def is_cluster(self, shape: str) -> bool:
         return bool(self.spec(shape)["kind"] == suite_shape.CLUSTER)
 
+    def timewarp_for(self, shape: str) -> bool:
+        if "timewarp_shapes" in self.cfg:
+            return shape in self.cfg["timewarp_shapes"]
+        # Older queues with --timewarp admitted only eligible single VMs.
+        return bool(self.cfg.get("timewarp")) and not self.is_cluster(shape)
+
+    def vcpus_for(self, shape: str, s: dict[str, Any]) -> int:
+        """A single VM's vCPUs: --timewarp-vcpus for a time warp job."""
+        tw = self.cfg.get("timewarp_vcpus")
+        if tw and self.timewarp_for(shape):
+            return int(tw)
+        return int(s["vcpus"])
+
     # Lifecycle, through the checkout's own ltvm.
     def _ltvm(
         self,
@@ -336,7 +349,7 @@ class Ops:
         mdt_disks, ost_disks = suite_shape.single_disks(s)
         argv += [
             "--vcpus",
-            str(s["vcpus"]),
+            str(self.vcpus_for(shape, s)),
             "--mem",
             str(s["mem"]),
             "--mdt-disks",
@@ -351,7 +364,7 @@ class Ops:
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
-        if c.get("timewarp"):
+        if self.timewarp_for(shape):
             argv.append("--timewarp")
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
@@ -532,6 +545,8 @@ class Ops:
         memory before it starts QEMU, and that wait costs no VM time."""
         s = self.spec(shape)
         n, vcpus, mem = suite_shape.size(s)
+        if s["kind"] != suite_shape.CLUSTER:
+            vcpus = self.vcpus_for(shape, s)
         got_v = got_m = 0
         boots: list[float] = []
         for node in self.nodes(name, shape):
@@ -829,6 +844,7 @@ class Ops:
             if seed is not None
             else None
         )
+        timewarp = suite_run.is_timewarp_run_id(run_id)
         try:
             suite_run.start(
                 self._t(vm),
@@ -841,8 +857,10 @@ class Ops:
                 env=env,
                 slow=bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
-                timewarp=bool(self.cfg.get("timewarp")),
-                timewarp_budget=self.cfg.get("timewarp_budget"),
+                timewarp=timewarp,
+                timewarp_budget=self.cfg.get("timewarp_budget")
+                if timewarp
+                else None,
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
                 random_seed=seed,
@@ -852,8 +870,7 @@ class Ops:
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
 
-    # Each run says whether it is a timewarp run by its id: a queue
-    # with --timewarp also runs ordinary ones (a --snapshots mount).
+    # The run id also distinguishes ordinary jobs and snapshot mounts.
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
         if suite_run.is_timewarp_run_id(run_id):
             time.sleep(min(seconds, 10))
@@ -1325,10 +1342,10 @@ class Queue:
     def stop(self) -> None:
         with self.lock:
             running = []
-            if self.cfg.get("timewarp"):
-                for job in self.jobs():
-                    if job.get("vm") and job["state"] == "running":
-                        att = job["attempts"][-1]
+            for job in self.jobs():
+                if job.get("vm") and job["state"] == "running":
+                    att = job["attempts"][-1]
+                    if att.get("timewarp_requested"):
                         att["clock_stop_requested"] = True
                         running.append((job["vm"], att["run_id"]))
             if not self.save(force=True) and running:
@@ -1824,18 +1841,18 @@ class Queue:
         not start."""
         n = len(job["attempts"]) + 1
         run_id = f"{job['id']}.{time.strftime('%Y%m%d-%H%M%S')}"
+        shape = job_shape(job)
+        timewarp = self.ops.timewarp_for(shape)
         # An attempt a dead runner or failed worker dropped may have
         # left results here.
         shutil.rmtree(self.dest(job, n), ignore_errors=True)
-        if self.cfg.get("timewarp"):
+        if timewarp:
             run_id += suite_run.TIMEWARP_RUN_SUFFIX
         att: dict[str, Any] = {
             "n": n,
             "vm": vm,
-            "shape": job_shape(job),
-            **(
-                {"timewarp_requested": True} if self.cfg.get("timewarp") else {}
-            ),
+            "shape": shape,
+            **({"timewarp_requested": True} if timewarp else {}),
             "run_id": run_id,
             "only": job.get("only"),
             "started": now(),
@@ -1843,7 +1860,7 @@ class Queue:
             "verdict": None,
             **(
                 {}
-                if self.cfg.get("timewarp")
+                if timewarp
                 else {"dest": str(self.dest(job, n).relative_to(self.qdir))}
             ),
         }
@@ -1854,7 +1871,7 @@ class Queue:
         except RestoreLost as e:
             return self.restore_lost(vm, job, str(e))
         with self.lock:
-            if self.stopping and self.cfg.get("timewarp"):
+            if self.stopping and timewarp:
                 return Outcome("stopped", rebuild=False)
             job["attempts"].append(att)
             job["state"] = "running"
@@ -2507,7 +2524,7 @@ class Queue:
             verdict = "evicted"
         if verdict == "evicted":
             return self.evict_attempt(vm, job, att)
-        requested = att.get("timewarp_requested", self.cfg.get("timewarp"))
+        requested = bool(att.get("timewarp_requested"))
         if requested and verdict == "timeout":
             with self.lock:
                 att["clock_stop_requested"] = True
@@ -2600,7 +2617,7 @@ class Queue:
                             shutil.rmtree(dest, ignore_errors=True)
                             verdict = "collection-failed"
         summary = (
-            suite_run.summarize(dest, timewarp=bool(requested))
+            suite_run.summarize(dest, timewarp=requested)
             if dest is not None
             and dest.is_dir()
             and (collected or not requested)
@@ -2608,7 +2625,7 @@ class Queue:
         )
         crashed = bool(att.get("rebooted"))
         rows = (
-            result_rows(dest, timewarp=bool(requested))
+            result_rows(dest, timewarp=requested)
             if dest is not None and (collected or not requested)
             else []
         )
@@ -4073,7 +4090,7 @@ def prepare_resume(q: Queue) -> None:
                         if st.rebooted:
                             att["rebooted"] = list(st.rebooted)
             if alive and vm:
-                if q.cfg.get("timewarp") and att is not None:
+                if att is not None and att.get("timewarp_requested"):
                     att["clock_stop_requested"] = True
                     adopted_clock = True
                     q.log(
@@ -4442,10 +4459,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         ),
                         **(
                             {"timewarp_requested": True}
-                            if a.get(
-                                "timewarp_requested",
-                                state["config"].get("timewarp"),
-                            )
+                            if a.get("timewarp_requested")
                             else {}
                         ),
                         **(
@@ -5134,6 +5148,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
             if getattr(args, "timewarp_budget", None) is not None
             else {}
         ),
+        **(
+            {"timewarp_vcpus": args.timewarp_vcpus}
+            if getattr(args, "timewarp_vcpus", None)
+            else {}
+        ),
         **random_order_config(args),
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
@@ -5286,6 +5305,47 @@ def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
             )
 
 
+def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+    if not cfg.get("timewarp"):
+        if cfg.get("timewarp_budget") is not None:
+            die("--timewarp-budget needs --timewarp")
+        if cfg.get("timewarp_vcpus"):
+            die("--timewarp-vcpus needs --timewarp")
+        return
+    if cfg.get("timewarp_vcpus") is not None and cfg["timewarp_vcpus"] < 1:
+        die("--timewarp-vcpus must be at least 1")
+
+    from .cli.util import arch_for
+    from .timewarp import check_platform, tickless_args
+    from .vm_state import DEFAULT_TARGET
+
+    create = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    create.add_argument("--arch")
+    create.add_argument("--target")
+    create.add_argument("--ost-pi")
+    create.add_argument("--share-disks", action="store_true")
+    create.add_argument("--disks-from")
+    create.add_argument("--kernel-args", default="")
+    opts, _ = create.parse_known_args(cfg.get("create_opts") or [])
+    eligible = []
+    if not (opts.ost_pi or opts.share_disks or opts.disks_from):
+        ops = Ops(cfg, Path("."))
+        for name in sorted({job_shape(j) for j in jobs}):
+            spec = ops.spec(name)
+            if spec["kind"] != suite_shape.SINGLE or spec.get("ost_pi"):
+                continue
+            target = opts.target or ops.target_of(spec) or DEFAULT_TARGET
+            try:
+                check_platform(target, arch_for(target, opts.arch))
+                tickless_args(opts.kernel_args)
+            except (RuntimeError, ValueError):
+                continue
+            eligible.append(name)
+    if eligible and cfg.get("wait_census"):
+        die("--wait-census cannot be used on jobs running with --timewarp")
+    cfg["timewarp_shapes"] = eligible
+
+
 def subtest_shape(
     spec: suite_plan.SuiteSpec, test: str, cfg: dict[str, Any]
 ) -> str | None:
@@ -5294,9 +5354,9 @@ def subtest_shape(
     base = shapes[name]
     if base.get("ost_pi"):
         return None
-    if not (
-        cfg.get("zfs") or cfg.get("timewarp") or cfg.get("interop")
-    ) and test in suite_shape.PI_SUBTESTS.get(spec.suite, ()):
+    if not (cfg.get("zfs") or cfg.get("interop")) and test in (
+        suite_shape.PI_SUBTESTS.get(spec.suite, ())
+    ):
         if suite_shape.PI not in shapes:
             shapes[suite_shape.PI] = suite_shape.parse(
                 suite_shape.PRESETS[suite_shape.PI], cfg
@@ -5887,6 +5947,7 @@ def print_plan(
     must_run: dict[str, Any] | None = None,
     cost: dict[str, Any] | None = None,
 ) -> None:
+    ops = Ops(cfg, Path("."))
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
         span = (
@@ -5895,9 +5956,22 @@ def print_plan(
             else "whole suite"
         )
         src = " ".join(f"{k}={v}" for k, v in sorted(j["sources"].items()))
+        shape = job_shape(j)
+        clock = ""
+        if cfg.get("timewarp"):
+            tw_vcpus = cfg.get("timewarp_vcpus")
+            clock = (
+                (
+                    f"  [timewarp, {tw_vcpus} vCPU]"
+                    if tw_vcpus
+                    else "  [timewarp]"
+                )
+                if ops.timewarp_for(shape)
+                else "  [ordinary time]"
+            )
         print(
             f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
-            f"{job_shape(j)}  [{src}]"
+            f"{shape}  [{src}]{clock}"
         )
     shapes = cfg.get("shapes") or {}
     by: dict[str, list[dict[str, Any]]] = {}
@@ -6046,6 +6120,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "timewarp_budget", suite_run.TIMEWARP_BUDGET
         ):
             die("--resume keeps the queue's own --timewarp-budget setting")
+        tw_vcpus = getattr(args, "timewarp_vcpus", None)
+        if tw_vcpus and tw_vcpus != saved["config"].get("timewarp_vcpus"):
+            die("--resume keeps the queue's own --timewarp-vcpus setting")
         if args.max_vms is not None:
             saved["config"]["max_vms"] = args.max_vms
         if getattr(args, "max_clusters", None) is not None:
@@ -6162,28 +6239,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 die(problem)
             if cfg.get("zfs") or "FSTYPE=zfs" in j.get("env", []):
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
-            if cfg.get("timewarp"):
-                die(f"shape {shape}: NVMe PI cannot be used with --timewarp")
-    if cfg.get("timewarp_budget") is not None and not cfg.get("timewarp"):
-        die("--timewarp-budget needs --timewarp")
-    if cfg.get("timewarp") and cfg.get("wait_census"):
-        die("--wait-census cannot be used with --timewarp")
-    if cfg.get("timewarp"):
-        from .cli.util import arch_for
-        from .timewarp import check_platform
-        from .vm_state import DEFAULT_TARGET
-
-        if any(j["kind"] != suite_shape.SINGLE for j in jobs):
-            die(
-                "--timewarp requires single VM jobs, but the queue includes a cluster"
-            )
-        ops = Ops(cfg, Path("."))
-        for name in {job_shape(j) for j in jobs}:
-            target = ops.target_of(ops.spec(name)) or DEFAULT_TARGET
-            try:
-                check_platform(target, arch_for(target, None))
-            except (RuntimeError, ValueError) as e:
-                die(f"shape {name}: {e}")
+    plan_timewarp(cfg, jobs)
     if cfg.get("interop"):
         lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
         if lone:

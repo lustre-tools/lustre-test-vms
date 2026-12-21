@@ -959,6 +959,34 @@ class TestInstall:
             c.args[0] for c in run.mock_calls
         ]
 
+    def test_admin_link_shares_its_target(self, tmp_path: Path) -> None:
+        target = tmp_path / "nvme" / "overlays"
+        target.mkdir(parents=True)
+        link = tmp_path / "overlays"
+        link.symlink_to(target)
+        real_lstat = Path.lstat
+
+        def root_lstat(self: Path) -> os.stat_result:
+            st = real_lstat(self)
+            if self != link:
+                return st
+            return os.stat_result((st.st_mode, *st[1:4], 0, *st[5:]))
+
+        with patch.object(Path, "lstat", root_lstat):
+            assert host_setup._admin_link_target(link) == target
+
+    def test_link_not_owned_by_root_is_refused(self, tmp_path: Path) -> None:
+        if os.getuid() == 0:
+            pytest.skip("the link would be root's")
+        (tmp_path / "t").mkdir()
+        link = tmp_path / "overlays"
+        link.symlink_to(tmp_path / "t")
+        with pytest.raises(RuntimeError, match="refusing to share"):
+            host_setup._admin_link_target(link)
+
+    def test_plain_dir_is_itself(self, tmp_path: Path) -> None:
+        assert host_setup._admin_link_target(tmp_path) == tmp_path
+
     def test_macos_shared_dirs_and_membership(self, tmp_path: Path) -> None:
         vm_dir = tmp_path / "vm"
         not_member = MagicMock(returncode=1)

@@ -269,6 +269,25 @@ def _console_level_script(vm: VMInfo) -> str:
     )
 
 
+IO_URING_SYSCTL_CONF = "/etc/sysctl.d/90-ltvm-io-uring.conf"
+_IO_URING_SYSCTL = "/proc/sys/kernel/io_uring_disabled"
+
+
+def _io_uring_script() -> str:
+    """Shell that turns io_uring on, now and every boot, where the
+    kernel has kernel.io_uring_disabled (6.6 and the EL9 and EL10
+    backports).  The EL kernels default it to 2, off for everyone, in
+    the source with no config option, and sanity test_906 then fails
+    in fio with EPERM.  A kernel without the sysctl is left alone.
+    Best effort, like _nmi_panic_script.
+    """
+    return (
+        f"if [ -e {_IO_URING_SYSCTL} ]; then "
+        f"printf 'kernel.io_uring_disabled = 0\\n' > {IO_URING_SYSCTL_CONF} "
+        f"&& sysctl -q -p {IO_URING_SYSCTL_CONF}; fi"
+    )
+
+
 JOURNALD_CONSOLE_CONF = "/run/systemd/journald.conf.d/90-ltvm-console.conf"
 
 
@@ -479,6 +498,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         for step in (
             _nmi_panic_script(vm),
             _console_level_script(vm),
+            _io_uring_script(),
             _journald_console_script(),
         )
         if step
@@ -3858,11 +3878,6 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
                 EXIT_TIMEOUT,
             )
 
-    # A dump the host wrote needs no guest to fetch it from.
-    host_dir = host_dump.latest(args.name)
-    if not running and host_dir is None:
-        return _handler_error(args, f"VM '{args.name}' not running")
-
     # GNU build ID of the kernel the VM is actually running.  The
     # kernel artifact dir is keyed on kernel VERSION, so a rebuild
     # overwrites vmlinux in place: the newest vmlinux on disk can have
@@ -3871,6 +3886,11 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
     # below rather than handing triage a vmlinux that cannot work.
     # The QEMU that dumped a guest still runs the kernel it crashed.
     running_build_id = _vm_kernel_build_id(vm) if running else None
+
+    # The watcher can finish writing the dump while SSH reconnects.
+    host_dir = host_dump.latest(args.name)
+    if not running and host_dir is None:
+        return _handler_error(args, f"VM '{args.name}' not running")
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     local_dir = outdir / f"crash-{args.name}-{ts}"
@@ -3904,7 +3924,7 @@ def _fetch_guest_vmcore(
             vm.ip,
             "find /var/crash -maxdepth 3 -type f"
             r" \( -name 'vmcore' -o -name 'dump.*' \)"
-            " 2>/dev/null | xargs ls -dt 2>/dev/null | head -1",
+            " -exec ls -dt {} + 2>/dev/null | head -1",
             timeout=10,
         )
     except subprocess.TimeoutExpired as e:
@@ -3925,7 +3945,7 @@ def _fetch_guest_vmcore(
     if not vmcore_path:
         return _handler_error(args, "no vmcore found in /var/crash/")
 
-    r = run_ssh(vm.ip, f"ls -lh {vmcore_path}", timeout=5)
+    r = run_ssh(vm.ip, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
     print(f"found: {r.stdout.strip()}")
 
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -3970,26 +3990,32 @@ def _triage_vmcore(
     --mod-dir."""
     local_vmcore = local_dir / "vmcore"
 
-    # Resolve vmlinux: prefer the freshly-built vmlinux from artifacts/, then
-    # look next to vm.kernel (which usually points to vmlinuz).  We always
-    # prefer vmlinux over vmlinuz because drgn needs full debug symbols.
     if not vm.os_id:
         raise RuntimeError(f"VM '{vm.name}' has no os_id; recreate it")
-    vmlinux: Path | None = None
-    try:
-        arts = resolve_os_artifacts(vm.os_id, arch=vm.arch)
-        candidate = arts.kernel.parent / "vmlinux"
-        if candidate.exists():
-            vmlinux = candidate
-    except FileNotFoundError as e:
-        print(
-            f"warning: kernel artifacts not found for os_id={vm.os_id}: {e}",
-            file=sys.stderr,
-        )
-    if vmlinux is None and vm.kernel:
-        neighbor = Path(vm.kernel).parent / "vmlinux"
-        if neighbor.exists():
-            vmlinux = neighbor
+
+    def symbols_for(kernel: Path) -> Path | None:
+        current = kernel.with_name("vmlinux")
+        if current.exists():
+            return current
+        if running_build_id:
+            archived = kernel.with_name(f"vmlinux-{running_build_id}")
+            if (
+                archived.is_file()
+                and _elf_build_id(archived) == running_build_id
+            ):
+                return archived
+        return None
+
+    vmlinux = symbols_for(Path(vm.kernel)) if vm.kernel else None
+    if vmlinux is None:
+        try:
+            arts = resolve_os_artifacts(vm.os_id, arch=vm.arch)
+            vmlinux = symbols_for(arts.kernel)
+        except FileNotFoundError as e:
+            print(
+                f"warning: kernel artifacts not found for os_id={vm.os_id}: {e}",
+                file=sys.stderr,
+            )
 
     if vmlinux is None:
         # Without vmlinux the dump is unusable for symbol-aware triage,
@@ -4014,7 +4040,7 @@ def _triage_vmcore(
         # (kernel_build.archive_outgoing_vmlinux); prefer that when it
         # is the build this vmcore came from.
         archived = vmlinux.parent / f"vmlinux-{running_build_id}"
-        if archived.exists():
+        if archived.is_file() and _elf_build_id(archived) == running_build_id:
             print(
                 f"note: {vmlinux.name} is from a later build; using "
                 f"{archived.name}, which matches this vmcore"
@@ -4026,11 +4052,8 @@ def _triage_vmcore(
                 f"warning: {vmlinux} does not match this vmcore\n"
                 f"  vmcore kernel build ID:  {running_build_id}\n"
                 f"  vmlinux  build ID:       {vmlinux_build_id}\n"
-                "  Same kernel version, different build -- the kernel\n"
-                "  was rebuilt after this VM booted.  Symbol-aware\n"
-                "  triage cannot work with it; read vmcore-dmesg.txt in\n"
-                "  the crash dir instead, or recreate the VM so it runs\n"
-                "  the current kernel.",
+                "  Fetch matching kernel symbols for symbol-aware triage.\n"
+                "  The crash directory also contains vmcore-dmesg.txt.",
                 file=sys.stderr,
             )
     # Record what this dump was paired with, so the mismatch is still
@@ -5303,7 +5326,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # races with a crash, or when the user removes a .info by hand.
     for ext in ("pid", "log", "qmp"):
         for f in sorted(SOCKETS.glob(f"*.{ext}")):
-            if not (SOCKETS / f"{f.stem}.info").exists():
+            # <vm>.watch.qmp is the same VM's second monitor (host_dump).
+            owner = f.stem.removesuffix(".watch") if ext == "qmp" else f.stem
+            if not (SOCKETS / f"{owner}.info").exists():
                 print(f"orphan {ext}: {f.name}")
                 issues += 1
                 if args.fix:

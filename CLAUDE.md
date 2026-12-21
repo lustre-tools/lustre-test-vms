@@ -1522,6 +1522,17 @@ guest takes 0.15 of a host CPU instead of 0.01
 `nohz=off` (`qemu_run.periodic_tick`); `--kernel-args nohz=off` does it
 for one VM (the last `nohz=` wins).
 
+**Guest clock:** an x86_64 KVM guest boots with `clocksource=tsc
+tsc=reliable` when the host's own clock is the TSC
+(`qemu_run.tsc_clock`).  QEMU's `-cpu host` leaves out the invariant
+TSC flag, so the guest otherwise chooses kvm-clock, and each time read
+costs 3 to 13 ns more in the kernel; with Lustre's full debug logging,
+which stamps every message, that was 11 to 21% of a message on Sookie
+([docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md)).  `[host] clock =
+kvm-clock` in /etc/ltvm.conf keeps the guest's own choice, `tsc` skips
+the look at the host, and `--kernel-args clocksource=kvm-clock` does it
+for one VM.  `--timewarp` needs kvm-clock and switches the guest to it.
+
 **Host cpufreq:** `ltvm doctor` reports a load-following governor
 (schedutil, ondemand, conservative, powersave) and `--fix` sets
 performance, now and at boot (`/etc/tmpfiles.d/ltvm-cpufreq.conf`;
@@ -1631,6 +1642,13 @@ on the cmdline, which needs 5.8; create and start also write
 panics a guest with no ssh, which is when it is needed.
 `vm nmi` still sets them over ssh for a guest booted before that, and
 refuses only when that fails and the QEMU's cmdline lacks them.
+
+**io_uring:** the EL9 and EL10 kernels default
+`kernel.io_uring_disabled` to 2 (off for everyone) in the source, with
+no config option, so create and start write
+`/etc/sysctl.d/90-ltvm-io-uring.conf` setting it to 0 wherever the
+guest's kernel has the sysctl (`vm_commands._io_uring_script`). Lustre's
+sanity test_906 runs fio on io_uring and fails with EPERM without it.
 
 **Crash dumps:** QEMU dumps a guest that panics from the host
 ([ltvm_pkg/host_dump.py](ltvm_pkg/host_dump.py)), so the guest reserves
@@ -2444,8 +2462,15 @@ ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
 ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
 ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
 ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2
+ltvm suite queue --review --subtests-key split --timewarp --dry-run
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
+
+Queue `--timewarp` applies to jobs on supported single x86_64 Rocky 9
+or 10 VMs. Clusters and unsupported single VMs, including NVMe PI
+shapes, use ordinary time. The dry run labels each job with its clock
+mode. Resume keeps the plan, and ordinary jobs still train the
+timing store. The option defaults to off.
 
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the

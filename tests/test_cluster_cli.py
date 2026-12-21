@@ -76,6 +76,16 @@ def cmd_cluster(args: argparse.Namespace) -> int:
     return int(rc) if isinstance(rc, int) else EXIT_OK
 
 
+def test_deploy_dispatch_passes_zfs_arc_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+    monkeypatch.setattr(vm_cluster, "cmd_cluster_deploy", seen.append)
+    args = _ns("deploy", "co4", "--zfs", "--zfs-arc-max", "256M")
+    assert cmd_cluster(args) == EXIT_OK
+    assert seen[0].zfs_arc_max == "256M"
+
+
 def _expect_usage_error(action: str, *cargs: str) -> str:
     """Assert argparse rejects this command line, and return its stderr.
 

@@ -3146,6 +3146,21 @@ def setup_network(
 # ------------------------------------------------------------------
 
 
+def _admin_link_target(d: Path) -> Path:
+    """*d*, or the directory it links to when root made the link.
+
+    An admin may move a VM directory to a bigger disk with a symlink
+    (Sookie's overlays, 2026-12-17).  A link anyone else owns could
+    point root's chown anywhere, so it is refused.
+    """
+    if not d.is_symlink():
+        return d
+    target = d.resolve()
+    if d.lstat().st_uid != 0 or not target.is_dir() or target.is_symlink():
+        raise RuntimeError(f"{d} is a symlink; refusing to share it")
+    return target
+
+
 def _setup_shared_vm_dirs() -> None:
     """Give the ltvm group the VM directories (see ltvm_pkg.rootless)."""
     import grp
@@ -3162,8 +3177,7 @@ def _setup_shared_vm_dirs() -> None:
         VM_DIR / "hosts.d",
     ):
         d.mkdir(parents=True, exist_ok=True)
-        if d.is_symlink():
-            raise RuntimeError(f"{d} is a symlink; refusing to share it")
+        d = _admin_link_target(d)
         os.chown(d, 0, gid, follow_symlinks=False)
         d.chmod(rootless.SHARED_DIR_MODE)
 
