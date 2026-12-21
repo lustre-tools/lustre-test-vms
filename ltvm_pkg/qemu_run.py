@@ -1776,7 +1776,7 @@ def bridge_netdev(
         if vhost:
             return f"tap,id={netdev_id},helper={helper},br={BRIDGE}{on}"
         return f"bridge,id={netdev_id},br={BRIDGE},helper={helper}"
-    return f"tap,id={netdev_id},ifname={tap},script=no,downscript=no{on}"
+    return f"tap,id={netdev_id},ifname={tap},script=,downscript={on}"
 
 
 def _guest_scope(vm: VMInfo) -> list[str]:
