@@ -1346,7 +1346,9 @@ ltvm bisect stop DIR; ltvm bisect resume DIR  # nothing decided is redone
   has no result is never a pass: each run is pass, fail, skip, missing
   or infra (the VM, deploy, run or copy failed: says nothing, retried
   `--infra-retries` times, then "unclear").  A guest crash or hang
-  during a judged subtest is a failure.
+  during a judged subtest is a failure.  Both take spans (`60-70`).  A
+  span holding a subtest that skips makes the run a skip unless one
+  failed: name the subtest that matters with `--judge`.
 - A commit that does not compile is skipped like `git bisect skip`; a
   build that failed on the host (no kernel artifacts, podman) is
   infrastructure and retried.  Skipped commits next to the boundary
@@ -1364,8 +1366,12 @@ ltvm bisect stop DIR; ltvm bisect resume DIR  # nothing decided is redone
   run likelier to show the failure, but a run still counts once, and
   passes only if all N iterations ran.
 - A pass above the first failure ends as "inconsistent" (exit 4): not
-  one regression, or rarer than `--fail-rate`.  Exit 1 with the round
-  left open means a host stopped answering: `resume` when it is back.
+  one regression, or rarer than `--fail-rate`.  With `--fail-rate` such
+  a commit is run again first, as often as the last good one.  Exit 1
+  with the round left open means a host stopped answering: `resume`
+  when it is back.  A host that loses a whole round before any run
+  finishes on a VM gets no more commits until a `resume`, while another
+  host works.
 - Other hosts: `--host NAME:ssh=USER@HOST,port=N,dir=DIR,ltvm=PATH,vms=N`.
   `ltvm=` must be an ltvm with bisect (a checkout copied there will
   do), and commits travel as git bundles (`seed=URL` fetches the bulk
