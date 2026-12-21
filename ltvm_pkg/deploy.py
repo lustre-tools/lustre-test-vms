@@ -27,6 +27,7 @@ from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
     SSH_KEEPALIVE_OPTS,
     SshTimeout,
+    fork_source_ssh,
     run_ssh,
     ssh_never_connected,
     sshpass_ssh_argv,
@@ -475,10 +476,10 @@ def deploy_to_vm(
         raise RuntimeError(
             "--ost-pi requires ldiskfs and the VM's configured OSTs"
         )
-    if not userspace_only:
-        _check_btf_base(vm, staging)
     try:
-        with vm_claim.deploy_lock(vm.name):
+        with fork_source_ssh(vm), vm_claim.deploy_lock(vm.name):
+            if not userspace_only:
+                _check_btf_base(vm, staging)
             _deploy_to_vm(
                 vm,
                 staging,

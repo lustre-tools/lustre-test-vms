@@ -685,3 +685,40 @@ class TestRunSsh:
         ):
             r = vm_net.run_ssh("10.0.0.5", "whoami")
         assert r.stdout == "hi\n"
+
+
+def test_fork_deploy_shares_only_its_source_connection(monkeypatch, tmp_path):
+    source = VMInfo("vf1", "10.77.0.15", fork_ram="/ram", ssh_port=1234)
+    other = VMInfo("vf2", "10.77.0.15", fork_ram="/ram2", ssh_port=1235)
+    monkeypatch.setattr(
+        VMInfo, "load", {source.name: source, other.name: other}.__getitem__
+    )
+    monkeypatch.setattr(vm_net.tempfile, "tempdir", str(tmp_path / ("a" * 108)))
+
+    with vm_net.fork_source_ssh(source):
+        opts = vm_net.ssh_endpoint(source.ssh_host)[1]
+        assert "ControlMaster=auto" in opts
+        assert any(o.startswith("ControlPath=/tmp/ltvm-ssh-") for o in opts)
+        assert (
+            "ControlMaster=auto" not in vm_net.ssh_endpoint(other.ssh_host)[1]
+        )
+
+    assert "ControlMaster=auto" not in vm_net.ssh_endpoint(source.ssh_host)[1]
+    source.fork_mb = 512
+    with vm_net.fork_source_ssh(source):
+        assert (
+            "ControlMaster=auto" not in vm_net.ssh_endpoint(source.ssh_host)[1]
+        )
+
+
+def test_initial_fork_ssh_probe_uses_short_timeout(monkeypatch):
+    seen = []
+
+    def ssh(ip, command, *, timeout, retry_connect):
+        seen.append(timeout)
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(vm_net, "run_ssh", ssh)
+    vm_net.wait_for_ssh("ltvm-fork/vf1")
+    vm_net.wait_for_ssh("192.0.2.1")
+    assert seen == [1, 5]

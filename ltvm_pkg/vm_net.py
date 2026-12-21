@@ -9,9 +9,11 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO
 
@@ -67,6 +69,42 @@ SSH_KEEPALIVE_OPTS = [
 ]
 
 
+_DEPLOY_CONTROL: ContextVar[tuple[str, str] | None] = ContextVar(
+    "deploy_control", default=None
+)
+
+
+@contextmanager
+def fork_source_ssh(vm: VMInfo) -> Iterator[None]:
+    """Share SSH authentication across the deploy of a disposable source."""
+    if not vm.fork_ram or vm.fork_mb:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="ltvm-ssh-", dir="/tmp") as tmp:
+        endpoint, opts = ssh_endpoint(vm.ssh_host)
+        control = str(Path(tmp) / "ssh")
+        token = _DEPLOY_CONTROL.set((vm.ssh_host, control))
+        try:
+            yield
+        finally:
+            _DEPLOY_CONTROL.reset(token)
+            if Path(control).exists():
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [
+                            "ssh",
+                            *opts,
+                            "-S",
+                            control,
+                            "-O",
+                            "exit",
+                            f"root@{endpoint}",
+                        ],
+                        timeout=2,
+                        capture_output=True,
+                    )
+
+
 def sshpass_argv() -> list[str]:
     """The ``sshpass`` prefix of an ssh or scp command line.
 
@@ -83,6 +121,7 @@ def ssh_endpoint(host: str) -> tuple[str, list[str]]:
     """Resolve a VM's isolated SSH forward and its pinned key."""
     if not host.startswith("ltvm-fork/"):
         return host, SSH_OPTS
+    control = _DEPLOY_CONTROL.get()
     vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
     if not vm.fork_ram or not 0 < vm.ssh_port < 65536:
         raise ValueError(f"{vm.name} has no fork SSH endpoint")
@@ -104,6 +143,15 @@ def ssh_endpoint(host: str) -> tuple[str, list[str]]:
             "GlobalKnownHostsFile=/dev/null",
             "-o",
             "HostKeyAlgorithms=ssh-ed25519",
+        ]
+    if control is not None and control[0] == host:
+        opts += [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={control[1]}",
+            "-o",
+            "ControlPersist=30",
         ]
     return "127.0.0.1", opts + SSH_OPTS
 
@@ -1183,11 +1231,14 @@ def wait_for_ssh(
                     flush=True,
                 )
         probed = time.monotonic()
+        # Slirp accepts the host connection while the guest is still
+        # booting, so an early probe can otherwise wait for a banner.
+        timeout = 1 if ip.startswith("ltvm-fork/") and probed - start < 5 else 5
         try:
             # retry_connect=False: this loop is the retry.  run_ssh's own
             # backoff (2+5+10s) slept through the moment sshd came up, on
             # every probe a booting guest refused.
-            r = run_ssh(ip, "true", timeout=5, retry_connect=False)
+            r = run_ssh(ip, "true", timeout=timeout, retry_connect=False)
             if r.returncode == 0:
                 return
             err = _one_line(r.stderr or "")
@@ -1200,7 +1251,7 @@ def wait_for_ssh(
                 )
             last = f"rc={r.returncode}: {err}" if err else f"rc={r.returncode}"
         except subprocess.TimeoutExpired:
-            last = "ssh probe timed out after 5s"
+            last = f"ssh probe timed out after {timeout}s"
         except FileNotFoundError as e:
             die(
                 f"required command missing on host ({e}); is sshpass installed?"
