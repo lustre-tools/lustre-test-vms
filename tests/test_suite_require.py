@@ -447,8 +447,24 @@ class TestCmdRun:
         tmp_path: Path,
     ) -> None:
         _wait_run(monkeypatch, tmp_path, ALL_SKIP)
-        rc = suite_run.cmd_suite_run(_args(start_at="5", stop_at="200"))
+        rc = suite_run.cmd_suite_run(_args(start_at="24H", stop_at="100"))
         assert rc == suite_run.EXIT_OK
+
+    @pytest.mark.parametrize("endpoint", ["start_at", "stop_at"])
+    def test_a_range_refuses_an_unknown_endpoint(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        endpoint: str,
+    ) -> None:
+        guest = _wait_run(monkeypatch, tmp_path, ALL_SKIP)
+        with pytest.raises(SystemExit):
+            suite_run.cmd_suite_run(_args(**{endpoint: "99999"}))
+        flag = endpoint.replace("_", "-")
+        assert f"--{flag} 99999" in capsys.readouterr().err
+        assert not any("run.sh" in c for _, c, _ in guest.calls)
 
     def test_a_whole_suite_run_is_as_before(
         self,
