@@ -1657,7 +1657,7 @@ def _build_in_container(
             f"libselinux1-dev:{xinfo.deb_arch} zlib1g-dev:{xinfo.deb_arch} "
             f"libnl-3-dev:{xinfo.deb_arch} libnl-genl-3-dev:{xinfo.deb_arch} "
             f"libaio-dev:{xinfo.deb_arch} libkeyutils-dev:{xinfo.deb_arch} "
-            f"2>&1 | tail -5 && "
+            f"2>&1 | tail -5 && " + sysroot_lock +
             # The WhamCloud e2fsprogs again, as for RHEL.  Debian's
             # cross gcc needs no --sysroot, so the .pc files are pointed
             # at {sysroot} instead of setting PKG_CONFIG_SYSROOT_DIR,
@@ -1666,17 +1666,21 @@ def _build_in_container(
             # gives it, and the lib*.so links, which e2fsprogs makes
             # absolute, must point inside {sysroot} rather than at the
             # host's own libraries.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            # One an interrupted fill left must not pass for this build's.
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"bash /ltvm-common/build-e2fsprogs.sh 2>&1 | tail -5 && "
+            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
             f"sed -i -E 's#^(prefix|exec_prefix|libdir|includedir)=/usr#"
             f"\\1={sysroot}/usr#' {sysroot}/usr/lib/pkgconfig/*.pc && "
             f"for l in {sysroot}/usr/lib/lib*.so; do "
-            f't=$(readlink "$l") && case "$t" in '
+            f't=$(readlink "$l") || continue; case "$t" in '
+            f"{sysroot}/*) ;; "
             f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
-            f"done; "
-            f"fi; "
+            f"done && touch {sysroot}/{SYSROOT_READY}; "
+            f"fi; exec 9>&-; "
             f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
             f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
             f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
