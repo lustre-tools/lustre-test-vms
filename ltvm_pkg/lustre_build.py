@@ -1918,9 +1918,13 @@ fi""")
     # the outer `set -e` directly -- pipefail interacts badly with the
     # `libtool --version | head -1` check above, which SIGPIPEs libtool
     # by design.
+    #
+    # The filter ignores SIGINT because an interrupted make writes there
+    # before each target it deletes, and a SIGPIPE would stop it.
     libtool_silent = " LIBTOOLFLAGS=--silent"
     noise_filter = (
-        " 2> >(awk '!/libtool: warning: .* has not been installed/' >&2)"
+        " 2> >(trap '' INT; "
+        "awk '!/libtool: warning: .* has not been installed/' >&2)"
     )
     # With the genksyms cache mounted (genksyms_cache_mounts), kbuild's
     # CPP goes through genksyms-cpp.sh, which skips the -D__GENKSYMS__
