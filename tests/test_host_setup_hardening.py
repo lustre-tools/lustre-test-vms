@@ -78,6 +78,65 @@ class TestSudoersFragment:
         assert not list(tmp_path.glob(".*.tmp"))
 
 
+class TestSudoersFragmentRerun:
+    """A second install must not be misled by the first one's fragment."""
+
+    ROCKY = "/sbin:/bin:/usr/sbin:/usr/bin"
+
+    def _install(
+        self, target: Path, base: str, visudo_rc: int = 0
+    ) -> list[str]:
+        """Install on a host whose own secure_path is ``base``.
+
+        As in sudo, a secure_path in the fragment overrides the base.
+        Returns the path sudo uses afterwards.
+        """
+
+        def effective() -> str:
+            if target.exists():
+                for line in target.read_text().splitlines():
+                    if line.startswith("Defaults secure_path="):
+                        return line.split("=", 1)[1].strip('"')
+            return base
+
+        def fake_run(cmd: list[str], **kw: object) -> MagicMock:
+            if cmd[0] == "visudo":
+                return MagicMock(returncode=visudo_rc, stdout="", stderr="")
+            assert cmd == ["sudo", "-n", "printenv", "PATH"]
+            return MagicMock(returncode=0, stdout=effective() + "\n")
+
+        with patch.object(host_setup.subprocess, "run", side_effect=fake_run):
+            host_setup._install_sudoers_fragment(target)
+        return effective().split(":")
+
+    def test_reinstall_keeps_secure_path(self, tmp_path: Path) -> None:
+        target = tmp_path / "ltvm"
+        assert "/usr/local/bin" in self._install(target, self.ROCKY)
+        first = target.read_text()
+        for _ in range(3):
+            assert "/usr/local/bin" in self._install(target, self.ROCKY)
+            assert target.read_text() == first
+
+    def test_reinstall_follows_the_admins_secure_path(
+        self, tmp_path: Path
+    ) -> None:
+        """Once the host's own path is enough, ours must stop masking it."""
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        admin = f"{self.ROCKY}:/usr/local/sbin:/usr/local/bin:/opt/site/bin"
+        assert self._install(target, admin) == admin.split(":")
+        assert "secure_path" not in target.read_text()
+
+    def test_rejected_reinstall_keeps_the_old_fragment(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        first = target.read_text()
+        self._install(target, self.ROCKY, visudo_rc=1)
+        assert target.read_text() == first
+
+
 class TestQemuAssetVerification:
     """The archive is unpacked as root, so its digest is pinned in ltvm's
     code: whoever can replace a release asset can replace its .sha256."""
