@@ -3713,7 +3713,7 @@ instead of dumping config.log.  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
 **Host build budget** ([ltvm_pkg/build_budget.py](ltvm_pkg/build_budget.py)):
-every Lustre, ZFS and kernel build container takes a slot before it
+every Lustre, ZFS, MOFED and kernel build container takes a slot before it
 starts, shared by every ltvm process and every user on the host.  A
 build used to size itself from the whole host (one job per CPU, capped
 by MemAvailable at 512 MB a job), so fifty builds started together each
