@@ -3145,8 +3145,11 @@ ltvm bisect status|resume|stop DIR
 and the first bad, cutting them into equal parts; commits still short of
 a verdict first).  `Bisect.assign` spreads them over the hosts by `vms=`,
 all of one commit's runs on one host so it is built once, and a commit
-built before stays where it was built.  Per host (`host_round`, a
-thread): the commits reach the host's repository (`Git.ensure`), each is
+built before stays where it was built.  A host where no run of its last
+round finished on a VM (`lost_hosts`: no verdict in `VERDICTS`, so a
+commit that does not mount does not count against it) gets no more
+commits until a `resume`, unless that would leave no host.  Per host
+(`host_round`, a thread): the commits reach the host's repository (`Git.ensure`), each is
 checked out in a worktree (`worktree_for`: the one already holding it,
 else the free one holding the nearest commit, so later rounds build
 incrementally; `wt-bisect-<id>-<n>` beside the checkout here,
@@ -3214,10 +3217,15 @@ cannot be polled 10 times running, or its queue copied back in 3 tries,
 `QueueLost` leaves the round open and the runner exits 1, to be resumed
 when the host answers; the round is not judged on what is missing.  A
 host that fails before its queue starts (the transfer, a worktree)
-charges each of its commits one infra run.
+charges each of its commits one infra run.  One whose queue runs but
+cannot launch VMs charges every run, so with more runs a commit than
+`--infra-retries` its commits are `unclear` after that one round.
 
 **Outcomes** (`judge_attempt`, on the `--judge` subtests, default
-`--only`'s; a bare number stands for each of its lettered subtests;
+`--only`'s; a bare number stands for each of its lettered subtests, and
+a span, 60-70, for each subtest in it, as ONLY takes them (`matches`);
+a span holding a subtest that skips still makes the run a `skip` when
+none failed, so name the subtest that matters with `--judge`;
 only the job's own suite's results count, `suite_blocks`, and
 `--suite sanity.sh` is taken as `sanity`, the name results carry):
 `fail` (one has status FAIL in this attempt's results, however the run
@@ -3261,7 +3269,8 @@ passes, or either cannot be tested, whatever the other has shown yet.
 `--no-check-ends` skips that.  The result (`result`): `found` (exit 0),
 `ambiguous` (exit 4: untestable commits between the last good and the
 first bad, listed with why), `inconsistent` (exit 4: a commit judged
-good above the first bad one, so not one regression, or a failure rarer
+good above the first bad one, with `--fail-rate` only after it was run
+to `final_needed` passes too, so not one regression, or a failure rarer
 than `--fail-rate`, or with `--fail-rate 1` a commit that both passed
 and failed; no confidence is claimed, and none is printed while such a
 conflict stands), `stopped` (exit 3).
@@ -3276,7 +3285,8 @@ Given one regression and a test that never fails on a good commit, the
 answer is wrong only when the last good commit is itself bad.  Which
 commit ends as the last good one depends on the outcomes, so the bound
 is taken over every commit that could (K, all but the bad endpoint):
-before the search ends `confirm` runs that commit until
+before the search ends `confirm` runs that commit, and any judged good
+above the first bad one, until
 K (1 - P)^n <= 1 - C (`final_needed`, computed in logs by
 `passes_for` so a tiny 1 - C does not round away).  The first n runs of any one bad
 commit all pass with chance (1 - P)^n however the search came to run
