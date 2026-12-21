@@ -27,6 +27,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -299,6 +300,13 @@ class Room:
     reason: str = ""
     guard: int = 0
     evicting: set[Path] = field(default_factory=set)
+    read_shared_bases: Callable[[], dict[str, int]] = field(
+        default=dict, repr=False, compare=False
+    )
+
+    @cached_property
+    def shared_bases(self) -> dict[str, int]:
+        return self.read_shared_bases()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -306,6 +314,7 @@ class Room:
             "guard": self.guard,
             "ok": self.ok,
             "reason": self.reason,
+            "shared_bases": self.shared_bases,
             "filesystems": [
                 {
                     "path": str(f.path),

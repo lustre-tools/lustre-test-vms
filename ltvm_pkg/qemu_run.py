@@ -36,7 +36,6 @@ from . import (
     numa_dist,
     page_reporting,
     queue_share,
-    resource_estimate,
     rootless,
     shmrdma,
     site_config,
@@ -719,7 +718,7 @@ def pooled_room(
         live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
-    forecast = mem_watch.forecasts(owner).get(skip, {}) if evict else {}
+    forecast = mem_watch.forecasts(owner).get(skip) if evict else None
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
@@ -729,7 +728,7 @@ def pooled_room(
         packing,
         ksm,
         reclaim,
-        new_memory=forecast.get(resource_estimate.MEMORY),
+        new_memory=forecast.memory if forecast else None,
     )
     return room, live
 
@@ -745,14 +744,14 @@ def pooled_inputs(
     pids = {os.getpid()}
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
-    forecasts: dict[Path, dict[str, dict[str, resource_estimate.Estimate]]] = {}
+    forecasts: dict[Path, dict[str, mem_watch.Forecast]] = {}
     for o in _running_vms(skip=skip):
         pids.add(o.pid)
         evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
         forecast = (
-            mem_watch.forecasts(o.owner_id, forecasts).get(o.name, {})
+            mem_watch.forecasts(o.owner_id, forecasts).get(o.name)
             if evict
-            else {}
+            else None
         )
         guests.append(
             mem_pool.Guest(
@@ -765,8 +764,9 @@ def pooled_inputs(
                 now - float(o.last_boot or now),
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid),
-                memory=forecast.get(resource_estimate.MEMORY),
-                cpu=forecast.get(resource_estimate.CPU),
+                memory=forecast.memory if forecast else None,
+                cpu=forecast.cpu if forecast else None,
+                forked=bool(forecast and forecast.forked),
             )
         )
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
@@ -1148,9 +1148,9 @@ def _pooled_cpu_shortfall(
     cpus = mem_packing.host_cpus()
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
     forecast = (
-        mem_watch.forecasts(vm.owner_id).get(vm.name, {}) if evictable else {}
+        mem_watch.forecasts(vm.owner_id).get(vm.name) if evictable else None
     )
-    cpu = forecast.get(resource_estimate.CPU)
+    cpu = forecast.cpu if forecast else None
     expect = (
         min(cpu.mean, vm.vcpus)
         if cpu is not None

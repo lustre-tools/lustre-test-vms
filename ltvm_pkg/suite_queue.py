@@ -1834,7 +1834,10 @@ class Queue:
                 if self.disk is not None:
                     rec.update(
                         self.disk.forecast_fields(
-                            vm, job_shape(job), [job["suite"]]
+                            vm,
+                            job_shape(job),
+                            [job["suite"]],
+                            kind=self.disk.job_kind(rec),
                         )
                     )
             if reuse:
@@ -3646,20 +3649,36 @@ class DiskWatch:
     def _key(self, shape: str) -> str:
         return disk_usage.profile(self.q.ops.spec(shape), self.q.cfg)
 
+    @staticmethod
+    def job_kind(rec: dict[str, Any]) -> str:
+        return (
+            disk_usage.FORK
+            if disk_reserve.SharedBase.of(rec)
+            else disk_usage.ORDINARY
+        )
+
     def forecast(
-        self, shape: str, suites: list[str] | set[str] | None = None
+        self,
+        shape: str,
+        suites: list[str] | set[str] | None = None,
+        *,
+        kind: str = disk_usage.ORDINARY,
     ) -> dict[str, resource_estimate.Estimate]:
         return self.history.forecast(
             self._key(shape),
             self.suites.get(shape, ()) if suites is None else suites,
+            kind=kind,
         )
 
     def forecast_fields(
-        self, name: str, shape: str, suites: list[str] | None = None
+        self,
+        name: str,
+        shape: str,
+        suites: list[str] | None = None,
+        *,
+        kind: str = disk_usage.ORDINARY,
     ) -> dict[str, Any]:
-        forecast = self.forecast(shape, suites)
-        if not forecast:
-            return {}
+        forecast = self.forecast(shape, suites, kind=kind)
         return {
             "resource_nodes": self._nodes(name, shape),
             "resource_forecast": {
@@ -3668,13 +3687,25 @@ class DiskWatch:
         }
 
     def _budget(
-        self, shape: str
+        self, shape: str, kind: str = disk_usage.ORDINARY
     ) -> tuple[disk_floor.Growth, disk_floor.Growth | None]:
         spec = self.q.ops.spec(shape)
         prior = disk_floor.Growth.of(spec)
-        estimate = self.history.estimate(
-            self._key(shape), self.suites.get(shape, ())
-        )
+        estimate = None
+        if kind == disk_usage.ORDINARY:
+            estimate = self.history.estimate(
+                self._key(shape), self.suites.get(shape, ())
+            )
+        else:
+            forecast = self.forecast(shape, kind=kind)
+            if (
+                resource_estimate.ROOT in forecast
+                and resource_estimate.DATA in forecast
+            ):
+                estimate = disk_floor.Growth(
+                    math.ceil(forecast[resource_estimate.ROOT].peak),
+                    math.ceil(forecast[resource_estimate.DATA].peak),
+                )
         if estimate is None:
             return prior, None
         try:
@@ -3684,6 +3715,15 @@ class DiskWatch:
         return disk_floor.Growth(
             min(estimate.root, limit.root), min(estimate.data, limit.data)
         ), limit
+
+    def _shared_bases(self) -> set[disk_reserve.SharedBase]:
+        # A cache lease can exist before the first fork and after the last one.
+        with self.q.lock:
+            templates = getattr(self.q, "templates", {})
+            return {
+                disk_reserve.SharedBase(key, template.path)
+                for key, template in templates.items()
+            }
 
     def _machine(self, rec: dict[str, Any]) -> disk_reserve.Machine:
         name = str(rec["name"])
@@ -3708,6 +3748,7 @@ class DiskWatch:
             snap_dir,
             snap,
             limit,
+            disk_reserve.SharedBase.of(rec),
             evicted=bool(rec.get("disk_evicted")),
         )
 
@@ -3798,6 +3839,7 @@ class DiskWatch:
                 samples.append(sample)
                 if final:
                     self._cpu_last.pop(name, None)
+                    att["resource_kind"] = self.job_kind(rec)
                     if used is not None:
                         att["disk_end"] = [used.root, used.data]
                     att["resource_usage"] = {
@@ -3820,19 +3862,20 @@ class DiskWatch:
             for metric, row in att.get("resource_usage", {}).items()
             if (estimate := resource_estimate.Estimate.of(row)) is not None
         }
-        legacy_peak = None
+        kind = att.get("resource_kind", disk_usage.ORDINARY)
+        peak = None
         if "disk_peak" in att and (
             "disk_end" in att or att.get("disk_eviction")
         ):
-            legacy_peak = disk_floor.Growth(*att["disk_peak"])
-        if att.get("disk_eviction") and legacy_peak is not None:
+            peak = disk_floor.Growth(*att["disk_peak"])
+        if att.get("disk_eviction") and peak is not None:
             # Interrupted jobs contribute their observed peak to the next disk budget.
             usage = {
                 resource_estimate.ROOT: resource_estimate.Estimate(
-                    legacy_peak.root, 0, legacy_peak.root
+                    peak.root, 0, peak.root
                 ),
                 resource_estimate.DATA: resource_estimate.Estimate(
-                    legacy_peak.data, 0, legacy_peak.data
+                    peak.data, 0, peak.data
                 ),
             }
         try:
@@ -3840,7 +3883,8 @@ class DiskWatch:
                 self._key(job_shape(job)),
                 job["suite"],
                 usage,
-                legacy_peak=legacy_peak,
+                kind=kind,
+                legacy_peak=peak if kind == disk_usage.ORDINARY else None,
             )
         except OSError as e:
             self.q.log(f"cannot save job resource usage: {e}")
@@ -3925,6 +3969,9 @@ class DiskWatch:
         running: list[tuple[Path, int, list[Path]]] = []
         mine: set[str] = set()
         evicting: set[Path] = set()
+        bases = self._shared_bases()
+        if new is not None and new.base is not None:
+            bases.add(new.base)
         for rec in recs:
             machine = self._machine(rec)
             roots, datas = self._files(
@@ -3934,6 +3981,8 @@ class DiskWatch:
             mine.update(machine.nodes)
             if machine.evicted:
                 evicting.update(machine.paths())
+            if machine.base is not None:
+                bases.add(machine.base)
         # Every other admitter's on the host; a VM of the queue's own
         # that an older runner of it reserved counts once.
         other = disk_reserve.scan(
@@ -3943,6 +3992,7 @@ class DiskWatch:
         )
         running += other.running
         evicting.update(other.evicting)
+        bases.update(other.bases)
         watch = [self.root_dir, *self.data_dirs.values()]
         if q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
@@ -3957,6 +4007,7 @@ class DiskWatch:
             guard=DISK_GUARD if self.floor and new and new.capacity else 0,
         )
         room.evicting = evicting
+        room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
         return room
 
     def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
@@ -4001,7 +4052,7 @@ class DiskWatch:
                 self.reservation = disk_reserve.Reservation(
                     self.reserve_dir, str(getattr(q.ops, "owner", ""))
                 )
-            self.reservation.set(machines)
+            self.reservation.set(machines, self._shared_bases())
         except OSError as e:
             self._errors += 1
             if self._errors <= 3:
@@ -4010,8 +4061,14 @@ class DiskWatch:
     def admit(self, vm: str, shape: str) -> disk_floor.Room:
         """Room for machine *vm*; when there is, it counts from now,
         for every admitter on the host."""
-        growth, limit = self._budget(shape)
+        with self.q.lock:
+            current = self.q.live_record(vm) or {}
+            base = disk_reserve.SharedBase.of(current)
+        kind = self.job_kind(current)
+        growth, limit = self._budget(shape, kind)
         fields: dict[str, Any] = {"name": vm, "shape": shape}
+        if base is not None:
+            fields.update(base.as_dict())
         if limit is not None:
             fields.update(
                 disk_estimate=[growth.root, growth.data],
@@ -4023,10 +4080,10 @@ class DiskWatch:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
                     if rec is not None:
-                        forecast = self.forecast_fields(vm, shape)
+                        forecast = self.forecast_fields(vm, shape, kind=kind)
                         rec.update(fields, **forecast)
                         rec["disk_admitted"] = True
-                        if forecast:
+                        if forecast["resource_forecast"] or base is not None:
                             self.q.save()
                 self.publish()
             return r
@@ -4100,6 +4157,8 @@ class DiskWatch:
                 "low": low,
                 "io_error": {k: list(v) for k, v in self.io_error.items()},
             }
+            if r.shared_bases:
+                disk["shared_bases"] = r.shared_bases
             if q.state.get("disk") != disk:
                 q.state["disk"] = disk
                 q.save()

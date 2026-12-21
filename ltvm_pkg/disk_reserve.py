@@ -36,6 +36,7 @@ import errno
 import fcntl
 import json
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -74,6 +75,51 @@ def host_lock(directory: Path) -> Iterator[None]:
 
 
 @dataclass(frozen=True)
+class SharedBase:
+    key: str
+    path: Path
+
+    @classmethod
+    def of(cls, row: Any) -> SharedBase | None:
+        if not isinstance(row, dict):
+            return None
+        key, path = row.get("fork_key"), row.get("fork_path")
+        if not isinstance(key, str) or not isinstance(path, str):
+            return None
+        p = Path(path)
+        if not p.is_absolute() or not key or p.name != key:
+            return None
+        return cls(key, p)
+
+    def as_dict(self) -> dict[str, str]:
+        return {"fork_key": self.key, "fork_path": str(self.path)}
+
+
+def shared_space(bases: Iterable[SharedBase]) -> dict[str, int]:
+    """Allocated template bytes already reflected in filesystem free space."""
+    seen: set[tuple[int, int]] = set()
+    held = {}
+    for path in sorted({base.path for base in bases}):
+        total = 0
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            for file in path.rglob("*"):
+                try:
+                    st = file.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                inode = (st.st_dev, st.st_ino)
+                if stat.S_ISREG(st.st_mode) and inode not in seen:
+                    seen.add(inode)
+                    total += st.st_blocks * 512
+        except OSError:
+            continue
+        held[str(path)] = total
+    return held
+
+
+@dataclass(frozen=True)
 class Machine:
     """One reserved machine: a VM or a cluster, admitted as a unit."""
 
@@ -88,6 +134,7 @@ class Machine:
     snap_dir: Path | None = None
     snap: int = 0
     capacity: disk_floor.Growth | None = None
+    base: SharedBase | None = None
     evicted: bool = field(default=False, kw_only=True)
 
     def paths(self) -> set[Path]:
@@ -132,6 +179,8 @@ class Machine:
         if self.snap_dir is not None and self.snap:
             d["snap_dir"] = str(self.snap_dir)
             d["snap"] = self.snap
+        if self.base is not None:
+            d.update(self.base.as_dict())
         if self.capacity is not None:
             d["root_limit"] = self.capacity.root
             d["data_limit"] = self.capacity.data
@@ -161,6 +210,7 @@ class Machine:
                 else None,
                 snap,
                 capacity,
+                SharedBase.of(d),
                 evicted=d.get("evicted") is True,
             )
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -209,6 +259,7 @@ class Scan:
     # VMs a live owner has reserved.
     live_nodes: set[str] = field(default_factory=set)
     evicting: set[Path] = field(default_factory=set)
+    bases: set[SharedBase] = field(default_factory=set)
 
 
 def _probe(fd: int) -> bool:
@@ -258,6 +309,11 @@ def scan(
             data.get("machines"), list
         ):
             continue
+        raw_bases = data.get("bases")
+        if alive and isinstance(raw_bases, list):
+            out.bases.update(
+                base for row in raw_bases if (base := SharedBase.of(row))
+            )
         exists = False
         for raw in data["machines"]:
             m = Machine.of(raw)
@@ -269,6 +325,8 @@ def scan(
             if not alive and not any(d.running for d in present):
                 continue
             seen |= set(m.nodes)
+            if m.base is not None:
+                out.bases.add(m.base)
             if alive:
                 out.live_nodes |= set(m.nodes)
                 if m.evicted:
@@ -302,13 +360,18 @@ class Reservation:
         self.user = _user()
         self.started = time.time()
         self.machines: dict[str, Machine] = {}
+        self.bases: set[SharedBase] = set()
         self.write()
 
-    def set(self, machines: Iterable[Machine]) -> None:
+    def set(
+        self, machines: Iterable[Machine], bases: Iterable[SharedBase] = ()
+    ) -> None:
         """Reserve exactly *machines*.  Call with host_lock held."""
         new = {m.name: m for m in machines}
-        if new != self.machines:
+        shared = set(bases)
+        if new != self.machines or shared != self.bases:
             self.machines = new
+            self.bases = shared
             self.write()
 
     def add(self, m: Machine) -> None:
@@ -325,6 +388,7 @@ class Reservation:
                 "pid": os.getpid(),
                 "started": self.started,
                 "machines": [m.as_dict() for m in self.machines.values()],
+                "bases": [base.as_dict() for base in self.bases],
             }
         ).encode()
         os.ftruncate(self.fd, 0)
@@ -375,6 +439,7 @@ def admit(
             r = disk_floor.room(
                 floor, machine.new(), s.running, statvfs=statvfs
             )
+            r.read_shared_bases = lambda: shared_space(s.bases)
             if not r.ok:
                 return r
         try:

@@ -326,12 +326,20 @@ def queue_dir(owner: str | None) -> Path | None:
     return Path(path) if path.startswith("/") else None
 
 
+@dataclass(frozen=True)
+class Forecast:
+    memory: resource_estimate.Estimate | None = None
+    cpu: resource_estimate.Estimate | None = None
+    forked: bool = False
+
+
 def forecasts(
     owner: str | None,
-    cache: dict[Path, dict[str, dict[str, resource_estimate.Estimate]]]
-    | None = None,
-) -> dict[str, dict[str, resource_estimate.Estimate]]:
+    cache: dict[Path, dict[str, Forecast]] | None = None,
+) -> dict[str, Forecast]:
     """The active queue's per-guest forecasts, indexed by guest name."""
+    from .disk_reserve import SharedBase
+
     qdir = queue_dir(owner)
     if qdir is None:
         return {}
@@ -345,7 +353,8 @@ def forecasts(
                 continue
             names = rec.get("resource_nodes") or [rec["name"]]
             metrics = {}
-            for metric, row in rec.get("resource_forecast", {}).items():
+            for metric in (resource_estimate.MEMORY, resource_estimate.CPU):
+                row = rec.get("resource_forecast", {}).get(metric)
                 estimate = resource_estimate.Estimate.of(row)
                 if estimate is not None:
                     n = len(names)
@@ -354,9 +363,14 @@ def forecasts(
                         estimate.spread / math.sqrt(n),
                         estimate.peak / n,
                     )
-            if metrics:
+            forked = SharedBase.of(rec) is not None
+            if metrics or forked:
                 for name in [rec["name"], *names]:
-                    out[name] = metrics
+                    out[name] = Forecast(
+                        metrics.get(resource_estimate.MEMORY),
+                        metrics.get(resource_estimate.CPU),
+                        forked,
+                    )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         out = {}
     if cache is not None:

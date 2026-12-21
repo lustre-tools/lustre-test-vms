@@ -192,6 +192,7 @@ class Guest:
     reclaim: bool = False
     memory: resource_estimate.Estimate | None = None
     cpu: resource_estimate.Estimate | None = None
+    forked: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,6 +319,7 @@ def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
     for g in guests:
         if (
             g.evictable
+            and not g.forked
             and g.memory is None
             and not g.unmerged
             and g.age >= SETTLED_S

@@ -593,3 +593,53 @@ class TestLock:
         )
         s = dr.scan(rdir, nodes_of=lambda n: None)
         assert s.live_nodes == {"v"}
+
+
+def test_shared_template_charged_once_across_reservations(
+    tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = dr.SharedBase("digest", tmp_path / "digest")
+    base.path.mkdir()
+    image = _write(base.path / "root.qcow2", 8 * M)
+    os.link(image, base.path / "duplicate")
+    held = image.stat().st_blocks * 512
+    assert held > 0
+    read_space = dr.shared_space
+    walks = []
+
+    def shared_space(bases):
+        with (rdir / dr.ADMIT_LOCK).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        walks.append(True)
+        return read_space(bases)
+
+    monkeypatch.setattr(dr, "shared_space", shared_space)
+    qa = dr.Reservation(rdir, "first")
+    qb = dr.Reservation(rdir, "second")
+    m = dr.Machine("fork", ("fork",), tmp_path, M, tmp_path, M, base=base)
+    candidate = dr.Machine("new", ("new",), tmp_path, M, tmp_path, M)
+    try:
+        qa.set([], [base])
+        qb.set([m], [base])
+        assert dr.Machine.of(m.as_dict()) == m
+        for index, resources in enumerate(([m], [])):
+            qb.set(resources)
+            room = dr.admit(15 * G, candidate, _statvfs(16 * G), directory=rdir)
+            assert room is not None and room.ok
+            assert len(walks) == index
+            assert room.shared_bases == {str(base.path): held}
+            assert room.as_dict()["shared_bases"] == room.shared_bases
+            assert len(walks) == index + 1
+            assert room.filesystems[0].free == 16 * G
+            dr._mine.pop(rdir).release()
+        q = _queue(tmp_path, [], HookOps({}))
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+        q.disk.tick()
+        assert q.state["disk"]["shared_bases"] == {str(base.path): held}
+        assert len(walks) == 3
+        assert q.disk.reservation is not None
+        q.disk.reservation.release()
+    finally:
+        qa.release()
+        qb.release()
+    assert not dr.scan(rdir).bases
