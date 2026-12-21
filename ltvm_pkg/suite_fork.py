@@ -34,9 +34,11 @@ _SUITES = {
     "recovery-small",
 }
 _HOST_OP = re.compile(
-    r"\b(?:reboot|kexec|shutdown|poweroff|power_off|ltvm-power|sysrq-trigger|"
+    r"\b(?:reboot(?:_node)?|kexec|shutdown(?:_node)?|poweroff|power_(?:off|on)|"
+    r"POWER_(?:DOWN|UP)|ltvm-power|sysrq-trigger|"
     r"switch_net|lnet_selftest|lctl_lnet_selftest)\b"
 )
+_HARD_FAIL = re.compile(r"\bFAILURE_MODE=[\"']?HARD\b")
 _REMOTE_ENV = re.compile(
     r"^(?:R?CLIENTS?|(?:MDS|OSS|MGS|OST)(?:[0-9]+)?(?:_HOST|_NID)?|"
     r"NETTYPE|LNET_NETWORKS|PDSH|PDSH_RCMD_TYPE)=",
@@ -176,6 +178,8 @@ def _test_problem(tree: str, job: dict[str, Any]) -> str | None:
             continue
         seen.add(name)
         body = re.sub(r"(?m)(?:^|[ \t]+)#.*$", "", funcs[name])
+        if _HARD_FAIL.search(body):
+            return "a subtest sets hard failure mode and can power cycle nodes"
         if _HOST_OP.search(body):
             return "a subtest needs guest reboot or a shared network"
         todo.extend(

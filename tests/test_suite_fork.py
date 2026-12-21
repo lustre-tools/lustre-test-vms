@@ -159,6 +159,8 @@ def test_resume_keeps_the_saved_fork_setting(
     [
         "reset_guest() {\n\treboot\n}\n",
         "reset_guest() { echo $#; reboot; }\n",
+        "reset_guest() { reboot_node mds1; }\n",
+        "reset_guest() { shutdown_node mds1; }\n",
     ],
 )
 def test_reboot_in_a_selected_test_uses_the_ordinary_path(tmp_path, helper):
@@ -172,6 +174,26 @@ def test_reboot_in_a_selected_test_uses_the_ordinary_path(tmp_path, helper):
     assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
     job["tests"].append("2")
     assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "assignment", ["FAILURE_MODE=HARD", "local FAILURE_MODE='HARD'"]
+)
+def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "recovery-small.sh").write_text(
+        "test_135() { fail mds1; }\n"
+        f"kill_mds() {{ {assignment}; fail mds1; }}\n"
+        "test_136() { kill_mds; }\n"
+    )
+    spec = {"kind": "cluster"}
+    job = {"suite": "recovery-small", "tests": ["135"]}
+    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
+    job["tests"].append("136")
+    assert "hard failure mode" in suite_fork.job_problem(
+        {}, spec, job, str(tmp_path)
+    )
 
 
 @pytest.mark.parametrize("env", ["mds_HOST=external", "OST1_HOST=external"])
