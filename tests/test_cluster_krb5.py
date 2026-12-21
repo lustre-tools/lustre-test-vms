@@ -219,3 +219,40 @@ def test_every_node_is_checked_and_named_by_role() -> None:
     assert "co9-oss (oss, suse)" in problem
     assert "co9-c1 (client, suse)" in problem
     assert "co9-mgs" not in problem
+
+
+def test_an_unreachable_node_is_not_a_missing_uid(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        cluster_krb5.VMInfo, "load", lambda name: SimpleNamespace(ip=name)
+    )
+    monkeypatch.setattr(
+        cluster_krb5,
+        "_ssh",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            [], 255, b"", b"No route to host"
+        ),
+    )
+    with pytest.raises(SystemExit):
+        cluster_krb5.setup(_cluster(("co9-mds", ["mgs", "mds"])))
+    err = capsys.readouterr().err
+    assert "no user owns" not in err
+    assert "co9-mds" in err and "No route to host" in err
+
+
+def test_a_step_that_times_out_is_an_error_not_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        cluster_krb5.VMInfo, "load", lambda name: SimpleNamespace(ip="10.0.0.1")
+    )
+
+    def hang(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(cluster_krb5.subprocess, "run", hang)
+    with pytest.raises(SystemExit):
+        cluster_krb5.setup(_cluster(("co9-mds", ["mgs", "mds"])), timeout=7)
+    err = capsys.readouterr().err
+    assert "10.0.0.1" in err and "7 s" in err
