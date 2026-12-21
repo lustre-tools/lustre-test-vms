@@ -150,6 +150,7 @@ def test_freeze_is_refused_for_windows_tcg(
     pair.primary.backend = "whpx"
     pair.primary.arch = "aarch64"
     with (
+        patch.object(cluster_failover.sys, "platform", "linux"),
         patch.object(
             cluster_failover.ClusterInfo, "load", return_value=_cluster()
         ),
@@ -322,6 +323,7 @@ def test_whpx_freeze_checks_requirements_before_faulting(
     pair.client = pair.primary
     args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
     with (
+        patch.object(cluster_failover.sys, "platform", "linux"),
         patch.object(ClusterInfo, "load"),
         patch.object(cluster_failover, "_require"),
         patch.object(cluster_failover, "_Pair", return_value=pair),

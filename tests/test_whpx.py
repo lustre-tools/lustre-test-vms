@@ -44,7 +44,9 @@ def _returns(value: object = None) -> Callable[..., object]:
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """VM_DIR and a whpx store under tmp_path, with a host that passes."""
+    """VM_DIR and a WHPX store under tmp_path on a simulated Linux host."""
+    monkeypatch.setattr(guest_reclaim, "is_macos", lambda: False)
+    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
     sockets = tmp_path / "sockets"
     sockets.mkdir()
     (tmp_path / "overlays").mkdir()
@@ -1938,6 +1940,17 @@ def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(
     store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("wsl"))
+    openssl_config = store / "host-openssl.cnf"
+    openssl_config.write_text(
+        "[req]\n"
+        "distinguished_name=dn\n"
+        "x509_extensions=host_ca\n"
+        "[dn]\n"
+        "[host_ca]\n"
+        "basicConstraints=critical,CA:TRUE\n"
+        "nameConstraints=critical,permitted;DNS:example.invalid\n"
+    )
+    monkeypatch.setenv("OPENSSL_CONF", str(openssl_config))
     vm = _vm()
     credentials = whpx_qmp.create_credentials(vm.socket_path)
     wrong_ca = whpx_qmp.create_credentials(vm.socket_path)
@@ -1953,7 +1966,9 @@ def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(
 
     server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_tls.verify_mode = ssl.CERT_REQUIRED
-    server_tls.load_verify_locations(str(credentials / "ca-cert.pem"))
+    ca = credentials / "ca-cert.pem"
+    server_tls.load_verify_locations(str(ca))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
     server_tls.load_cert_chain(
         str(credentials / "server-cert.pem"),
         str(credentials / "server-key.pem"),
@@ -1986,10 +2001,9 @@ def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(
             assert peer.recv(32) == b"authenticated"
         with pytest.raises(ssl.SSLCertVerificationError):
             whpx_qmp.Address(port, wrong_ca).connect(2)
-        anonymous = ssl.create_default_context(
-            cafile=str(credentials / "ca-cert.pem")
-        )
-        with pytest.raises(ssl.SSLError):
+        anonymous = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        anonymous.load_verify_locations(str(ca))
+        with pytest.raises(ssl.SSLError) as rejected:
             with socket.create_connection(
                 ("127.0.0.1", port), timeout=2
             ) as conn:
@@ -1997,6 +2011,7 @@ def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(
                     conn, server_hostname="localhost"
                 ) as peer:
                     peer.recv(32)
+        assert not isinstance(rejected.value, ssl.SSLCertVerificationError)
         thread.join(timeout=4)
         assert accepts == [True, False, False]
 

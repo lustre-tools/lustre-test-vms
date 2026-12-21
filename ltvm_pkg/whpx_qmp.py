@@ -60,26 +60,38 @@ def create_credentials(socket_path: Path) -> Path:
         )
     )
     try:
-        (root / "leaf.cnf").write_text(
+        (root / "qmp.cnf").write_text(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "default_md=sha256\n"
+            "[dn]\n"
+            "[ca]\n"
+            "basicConstraints=critical,CA:TRUE,pathlen:0\n"
+            "keyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n"
+            "[leaf]\n"
             "basicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature\n"
             "extendedKeyUsage=serverAuth,clientAuth\n"
             "subjectAltName=DNS:localhost\n"
+            "authorityKeyIdentifier=keyid:always\n"
         )
         for args in (
             [
                 "req",
                 "-x509",
+                "-config",
+                "qmp.cnf",
+                "-extensions",
+                "ca",
                 "-subj",
                 "/CN=ltvm QMP CA",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE,pathlen:0",
-                "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign",
                 "-newkey",
                 "ec",
                 "-pkeyopt",
                 "ec_paramgen_curve:P-256",
+                "-pkeyopt",
+                "ec_param_enc:named_curve",
                 "-nodes",
                 "-days",
                 "3650",
@@ -91,12 +103,16 @@ def create_credentials(socket_path: Path) -> Path:
             [
                 "req",
                 "-new",
+                "-config",
+                "qmp.cnf",
                 "-subj",
                 "/CN=localhost",
                 "-newkey",
                 "ec",
                 "-pkeyopt",
                 "ec_paramgen_curve:P-256",
+                "-pkeyopt",
+                "ec_param_enc:named_curve",
                 "-nodes",
                 "-keyout",
                 "server-key.pem",
@@ -112,10 +128,16 @@ def create_credentials(socket_path: Path) -> Path:
                 "ca-cert.pem",
                 "-CAkey",
                 "ca-key.pem",
+                # This CA signs just one certificate.
+                "-set_serial",
+                "1",
+                "-sha256",
                 "-days",
                 "3650",
                 "-extfile",
-                "leaf.cnf",
+                "qmp.cnf",
+                "-extensions",
+                "leaf",
                 "-out",
                 "server-cert.pem",
             ],
@@ -128,7 +150,7 @@ def create_credentials(socket_path: Path) -> Path:
                 text=True,
                 timeout=5,
             )
-        for file in ("ca-key.pem", "request.pem", "leaf.cnf"):
+        for file in ("ca-key.pem", "request.pem", "qmp.cnf"):
             (root / file).unlink()
         for file in FILES:
             (root / file).chmod(0o640)
