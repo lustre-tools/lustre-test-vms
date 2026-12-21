@@ -23,8 +23,10 @@ from ltvm_pkg.lustre_version import (
     check_configured,
     pin_version,
     refresh_configured_version,
+    stale_tags_warning,
     version_numbers,
     version_users,
+    version_warning,
 )
 
 # The part of Lustre's LUSTRE-VERSION-GEN that picks the version,
@@ -169,6 +171,71 @@ class TestPinVersion:
         assert (main / VERSION_FILE).read_text() == (
             f"LUSTRE_VERSION = {pin.version}\n"
         )
+
+
+@needs_git
+@pytest.mark.usefixtures("git_env")
+class TestMissingTags:
+    """A checkout without the newest tag describes itself from an older
+    one: 2.17.61 where the tree is 2.17.90, so gated subtests skip."""
+
+    def _bump(self, main: Path, default: str) -> None:
+        gen = main / "LUSTRE-VERSION-GEN"
+        gen.write_text(
+            gen.read_text().replace("DEFAULT_VERSION=2.17.58", default)
+        )
+        git("-C", str(main), "commit", "-q", "-am", "New tag 2.17.90")
+
+    def test_older_tag_than_the_tree_warns(self, tmp_path: Path) -> None:
+        main = make_repo(tmp_path)
+        self._bump(main, "DEFAULT_VERSION=2.17.90")
+        pin = pin_version(main)
+        warning = stale_tags_warning(main, pin)
+        assert warning is not None
+        assert "2.17.90 tag (v2_17_90)" in warning
+        assert "reports 2.17.58" in warning
+        assert f"git -C {main} fetch --tags" in warning
+        assert version_warning(main) == warning
+
+    def test_tag_present_is_quiet(self, tmp_path: Path) -> None:
+        main = make_repo(tmp_path)
+        self._bump(main, "DEFAULT_VERSION=2.17.90")
+        git("-C", str(main), "tag", "-a", "2.17.90", "-m", "2.17.90")
+        git("-C", str(main), "commit", "-q", "--allow-empty", "-m", "next")
+        pin = pin_version(main)
+        assert pin.version is not None and pin.version.startswith("2.17.90_")
+        assert stale_tags_warning(main, pin) is None
+        assert version_warning(main) is None
+
+    def test_a_build_from_before_the_fetch_warns(self, tmp_path: Path) -> None:
+        main = make_repo(tmp_path)
+        self._bump(main, "DEFAULT_VERSION=2.17.90")
+        old = pin_version(main).version
+        (main / "config.h").write_text(f'#define VERSION "{old}"\n')
+        git("-C", str(main), "tag", "-a", "2.17.90", "-m", "2.17.90")
+        warning = version_warning(main)
+        assert warning is not None
+        assert f"staged build of {main} is {old}" in warning
+        assert "now describes the tree as 2.17.90" in warning
+        assert "see 2.17.58" in warning
+        # A commit since the build, same release: nothing to say.
+        (main / "config.h").write_text('#define VERSION "2.17.90"\n')
+        git("-C", str(main), "commit", "-q", "--allow-empty", "-m", "next")
+        assert version_warning(main) is None
+
+    def test_current_tree_is_quiet(self, tmp_path: Path) -> None:
+        main = make_repo(tmp_path)
+        assert version_warning(main) is None
+
+    def test_no_tags_warns_as_undetermined(self, tmp_path: Path) -> None:
+        main = make_repo(tmp_path, tag=False)
+        warning = version_warning(main)
+        assert warning is not None and "cannot determine" in warning
+        assert not (main / VERSION_FILE).exists()
+
+    def test_version_file_is_not_judged(self, tmp_path: Path) -> None:
+        pin = LustreVersion("2.15.8", "file", "2.17.90")
+        assert stale_tags_warning(tmp_path, pin) is None
 
 
 class TestNotGit:

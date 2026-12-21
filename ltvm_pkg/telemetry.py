@@ -450,12 +450,11 @@ def _ram_gb() -> int | None:
 
 def _qemu_version() -> str | None:
     import platform
-    import shutil
+
+    from .vm_state import qemu_binary_for_arch
 
     arch = "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
-    binary = shutil.which(f"qemu-system-{arch}")
-    if not binary:
-        return None
+    binary = qemu_binary_for_arch(arch)
     try:
         out = subprocess.run(
             [binary, "--version"], capture_output=True, text=True, timeout=5

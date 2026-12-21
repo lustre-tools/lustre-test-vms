@@ -512,7 +512,7 @@ class TestCheckExportTools:
 
     def test_qemu_img_missing(self) -> None:
         def which(t: str) -> str | None:
-            return None if t == "qemu-img" else f"/usr/bin/{t}"
+            return None if t == vm_commands.QEMU_IMG else f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
             warnings = vm_commands._check_export_tools()

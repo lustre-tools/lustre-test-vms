@@ -326,8 +326,10 @@ class Guard:
 
 def renew() -> None:
     seq = (PARAMS / "packets").read_text()
-    if external_tcp() or (PARAMS / "packets").read_text() != seq:
-        seq = "0"
+    if external_tcp():
+        seq = "socket"
+    elif (PARAMS / "packets").read_text() != seq:
+        seq = "packet"
     (PARAMS / "grant").write_text(seq)
 
 
@@ -384,6 +386,11 @@ def cleanup(
             for key in ("jumps", "longest_ns", "vetoes", "nudges"):
                 stats[key] = int((PARAMS / key).read_text())
             stats["overflow"] = (PARAMS / "overflow").read_text().strip() == "Y"
+            stats["packets"] = int((PARAMS / "packets").read_text())
+            wall = (PARAMS / "wall_ns").read_text().splitlines()
+            stats["wall_ns"] = {
+                name: int(ns) for name, ns in map(str.split, wall)
+            }
         # Commit the target before unloading or stepping. A retry after
         # either operation must not subtract the same skips twice.
         if not state.get("accounted"):

@@ -37,6 +37,7 @@ from .lustre_version import (
     configure_is_stale,
     pin_version,
     refresh_configured_version,
+    stale_tags_warning,
     undetermined_warning,
 )
 from .podman_run import run_podman_with_cleanup
@@ -1379,6 +1380,8 @@ def _build_in_container(
     else:
         src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
         print(f"  Lustre version: {version.version} (from {src})")
+        if warning := stale_tags_warning(lustre_tree, version):
+            print(warning)
     kconfig_used = _hash_file(build_tree / ".config")
     vmlinux = _vmlinux_for_btf(build_tree)
     vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""

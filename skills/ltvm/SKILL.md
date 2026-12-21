@@ -913,6 +913,11 @@ ltvm suite run co1-single sanity --only 0-30 --random-seed 81234 --wait  # repla
 ltvm suite queue sanity ... --random-order   # each job's subtests shuffled
 ```
 
+`ltvm create` makes 1 MDT unless told otherwise, and a suite's DNE
+subtests skip on it: `suite run` on such a VM says how many ("about 67
+of replay-single's subtests skip without more").  Make a VM for suites
+with `--mdt-disks 2`, as the queue does.
+
 Split a suite with `--start-at`/`--stop-at` (or `--only`, `--except`),
 never `--env START_AT=`: auster clears ONLY, EXCEPT, START_AT and STOP_AT
 before each suite, so as environment they ran the whole suite on every
@@ -1034,7 +1039,11 @@ VM gets 1792 MiB (2048 with `--zfs`), 2 MDTs and 4 OSTs unless `--mem`, `--mdt-d
 `--ost-disks` or a shape's settings change them.  The subtests that
 need more (4 MDTs, 8 OSTs, 2.5 GiB, bigger disks, a client on its own
 node, MDTs on two hosts) or one MDT run together in jobs of their own
-on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  Jobs
+on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  Which subtests
+need 3 or 4 MDTs the queue reads from the tree's scripts (an MDSCOUNT
+guard in the subtest, or `requires: mdtcount` in an `.ltsh` header),
+and only those go to a 4-MDT VM; replay-single's 112a to 112n, 117 and
+136 do, and its other DNE subtests run on the 2-MDT VMs.  Jobs
 are about 40 minutes (`--chunk-minutes`).  `--shape NAME=SPEC` defines
 more (`c2=cluster:servers=combined,clients=1` for a server node holding
 every target and one client, `c3=cluster:clients=3`,
@@ -1049,7 +1058,9 @@ SELinux enforcing (a single VM whole), `ssk=1` runs the jobs with
 `SHARED_KEY=true`, and `target=rocky8` makes the shape's machines on
 that target.
 
-Two more need no `--shape`.  `ipv6` is Autotest's review-dne-ipv6
+Three more need no `--shape`.  `mdt4` is one VM with 4 MDTs, to run a
+whole suite there (`replay-single@mdt4`); `--mdt-disks 4` does the
+same for every single VM.  `ipv6` is Autotest's review-dne-ipv6
 (2 MDS nodes with 4 MDTs, an OSS with 8 OSTs, 2 clients, LNet on IPv6
 NIDs), so `ltvm suite queue sanity@ipv6 sanity-lnet@ipv6 --max-clusters
 1 ...` runs that group.  `dne-selinux-ssk` is the layout of Autotest's

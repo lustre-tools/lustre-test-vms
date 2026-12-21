@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 
 from ltvm_pkg.image_store import current_image
 from ltvm_pkg.priv import sudo_run
+from ltvm_pkg.vm_state import QEMU_IMG
 
 if TYPE_CHECKING:
     from .target_config import TargetConfig
@@ -180,10 +181,7 @@ def _check_gnu_tar() -> None:
 def _check_host_tools(image_format: str = "qcow2") -> dict[str, str]:
     """Verify every tool the export needs is installed.
 
-    Per-format, not one fixed list: only the qcow2 path shells out to
-    qemu-img (raw is a move, gce is a tar), so demanding qemu-utils on
-    a node that just wants a GCE image is a install-this-for-nothing
-    error.
+    Only qcow2 export needs the installed qemu-img.
     """
     needed = [
         "parted",
@@ -195,13 +193,13 @@ def _check_host_tools(image_format: str = "qcow2") -> dict[str, str]:
         "e2fsck",
         "blkid",
     ]
-    if image_format == "qcow2":
-        needed.append("qemu-img")
     missing = [t for t in needed if shutil.which(t) is None]
+    if image_format == "qcow2" and shutil.which(QEMU_IMG) is None:
+        missing.append("qemu-img")
     if missing:
         raise RuntimeError(
             f"missing host tool(s): {', '.join(missing)} -- "
-            f"install parted, e2fsprogs, dosfstools, util-linux, qemu-utils"
+            f"install parted, e2fsprogs, dosfstools, util-linux and run ltvm install"
         )
     if image_format == "gce":
         _check_gnu_tar()
@@ -1018,7 +1016,7 @@ def export_image(
         else:
             _run(
                 [
-                    "qemu-img",
+                    QEMU_IMG,
                     "convert",
                     "-f",
                     "raw",

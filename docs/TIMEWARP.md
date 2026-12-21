@@ -327,10 +327,21 @@ execution or replay.
 `ltvm suite collect` and `suite run --wait` print the time skipped and
 jump count. The run directory contains `timewarp.json` with
 `run_id`, `enabled`, `jumps`, `skipped_ns`, `longest_ns`, `vetoes`,
-`nudges`, `overflow`, `wall_ahead_ns` and `guard` (see Runaway
-guard). Vetoes count rejected idle
+`nudges`, `overflow`, `wall_ahead_ns`, `packets`, `wall_ns` and
+`guard` (see Runaway guard). Vetoes count rejected idle
 decisions due to stale deadlines. Nudges count CPUs asked to refresh
-them. Only the wall time still owed accumulates across jobs.
+them.
+
+`wall_ns` divides the run's wall time by why the guest did not jump:
+`busy` (a vCPU was not idle), `runnable`, `iowait`, `block` (block I/O
+in flight), `socket` or `connecting` (an outside TCP connection),
+`packet` (network traffic since the last grant), `lease` (the host has
+not renewed the grant), `interrupt`, `refresh` and `stale` (a CPU's
+deadline was out of date), `no_event` and `short` (no timer far enough
+ahead), `overflow`, `budget` (the runaway guard), and
+`jump_to_idle_hook` (the jump itself, until a CPU next enters idle).
+`idle_lock_cpu_ns` is the time CPUs spent waiting for the module's
+idle lock. Only the wall time still owed accumulates across jobs.
 
 Collection stages a run and refuses a destination owned by another run
 or another clock mode. It preserves existing files after a failed

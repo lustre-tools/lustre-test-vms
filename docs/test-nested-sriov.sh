@@ -34,7 +34,6 @@ if [[ "$BACKEND" == whpx ]]; then
 elif [[ "$BACKEND" == native ]]; then
     OUTER_IP="${OUTER_IP:-192.168.100.99}"
     OUTER_MEM="${OUTER_MEM:-2048}"
-    QEMU=/opt/qemu/bin/qemu-system-x86_64
 else
     echo "unknown outer backend $BACKEND" >&2
     exit 1
@@ -62,6 +61,7 @@ command -v sshpass >/dev/null || { echo "need sshpass on host"; exit 1; }
 if [[ "$BACKEND" == whpx ]]; then
     nested_whpx_start 4G
 else
+    QEMU="$(nested_qemu_bin)/qemu-system-x86_64"
     [[ -e /dev/kvm ]]                            || { echo "no /dev/kvm"; exit 1; }
     [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
         || { echo "nested KVM disabled"; exit 1; }

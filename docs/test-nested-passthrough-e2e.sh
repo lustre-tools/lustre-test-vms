@@ -40,7 +40,6 @@ if [[ "$BACKEND" == whpx ]]; then
 elif [[ "$BACKEND" == native ]]; then
     OUTER_IP="${OUTER_IP:-192.168.100.99}"
     OUTER_MEM="${OUTER_MEM:-4096}"
-    QEMU=/opt/qemu/bin/qemu-system-x86_64
 else
     echo "unknown outer backend $BACKEND" >&2
     exit 1
@@ -74,6 +73,8 @@ command -v sshpass >/dev/null || { echo "need sshpass on host"; exit 1; }
 if [[ "$BACKEND" == whpx ]]; then
     NESTED_PCI_NEEDS_MMIO=1 nested_whpx_start 8G
 else
+    QEMU_BIN=$(nested_qemu_bin)
+    QEMU="$QEMU_BIN/qemu-system-x86_64"
     [[ -e /dev/kvm ]]                           || fail "no /dev/kvm"
     [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
                                                 || fail "nested KVM disabled"
@@ -89,7 +90,7 @@ else
     cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
     # Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
     # is just truncate; e2fsck + resize2fs expand the inner ext4.
-    qemu-img resize -f raw "$WORK/root.ext4" 6G
+    "$QEMU_BIN/qemu-img" resize -f raw "$WORK/root.ext4" 6G
     e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
     resize2fs "$WORK/root.ext4" >/dev/null 2>&1
 
@@ -147,9 +148,7 @@ SCP="sshpass -p $ROOT_PW scp -o StrictHostKeyChecking=no \
 
 echo "[5/7] inside outer VM: install deps, stage repo + /opt/qemu, configure bridge"
 
-# Stage the repo (without artifacts/ and .git -- we'll just add the two
-# artifacts we need) and /opt/qemu into the outer VM.  tar-over-ssh is
-# fast enough (~10s for 500 MB over the host bridge).
+# Copy the checkout and the two artifacts the inner guest needs.
 $SSH "mkdir -p /ltvm /opt/qemu /opt/qemu-vms/overlays /opt/qemu-vms/sockets"
 # This outer guest only hosts the one 512 MiB inner test VM.
 $SSH "printf '[memory]\nreserve = 256M\n' > /tmp/ltvm-nested.conf"
@@ -172,25 +171,6 @@ tar --sparse -C "$(dirname "$BASE_IMG")" --transform='s/.*/base.ext4/' \
 $SCP "$(dirname "$BASE_IMG")/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/meta.json"
 
-echo "  staging el9 QEMU inside outer VM"
-if [[ -n "${INNER_QEMU_TARBALL:-}" ]]; then
-    $SSH 'tar -xzf - -C /opt/qemu' < "$INNER_QEMU_TARBALL"
-else
-    $SSH '
-set -eu
-mkdir -p /opt/qemu
-cd /opt/qemu
-if [ ! -x bin/qemu-system-x86_64 ]; then
-    curl -fsSL --max-time 90 -o /tmp/qemu-el9.tar.gz \
-        https://github.com/lustre-tools/lustre-test-vms/releases/download/qemu-9.2.2/qemu-9.2.2-el9.tar.gz
-    tar -xzf /tmp/qemu-el9.tar.gz -C /opt/qemu
-    rm /tmp/qemu-el9.tar.gz
-fi
-' >"$WORK/outer-qemu-fetch.log" 2>&1 \
-        || fail "failed to fetch el9 QEMU inside outer VM (see $WORK/outer-qemu-fetch.log)"
-fi
-$SSH '/opt/qemu/bin/qemu-img --version'
-
 echo "  installing sshpass, Python 3.11 with PyYAML, and dnsmasq"
 # dnsmasq is needed because provision_vm_ssh -> register_ssh_name ->
 # reload_dns() sends SIGHUP to dnsmasq; without it that raises and
@@ -205,6 +185,18 @@ fi
 $SSH "timeout 150 dnf install -y --setopt=install_weak_deps=False $rpm_args" \
     >"$WORK/outer-dnf.log" 2>&1 \
     || fail "dnf install inside outer VM failed (see $WORK/outer-dnf.log)"
+
+echo "  installing Linux QEMU inside outer VM"
+if [[ -n "${INNER_QEMU_TARBALL:-}" ]]; then
+    $SSH 'tar -xzf - -C /opt/qemu' < "$INNER_QEMU_TARBALL"
+else
+    $SSH 'cd /ltvm &&
+        python3.11 -c "from ltvm_pkg.host_setup import HostInfo, install_qemu; install_qemu(HostInfo())"' \
+        >"$WORK/outer-qemu-fetch.log" 2>&1 \
+        || fail "QEMU install inside outer VM failed (see $WORK/outer-qemu-fetch.log)"
+fi
+$SSH "cd /ltvm &&
+    python3.11 -c 'from ltvm_pkg.vm_state import QEMU_IMG; import subprocess; subprocess.run([QEMU_IMG, \"--version\"], check=True)'"
 
 echo "  creating inner fcbr0 bridge on $INNER_SUBNET.0/24 + dnsmasq"
 $SSH "

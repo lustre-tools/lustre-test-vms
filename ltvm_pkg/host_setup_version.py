@@ -22,6 +22,7 @@ History:
   6: the bridge ACL the installed helper reads, /etc/qemu-kvm/bridge.conf
      on AlmaLinux 9, which ignored the allow written to /etc/qemu/bridge.conf.
   7: KSM on, now and at boot, where ksmtuned does not manage it.
+  8: ltvm-packaged QEMU on Linux.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 7
+HOST_SETUP_VERSION = 8
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

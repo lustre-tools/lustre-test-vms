@@ -2510,6 +2510,25 @@ would cost about 200 MB (ldiskfs) and 240 MB (ZFS) and 30% longer
 (`lustre_design_docs` plans/ltvm-test-time,
 `research/right-sizing-audit.md`).
 
+Subtests that need 3 or 4 MDTs run on a 4-MDT copy of the job's
+single shape, and nothing else does, since a 4-MDT VM holds more
+memory for its whole life.  Which ones those are comes from the
+tree's own scripts (`ltvm_pkg/suite_mdts.py`), not from a table that
+goes stale: a guard in the subtest's function that skips on MDSCOUNT
+(`[ $MDSCOUNT -lt 4 ] && skip`, `(( MDSCOUNT >= 3 )) || skip`), or
+`requires: mdtcount: N` in an `.ltsh` header, the subtest's own over
+its file's.  The message is not read: sanity 310a and 310b say "needs
+>= 4 MDTs" but check for 2.  A count over 4 (sanity-ltsh 8b's 1000)
+is a subtest meant to skip and stays put, and an entry in
+SUBTEST_NEEDS wins over the scripts (recovery-small 145 needs mds2 and
+mds3 on separate hosts, so it goes to `MDS2`).  The `mdt4` preset is
+the same VM, so `replay-single@mdt4` runs a whole suite there and
+shares its timings.  With `--image-lustre` the scripts are the
+image's.  The 4-MDT VM keeps the single VM's memory: at 1792 MiB on
+ldiskfs (rocky9, 2026-12-20) replay-single's 16 subtests that need it
+all passed with at least 690 MiB available, where the 2-MDT VM kept
+705 MiB through 47 of the suite's other DNE subtests.
+
 The few subtests that need more than that, or less, are in
 `suite_shape.SUBTEST_NEEDS`: per suite and subtest, either bounds
 (`mem>=MIB`, `mdts>=N`, `osts>=N`, `disk>=SIZE`, or `<=` of any:
@@ -3840,6 +3859,19 @@ autoconf cannot see a version change (it arrives through
 another version removes it and `autom4te.cache` first.  A
 version nothing can determine (no tags, no version file) is a
 WARNING at the start and the end of the build.
+
+A checkout that lacks the newest tag describes itself from an older
+one: without `2.17.90`, the tree that tag sits on builds as 2.17.61,
+and subtests gated on 2.17.90 skip (replay-single 0e, 33c, 93c).
+The commit each release tag sits on also sets DEFAULT_VERSION in
+LUSTRE-VERSION-GEN, so a described release older than the tree's own
+DEFAULT_VERSION means the tag is missing (`stale_tags_warning`): the
+build warns, and so do `deploy-lustre` and `cluster deploy` when they
+skip the build (`version_warning`), naming `git fetch --tags`.  Those
+deploys also warn when the last build's release (config.h) differs
+from what git describes now: tags fetched after a build change no
+source, so the staging looks current and keeps the old version until
+`ltvm build lustre` runs.  It runs git locally and never fetches.
 
 A build that skips configure would keep the last configure's
 version, so after a commit the tools report the old one.

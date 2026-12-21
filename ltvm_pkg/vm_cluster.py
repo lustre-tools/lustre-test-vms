@@ -2699,9 +2699,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
 
     from .lustre_build import build_turn, staging_lock
     from .lustre_build import staging_path as _staging_path
+    from .lustre_version import version_warning
 
     if userspace_only:
         print("--- Userspace-only deploy (skipping build and kernel modules)")
+        if warning := version_warning(src):
+            print(warning, flush=True)
     for (target, kernel_name, arch, variant), members in groups.items():
         which = f" for {', '.join(members)}" if len(groups) > 1 else ""
         if userspace_only:
@@ -2759,6 +2762,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     f"--- Staging up to date{which}, skipping build",
                     flush=True,
                 )
+                if warning := version_warning(src):
+                    print(warning, flush=True)
                 _refresh_fresh_staging(built, src)
                 continue
             build_cmd = [

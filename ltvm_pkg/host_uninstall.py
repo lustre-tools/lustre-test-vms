@@ -47,6 +47,7 @@ from pathlib import Path
 from . import host_setup, rootless
 from .host_setup import QEMU_PREFIX, VM_DIR
 from .priv import atomic_write, sudo_run, which
+from .qemu_config import DEFAULT_QEMU_PREFIX as _DEFAULT_QEMU_PREFIX
 
 log = logging.getLogger("ltvm")
 
@@ -66,7 +67,6 @@ MACOS_LOG_DIRS = (Path("/var/log/ltvm-dnsmasq"), Path("/var/log/socket_vmnet"))
 # The default locations; a path the user moved with LTVM_VM_DIR or
 # LTVM_QEMU_PREFIX is removed only when it passes _removable_tree().
 _DEFAULT_VM_DIR = Path("/opt/qemu-vms")
-_DEFAULT_QEMU_PREFIX = Path("/opt/qemu")
 # With the users' homes, what _removable_tree() never lets those go.
 _PROTECTED_DIRS = (
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin",

@@ -26,6 +26,17 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from .qemu_config import (
+    DEFAULT_QEMU_PREFIX,
+    LINUX_BUILD_IMAGES,
+    LINUX_CURRENT,
+    QEMU_MACOS_VERSION,
+    QEMU_PREFIX,
+    QEMU_VERSION,
+    linux_asset,
+    qemu_bin_dir,
+)
+
 
 def is_macos() -> bool:
     return platform.system() == "Darwin"
@@ -403,8 +414,6 @@ _handler.setFormatter(logging.Formatter("==> %(message)s"))
 log.addHandler(_handler)
 log.propagate = False
 
-QEMU_VERSION = "9.2.2"
-QEMU_PREFIX = Path(os.environ.get("LTVM_QEMU_PREFIX", "/opt/qemu"))
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 DEFAULT_SUBNET = "192.168.100"
 
@@ -806,12 +815,7 @@ def check_kvm(require: bool = True) -> bool:
 
 def _qemu_installed_version(arch: str = "x86_64") -> str | None:
     """Return installed QEMU version string, or None."""
-    _BINARY_MAP = {
-        "x86_64": "qemu-system-x86_64",
-        "aarch64": "qemu-system-aarch64",
-    }
-    binary_name = _BINARY_MAP.get(arch, f"qemu-system-{arch}")
-    qemu = QEMU_PREFIX / "bin" / binary_name
+    qemu = qemu_bin_dir(QEMU_PREFIX) / f"qemu-system-{arch}"
     if not qemu.exists():
         return None
     try:
@@ -823,238 +827,93 @@ def _qemu_installed_version(arch: str = "x86_64") -> str | None:
 
 
 def _install_qemu_path_profile() -> None:
-    """Ensure /opt/qemu/bin is in PATH for all users."""
+    if QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
+        return
     profile = Path("/etc/profile.d/qemu-vms.sh")
     profile.write_text(
-        f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/bin:$PATH"\n'
+        f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/{LINUX_CURRENT}/bin:$PATH"\n'
     )
 
 
-# GitHub release tag and asset names for pre-built QEMU binaries
 _QEMU_RELEASE_TAG = f"qemu-{QEMU_VERSION}"
 _QEMU_GITHUB_REPO = "lustre-tools/lustre-test-vms"
-# EL major versions for which we publish prebuilt QEMU tarballs on the
-# GitHub release `qemu-<QEMU_VERSION>`.  Keep in sync with the assets
-# actually uploaded -- running `gh release view qemu-<ver>` should list
-# one `qemu-<ver>-el<N>.tar.gz` for each entry here.  EL8 is intentionally
-# absent: building QEMU 9.2.2 needs Rocky 8 podman tooling that the CI
-# publisher doesn't currently have set up (see CLAUDE.md "Rebuilding
-# Pre-built QEMU Binaries" for the manual recipe).
-_QEMU_PUBLISHED_EL_MAJORS = frozenset({"9", "10"})
 
 
-def _is_el_host(host: HostInfo) -> bool:
-    return host.id in ("rocky", "rhel", "centos", "almalinux")
+def _host_qemu_arch() -> str:
+    arch = platform.machine()
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
 
 
-def _fetch_prebuilt_qemu(host: HostInfo) -> bool:
-    """Try to download pre-built QEMU binaries from GitHub.
-
-    Returns True if installed successfully, False if not available.
-
-    On EL hosts where no prebuilt asset is published (see
-    _QEMU_PUBLISHED_EL_MAJORS) this raises RuntimeError with a clear
-    message, rather than returning False and letting the caller fall
-    through to a source build.  QEMU 9.2.2 fails to build on EL8 (glib,
-    pixman, etc. too old -- see beads lustre_test_vms_v2-47m), so
-    silently falling through produces a confusing compile failure far
-    from the real problem.
-    """
-    if not _is_el_host(host):
-        # No pre-built binary for non-EL hosts; apt path handles its own
-        # QEMU via the system package, and source build is viable there.
-        return False
-
+def _linux_qemu_distro(host: HostInfo) -> str:
     major = host.version.split(".")[0]
-    asset = f"qemu-{QEMU_VERSION}-el{major}.tar.gz"
+    if host.id in ("rocky", "rhel", "centos", "almalinux", "ol"):
+        return f"el{major}"
+    if host.id == "ubuntu":
+        return f"ubuntu{host.version.replace('.', '')}"
+    return f"{host.id}{major}"
 
-    if major not in _QEMU_PUBLISHED_EL_MAJORS:
-        published = ", ".join(
-            f"el{m}" for m in sorted(_QEMU_PUBLISHED_EL_MAJORS)
-        )
-        raise RuntimeError(
-            f"No pre-built QEMU {QEMU_VERSION} asset published for "
-            f"EL{major} (have: {published}).\n"
-            f"\n"
-            f"QEMU {QEMU_VERSION} cannot be built from source on EL{major} "
-            f"(system glib2/pixman/etc. are too old).\n"
-            f"\n"
-            f"Ask a maintainer to build and publish {asset}:\n"
-            f"  - Follow the 'Rebuilding Pre-built QEMU Binaries' recipe "
-            f"in lustre-test-vms-v2/CLAUDE.md\n"
-            f"  - Publish with: gh release upload {_QEMU_RELEASE_TAG} "
-            f"{asset} --clobber\n"
-            f"\n"
-            f"Tracking: beads lustre_test_vms_v2-47m"
-        )
 
+def _validate_linux_qemu(prefix: Path) -> None:
+    for tool, machine in (
+        ("qemu-system-x86_64", "q35"),
+        ("qemu-system-aarch64", "virt"),
+        ("qemu-img", None),
+    ):
+        binary = prefix / "bin" / tool
+        try:
+            version = _run_quiet([str(binary), "--version"], check=False)
+            if version.returncode:
+                raise RuntimeError(
+                    f"Cannot run packaged {tool}: {version.stderr.strip()}"
+                )
+            if not re.search(
+                rf"version {re.escape(QEMU_VERSION)}\b", version.stdout
+            ):
+                raise RuntimeError(
+                    f"Packaged {tool} is not QEMU {QEMU_VERSION}"
+                )
+            if machine:
+                machines = _run_quiet([str(binary), "-machine", "help"])
+                if not re.search(
+                    rf"^{machine}\s", machines.stdout, re.MULTILINE
+                ):
+                    raise RuntimeError(
+                        f"Packaged {tool} lacks machine type {machine}"
+                    )
+        except OSError as e:
+            raise RuntimeError(f"Cannot run packaged {tool}: {e}") from e
+
+    for relative in (
+        "share/qemu/bios-256k.bin",
+        "share/qemu/linuxboot_dma.bin",
+        "share/qemu/efi-virtio.rom",
+        "libexec/qemu-bridge-helper",
+    ):
+        if not (prefix / relative).is_file():
+            raise RuntimeError(f"QEMU package is missing {relative}")
+
+
+def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
     url = (
         f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
         f"{_QEMU_RELEASE_TAG}/{asset}"
     )
-
-    log.info("Downloading pre-built QEMU %s for EL%s...", QEMU_VERSION, major)
-    tmpdir = Path(tempfile.mkdtemp(prefix="qemu-fetch."))
-    try:
-        r = _run(
-            ["curl", "-fsSL", url, "-o", str(tmpdir / asset)],
-            check=False,
-            quiet=True,
-        )
-        if r.returncode != 0:
-            # EL major is in the published set but the download failed
-            # (network, transient GitHub error, asset removed, ...).  Do
-            # NOT silently fall through to a source build on EL: hard-fail
-            # so the user knows to retry or investigate, instead of
-            # watching an unrelated compile error.
-            raise RuntimeError(
-                f"Failed to download pre-built QEMU asset {asset} from "
-                f"{url} (curl rc={r.returncode}).\n"
-                f"Check network access to github.com, or retry.  "
-                f"Do not fall back to a source build on EL hosts -- "
-                f"required build deps may be too old."
-            )
-
-        # Verify the download before unpacking it as root.  Every other
-        # artifact ltvm fetches is checked against a sha256 in its
-        # manifest (release_package.fetch_target); this one was fetched
-        # over curl and extracted straight into /opt as uid 0 with no
-        # integrity check at all, and the post-extraction checks are
-        # existence-only -- a truncated or substituted tarball that
-        # still contains the binary and two firmware files passes them.
-        _verify_qemu_asset(url, tmpdir / asset, asset)
-
-        # Tarball is structured as a /opt/qemu overlay: bin/qemu-system-*,
-        # bin/qemu-img, share/qemu/<firmware>.  Extract directly into
-        # QEMU_PREFIX so firmware lands at the path QEMU was configured to
-        # look for it (--prefix=/opt/qemu => looks at /opt/qemu/share/qemu/).
-        QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
+    log.info("Downloading %s...", asset)
+    with tempfile.TemporaryDirectory(prefix="qemu-fetch.") as temporary:
+        archive = Path(temporary) / asset
+        _run(["curl", "-fsSL", url, "-o", str(archive)])
+        _verify_qemu_asset(url, archive, asset)
         _run(
             [
                 "tar",
                 "xf",
-                str(tmpdir / asset),
+                str(archive),
                 "-C",
-                str(QEMU_PREFIX),
-                # We are uid 0 here: without this, tar restores the
-                # uid/gid recorded in the archive.
+                str(stage),
                 "--no-same-owner",
-            ],
-            check=True,
+                "--no-same-permissions",
+            ]
         )
-
-        # Verify the x86_64 binary is present and supports microvm.
-        qemu = QEMU_PREFIX / "bin" / "qemu-system-x86_64"
-        if not qemu.exists():
-            raise RuntimeError(
-                f"Pre-built QEMU tarball is missing bin/qemu-system-x86_64 -- "
-                f"GitHub release asset {asset} may be malformed"
-            )
-        r = _run_quiet([str(qemu), "-machine", "help"], check=False)
-        if "microvm" not in r.stdout:
-            raise RuntimeError(
-                "Downloaded pre-built QEMU lacks microvm machine type -- "
-                "this should not happen; the GitHub release asset may be corrupt"
-            )
-
-        # Verify firmware files are present.  QEMU was configured with
-        # --prefix=/opt/qemu so it looks for firmware at share/qemu/.  Without
-        # these files, microvm boots fail with cryptic "could not load PC
-        # BIOS 'bios-microvm.bin'" errors at runtime, far from the install.
-        firmware_dir = QEMU_PREFIX / "share" / "qemu"
-        required_firmware = ("bios-microvm.bin", "linuxboot_dma.bin")
-        missing = [
-            f for f in required_firmware if not (firmware_dir / f).exists()
-        ]
-        if missing:
-            raise RuntimeError(
-                f"Pre-built QEMU tarball is missing firmware files: "
-                f"{', '.join(missing)} (expected under {firmware_dir}). "
-                f"The GitHub release asset {asset} was built without running "
-                f"`make install` -- rebuild and re-upload using the updated "
-                f"build instructions in CLAUDE.md."
-            )
-
-        log.info("Installed pre-built QEMU %s to %s", QEMU_VERSION, QEMU_PREFIX)
-        return True
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def _system_qemu_has_machine(
-    binaries: tuple[str, ...],
-    machine: str,
-) -> str | None:
-    """Return the first qemu binary in `binaries` that supports `machine`.
-
-    Used to detect whether the system QEMU has microvm (x86_64) or
-    virt (aarch64) machine support before falling back to a source build.
-    """
-    for binary in binaries:
-        path = shutil.which(binary) or binary
-        try:
-            r = _run_quiet([path, "-machine", "help"], check=False)
-            if r.returncode == 0 and machine in r.stdout:
-                return path
-        except (FileNotFoundError, OSError):
-            continue
-    return None
-
-
-def _system_qemu_has_microvm() -> str | None:
-    """Check if the system-packaged QEMU x86_64 has microvm support."""
-    return _system_qemu_has_machine(
-        ("qemu-system-x86_64", "qemu-kvm", "/usr/libexec/qemu-kvm"),
-        "microvm",
-    )
-
-
-def _system_qemu_has_virt() -> str | None:
-    """Check if the system-packaged QEMU aarch64 has virt machine support."""
-    binaries: tuple[str, ...] = ("qemu-system-aarch64",)
-    if _host_qemu_arch() == "aarch64":
-        # EL's qemu-kvm is the host's own arch.  Not asked on x86_64,
-        # where "virt" could match text in its machine list.
-        binaries += ("/usr/libexec/qemu-kvm",)
-    return _system_qemu_has_machine(binaries, "virt")
-
-
-def _host_qemu_arch() -> str:
-    """The guest arch this host's KVM runs: aarch64 on an arm64 host,
-    x86_64 on any other.  The other arch is emulated (TCG)."""
-    return "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
-
-
-# The machine type ltvm boots each guest arch on.
-_QEMU_MACHINE = {"x86_64": "microvm", "aarch64": "virt"}
-
-
-def _find_system_qemu(arch: str) -> str | None:
-    """A system QEMU that boots *arch* guests on ltvm's machine type."""
-    if arch == "aarch64":
-        return _system_qemu_has_virt()
-    return _system_qemu_has_microvm()
-
-
-def _system_qemu_package(host: HostInfo, arch: str) -> str:
-    """The package with the system QEMU for *arch* guests."""
-    if host.pkg_mgr == "dnf":
-        # qemu-kvm is the host's own arch only.
-        if arch == _host_qemu_arch():
-            return "qemu-kvm"
-        return f"qemu-system-{arch}"
-    return "qemu-system-arm" if arch == "aarch64" else "qemu-system-x86"
-
-
-def _pkg_available(host: HostInfo, pkg: str) -> bool:
-    """Can the host's package manager install *pkg*?
-
-    EL has no QEMU package for a foreign arch, even with EPEL.
-    """
-    if host.pkg_mgr != "dnf":
-        return True
-    r = _run(["dnf", "-q", "list", "--available", pkg], check=False, quiet=True)
-    return r.returncode == 0
 
 
 def _brew_qemu_prefix() -> Path | None:
@@ -2076,7 +1935,6 @@ def podman_idle_lock() -> Iterator[bool]:
 # qemu-macos-<version>; bump this with a new one,
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
-QEMU_MACOS_VERSION = "11.1.3-2"
 _QEMU_MACOS_SHA256 = (
     "513b073974f7940a7cc14ed3050ae98adec18383e0615a56188379e24fcc5791"
 )
@@ -2336,208 +2194,80 @@ def install_image_tools_macos(force: bool = False) -> None:
         log.info("%s symlinked at %s -> %s", tool, link, src)
 
 
-def _ensure_qemu_img(host: HostInfo) -> None:
-    """Link the system qemu-img into QEMU_PREFIX, installing it if needed.
-
-    Ubuntu's qemu-system-x86 does not pull in qemu-utils.  A prefix with
-    its own qemu-img (a prebuilt or source build) is left alone.
-    """
-    link = QEMU_PREFIX / "bin" / "qemu-img"
-    if link.exists() and not link.is_symlink():
-        return
-    sys_img = shutil.which("qemu-img")
-    if not sys_img:
-        log.info("Installing qemu-img...")
-        _pkg_install(
-            host, "qemu-img" if host.pkg_mgr == "dnf" else "qemu-utils"
-        )
-        sys_img = shutil.which("qemu-img")
-    if not sys_img:
-        log.warning("qemu-img not found after install: VM creation will fail")
-        return
-    if link.is_symlink() and link.resolve() == Path(sys_img).resolve():
-        return
-    (QEMU_PREFIX / "bin").mkdir(parents=True, exist_ok=True)
-    link.unlink(missing_ok=True)
-    link.symlink_to(sys_img)
-
-
 def install_qemu(host: HostInfo, force: bool = False) -> None:
-    """Install QEMU for the host's own arch, and the other for cross-arch.
-
-    The host's arch is the one KVM runs: x86_64 guests need microvm,
-    aarch64 ones virt.  Tries the system package first (fast).  Falls
-    back to building from source only if the packaged QEMU lacks it.
-    """
-    native = _host_qemu_arch()
-    cross = "x86_64" if native == "aarch64" else "aarch64"
-    existing = _qemu_installed_version(native)
-    if existing and not force:
-        log.info("QEMU %s already installed", existing)
-        _ensure_qemu_img(host)
-        return
-
-    # Step 1: check if a system QEMU for the host's arch is there
-    sys_qemu = _find_system_qemu(native)
-
-    # Step 2: if not, try installing the system package
-    if not sys_qemu and not force:
-        log.info("Installing system QEMU package...")
-        if host.pkg_mgr == "apt":
-            _run(["apt-get", "update", "-qq"])
-        _pkg_install(host, _system_qemu_package(host, native))
-        sys_qemu = _find_system_qemu(native)
-
-    # Step 3: if the system QEMU has the machine type, symlink it, and
-    # the other arch's for cross-arch targets.
-    if sys_qemu and not force:
-        QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
-        (QEMU_PREFIX / "bin").mkdir(exist_ok=True)
-        sys_cross = _find_system_qemu(cross)
-        pkg = _system_qemu_package(host, cross)
-        if not sys_cross and not _pkg_available(host, pkg):
-            log.info("No %s package here: no %s targets", pkg, cross)
-        elif not sys_cross:
-            log.info(
-                "Installing qemu-system-%s for cross-arch support...", cross
-            )
-            _pkg_install(host, pkg)
-            sys_cross = _find_system_qemu(cross)
-        tools = {
-            f"qemu-system-{native}": sys_qemu,
-            f"qemu-system-{cross}": sys_cross,
-        }
-        for tool, sys_tool in tools.items():
-            if sys_tool:
-                link = QEMU_PREFIX / "bin" / tool
-                link.unlink(missing_ok=True)
-                link.symlink_to(sys_tool)
-        _ensure_qemu_img(host)
-        ver_r = _run_quiet([sys_qemu, "--version"], check=False)
-        ver_m = re.search(r"version (\d+\.\d+\.\d+)", ver_r.stdout)
-        ver = ver_m.group(1) if ver_m else "unknown"
-        log.info(
-            "Using system QEMU %s (%s) -- has %s",
-            ver,
-            sys_qemu,
-            _QEMU_MACHINE[native],
-        )
-        _install_qemu_path_profile()
-        return
-
-    # Step 4: try pre-built QEMU binary from GitHub (x86_64 builds only)
-    if native == "x86_64" and _fetch_prebuilt_qemu(host):
-        _install_qemu_path_profile()
-        return
-
-    # Step 5: build from source -- installs to QEMU_PREFIX (/opt/qemu),
-    # does not replace the system QEMU.
-    log.info(
-        "System QEMU lacks microvm support and no pre-built binary "
-        "available. Building QEMU %s from source into %s.",
-        QEMU_VERSION,
-        QEMU_PREFIX,
-    )
-
-    if existing:
-        log.info("QEMU %s installed, rebuilding to %s", existing, QEMU_VERSION)
-
-    # Build from source
-    log.info("Installing QEMU build dependencies...")
-    if host.pkg_mgr == "dnf":
-        _enable_epel(host)
-        _pkg_install(
-            host,
-            "gcc",
-            "make",
-            "glib2-devel",
-            "pixman-devel",
-            "python3",
-            "python3-pip",
-            "flex",
-            "bison",
-            "ninja-build",
-        )
-    elif host.pkg_mgr == "apt":
-        _run(["apt-get", "update", "-qq"])
-        _pkg_install(
-            host,
-            "gcc",
-            "make",
-            "libglib2.0-dev",
-            "libpixman-1-dev",
-            "python3",
-            "python3-pip",
-            "flex",
-            "bison",
-            "ninja-build",
-            "pkg-config",
-        )
-
-    _run(["pip3", "install", "tomli"])
-
-    tmpdir = Path(tempfile.mkdtemp(prefix="qemu-build."))
-    try:
-        log.info("Downloading QEMU %s...", QEMU_VERSION)
-        url = f"https://download.qemu.org/qemu-{QEMU_VERSION}.tar.xz"
-        _run(["curl", "-fsSL", url, "-o", str(tmpdir / "qemu.tar.xz")])
-        _run(["tar", "xJf", str(tmpdir / "qemu.tar.xz"), "-C", str(tmpdir)])
-
-        srcdir = tmpdir / f"qemu-{QEMU_VERSION}"
-
-        log.info("Configuring...")
-        _run(
-            [
-                str(srcdir / "configure"),
-                "--target-list=x86_64-softmmu,aarch64-softmmu",
-                "--disable-docs",
-                "--disable-user",
-                "--disable-gtk",
-                "--disable-sdl",
-                "--disable-vnc",
-                "--disable-spice",
-                "--disable-opengl",
-                "--disable-xen",
-                "--disable-curl",
-                "--disable-rbd",
-                "--disable-libssh",
-                "--disable-capstone",
-                "--disable-dbus-display",
-                f"--prefix={QEMU_PREFIX}",
-            ],
-            check=True,
-            cwd=srcdir,
-        )
-
-        ncpu = os.cpu_count() or 4
-        log.info("Building (this takes a few minutes)...")
-        _run(["make", f"-j{ncpu}"], check=True, cwd=srcdir)
-        _run(["make", "install"], check=True, cwd=srcdir)
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    # Verify microvm support (x86_64)
-    qemu_x86 = QEMU_PREFIX / "bin" / "qemu-system-x86_64"
-    r = _run_quiet([str(qemu_x86), "-machine", "help"])
-    if "microvm" not in r.stdout:
-        raise RuntimeError("QEMU built but microvm machine type not available")
-
-    # Verify virt support (aarch64)
-    qemu_arm = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
-    if qemu_arm.exists():
-        r = _run_quiet([str(qemu_arm), "-machine", "help"])
-        if "virt" not in r.stdout:
-            raise RuntimeError(
-                "QEMU aarch64 built but virt machine type not available"
-            )
-    else:
+    """Validate a Linux release in a new directory, then switch future launches."""
+    distro = _linux_qemu_distro(host)
+    arch = _host_qemu_arch()
+    if distro not in LINUX_BUILD_IMAGES or arch not in ("x86_64", "aarch64"):
         raise RuntimeError(
-            f"qemu-system-aarch64 not found after build at {qemu_arm}"
+            f"No packaged QEMU {QEMU_VERSION} for {host.pretty_name} ({arch}). "
+            f"Linux packages are built for {', '.join(LINUX_BUILD_IMAGES)}."
         )
+    asset = linux_asset(distro, arch)
+    release = asset.removesuffix(".tar.gz")
+    QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
+    current = QEMU_PREFIX / LINUX_CURRENT
 
+    # Serialize the download and switch. Each installed tree remains usable
+    # by processes that started with its binaries or firmware.
+    with (QEMU_PREFIX / ".linux-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (
+            not force
+            and current.is_symlink()
+            and current.resolve().name.startswith(release + "-")
+        ):
+            _validate_linux_qemu(current.resolve())
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                _setup_bridge_helper(host)
+            _install_qemu_path_profile()
+            log.info("QEMU %s already installed", QEMU_VERSION)
+            return
+
+        with tempfile.TemporaryDirectory(
+            prefix=".qemu-", dir=QEMU_PREFIX
+        ) as temp:
+            work = Path(temp)
+            stage = work / "package"
+            stage.mkdir(mode=0o755)
+            _fetch_prebuilt_qemu(asset, stage)
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                if host.pkg_mgr == "apt":
+                    glib = (
+                        "libglib2.0-0"
+                        if distro in ("ubuntu2204", "debian12")
+                        else "libglib2.0-0t64"
+                    )
+                    _pkg_install(
+                        host,
+                        glib,
+                        "libpixman-1-0",
+                        "libfdt1",
+                        "libcap-ng0",
+                        no_recommends=True,
+                    )
+                else:
+                    _pkg_install(
+                        host,
+                        "glib2",
+                        "pixman",
+                        "libfdt",
+                        "libcap-ng",
+                        no_recommends=True,
+                    )
+            _validate_linux_qemu(stage)
+            destination = (
+                QEMU_PREFIX / f"{release}-{work.name.removeprefix('.qemu-')}"
+            )
+            stage.rename(destination)
+            switch = work / LINUX_CURRENT
+            switch.symlink_to(destination.name)
+            switch.replace(current)
+
+        if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+            _setup_bridge_helper(host)
     _install_qemu_path_profile()
-
-    log.info("QEMU %s installed at %s", QEMU_VERSION, QEMU_PREFIX)
+    log.info("Installed QEMU %s at %s", QEMU_VERSION, destination)
 
 
 # ------------------------------------------------------------------
@@ -3236,7 +2966,11 @@ def _setup_bridge_helper(host: HostInfo) -> None:
         log.warning("qemu-bridge-helper not found: VMs will keep needing sudo")
         return
     if not rootless.is_setuid_root(helper):
-        if host.pkg_mgr == "apt" and shutil.which("dpkg-statoverride"):
+        if (
+            helper in rootless.HELPER_CANDIDATES
+            and host.pkg_mgr == "apt"
+            and shutil.which("dpkg-statoverride")
+        ):
             listed = _run_quiet(
                 ["dpkg-statoverride", "--list", str(helper)], check=False
             )
@@ -3812,15 +3546,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
-    """Check a downloaded QEMU tarball against its published sha256.
-
-    Publishers upload ``<asset>.sha256`` next to the tarball (see
-    docs/RELEASING.md).  When it is present the digest must match --
-    we are about to extract this archive into /opt as root.  When it
-    is absent (assets published before the companion file existed) say
-    so loudly rather than failing: refusing outright would strand
-    every host whose EL release predates it.
-    """
+    """Require the published digest before extracting a Linux release."""
     sha_url = url + ".sha256"
     sha_file = local.with_suffix(local.suffix + ".sha256")
     r = _run(
@@ -3829,17 +3555,11 @@ def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
         quiet=True,
     )
     if r.returncode != 0 or not sha_file.is_file():
-        log.warning(
-            "no published sha256 for %s -- extracting an unverified "
-            "archive into %s as root.  Ask a maintainer to upload "
-            "%s.sha256 alongside the asset.",
-            asset,
-            QEMU_PREFIX,
-            asset,
-        )
-        return
-
-    expected = sha_file.read_text().split()[0].strip().lower()
+        raise RuntimeError(f"Missing published SHA-256 for {asset}")
+    fields = sha_file.read_text().split()
+    if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+        raise RuntimeError(f"Invalid published SHA-256 for {asset}")
+    expected = fields[0].lower()
     actual = _sha256_file(local)
     if actual != expected:
         raise RuntimeError(
@@ -4095,6 +3815,9 @@ def run_setup(
         _run_setup_macos(steps=steps, force=force)
         return
 
+    if steps == ["qemu"] and QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
+        install_qemu(HostInfo(), force=force)
+        return
     if os.geteuid() != 0:
         raise RuntimeError("Must run as root")
 

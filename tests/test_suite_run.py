@@ -1553,3 +1553,64 @@ class TestClusterRaceEnv:
     def test_only_naming_others_still_skips(self) -> None:
         env = suite_run.cluster_race_env("replay-single", None, "0a,1")
         assert env == ["REPLAY_SINGLE_EXCEPT=20b"]
+
+
+class TestMdtSkipNote:
+    """A hand-made VM with one MDT: say how many subtests skip for it."""
+
+    def _setup(
+        self, monkeypatch: pytest.MonkeyPatch, mdts: int, count: str
+    ) -> list[str]:
+        seen: list[str] = []
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, mdt_disks=mdts, os_id="rocky9"
+            ),
+        )
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_commands._os_family_for_vm", lambda vm, why: "rhel"
+        )
+
+        def ssh(node: str, command: str, **kw: Any) -> Any:
+            seen.append(command)
+            return SimpleNamespace(returncode=0, stdout=count, stderr="")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        return seen
+
+    def _target(self) -> suite_run.SuiteTarget:
+        return suite_run.SuiteTarget("v1", "vm", "v1", ["v1"])
+
+    def test_one_mdt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._setup(monkeypatch, 1, "67\n")
+        note = suite_run.mdt_skip_note(self._target(), "replay-single", [])
+        assert note is not None
+        assert "v1 has 1 MDT: about 67 of replay-single's" in note
+        assert "--mdt-disks 2" in note
+        assert "replay-single.sh" in seen[0]
+        assert "/usr/lib64/lustre/tests" in seen[0]
+
+    def test_no_guards(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "0\n")
+        assert (
+            suite_run.mdt_skip_note(self._target(), "sanity-lnet", []) is None
+        )
+
+    def test_two_mdts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._setup(monkeypatch, 2, "67\n")
+        assert (
+            suite_run.mdt_skip_note(self._target(), "replay-single", []) is None
+        )
+        assert seen == []
+
+    def test_mdscount_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "67\n")
+        env = ["MDSCOUNT=2"]
+        assert suite_run.mdt_skip_note(self._target(), "x", env) is None
+
+    def test_cluster(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "67\n")
+        t = suite_run.SuiteTarget("c", "cluster", "c-c1", ["c-mds", "c-c1"])
+        assert suite_run.mdt_skip_note(t, "replay-single", []) is None

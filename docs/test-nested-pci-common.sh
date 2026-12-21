@@ -1,5 +1,12 @@
 # Shared by the nested SR-IOV and VFIO tests. Sourced by the test scripts.
 
+nested_qemu_bin() {
+    PYTHONPATH="$REPO" python3 -c '
+from ltvm_pkg.qemu_config import QEMU_PREFIX, qemu_bin_dir
+print(qemu_bin_dir(QEMU_PREFIX))
+'
+}
+
 nested_artifacts() {
     local paths
     paths=$(cd "$REPO" && python3 - "$TARGET" "$KVER" <<'PY'

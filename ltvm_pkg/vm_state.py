@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
+from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
 
 def _atomic_write(
@@ -45,31 +46,24 @@ def _atomic_write(
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 
 log = logging.getLogger(__name__)
-QEMU_PREFIX = Path(os.environ.get("LTVM_QEMU_PREFIX", "/opt/qemu"))
-# x86_64 qemu binary path -- non-x86_64 callers use qemu_binary_for_arch().
-QEMU_IMG = str(QEMU_PREFIX / "bin" / "qemu-img")
+QEMU_BIN = qemu_bin_dir(QEMU_PREFIX)
+QEMU_IMG = str(QEMU_BIN / "qemu-img")
 
 
 def qemu_binary_for_arch(arch: str = "x86_64") -> str:
-    """Return the full path to qemu-system-<arch>.
-
-    x86_64 uses our custom-built binary under QEMU_PREFIX.
-    Other arches fall back to the system binary (e.g. from qemu-system-arm
-    package) since we only ship x86_64 in the release tarball.
-    """
+    """Find the emulator in the selected installation."""
     import shutil
 
     name = f"qemu-system-{arch}"
-    if arch == "x86_64":
-        return str(QEMU_PREFIX / "bin" / name)
-    # For non-x86_64, prefer QEMU_PREFIX if it has the binary, else system PATH
-    candidate = QEMU_PREFIX / "bin" / name
-    if candidate.exists():
-        return str(candidate)
-    found = shutil.which(name)
-    if found:
-        return found
-    return str(candidate)  # will fail with a clear FileNotFoundError
+    candidate = QEMU_BIN / name
+    if (
+        arch != "x86_64"
+        and not candidate.exists()
+        and "LTVM_QEMU_PREFIX" not in os.environ
+        and QEMU_BIN == QEMU_PREFIX / "bin"
+    ):
+        return shutil.which(name) or str(candidate)
+    return str(candidate)
 
 
 def qemu_machine_for_arch(arch: str = "x86_64") -> str:
