@@ -1198,6 +1198,32 @@ def restore(
     return timings
 
 
+def _check_restore_ram(vms: list[VMInfo], plans: dict[str, WhpxLaunch]) -> None:
+    """Check all backing on each volume after the old QEMUs have stopped."""
+    requests = {}
+    volumes: dict[int | Path, tuple[Path, int]] = {}
+    for vm in vms:
+        plan = plans.get(vm.name)
+        if plan is None or plan.ram_dir is None:
+            continue
+        path = plan.ram_dir
+        need = whpx.ram_file_bytes(vm.mem)
+        requests[vm.name] = (path, need)
+        device = disk_floor.device_of(path) or path
+        probe, total = volumes.get(device, (path, 0))
+        volumes[device] = (probe, total + need)
+    if not requests:
+        return
+    directory = disk_reserve.reserve_dir()
+    with disk_reserve.host_lock(directory):
+        for path, need in volumes.values():
+            if problem := whpx.ram_disk_shortfall(path, need):
+                raise SnapshotError(f"cannot restore WHPX RAM: {problem[0]}")
+        room = disk_reserve.ram_room(directory, requests)
+        if room is not None and not room.ok:
+            raise SnapshotError(f"cannot restore WHPX RAM: {room.reason}")
+
+
 def _restore(
     manifest: dict[str, Any],
     vms: list[VMInfo],
@@ -1215,6 +1241,8 @@ def _restore(
     for vm in vms:
         kill_qemu(vm)
     timings["kill_s"] = round(time.monotonic() - t0, 2)
+
+    _check_restore_ram(vms, plans)
 
     t = time.monotonic()
     name = manifest["root_snapshot"]

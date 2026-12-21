@@ -8,6 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -361,7 +362,14 @@ class Host:
         self.calls.append(("kill", vm.name))
         self.killed.add(vm.name)
 
-    def launch(self, vm: VMInfo, *, wait_seconds: int, incoming: bool) -> None:
+    def launch(
+        self,
+        vm: VMInfo,
+        *,
+        wait_seconds: int,
+        incoming: bool,
+        whpx_launch: Any = None,
+    ) -> None:
         assert incoming
         self.calls.append(("launch", vm.name))
         self.killed.discard(vm.name)
@@ -437,6 +445,52 @@ class TestRestore:
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
         assert disk.read_bytes() == b"after snapshot"
+
+    @pytest.mark.parametrize("released_mb", [60, 80])
+    def test_whpx_restore_checks_aggregate_backing_before_disk_rollback(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        vmdir: Path,
+        released_mb: int,
+    ) -> None:
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        disk = vms[0].disk_path(1)
+        disk.write_bytes(b"after snapshot")
+        # Both launch paths are on the same volume. Each VM alone fits
+        # before stopping, but both fit only if enough is actually freed.
+        paths = (vmdir / "ram-a", vmdir / "ram-b")
+        for path in paths:
+            path.mkdir()
+        plans = {
+            vm.name: SimpleNamespace(ram_dir=path)
+            for vm, path in zip(vms, paths, strict=True)
+        }
+        monkeypatch.setattr(ms, "_prepare_whpx_restore", lambda _: plans)
+        probes = []
+
+        def usage(path: Path) -> Any:
+            assert disk.read_bytes() == b"after snapshot"
+            assert all(op == "kill" for op, _ in host.calls)
+            probes.append(path)
+            free_mb = 450 + (released_mb if vms[0].name in host.killed else 0)
+            return SimpleNamespace(free=free_mb << 20, total=64 * GB)
+
+        monkeypatch.setattr(ms.whpx.shutil, "disk_usage", usage)
+        if released_mb == 60:
+            with pytest.raises(
+                ms.SnapshotError, match=r"510 MiB free.*514 MiB"
+            ):
+                ms.restore(manifest, vms)
+            assert fake.calls == []
+            assert disk.read_bytes() == b"after snapshot"
+        else:
+            ms.restore(manifest, vms, log=lambda _: None)
+            assert disk.read_bytes() == b"blocks of co1-a"
+        assert set(host.killed) == (
+            {vm.name for vm in vms} if released_mb == 60 else set()
+        )
+        assert probes == [paths[0]]
 
     def test_restore_compares_build_id_with_same_package_version(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch

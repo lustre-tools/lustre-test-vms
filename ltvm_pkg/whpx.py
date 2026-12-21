@@ -771,6 +771,17 @@ def prepare_memory_check() -> None:
             _host_tool_exe(build=True)
 
 
+def ram_disk_shortfall(path: Path, need: int) -> tuple[str, bool] | None:
+    disk = shutil.disk_usage(path)
+    if disk.free >= need:
+        return None
+    return (
+        f"{path} has {disk.free >> 20} MiB free; the guest RAM files "
+        f"need {need >> 20} MiB",
+        disk.total >= need,
+    )
+
+
 def memory_shortfall(
     sizes: list[int],
     *,
@@ -780,15 +791,10 @@ def memory_shortfall(
     """The Windows admission failure and whether it can clear."""
     if ram_files is not None:
         path, size_mb = ram_files
-        need_disk = ram_file_bytes(size_mb, len(sizes)) >> 20
-        disk = shutil.disk_usage(path)
-        free_mb = disk.free >> 20
-        if free_mb < need_disk:
-            return (
-                f"{path} has {free_mb} MiB free; the guest RAM files "
-                f"need {need_disk} MiB",
-                disk.total >> 20 >= need_disk,
-            )
+        if shortfall := ram_disk_shortfall(
+            path, ram_file_bytes(size_mb, len(sizes))
+        ):
+            return shortfall
     if not _commit_check():
         return None
     memory = windows_memory(build_helper=build_helper)
