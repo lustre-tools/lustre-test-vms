@@ -22,6 +22,7 @@ import pytest
 from ltvm_pkg import (
     host_firewall,
     host_setup,
+    host_setup_version,
     host_uninstall,
     rootless,
     shmrdma,
@@ -146,6 +147,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
         "DNSMASQ_RELOAD_SCRIPT",
         root / "Library/Application Support/ltvm/ltvm-dnsmasq-reload",
     )
+    # Where install records its version; conftest points it elsewhere.
+    monkeypatch.delenv("LTVM_HOST_SETUP_RECORD", raising=False)
+    for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
+        m(host_setup_version, name, root / "var/lib/ltvm/host-setup.json")
     m(rootless, "BRIDGE_ACL", root / "etc/qemu/bridge.conf")
     m(rootless, "HOSTS_DIR", vm_dir / "hosts.d")
     m(rootless, "hosts_entries", _HOSTS_ENTRIES)
@@ -463,6 +468,11 @@ def test_macos_removes_what_install_made(
     host: FakeSudo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _macos_host(host)
+    # On macOS the record shares the reload script's directory.
+    record = rootless.DNSMASQ_RELOAD_SCRIPT.parent / "host-setup.json"
+    for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
+        monkeypatch.setattr(host_setup_version, name, record)
+    _touch(record, '{"version": 8}')
     loaded = {
         rootless.DNSMASQ_RELOAD_LABEL,
         host_setup.DNSMASQ_PLIST_LABEL,
@@ -487,7 +497,8 @@ def test_macos_removes_what_install_made(
     assert not host_setup.DNSMASQ_PLIST_PATH.exists()
     assert not host_setup.SOCKET_VMNET_PLIST_PATH.exists()
     assert not rootless.DNSMASQ_RELOAD_PLIST.exists()
-    # The job's program and the directory install made for it.
+    # The job's program, the setup record and the directory install made
+    # for them.
     assert not rootless.DNSMASQ_RELOAD_SCRIPT.parent.exists()
     assert not host_setup.DNSMASQ_CONF_PATH.exists()
     assert not host_uninstall.MACOS_LOG_DIRS[0].exists()
@@ -516,6 +527,7 @@ def test_linux_removes_what_install_made(
         host_uninstall.DK_FILTER,
         host_setup.HOST_DNSMASQ_EXCEPT,
         host_setup.LEGACY_DNSMASQ_CONF,
+        host_setup_version.record_path(),
     ):
         _touch(p)
     _touch(rootless.BRIDGE_ACL, "allow virbr0\nallow fcbr0\n")
@@ -562,6 +574,7 @@ def test_linux_removes_what_install_made(
     assert not host_uninstall.SUDOERS_FRAGMENT.exists()
     assert not host_setup.LEGACY_DNSMASQ_CONF.exists()
     assert not host_setup.LTVM_DNSMASQ_CONF.parent.exists()
+    assert not host_setup_version.record_path().parent.exists()
     assert written[rootless.BRIDGE_ACL] == ("allow virbr0\n", 0o644)
     assert written[host_uninstall.ROOT_SSH_CONFIG] == (
         "Host x\n    User y\n\n",
@@ -1013,6 +1026,22 @@ def test_socket_dir_in_the_keg_goes(
     assert not (keg / "var").exists()
     assert not sock.exists()
     assert (keg / "bin" / "socket_vmnet").exists()
+
+
+def test_setup_record_goes_so_the_host_reads_as_not_installed(
+    host: FakeSudo,
+) -> None:
+    """Left behind, it says every install step is applied to a host that
+    has none of them.  make-install's manifest shares the directory."""
+    version = host_setup_version.HOST_SETUP_VERSION
+    record = _touch(
+        host_setup_version.record_path(), f'{{"version": {version}}}'
+    )
+    other = _touch(record.parent / "lustre-install.json")
+    assert not host_setup_version.is_stale()
+    host_uninstall.run(Survey(macos=False), Choices())
+    assert host_setup_version.is_stale()
+    assert other.exists()
 
 
 def test_reload_script_dir_with_other_files_stays(host: FakeSudo) -> None:
