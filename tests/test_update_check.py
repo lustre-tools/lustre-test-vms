@@ -292,6 +292,32 @@ def test_prompt_never_persists(_config_dir: Path) -> None:
     assert cfg["update_check"]["mode"] == "never"
 
 
+@pytest.mark.parametrize("choice", ["a", "x"])
+def test_prompt_answer_keeps_the_telemetry_opt_out(
+    _config_dir: Path, choice: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """config.json is shared with telemetry, whose block must survive."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    telemetry._save_config({"enabled": False, "install_id": "abc"})
+    with (
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_local_hash", return_value="aaaaaaa"),
+        patch.object(uc, "_remote_hash", return_value="bbbbbbb"),
+        patch.object(uc, "_is_newer", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value=choice),
+        patch.object(uc, "_apply_update", return_value=False),
+    ):
+        uc.maybe_check_for_updates()
+    cfg = telemetry._load_config()
+    assert cfg["enabled"] is False
+    assert cfg["install_id"] == "abc"
+    assert uc._load_config()["update_check"]["mode"] in ("auto", "never")
+    # Removing the file would drop the opt-out as well.
+    assert "rm ~" not in capsys.readouterr().err
+
+
 class TestApplyUpdateInterpreterPinning:
     """`_apply_update` must invoke the installer under the same Python
     that's currently running ltvm -- not via the script's shebang.
