@@ -3702,6 +3702,18 @@ takes its scratch directories with `_scratch`, not
 before to pick a number, and five calls per test made setup quadratic:
 most of the suite's time.
 
+`tests/goldens/` pins what a launch, a memory snapshot, a fork and a
+failover do to the host: QEMU's argv in order, the QMP commands, signals
+and host commands.  [tests/golden_host.py](tests/golden_host.py) is the simulated
+Linux or macOS host they run on.  The order of QEMU's devices decides
+the guest's PCI addresses, so a changed golden is a behaviour change.
+When it is meant, regenerate and review the diff in the same commit:
+
+```bash
+LTVM_UPDATE_GOLDENS=1 uv run pytest --no-cov \
+	tests/test_launch_goldens.py tests/test_qmp_goldens.py
+```
+
 `make test` and `make test-fast` run the suite in parallel
 (pytest-xdist, up to eight workers: about 20 s, against a minute
 serially), and so does CI.  Each worker collects the whole suite

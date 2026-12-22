@@ -1,0 +1,4 @@
+# host: macos (Darwin arm64)
+> ltvm create co1-vm rocky9 --owner golden --nic passthrough:0000:3b:00.1
+! error: passthrough requires host IOMMU; boot with intel_iommu=on (or amd_iommu=on) on the host kernel cmdline and ensure /sys/kernel/iommu_groups/ is non-empty.
+exit 1

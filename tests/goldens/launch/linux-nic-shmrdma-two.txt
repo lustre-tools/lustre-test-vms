@@ -1,0 +1,97 @@
+# host: linux (Linux x86_64)
+> ltvm create co1-vm rocky9 --owner golden --nic shmrdma --nic shmrdma
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co1-vm.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk2.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk3.img
+QEMU
+  bash
+  -c
+  exec -a "${0##*/}" "$0" "$@"
+  @ROOT@/qemu/bin/qemu-system-x86_64
+  -name
+  co1-vm
+  -enable-kvm
+  -machine
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=ram0
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -object
+  memory-backend-memfd,id=ram0,size=2048M,share=on
+  -kernel
+  @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.40 fc_gw=192.168.100.1 fc_name=co1-vm fc_nics=shmrdma,shmrdma fc_nic_ips=172.16.100.40,172.16.100.41 fc_nic_prefixes=24,24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f040,fd17:2016:1000:f100:f172:f016:f100:f041 fc_nic_ip6_prefixes=64,64 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co1-vm.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co1-vm.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-vm.qmp,server,nowait
+  -chardev
+  socket,id=charnet1,path=@ROOT@/shmrdma/net.sock
+  -netdev
+  vhost-user,id=net1,chardev=charnet1
+  -device
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,mrg_rxbuf=on,romfile=
+  -chardev
+  socket,id=shmrdma1,path=@ROOT@/shmrdma/rdma.sock
+  -device
+  vhost-user-fs-pci,chardev=shmrdma1,tag=shmrdma@eth1,num-request-queues=2,queue-size=256
+  -chardev
+  socket,id=charnet2,path=@ROOT@/shmrdma/net.sock
+  -netdev
+  vhost-user,id=net2,chardev=charnet2
+  -device
+  virtio-net-pci,netdev=net2,mac=AA:FC:00:08:71:91,mrg_rxbuf=on,romfile=
+  -chardev
+  socket,id=shmrdma2,path=@ROOT@/shmrdma/rdma.sock
+  -device
+  vhost-user-fs-pci,chardev=shmrdma2,tag=shmrdma@eth2,num-request-queues=2,queue-size=256
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-vm.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  pvpanic
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co1-vm-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co1-vm-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+watcher co1-vm 0
+exit 0

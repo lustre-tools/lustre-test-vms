@@ -1,0 +1,16 @@
+# host: linux
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+> ltvm cluster failover co2 co2-mds --how umount
+facets co2-c1 active mds1
+facets co2-c1 stop mds1
+facets co2-c1 move mds1
+exit 0
+> ltvm cluster failback co2 co2-mds
+signal SIGCONT co2-mds
+qmp co2-mds set_link {"name": "net0", "up": true}
+ssh root@192.168.100.39 true
+facets co2-c1 active mds1
+facets co2-c1 drop mds1
+facets co2-c1 stop mds1
+facets co2-c1 move mds1
+exit 0

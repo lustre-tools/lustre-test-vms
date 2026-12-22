@@ -1,0 +1,292 @@
+# host: linux
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+# after: ltvm cluster snapshot co2 t1
+> ltvm cluster restore co2 t1
+$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-mds.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-oss.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-c1.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-mds-fo.qcow2
+signal SIGTERM co2-mds
+signal SIGTERM co2-oss
+signal SIGTERM co2-c1
+signal SIGTERM co2-mds-fo
+$ @ROOT@/qemu/bin/qemu-img snapshot -a ltvm-mem.t1.c0ffee @ROOT@/vms/overlays/co2-mds.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -a ltvm-mem.t1.c0ffee @ROOT@/vms/overlays/co2-oss.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -a ltvm-mem.t1.c0ffee @ROOT@/vms/overlays/co2-c1.qcow2
+$ @ROOT@/qemu/bin/qemu-img snapshot -a ltvm-mem.t1.c0ffee @ROOT@/vms/overlays/co2-mds-fo.qcow2
+$ cp --reflink=auto --sparse=always @ROOT@/snapshots/cluster-co2/t1/co2-mds-disk1.img @ROOT@/vms/overlays/.co2-mds-disk1.img.restore
+$ cp --reflink=auto --sparse=always @ROOT@/snapshots/cluster-co2/t1/co2-oss-disk1.img @ROOT@/vms/overlays/.co2-oss-disk1.img.restore
+$ cp --reflink=auto --sparse=always @ROOT@/snapshots/cluster-co2/t1/co2-oss-disk2.img @ROOT@/vms/overlays/.co2-oss-disk2.img.restore
+QEMU
+  bash
+  -c
+  exec -a "${0##*/}" "$0" "$@"
+  @ROOT@/qemu/bin/qemu-system-x86_64
+  -name
+  co2-mds
+  -enable-kvm
+  -machine
+  pc-q35-11.2,accel=kvm,hpet=off
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.39 fc_gw=192.168.100.1 fc_name=co2-mds unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-mds.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-mds.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  pvpanic
+  -device
+  virtio-blk-pci,drive=disk1,share-rw=on
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -S
+  -incoming
+  defer
+watcher co2-mds 0
+QEMU
+  bash
+  -c
+  exec -a "${0##*/}" "$0" "$@"
+  @ROOT@/qemu/bin/qemu-system-x86_64
+  -name
+  co2-oss
+  -enable-kvm
+  -machine
+  pc-q35-11.2,accel=kvm,hpet=off
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.66 fc_gw=192.168.100.1 fc_name=co2-oss unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-oss.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-oss.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-oss.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-oss.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  pvpanic
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -S
+  -incoming
+  defer
+watcher co2-oss 0
+QEMU
+  bash
+  -c
+  exec -a "${0##*/}" "$0" "$@"
+  @ROOT@/qemu/bin/qemu-system-x86_64
+  -name
+  co2-c1
+  -enable-kvm
+  -machine
+  pc-q35-11.2,accel=kvm,hpet=off
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.200 fc_gw=192.168.100.1 fc_name=co2-c1 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-c1.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-c1.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-c1.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-c1.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  pvpanic
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -S
+  -incoming
+  defer
+watcher co2-c1 0
+QEMU
+  bash
+  -c
+  exec -a "${0##*/}" "$0" "$@"
+  @ROOT@/qemu/bin/qemu-system-x86_64
+  -name
+  co2-mds-fo
+  -enable-kvm
+  -machine
+  pc-q35-11.2,accel=kvm,hpet=off
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.209 fc_gw=192.168.100.1 fc_name=co2-mds-fo unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-mds-fo.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-mds-fo.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds-fo.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds-fo.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  pvpanic
+  -device
+  virtio-blk-pci,drive=disk1,share-rw=on
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -S
+  -incoming
+  defer
+watcher co2-mds-fo 0
+qmp co2-mds migrate-set-parameters {"multifd-channels": 4}
+qmp co2-mds migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-mds migrate-incoming {"uri": "file:@ROOT@/snapshots/cluster-co2/t1/co2-mds.ram"}
+qmp co2-mds query-status
+qmp co2-mds query-status
+qmp co2-oss migrate-set-parameters {"multifd-channels": 4}
+qmp co2-oss migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-oss migrate-incoming {"uri": "file:@ROOT@/snapshots/cluster-co2/t1/co2-oss.ram"}
+qmp co2-oss query-status
+qmp co2-oss query-status
+qmp co2-c1 migrate-set-parameters {"multifd-channels": 4}
+qmp co2-c1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-c1 migrate-incoming {"uri": "file:@ROOT@/snapshots/cluster-co2/t1/co2-c1.ram"}
+qmp co2-c1 query-status
+qmp co2-c1 query-status
+qmp co2-mds-fo migrate-set-parameters {"multifd-channels": 4}
+qmp co2-mds-fo migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-mds-fo migrate-incoming {"uri": "file:@ROOT@/snapshots/cluster-co2/t1/co2-mds-fo.ram"}
+qmp co2-mds-fo query-status
+qmp co2-mds-fo query-status
+qmp co2-mds cont
+qmp co2-oss cont
+qmp co2-c1 cont
+qmp co2-mds-fo cont
+exit 0

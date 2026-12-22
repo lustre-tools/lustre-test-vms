@@ -1,0 +1,11 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+qmp co1-vm query-version
+qmp co1-vm query-migrate-capabilities
+qmp co1-vm stop
+qmp co1-vm cont
+! error: could not pause every node:
+! co1-vm: refused
+exit 1

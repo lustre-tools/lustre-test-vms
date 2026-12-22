@@ -1,0 +1,7 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden
+> ltvm vm nmi co1-vm
+ssh root@192.168.100.40 sysctl -w kernel.panic_on_unrecovered_nmi=1 kernel.panic_on_io_nmi=1 kernel.unknown_nmi_panic=1
+qmp co1-vm inject-nmi
+! warning: no crash dump watcher runs for 'co1-vm', so the crash will not leave a vmcore (`ltvm stop co1-vm && ltvm start co1-vm` starts one)
+exit 0

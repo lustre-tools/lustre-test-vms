@@ -1,0 +1,7 @@
+# host: macos
+# after: ltvm create co1-vm rocky9 --owner golden
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+! error: cannot snapshot:
+!   memory snapshots are not supported on macOS hosts yet
+exit 1

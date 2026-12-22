@@ -1,0 +1,6 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden
+# after: ltvm vm snapshot co1-vm t1 --memory
+> ltvm vm snapshot co1-vm --memory --delete t1
+qmp co1-vm blockdev-snapshot-delete-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+exit 0
