@@ -1600,8 +1600,7 @@ rest refuse it), `--kernel <name>` (those that act on one kernel) and
 structured to say.  The ones worth parsing: `list`, `host capacity`,
 `build status`, `target show/validate/fetch/delete`, `create`,
 `deploy-lustre`, `suite status`, `suite queue --status`, and `cluster
-status/list/exec/failover/failback/snapshot/restore` (`failback` with
-nothing to move prints a plain line).  The other `cluster` actions
+status/list/exec/failover/failback/snapshot/restore`.  The other `cluster` actions
 stream human progress under `--json` too, and `cluster ssh` execs an
 interactive session, so don't parse those.
 
