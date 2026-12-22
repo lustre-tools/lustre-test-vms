@@ -681,6 +681,27 @@ class TestUpdateKeepsCheckoutOwnership:
         ):
             assert _repo_owner(tmp_path) is None
 
+    def test_repo_owners_group_is_their_own(self, tmp_path: Path) -> None:
+        """Not .git's, which is root's after `sudo git clone` and a
+        chown of the user alone."""
+        from types import SimpleNamespace
+
+        from ltvm_pkg.cli.setup import _repo_owner
+
+        with (
+            patch("os.geteuid", return_value=0),
+            patch.object(
+                Path,
+                "stat",
+                lambda self, *a, **k: SimpleNamespace(st_uid=1234, st_gid=0),
+            ),
+            patch(
+                "pwd.getpwuid",
+                return_value=SimpleNamespace(pw_dir="/home/u", pw_gid=5678),
+            ),
+        ):
+            assert _repo_owner(tmp_path) == (1234, 5678, "/home/u")
+
     def test_git_runs_as_the_checkout_owner_under_root(
         self, tmp_path: Path
     ) -> None:

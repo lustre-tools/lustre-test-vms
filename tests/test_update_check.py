@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +26,10 @@ def _config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     import importlib
 
     import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
 
+    # This host's own launcher may well run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", tmp_path / "launcher")
     importlib.reload(uc)
     return tmp_path / "ltvm"
 
@@ -331,6 +336,218 @@ def test_prompt_answer_keeps_the_telemetry_opt_out(
     assert uc._load_config()["update_check"]["mode"] in ("auto", "never")
     # Removing the file would drop the opt-out as well.
     assert "rm ~" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["prompt", "auto"])
+def test_another_checkout_is_told_but_never_updated(
+    _config_dir: Path,
+    tmp_path: Path,
+    mode: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Installing from it would point the installed ltvm at it."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    installed = tmp_path / "installed" / "ltvm"
+    installed.parent.mkdir()
+    installed.write_text("# stub\n")
+    host_setup_version.LAUNCHER.symlink_to(installed)
+    uc._save_config({"update_check": {"mode": mode}})
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value="y") as mock_prompt,
+        patch.object(uc, "_apply_update", return_value=False) as mock_apply,
+    ):
+        uc.maybe_check_for_updates()
+        uc.maybe_check_for_updates()
+    mock_prompt.assert_not_called()
+    mock_apply.assert_not_called()
+    err = capsys.readouterr().err
+    assert err.count("update available") == 1
+    # Its own advice, not the installed copy's.
+    assert "sudo ltvm update" not in err
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def second_copy(
+    _config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """update_check runs from a git checkout on master, one commit
+    behind, that is not the installed ltvm and has an old baked hash."""
+    from types import SimpleNamespace
+
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    installed = tmp_path / "installed" / "ltvm"
+    installed.parent.mkdir()
+    installed.write_text("# stub\n")
+    host_setup_version.LAUNCHER.symlink_to(installed)
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    for n in ("one", "two"):
+        _git(repo, "commit", "-q", "--allow-empty", "-m", n)
+    remote = _git(repo, "rev-parse", "HEAD")[:7]
+    _git(repo, "branch", "upstream")
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    monkeypatch.setattr(
+        uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+    )
+    monkeypatch.setattr(
+        uc.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(BUILD_HASH="0ldba4e"),
+    )
+    monkeypatch.setattr(uc, "_remote_hash", lambda: remote)
+    monkeypatch.setattr(uc, "_is_interactive", lambda: False)
+    return repo
+
+
+def test_following_a_second_copys_notice_stops_it(
+    second_copy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pull does not rewrite the baked hash; HEAD is what counts."""
+    import ltvm_pkg.update_check as uc
+
+    uc.maybe_check_for_updates()
+    err = capsys.readouterr().err
+    assert f"Run: git -C {second_copy} pull --ff-only" in err
+    _git(second_copy, "merge", "-q", "--ff-only", "upstream")
+    # With the notice due again, then with the network check due again.
+    for key in ("last_notice_iso", "last_check_iso"):
+        state = uc._load_state()
+        state["last_notice_iso"] = state[key] = None
+        uc._save_state(state)
+        uc.maybe_check_for_updates()
+        assert capsys.readouterr().err == "", key
+
+
+def test_a_second_copy_on_another_branch_gets_no_pull_advice(
+    second_copy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    _git(second_copy, "checkout", "-q", "-b", "feature")
+    uc.maybe_check_for_updates()
+    err = capsys.readouterr().err
+    assert "update available" in err
+    assert "pull" not in err and "Run:" not in err
+    assert "not on master" in err
+
+
+def test_a_second_copy_keeps_the_installed_ones_verdict(
+    second_copy: Path,
+) -> None:
+    """Both read one state file, and the next check is a week away."""
+    import ltvm_pkg.update_check as uc
+
+    state = uc._load_state()
+    state["last_check_iso"] = uc._now_iso()
+    state["pending_update"] = {"local": "aaaaaaa", "remote": "bbbbbbb"}
+    uc._save_state(state)
+    uc.maybe_check_for_updates()
+    assert uc._load_state()["pending_update"]["local"] == "aaaaaaa"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches every directory")
+def test_an_installed_copy_this_user_cannot_see_counts(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    host_setup_version.LAUNCHER.write_text(
+        f"#!/bin/sh\nexec '/usr/bin/python3' '{closed}/repo/ltvm' \"$@\"\n"
+    )
+    closed.chmod(0)
+    try:
+        assert uc._is_second_copy() is True
+    finally:
+        closed.chmod(0o700)
+
+
+def test_a_launcher_of_a_removed_checkout_does_not_count(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    host_setup_version.LAUNCHER.symlink_to(tmp_path / "gone" / "ltvm")
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value="n") as mock_prompt,
+    ):
+        uc.maybe_check_for_updates()
+    mock_prompt.assert_called_once()
+
+
+def test_apply_update_under_sudo_pulls_as_the_owner(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    """Pulled as root, the user's checkout gets files they cannot edit."""
+    from unittest.mock import MagicMock
+
+    import ltvm_pkg.update_check as uc
+
+    repo = tmp_path / "fakerepo"
+    (repo / ".git").mkdir(parents=True)
+    with (
+        patch.object(
+            uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+        ),
+        patch(
+            "ltvm_pkg.cli.setup._repo_owner",
+            return_value=(1234, 5678, "/home/someone"),
+        ),
+        patch.object(uc, "run_install", return_value=True),
+        patch.object(uc.subprocess, "run") as mock_run,
+    ):
+        mock_run.return_value = MagicMock(returncode=0, stdout="")
+        assert uc._apply_update() is True
+    pull = mock_run.call_args_list[0]
+    assert pull.args[0][-2:] == ["pull", "--ff-only"]
+    assert (pull.kwargs["user"], pull.kwargs["group"]) == (1234, 5678)
+    assert pull.kwargs["env"]["HOME"] == "/home/someone"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(1, "git", stderr="no tracking branch"),
+        subprocess.TimeoutExpired("git", 60),
+    ],
+)
+def test_apply_update_stops_when_the_pull_fails(
+    _config_dir: Path, tmp_path: Path, error: Exception
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    repo = tmp_path / "fakerepo"
+    (repo / ".git").mkdir(parents=True)
+    with (
+        patch.object(
+            uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+        ),
+        patch.object(uc, "run_install") as mock_install,
+        patch.object(uc.subprocess, "run", side_effect=error),
+    ):
+        assert uc._apply_update() is False
+    mock_install.assert_not_called()
 
 
 BROKEN_CONFIGS = [

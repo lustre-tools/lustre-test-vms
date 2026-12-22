@@ -67,7 +67,10 @@ The self-update check ([ltvm_pkg/update_check.py](ltvm_pkg/update_check.py))
 runs before every command but `install`, `uninstall` and `completion`.
 In auto mode an interactive run pulls, reinstalls and exits without
 running the command, so `--no-update` or `LTVM_NO_UPDATE=1` skips the
-check for one run (`_update_check_disabled` in `ltvm`).  The flag is on
+check for one run (`_update_check_disabled` in `ltvm`).  A checkout
+other than the installed one gets only the daily notice, since installing
+from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked
+hash, says whether it is current.  The flag is on
 the top-level parser and in `common`, with `default=SUPPRESS`: a
 subparser's False default would otherwise overwrite the top-level True,
 so `ltvm --no-update list` and `ltvm list --no-update` both work.
