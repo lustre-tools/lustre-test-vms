@@ -20,6 +20,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -87,6 +88,68 @@ def test_common_flags_survive_on_either_side_of_the_action(
 def test_common_flags_default_when_not_given() -> None:
     args = ltvm.build_parser().parse_args(["build", "lustre", "rocky9"])
     assert (args.arch, args.json, args.verbose) == (None, False, False)
+
+
+def _leaf_and_group_parsers(
+    parser: argparse.ArgumentParser, path: str = "ltvm"
+) -> Iterator[tuple[str, argparse.ArgumentParser]]:
+    yield path, parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                yield from _leaf_and_group_parsers(sub, f"{path} {name}")
+
+
+def test_every_argument_has_help() -> None:
+    bare = [
+        f"{path} {'/'.join(a.option_strings) or a.dest}"
+        for path, parser in _leaf_and_group_parsers(ltvm.build_parser())
+        for a in parser._actions
+        if not isinstance(a, argparse._SubParsersAction)
+        and not (a.help or "").strip()
+    ]
+    assert bare == []
+
+
+@pytest.mark.parametrize(
+    "path,default",
+    [
+        ("clean", "default: every one on disk"),
+        ("target archive", "default: every one on disk"),
+        ("target restore", "default: every one on disk"),
+        ("target list", "with --json or --all-arches every one"),
+        ("target promote", "default: every one"),
+        ("build status", "default: this host's, whatever the target"),
+        ("build release", "default: this host's, whatever the target"),
+        ("build lustre", "Defaults to the arch the target declares"),
+        ("create", "Defaults to the arch the target declares"),
+    ],
+)
+def test_arch_help_gives_the_commands_own_default(
+    path: str, default: str
+) -> None:
+    """`clean` said one arch, and `clean --apply` prunes every one."""
+    parsers = dict(_leaf_and_group_parsers(ltvm.build_parser()))
+    text = " ".join(parsers[f"ltvm {path}"].format_help().split())
+    assert default in text
+
+
+@pytest.mark.parametrize("group", ["build", "target", "suite"])
+def test_group_help_names_every_action(group: str) -> None:
+    """`suite` left out flake, dial and waits, `target` delete, ..."""
+    top = next(
+        a
+        for a in ltvm.build_parser()._actions
+        if isinstance(a, argparse._SubParsersAction)
+    )
+    text = next(a.help for a in top._choices_actions if a.dest == group)
+    sub = next(
+        a
+        for a in top.choices[group]._actions
+        if isinstance(a, argparse._SubParsersAction)
+    )
+    named = text[text.index("(") + 1 : text.index(")")].split("/")
+    assert sorted(named) == sorted(sub.choices)
 
 
 # ---------------------------------------------------------------------------
