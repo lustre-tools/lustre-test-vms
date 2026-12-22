@@ -31,7 +31,7 @@ from .vm_state import (
     VM_DIR,
     VMInfo,
     VMNotFound,
-    qemu_machine_for_arch,
+    accel_for,
     subnet_for_nic,
 )
 
@@ -1148,7 +1148,7 @@ TCG_SSH_WAIT_FACTOR = 5
 
 def emulated(arch: str) -> bool:
     """True when QEMU runs an *arch* guest under TCG, not KVM or HVF."""
-    return "accel=tcg" in qemu_machine_for_arch(arch)
+    return accel_for(arch) == "tcg"
 
 
 def ssh_wait_budget(max_wait: int, arch: str) -> int:

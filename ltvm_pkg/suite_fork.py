@@ -23,6 +23,7 @@ from .vm_state import (
     DEFAULT_TARGET,
     DISK_SIZE_BYTES,
     OSArtifacts,
+    accel_for,
     qemu_binary_for_arch,
     qemu_machine_for_arch,
     resolve_os_artifacts,
@@ -55,8 +56,7 @@ _LOCAL_CREATE_OPTS = {
 
 
 def host_problem() -> str | None:
-    machine = qemu_machine_for_arch()
-    if "accel=kvm" not in machine.split(","):
+    if accel_for("x86_64") != "kvm":
         return "the selected accelerator cannot run KVM forks"
     qemu = qemu_binary_for_arch()
     try:
@@ -95,7 +95,7 @@ def host_problem() -> str | None:
                 [
                     qemu,
                     "-machine",
-                    f"{machine},memory-backend=pc.ram",
+                    f"{qemu_machine_for_arch()},memory-backend=pc.ram",
                     "-m",
                     "64M",
                     "-no-user-config",
