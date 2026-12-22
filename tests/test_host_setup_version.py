@@ -369,6 +369,33 @@ class TestUpdateRunsInstall:
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("macos", [False, True])
+    @pytest.mark.parametrize("use_json", [False, True])
+    def test_a_second_checkout_never_installs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        use_json: bool,
+        macos: bool,
+    ) -> None:
+        """Installing from it would point the installed ltvm at it."""
+        monkeypatch.setattr(hsv, "_is_macos", lambda: macos)
+        installed = tmp_path / "main" / "ltvm"
+        installed.parent.mkdir()
+        installed.write_text("# stub\n")
+        _launcher(tmp_path, monkeypatch, installed)
+        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=use_json)
+        assert rc == EXIT_OK
+        ri.assert_not_called()
+        cap = capsys.readouterr()
+        assert str(installed) in cap.err
+        # Install needs root on Linux and refuses it on macOS.
+        assert f"{hsv.this_script()} install" in cap.err
+        assert (f"sudo {hsv.this_script()} install" in cap.err) is not macos
+        if use_json:
+            assert json.loads(cap.out)["install"] == "skipped"
+
     def test_json_keeps_stdout_clean(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

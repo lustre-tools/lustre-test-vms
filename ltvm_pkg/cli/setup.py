@@ -640,11 +640,21 @@ def cmd_update(args: argparse.Namespace) -> int:
     # New code can bring new install steps, which only `ltvm install`
     # applies; the automatic update path has always run it.  Also run
     # it with nothing pulled when this host's setup is behind the code,
-    # as after a plain `git pull`.
+    # as after a plain `git pull`.  Never from a checkout other than the
+    # installed one: the launcher would then run this one.
     from ltvm_pkg import host_setup_version, update_check
 
     if getattr(args, "no_install", False):
         result["install"] = "skipped"
+    elif update_check._is_second_copy():
+        result["install"] = "skipped"
+        sudo = "" if host_setup_version._is_macos() else "sudo "
+        print(
+            f"`ltvm install` not run: the installed ltvm is "
+            f"{host_setup_version.installed_script()} (to install this one: "
+            f"{sudo}{host_setup_version.this_script()} install)",
+            file=sys.stderr,
+        )
     elif result["changed"] or host_setup_version.is_stale():
         # Under --json, install's chatter goes to stderr.
         ok = update_check.run_install(

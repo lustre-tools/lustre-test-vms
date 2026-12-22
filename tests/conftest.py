@@ -399,6 +399,8 @@ def _isolate_user_state(
         f'{{"version": {host_setup_version.HOST_SETUP_VERSION}}}\n'
     )
     monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(record))
+    # Nor this host's launcher, which may run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", root / "launcher")
     monkeypatch.setattr(
         "ltvm_pkg.update_check.run_install", lambda *a, **kw: True
     )
