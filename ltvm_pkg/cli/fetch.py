@@ -1290,27 +1290,40 @@ def _fetch(args: argparse.Namespace) -> int:
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
 
-    # Before anything is removed or extracted: a fetch that fails must
-    # not leave a tag behind.  A base --replace removes the kernel's
-    # variants too, so their tags go with it.
-    stale_tags = [tag_file]
-    if replace and variant == "base" and tag_file.parent.is_dir():
-        same_kernel = tag_file.name.removeprefix(variant)
-        stale_tags += [
-            f for f in tag_file.parent.iterdir() if f.name.endswith(same_kernel)
-        ]
-    for f in stale_tags:
-        f.unlink(missing_ok=True)
+    # What is on disk is not this release whole: whatever completes it
+    # later, this tag must not vouch for it.
+    if missing or not replace:
+        tag_file.unlink(missing_ok=True)
 
-    # --replace: clear this kernel's artifacts so a partial or
-    # mismatched prior fetch doesn't leave stale files behind the new
-    # extraction.  Scoped to the (kernel, variant) being fetched, plus
-    # the container, which is per-target and re-extracted by this same
-    # fetch.  Wiping all of artifacts/<target>/<arch> instead destroyed
-    # every *other* kernel the user had fetched -- and that wipe was
-    # what ltvm suggested when fetching a second kernel tripped the
-    # divergence check.
-    if replace:
+    def clear() -> None:
+        """Remove what --replace replaces: called by fetch_target once
+        the new release is unpacked and ready to move in.
+
+        Clears this kernel's artifacts so a partial or mismatched prior
+        fetch doesn't leave stale files behind the new extraction.
+        Scoped to the (kernel, variant) being fetched, plus the
+        container, which is per-target and re-extracted by this same
+        fetch.  Wiping all of artifacts/<target>/<arch> instead destroyed
+        every *other* kernel the user had fetched -- and that wipe was
+        what ltvm suggested when fetching a second kernel tripped the
+        divergence check.
+        """
+        if not replace:
+            return
+        # The tags first: an install that fails must not leave one
+        # behind.  A base --replace removes the kernel's variants too, so
+        # their tags go with it.
+        stale_tags = [tag_file]
+        if variant == "base" and tag_file.parent.is_dir():
+            same_kernel = tag_file.name.removeprefix(variant)
+            stale_tags += [
+                f
+                for f in tag_file.parent.iterdir()
+                if f.name.endswith(same_kernel)
+            ]
+        for f in stale_tags:
+            f.unlink(missing_ok=True)
+
         import shutil as _shutil
 
         for victim in _replace_scope(target, arch, fetch_kver, variant):
@@ -1324,7 +1337,12 @@ def _fetch(args: argparse.Namespace) -> int:
 
     try:
         target_dir = _cli_attr("fetch_target")(
-            target, url, ARTIFACTS_DIR, arch=arch, variant=variant
+            target,
+            url,
+            ARTIFACTS_DIR,
+            arch=arch,
+            variant=variant,
+            clear=clear,
         )
         # Record the release tag so repeat fetches are instant
         if release_tag:
