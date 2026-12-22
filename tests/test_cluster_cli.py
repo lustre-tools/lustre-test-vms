@@ -24,6 +24,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -1361,6 +1362,12 @@ class TestCmdClusterLlmountBehavior:
             self.drops: list[dict[str, str]] = []
             with (
                 patch.object(vm_cluster, "_check_mounted") as checked,
+                patch.object(vm_cluster, "is_running", return_value=True),
+                patch.object(
+                    vm_cluster._NodeWatch,
+                    "run",
+                    lambda self, argv, *a, **kw: run(argv).returncode,
+                ),
                 patch(
                     "ltvm_pkg.deploy.drop_page_cache",
                     side_effect=lambda nodes, out=None: self.drops.append(
@@ -1535,6 +1542,106 @@ class TestCmdClusterLlmountBehavior:
         assert "llmountcleanup.sh" in calls[0][-1]
         assert calls[-1][-2] == "root@10.0.0.10"
         assert "setupall server_only" in calls[-1][-1]
+
+
+class TestLlmountWatchesTheNodes:
+    """The scripts wait on a node that died, and ssh on a guest that
+    rebooted, so a panic used to show as a timeout."""
+
+    @pytest.fixture(autouse=True)
+    def _cluster(self, tmp_sockets: Path) -> Any:
+        self.sockets = tmp_sockets
+        self.cluster = ClusterInfo(
+            name="co1",
+            nodes=[
+                {"name": "co1-oss", "roles": ["mgs", "mds", "oss"]},
+                {"name": "co1-cli", "roles": ["client"]},
+            ],
+        )
+        self.scripts = {"llmountcleanup.sh": "true", "llmount.sh": "true"}
+        self.running = True
+        (tmp_sockets / "co1-oss.log").write_text(
+            "Kernel panic - not syncing: an earlier one\n"
+        )
+
+        def argv(host: str, cmd: str, **kw: Any) -> list[str]:
+            for script, body in self.scripts.items():
+                if f"bash {script}" in cmd:
+                    return ["bash", "-c", body]
+            return ["true"]
+
+        with (
+            patch.object(
+                vm_cluster.VMInfo, "load", side_effect=lambda n: VMInfo(n, n)
+            ),
+            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
+            patch.object(
+                vm_cluster, "is_running", side_effect=lambda vm: self.running
+            ),
+            patch.object(vm_cluster, "_check_mounted"),
+            patch("ltvm_pkg.deploy.drop_page_cache"),
+        ):
+            yield
+
+    def _mount(self, timeout: int = 5) -> None:
+        vm_cluster._run_llmount(self.cluster, "rhel", timeout=timeout)
+
+    @pytest.mark.parametrize("script", ["llmount.sh", "llmountcleanup.sh"])
+    def test_a_panic_ends_the_wait(
+        self, script: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        log = shlex.quote(str(self.sockets / "co1-oss.log"))
+        self.scripts[script] = (
+            f"echo 'Kernel panic - not syncing: LBUG' >> {log}; exec sleep 30"
+        )
+        with pytest.raises(SystemExit) as exc:
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"co1-oss panicked during {script}" in err
+        assert "crash-collect co1-oss" in err
+
+    def test_a_panic_in_the_sweep_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: it was blamed on llmount.sh, or missed when the
+        reboot printed more than the watch keeps."""
+
+        def sweep(*a: Any, **kw: Any) -> MagicMock:
+            with open(self.sockets / "co1-oss.log", "a") as log:
+                log.write("Kernel panic - not syncing: LBUG\n")
+            return MagicMock(returncode=0)
+
+        with (
+            patch.object(vm_cluster, "run", side_effect=sweep) as run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        assert run.call_count == 1
+        err = capsys.readouterr().err
+        assert "co1-oss panicked during the sweep before llmount.sh" in err
+
+    def test_a_dead_qemu_ends_the_wait(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.running = False
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        with pytest.raises(SystemExit) as exc:
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        assert "co1-oss's QEMU exited" in capsys.readouterr().err
+
+    def test_the_timeout_still_holds(self) -> None:
+        from ltvm_pkg.vm_state import EXIT_TIMEOUT
+
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        with pytest.raises(SystemExit) as exc:
+            self._mount(timeout=1)
+        assert exc.value.code == EXIT_TIMEOUT
+
+    def test_an_earlier_panic_is_not_this_mounts(self) -> None:
+        self._mount()
 
 
 class TestServerOnlyMountScript:
