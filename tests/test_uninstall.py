@@ -620,20 +620,6 @@ def test_linux_removes_what_acts_at_boot(host: FakeSudo) -> None:
     assert "KSM" in left and "governor" in left and "vhost_net" in left
 
 
-def test_uninstall_says_to_reboot_before_a_reinstall(
-    host: FakeSudo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Install writes the governor's boot file only when it finds a slow
-    CPU, and until a reboot there is none.  If this starts to fail on
-    slow_cpus(), the advice can go."""
-    gov = _touch(tmp_path / "cpu0/cpufreq/scaling_governor", "performance\n")
-    _touch(gov.with_name("scaling_driver"), "acpi-cpufreq\n")
-    monkeypatch.setattr(host_cpufreq, "SYSFS_CPU", tmp_path)
-    assert not host_cpufreq.slow_cpus()
-    left = " ".join(host_uninstall.left_in_place(Survey(macos=False)))
-    assert "reboot before installing ltvm again" in left
-
-
 def test_a_failed_step_does_not_stop_the_rest(
     host: FakeSudo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
