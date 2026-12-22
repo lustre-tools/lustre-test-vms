@@ -2808,7 +2808,7 @@ def kill_qemu(vm: VMInfo) -> None:
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
     if vm.backend:
-        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_qmp_tls)
+        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_state.qmp_tls)
         return
     if is_macos():
         return

@@ -23,7 +23,6 @@ from . import (
     disk_reserve,
     host_dump,
     mem_snapshot,
-    page_reporting,
     qemu_run,
     whpx,
     whpx_launch,
@@ -32,6 +31,9 @@ from . import (
 from . import mem_snapshot_qmp as qmp
 from .mem_snapshot import SnapshotError
 from .vm_state import VMInfo
+
+# The balloon device id in page_reporting.DEVICE.
+_BALLOON = "balloon0"
 
 # -- configuration and refusals ------------------------------------------
 
@@ -143,9 +145,7 @@ def running_problems(
         devices = qmp.default_qmp(
             vm, "qom-list", {"path": "/machine/peripheral"}
         )
-        balloon = any(
-            device["name"] == page_reporting.DEVICE_ID for device in devices
-        )
+        balloon = any(device["name"] == _BALLOON for device in devices)
         if balloon != expected["page_reporting"]:
             out.append(
                 f"{vm.name}: page_reporting changed since QEMU started; "
@@ -196,6 +196,22 @@ def build_id_problems(saved: str) -> list[str]:
 
 
 # -- staging RAM files ---------------------------------------------------
+
+
+def file_args(path: Path) -> dict[str, Any]:
+    """The QMP arguments that migrate to or from *path*."""
+    return {
+        "channels": [
+            {
+                "channel-type": "main",
+                "addr": {
+                    "transport": "file",
+                    "filename": whpx.win_path(path.resolve()),
+                    "offset": 0,
+                },
+            }
+        ]
+    }
 
 
 def _needs_staging(vm: VMInfo, path: Path) -> bool:

@@ -112,7 +112,7 @@ def doctor(vms: list[VMInfo]) -> int:
                 issues += 1
         if not qemu_run.is_running(vm):
             continue
-        if not vm.backend_qmp_tls:
+        if not vm.backend_state.qmp_tls:
             print(
                 f"warning: {whpx.old_network(f'Old WHPX launch record for {vm.name}')}"
             )
@@ -120,7 +120,7 @@ def doctor(vms: list[VMInfo]) -> int:
             continue
         try:
             missing = whpx_qmp.missing_credentials(
-                vm.socket_path, vm.backend_qmp_tls
+                vm.socket_path, vm.backend_state.qmp_tls
             )
         except (OSError, ValueError) as exc:
             print(f"warning: {vm.name} has invalid QMP credentials: {exc}")

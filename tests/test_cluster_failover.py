@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from ltvm_pkg import cluster_failover
+from ltvm_pkg import cluster_failover, whpx_failover
 from ltvm_pkg.vm_state import ClusterInfo
 
 
@@ -149,6 +149,7 @@ def test_freeze_is_refused_for_windows_tcg(
     pair = _pair_with_primary()
     pair.primary.backend = "whpx"
     pair.primary.arch = "aarch64"
+    pair.client = pair.partner = pair.primary
     with (
         patch.object(cluster_failover.sys, "platform", "linux"),
         patch.object(
@@ -198,7 +199,10 @@ def test_whpx_freeze_restores_the_link_only_if_stop_fails(
         if stop_fails and cmd == "x-stop-keep-clock-running":
             raise RuntimeError("stop refused")
 
-    with patch.object(cluster_failover, "_qmp", side_effect=qmp):
+    with (
+        patch.object(cluster_failover, "_qmp", side_effect=qmp),
+        patch.object(whpx_failover, "_qmp", side_effect=qmp),
+    ):
         if stop_fails:
             with pytest.raises(SystemExit):
                 cluster_failover._fault(pair, "freeze", 60)
@@ -231,10 +235,10 @@ def test_whpx_failback_resets_a_held_guest_without_a_new_allocation(
         pytest.fail("reset should not require a new QEMU process")
 
     monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
-    monkeypatch.setattr(cluster_failover, "_qmp", qmp)
-    monkeypatch.setattr(cluster_failover, "kill_qemu", unexpected)
+    monkeypatch.setattr(whpx_failover, "_qmp", qmp)
+    monkeypatch.setattr(whpx_failover, "kill_qemu", unexpected)
     monkeypatch.setattr(cluster_failover.subprocess, "run", unexpected)
-    monkeypatch.setattr(cluster_failover.time, "sleep", lambda _: None)
+    monkeypatch.setattr(whpx_failover.time, "sleep", lambda _: None)
     monkeypatch.setattr(
         cluster_failover, "_wait_ssh", lambda *_: calls.append("ssh")
     )
@@ -275,9 +279,9 @@ def test_whpx_failback_waits_for_admission_when_reset_fails(
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
-    monkeypatch.setattr(cluster_failover, "_qmp", qmp)
+    monkeypatch.setattr(whpx_failover, "_qmp", qmp)
     monkeypatch.setattr(
-        cluster_failover, "kill_qemu", lambda _: calls.append("kill")
+        whpx_failover, "kill_qemu", lambda _: calls.append("kill")
     )
     monkeypatch.setattr(cluster_failover.subprocess, "run", start)
     monkeypatch.setattr(
@@ -295,7 +299,7 @@ def test_whpx_failback_continues_a_completed_reset_on_retry(
     vm.backend = "whpx"
     commands = Mock(side_effect=[{"status": "prelaunch"}, {}, {}])
     monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
-    monkeypatch.setattr(cluster_failover, "_qmp", commands)
+    monkeypatch.setattr(whpx_failover, "_qmp", commands)
     monkeypatch.setattr(cluster_failover, "_wait_ssh", Mock())
     cluster_failover._unfault(vm, 60)
 

@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import disk_floor, disk_reserve, p2pmem, whpx
+from . import disk_floor, disk_reserve, p2pmem, whpx, whpx_state
 from . import mem_snapshot_qmp as qmp
 from .vm_state import (
     OVERLAYS,
@@ -59,11 +59,8 @@ _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _VOLATILE = frozenset(
     {
         "pid",
-        "backend_pid",
-        "backend_qmp_tls",
-        "backend_qmp_port",
-        "whpx_shm_client",
-        "whpx_shm_pipe",
+        "backend_state",
+        *whpx_state.OLD_LAUNCH_FIELDS,
         "last_boot",
         "last_deploy",
         "build_path",
@@ -144,6 +141,8 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
         if f.name == "nics":
             value = [str(n) for n in value]
         out[f.name] = value
+    if vm.backend:
+        out["backend_store"] = vm.backend_state.store
     return out
 
 
@@ -170,11 +169,7 @@ def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
     now = config_of(vm)
     changes = []
     for key in sorted((set(saved) | set(now)) - _VOLATILE):
-        if (
-            key == "backend_store"
-            and vm.backend == whpx.BACKEND
-            and not saved.get(key)
-        ):
+        if key == "backend_store" and not saved.get(key):
             # An older record obtained the overlay directory from the host.
             continue
         if key not in saved:

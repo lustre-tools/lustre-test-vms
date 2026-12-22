@@ -308,7 +308,7 @@ def launch_prefix(plan: Plan | None) -> list[str]:
     return ["taskset", "-c", format_cpulist(plan.cpus)]
 
 
-def vcpu_threads(vm: VMInfo) -> list[int]:
+def _vcpu_threads(vm: VMInfo) -> list[int]:
     """The vCPU thread ids, in vCPU order, from QMP."""
     from .vm_commands import qmp_execute
 
@@ -362,7 +362,7 @@ def apply(vm: VMInfo, plan: Plan) -> bool:
     affinity of the thread that starts them, which is never a vCPU.
     """
     try:
-        vcpu_tids = vcpu_threads(vm)
+        vcpu_tids = _vcpu_threads(vm)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
         print(
             f"warning: {vm.name} left unpinned: QMP query-cpus-fast "

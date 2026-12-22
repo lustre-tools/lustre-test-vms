@@ -1855,9 +1855,15 @@ Verified 2026-09-11 by running the whole lifecycle as a non-root user.
 `--backend whpx` on `ltvm create` and `ltvm cluster create` runs the
 guest as a Windows QEMU on the Windows Hypervisor Platform rather than
 as a KVM guest nested in WSL: about twice as fast on sanity, 2.6 times
-on metadata.  `ltvm_pkg/whpx.py` holds everything specific to it and
+on metadata.  Code specific to it goes in the `ltvm_pkg/whpx*.py`
+files, and shared code calls them in one line where the two backends
+differ: `whpx.py` (the Windows host, the store, QMP and the switch),
+`whpx_launch.py` (start), `whpx_create.py` (create, set and admission),
+`whpx_snapshot.py`, `whpx_state.py` (the `BACKEND_STATE` line of the
+`.info`), `whpx_report.py` (list, doctor, prune), `whpx_failover.py`,
+`whpx_shm.py` and `whpx_placement.py` (Windows CPUs).
 [docs/WHPX.md](docs/WHPX.md) describes setup, snapshot support and
-limits. Windows CPU placement is in `ltvm_pkg/whpx_placement.py`.
+limits.
 The backend runs ltvm's
 own QEMU for Windows, fetched into the store on first use: upstream
 plus the patches in `ltvm_pkg/host-config/whpx/qemu/` (memory given

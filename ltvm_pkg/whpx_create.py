@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import sys
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -110,12 +111,13 @@ def base_image(image: str) -> str:
 def check_vm(vm: VMInfo) -> None:
     """Check *vm* before its record is written, and fix its store
     and QMP port."""
-    vm.backend_store = str(whpx.store())
+    vm.backend_state = replace(vm.backend_state, store=str(whpx.store()))
     _refuse(whpx.host_problem() or whpx.vm_problem(vm))
     try:
-        vm.backend_qmp_port = whpx.qmp_port(vm)
+        port = whpx.qmp_port(vm)
     except whpx.WhpxError as exc:
         qemu_run.die(str(exc))
+    vm.backend_state = replace(vm.backend_state, qmp_port=port)
 
 
 # -- disks ---------------------------------------------------------------

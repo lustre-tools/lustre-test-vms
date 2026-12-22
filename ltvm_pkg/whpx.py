@@ -30,6 +30,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import csv
+import dataclasses
 import fcntl
 import functools
 import hashlib
@@ -51,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import IO, Any
 
-from . import site_config, vm_state, whpx_qmp
+from . import site_config, vm_state, whpx_qmp, whpx_state
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .nic_spec import NicSpec
 from .priv import SudoUnavailable, ensure_lock_file, invoking_user, sudo_run
@@ -323,7 +324,7 @@ def qmp_port(vm: Any) -> int:
     ltvm gives every VM on a host its own address in the main subnet,
     so the octet is unique among them.
     """
-    port = int(vm.backend_qmp_port)
+    port = int(vm.backend_state.qmp_port)
     if not port:
         base = _port("LTVM_WHPX_QMP_BASE", "qmp_base", DEFAULT_QMP_BASE)
         port = base + int(vm.ip.rsplit(".", 1)[1])
@@ -784,7 +785,8 @@ def _working_sets() -> dict[int, int]:
 
 def working_set_mb(vm: Any) -> int | None:
     """The memory *vm*'s QEMU holds on Windows, or None if unknown."""
-    return _working_sets().get(vm.backend_pid) if vm.backend_pid else None
+    pid = vm.backend_state.windows_pid
+    return _working_sets().get(pid) if pid else None
 
 
 # ── QMP over TCP ─────────────────────────────────────────
@@ -801,9 +803,12 @@ def qmp_address(path: Path) -> whpx_qmp.Address | None:
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if vals.get("BACKEND") != BACKEND:
         return None
-    saved_port = vals.get("BACKEND_QMP_PORT", "")
-    port = int(saved_port) if saved_port.isdecimal() else 0
-    creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
+    try:
+        state = whpx_state.load(vals)
+    except ValueError:
+        state = whpx_state.State()
+    port = state.qmp_port
+    creds = whpx_qmp.credentials_path(path, state.qmp_tls)
     if not 0 < port <= 65535 or creds is None:
         raise old_network(f"Old WHPX launch record for {path.stem}")
     return whpx_qmp.Address(port, creds)
@@ -813,7 +818,7 @@ def monitor_address(
     vm: vm_state.VMInfo, *, watch: bool = False
 ) -> whpx_qmp.Address:
     port = watch_port(vm) if watch else qmp_port(vm)
-    creds = whpx_qmp.credentials_path(vm.socket_path, vm.backend_qmp_tls)
+    creds = whpx_qmp.credentials_path(vm.socket_path, vm.backend_state.qmp_tls)
     if creds is None:
         raise old_network(f"Old WHPX launch record for {vm.name}")
     return whpx_qmp.Address(port, creds)
@@ -826,15 +831,15 @@ def monitor_arg(vm: vm_state.VMInfo, *, watch: bool = False) -> str:
 
 @contextlib.contextmanager
 def qmp_credentials(vm: vm_state.VMInfo) -> Iterator[str]:
-    previous = vm.backend_qmp_tls
-    previous_port = vm.backend_qmp_port
+    previous = vm.backend_state
     port = qmp_port(vm)
     try:
         path = whpx_qmp.create_credentials(vm.socket_path)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise WhpxError(f"creating QMP credentials: {exc}") from exc
-    vm.backend_qmp_tls = path.name
-    vm.backend_qmp_port = port
+    vm.backend_state = dataclasses.replace(
+        previous, qmp_tls=path.name, qmp_port=port
+    )
     try:
         try:
             arg = whpx_qmp.object_arg(path)
@@ -844,13 +849,16 @@ def qmp_credentials(vm: vm_state.VMInfo) -> Iterator[str]:
             ) from exc
         yield arg
     except BaseException:
-        vm.backend_qmp_tls = previous
-        vm.backend_qmp_port = previous_port
+        vm.backend_state = dataclasses.replace(
+            vm.backend_state,
+            qmp_tls=previous.qmp_tls,
+            qmp_port=previous.qmp_port,
+        )
         whpx_qmp.remove_credentials(vm.socket_path, path.name)
         raise
     else:
         try:
-            whpx_qmp.remove_credentials(vm.socket_path, previous)
+            whpx_qmp.remove_credentials(vm.socket_path, previous.qmp_tls)
         except (
             OSError,
             SudoUnavailable,
@@ -1204,7 +1212,9 @@ def pin_vm(vm: Any) -> None:
     mask = fast_core_mask()
     if mask:
         try:
-            whpx_placement.set_process_affinity(vm.backend_pid, mask)
+            whpx_placement.set_process_affinity(
+                vm.backend_state.windows_pid, mask
+            )
         except (WhpxError, subprocess.TimeoutExpired, OSError) as e:
             print(
                 f"warning: {vm.name}: could not pin to the fast cores: {e}",
@@ -1594,7 +1604,7 @@ def _network_guests(port: int) -> tuple[list[str], list[str]]:
             continue
         ports = re.findall(rb"/switch-(\d+)/s", argv)
         if not ports or (
-            str(port).encode() in ports and not vm.backend_qmp_tls
+            str(port).encode() in ports and not vm.backend_state.qmp_tls
         ):
             unknown.append(name)
         elif str(port).encode() in ports:
@@ -1838,7 +1848,7 @@ def start(
     """Authenticate the monitors and publish the entire launch record."""
     from .host_dump import Qmp, QmpClosed, kdump_wanted
 
-    if not vm.backend_qmp_tls:
+    if not vm.backend_state.qmp_tls:
         raise WhpxError("WHPX startup requires fresh QMP credentials")
     monitors = [monitor_address(vm)]
     if not kdump_wanted(vm):
@@ -1885,12 +1895,14 @@ def start(
                 raise WhpxError(
                     f"could not read Windows QEMU PID: {exc}"
                 ) from exc
-        vm.record_whpx_launch(
+        whpx_state.record_launch(
+            vm,
             proc.pid,
-            windows_pid,
             int(time.time()),
-            monitors[0].port,
-            *shm_control,
+            windows_pid=windows_pid,
+            qmp_port=monitors[0].port,
+            shm_client=shm_control[0],
+            shm_pipe=shm_control[1],
         )
     except BaseException:
         if proc is not None:

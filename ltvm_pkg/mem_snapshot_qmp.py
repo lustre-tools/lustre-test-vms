@@ -8,7 +8,6 @@ from pathlib import Path
 from threading import Thread
 from typing import Any
 
-from . import whpx
 from .vm_state import VMInfo
 
 Qmp = Callable[[VMInfo, str, dict[str, Any] | None, float], Any]
@@ -145,7 +144,7 @@ def root_snapshot_delete(
 
 
 def mapped_ram_supported(vm: VMInfo, *, qmp: Qmp = default_qmp) -> bool:
-    if vm.backend == whpx.BACKEND:
+    if vm.backend:
         return False
     capabilities = qmp(vm, "query-migrate-capabilities", None, _QMP_TIMEOUT)
     return any(cap["capability"] == "mapped-ram" for cap in capabilities)
@@ -196,19 +195,10 @@ def _deadline_qmp(
 
 
 def _file_args(vm: VMInfo, path: Path) -> dict[str, Any]:
-    if vm.backend == whpx.BACKEND:
-        return {
-            "channels": [
-                {
-                    "channel-type": "main",
-                    "addr": {
-                        "transport": "file",
-                        "filename": whpx.win_path(path.resolve()),
-                        "offset": 0,
-                    },
-                }
-            ]
-        }
+    if vm.backend:
+        from . import whpx_snapshot
+
+        return whpx_snapshot.file_args(path)
     return {"uri": f"file:{path.absolute()}"}
 
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from . import whpx_state
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
 from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
@@ -796,13 +797,7 @@ class VMInfo:
     # "" is the host's native accelerator (KVM, HVF); "whpx" is a
     # Windows QEMU started from WSL2 (whpx.py).
     backend: str = ""
-    backend_store: str = ""
-    backend_qmp_port: int = 0
-    # A whpx VM's Windows process id; ``pid`` is its WSL-side stub.
-    backend_pid: int = 0
-    backend_qmp_tls: str = ""
-    whpx_shm_client: str = ""
-    whpx_shm_pipe: str = ""
+    backend_state: whpx_state.State = field(default_factory=whpx_state.State)
 
     @property
     def info_path(self) -> Path:
@@ -823,13 +818,7 @@ class VMInfo:
     @property
     def _overlays(self) -> Path:
         if self.backend:
-            from . import whpx
-
-            return (
-                Path(self.backend_store) / "overlays"
-                if self.backend_store
-                else whpx.overlays()
-            )
+            return whpx_state.overlays_of(self)
         return OVERLAYS
 
     @property
@@ -979,12 +968,7 @@ class VMInfo:
             f"OST_PI={self.ost_pi}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
             f"BACKEND={self.backend}\n"
-            f"BACKEND_STORE={self.backend_store}\n"
-            f"BACKEND_QMP_PORT={self.backend_qmp_port or ''}\n"
-            f"BACKEND_PID={self.backend_pid}\n"
-            f"BACKEND_QMP_TLS={self.backend_qmp_tls}\n"
-            f"WHPX_SHM_CLIENT={self.whpx_shm_client}\n"
-            f"WHPX_SHM_PIPE={self.whpx_shm_pipe}\n"
+            f"{whpx_state.KEY}={whpx_state.dump(self.backend_state)}\n"
         )
         _atomic_write(self.info_path, text)
 
@@ -1073,36 +1057,6 @@ class VMInfo:
     def update_pid(self, pid: int) -> None:
         self.pid = pid
         self._update_field("PID", pid)
-
-    def record_whpx_launch(
-        self,
-        pid: int,
-        windows_pid: int,
-        epoch: int,
-        port: int,
-        client: str,
-        pipe: str,
-    ) -> None:
-        store = str(self.overlay_path.parent.parent)
-        self._update_fields(
-            {
-                "PID": pid,
-                "BACKEND_PID": windows_pid,
-                "LAST_BOOT": epoch,
-                "BACKEND_STORE": store,
-                "BACKEND_QMP_PORT": port,
-                "BACKEND_QMP_TLS": self.backend_qmp_tls,
-                "WHPX_SHM_CLIENT": client,
-                "WHPX_SHM_PIPE": pipe,
-            }
-        )
-        self.pid = pid
-        self.backend_pid = windows_pid
-        self.last_boot = epoch
-        self.backend_store = store
-        self.backend_qmp_port = port
-        self.whpx_shm_client = client
-        self.whpx_shm_pipe = pipe
 
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
@@ -1250,12 +1204,7 @@ class VMInfo:
             ost_pi=vals.get("OST_PI", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
             backend=vals.get("BACKEND", ""),
-            backend_store=vals.get("BACKEND_STORE", ""),
-            backend_qmp_port=int(vals.get("BACKEND_QMP_PORT", "") or 0),
-            backend_pid=int(vals.get("BACKEND_PID", "") or 0),
-            backend_qmp_tls=vals.get("BACKEND_QMP_TLS", ""),
-            whpx_shm_client=vals.get("WHPX_SHM_CLIENT", ""),
-            whpx_shm_pipe=vals.get("WHPX_SHM_PIPE", ""),
+            backend_state=whpx_state.load(vals),
         )
 
     @staticmethod

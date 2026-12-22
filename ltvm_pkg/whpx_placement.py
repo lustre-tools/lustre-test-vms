@@ -428,14 +428,14 @@ def set_process_affinity(pid: int, mask: int) -> None:
 def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
     p = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$p = Get-Process -Id {vm.backend_pid}\n"
+        f"$p = Get-Process -Id {vm.backend_state.windows_pid}\n"
     )
     cpus = vcpu_pin.format_cpulist(plan.cpus)
     try:
-        if vm.backend_pid <= 0:
+        if vm.backend_state.windows_pid <= 0:
             raise whpx.WhpxError("Windows QEMU PID is unknown")
         if isinstance(plan, l3_bind.Choice):
-            l3_tids = sorted(set(vcpu_pin.vcpu_threads(vm)))
+            l3_tids = sorted(set(vcpu_pin._vcpu_threads(vm)))
             if not l3_tids:
                 raise whpx.WhpxError("QMP returned no vCPU threads")
             by_group: dict[int, list[int]] = defaultdict(list)
@@ -447,7 +447,7 @@ def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
                 for group, indices in sorted(by_group.items())
             )
             whpx.powershell(
-                f"$ownerPid = {vm.backend_pid}\n"
+                f"$ownerPid = {vm.backend_state.windows_pid}\n"
                 f"$tids = @({','.join(map(str, l3_tids))})\n"
                 f"$groups = @{{{masks}}}\n" + _L3_AFFINITY,
                 timeout=10,
@@ -457,7 +457,7 @@ def apply(vm: VMInfo, plan: vcpu_pin.Plan | l3_bind.Choice) -> bool:
                 f"{vm.name}: QEMU bound to {l3_bind.describe(plan.cpus, plan.node)}"
             )
             return True
-        tids = vcpu_pin.vcpu_threads(vm)
+        tids = vcpu_pin._vcpu_threads(vm)
         if len(set(tids)) != len(plan.vcpu_cpus):
             raise whpx.WhpxError(f"QMP returned {len(tids)} vCPU thread IDs")
         mapping = "; ".join(

@@ -25,8 +25,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import vm_claim, whpx
-from .qemu_run import _signal_qemu, die, is_running, kill_qemu
+from . import vm_claim, whpx_failover
+from .qemu_run import _signal_qemu, die, is_running
 from .vm_net import run_ssh, sshpass_ssh_argv
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
 
@@ -227,14 +227,10 @@ def require_no_moved_facets(cluster: ClusterInfo, action: str) -> None:
     )
 
 
-def _qmp(
-    vm: VMInfo, command: str, *, timeout: float = 5, **arguments: Any
-) -> Any:
+def _qmp(vm: VMInfo, command: str, **arguments: Any) -> Any:
     from .vm_commands import qmp_execute
 
-    return qmp_execute(
-        vm.socket_path, command, arguments or None, timeout=timeout
-    )
+    return qmp_execute(vm.socket_path, command, arguments or None)
 
 
 def _ssh_up(vm: VMInfo) -> bool:
@@ -281,15 +277,11 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
         except subprocess.TimeoutExpired:
             pass  # the panic took ssh down with it
     elif how == "freeze":
-        # The partner sees the node stop answering as soon as it stops.
+        # The link goes down first: the partner then sees the node stop
+        # answering at the same moment as it stops.
         _qmp(vm, "set_link", name=_NETDEV, up=False)
         if vm.backend:
-            try:
-                _qmp(vm, "x-stop-keep-clock-running", timeout=timeout)
-            except (OSError, RuntimeError) as exc:
-                _qmp(vm, "cont")
-                _qmp(vm, "set_link", name=_NETDEV, up=True)
-                die(f"cannot freeze {vm.name}; nothing moved: {exc}")
+            whpx_failover.freeze(vm, timeout)
         elif not _signal_qemu(vm, signal.SIGSTOP):
             _qmp(vm, "set_link", name=_NETDEV, up=True)
             die(f"cannot send SIGSTOP to the QEMU of {vm.name}; nothing moved")
@@ -299,6 +291,8 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
 
 def _resume(vm: VMInfo, how: str) -> None:
     if how == "freeze":
+        # Before any QMP command: a stopped QEMU does not answer.  A
+        # SIGCONT to a QEMU that runs does nothing.
         _signal(vm, signal.SIGCONT, "it stays stopped")
     _qmp(vm, "set_link", name=_NETDEV, up=True)
 
@@ -342,10 +336,7 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     _require(cluster)
     pair = _Pair(cluster, args.node)
     if args.how == "freeze" and pair.primary.backend:
-        if whpx.uses_tcg(pair.primary.arch):
-            die("--how freeze needs WHPX acceleration on the Windows backend")
-        if pair.primary.name == pair.client.name:
-            die("--how freeze needs the first client on a node that stays up")
+        whpx_failover.check_freeze(pair.primary, pair.client)
     for vm in (pair.primary, pair.partner, pair.client):
         if not is_running(vm):
             die(f"{vm.name} is not running")
@@ -405,60 +396,23 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
-def _reset_paused(vm: VMInfo, timeout: int) -> None:
-    _qmp(vm, "system_reset")
-    deadline = time.monotonic() + min(timeout, 10)
-    while (left := deadline - time.monotonic()) > 0:
-        state = _qmp(vm, "query-status", timeout=min(5, left))["status"]
-        # QEMU enters prelaunch after the asynchronous cold reset completes.
-        if state == "prelaunch":
-            _qmp(vm, "cont")
-            return
-        if state != "paused":
-            raise RuntimeError(f"unexpected QMP state after reset: {state}")
-        time.sleep(min(0.1, left))
-    raise RuntimeError("QEMU did not confirm the reset")
-
-
 def _unfault(vm: VMInfo, timeout: int, *, frozen: bool = False) -> None:
     """Bring the primary back from any fault that failover left on it."""
     from .vm_cluster import _ltvm, _sudo_prefix
 
     running = is_running(vm)
     if running and vm.backend:
-        recovering = frozen
-        try:
-            state = _qmp(vm, "query-status")["status"]
-            recovering = frozen or state in ("paused", "prelaunch")
-            if state == "prelaunch":
-                _qmp(vm, "cont")
-            elif state == "paused":
-                _reset_paused(vm, timeout)
-            elif frozen:
-                raise RuntimeError(f"expected paused QEMU, found {state}")
-        except (OSError, RuntimeError) as exc:
-            if not recovering:
-                raise
-            print(
-                f"{vm.name}: reset failed, restarting QEMU: {exc}",
-                file=sys.stderr,
-            )
-            kill_qemu(vm)
-            running = False
+        running = whpx_failover.recover(vm, timeout, frozen=frozen)
     if not running:
-        cmd = [*_sudo_prefix(), *_ltvm(), "start", vm.name]
-        if vm.backend:
-            cmd += ["--wait", str(timeout)]
+        wait = ["--wait", str(timeout)] if vm.backend else []
         r = subprocess.run(
-            cmd,
+            [*_sudo_prefix(), *_ltvm(), "start", vm.name, *wait],
             capture_output=True,
             text=True,
         )
         if r.returncode != 0:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
-    elif vm.backend:
-        _qmp(vm, "set_link", name=_NETDEV, up=True)
-    else:
+    elif not vm.backend:
         _resume(vm, "freeze")
     _wait_ssh(vm, timeout)
 

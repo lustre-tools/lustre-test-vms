@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import fcntl
 import os
 import shutil
@@ -34,9 +35,11 @@ from ltvm_pkg import (
     whpx_qmp,
     whpx_report,
     whpx_snapshot,
+    whpx_state,
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.whpx_state import State
 from tests.conftest import _returns
 
 
@@ -75,7 +78,9 @@ def _vm(**kw: Any) -> VMInfo:
         "backend": "whpx",
     }
     fields.update(kw)
-    return VMInfo(**fields)
+    names = {f.name for f in dataclasses.fields(State)} & set(fields)
+    state = State(**{name: fields.pop(name) for name in names})
+    return VMInfo(backend_state=state, **fields)
 
 
 class TestPaths:
@@ -207,8 +212,8 @@ class TestQmpAddress:
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         vm = _vm(
-            backend_qmp_port=44180,
-            backend_qmp_tls=".co1-single.qmp-test",
+            qmp_port=44180,
+            qmp_tls=".co1-single.qmp-test",
         )
         vm.save()
         monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "50200")
@@ -218,7 +223,10 @@ class TestQmpAddress:
         assert host_dump._watch_address(vm) == whpx_qmp.Address(
             44480, vm.socket_path.parent / ".co1-single.qmp-test"
         )
-        assert VMInfo.load(vm.name).backend_qmp_tls == vm.backend_qmp_tls
+        assert (
+            VMInfo.load(vm.name).backend_state.qmp_tls
+            == vm.backend_state.qmp_tls
+        )
 
     def test_refuses_old_launch_record(self, store: Path) -> None:
         vm = _vm()
@@ -377,7 +385,15 @@ class TestVmProblem:
         )
         vm.save()
         exe = Path("/mnt/c/windows-bundle-at-launch/shmrdmad.exe")
-        vm.record_whpx_launch(100, 200, 300, 44050, str(exe), r"\\.\pipe\rdma")
+        whpx_state.record_launch(
+            vm,
+            100,
+            300,
+            windows_pid=200,
+            qmp_port=44050,
+            shm_client=str(exe),
+            shm_pipe=r"\\.\pipe\rdma",
+        )
         monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/different-bundle")
         vm = VMInfo.load(vm.name)
         eth1 = shmlink.link_of(vm, "eth1")
@@ -489,11 +505,11 @@ class TestPlacement:
         )
         monkeypatch.setattr(whpx_placement, "topology", _returns(result))
         monkeypatch.setattr(l3_bind, "group_load", _returns([0, 0]))
-        vm = _vm(pin=False, l3_bind=True, vcpus=2, backend_pid=34)
+        vm = _vm(pin=False, l3_bind=True, vcpus=2, windows_pid=34)
         plan = whpx_placement.plan_for(vm)
         assert plan == l3_bind.Choice((0, 64), 0)
         assert isinstance(plan, l3_bind.Choice)
-        monkeypatch.setattr(vcpu_pin, "vcpu_threads", _returns([11, 12]))
+        monkeypatch.setattr(vcpu_pin, "_vcpu_threads", _returns([11, 12]))
         monkeypatch.setattr(VMInfo, "update_l3_cpus", _returns())
         scripts: list[str] = []
 
@@ -861,9 +877,9 @@ class TestWindowsMemory:
             _returns(subprocess.CompletedProcess([], 0, out, "")),
         )
         whpx._working_sets.cache_clear()
-        assert whpx.working_set_mb(_vm(backend_pid=27608)) == 1673
-        assert whpx.working_set_mb(_vm(backend_pid=5828)) == 500
-        assert whpx.working_set_mb(_vm(backend_pid=1)) is None
+        assert whpx.working_set_mb(_vm(windows_pid=27608)) == 1673
+        assert whpx.working_set_mb(_vm(windows_pid=5828)) == 500
+        assert whpx.working_set_mb(_vm(windows_pid=1)) is None
         assert whpx.working_set_mb(_vm()) is None
         whpx._working_sets.cache_clear()
 
@@ -1219,9 +1235,9 @@ class TestBackendChoice:
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         vm = _vm(
-            backend_store=str(store),
-            backend_qmp_port=44123,
-            backend_qmp_tls=".co1-single.qmp-test",
+            store=str(store),
+            qmp_port=44123,
+            qmp_tls=".co1-single.qmp-test",
         )
         vm.save()
         monkeypatch.setenv("LTVM_WHPX_STORE", str(store / "different"))
@@ -1230,13 +1246,127 @@ class TestBackendChoice:
         assert vm.overlay_path == store / "overlays" / "co1-single.qcow2"
         assert whpx.qmp_port(vm) == 44123
         assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
-            44123, vm.socket_path.parent / vm.backend_qmp_tls
+            44123, vm.socket_path.parent / vm.backend_state.qmp_tls
         )
+
+
+def test_snapshots_look_for_the_balloon_the_command_line_names() -> None:
+    assert f",id={whpx_snapshot._BALLOON}," in page_reporting.DEVICE
+
+
+class TestState:
+    STATE = State(
+        store="/mnt/d/ltvm",
+        qmp_port=44123,
+        windows_pid=27608,
+        qmp_tls=".co1-single.qmp-test",
+        shm_client="/mnt/c/q/shmrdmad.exe",
+        shm_pipe=r"\\.\pipe\rdma",
+    )
+
+    def _old_record(self, vm: VMInfo) -> None:
+        """Write *vm* as an ltvm from before BACKEND_STATE did."""
+        s = self.STATE
+        vm.save()
+        lines = [
+            line
+            for line in vm.info_path.read_text().splitlines()
+            if not line.startswith("BACKEND_STATE=")
+        ]
+        lines += [
+            f"BACKEND_STORE={s.store}",
+            f"BACKEND_QMP_PORT={s.qmp_port}",
+            f"BACKEND_PID={s.windows_pid}",
+            f"BACKEND_QMP_TLS={s.qmp_tls}",
+            f"WHPX_SHM_CLIENT={s.shm_client}",
+            f"WHPX_SHM_PIPE={s.shm_pipe}",
+        ]
+        vm.info_path.write_text("\n".join(lines) + "\n")
+
+    def test_one_line_holds_everything(self, store: Path) -> None:
+        vm = _vm(**dataclasses.asdict(self.STATE))
+        vm.save()
+        assert VMInfo.load(vm.name).backend_state == self.STATE
+        text = vm.info_path.read_text()
+        assert text.count("BACKEND_") == 1
+        assert "WHPX_SHM" not in text
+
+    def test_a_native_record_holds_none(self, store: Path) -> None:
+        vm = _vm(backend="")
+        vm.save()
+        assert "BACKEND_STATE=\n" in vm.info_path.read_text()
+        assert VMInfo.load(vm.name).backend_state == State()
+
+    def test_an_old_record_loads_until_the_next_start(
+        self, store: Path
+    ) -> None:
+        self._old_record(_vm())
+        vm = VMInfo.load("co1-single")
+        assert vm.backend_state == self.STATE
+        assert vm.overlay_path.parent == Path("/mnt/d/ltvm/overlays")
+
+        vm.update_pid(7)
+        assert "BACKEND_STATE" not in vm.info_path.read_text()
+        assert VMInfo.load(vm.name).backend_state == self.STATE
+
+        whpx_state.record_launch(vm, 8, 9, windows_pid=10, qmp_port=44124)
+        saved = VMInfo.load(vm.name)
+        assert (saved.pid, saved.last_boot) == (8, 9)
+        assert saved.backend_state == dataclasses.replace(
+            self.STATE,
+            windows_pid=10,
+            qmp_port=44124,
+            shm_client="",
+            shm_pipe="",
+        )
+        assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
+            44124, vm.socket_path.parent / self.STATE.qmp_tls
+        )
+
+    @pytest.mark.parametrize("text", ["{", "[1]", '{"qmp_port": "x"}'])
+    def test_a_damaged_line_is_an_unreadable_record(
+        self, store: Path, text: str
+    ) -> None:
+        vm = _vm()
+        vm.info_path.write_text(f"BACKEND=whpx\nBACKEND_STATE={text}\n")
+        with pytest.raises(ValueError):
+            VMInfo.load(vm.name)
+        with pytest.raises(whpx.WhpxError, match="Old WHPX launch record"):
+            whpx.qmp_address(vm.socket_path)
+
+    @pytest.mark.parametrize(
+        ("backend", "saved", "changed"),
+        [
+            ("whpx", "/mnt/d/ltvm", False),
+            ("whpx", "/mnt/e/other", True),
+            ("whpx", "", False),
+            ("", "", False),
+        ],
+    )
+    def test_snapshot_manifests_keep_comparing_the_store(
+        self, store: Path, backend: str, saved: str, changed: bool
+    ) -> None:
+        state = dataclasses.asdict(self.STATE) if backend else {}
+        vm = _vm(backend=backend, **state)
+        # What an older ltvm wrote, launch fields included.
+        old = {
+            **mem_snapshot.config_of(vm),
+            "backend_store": saved,
+            "backend_qmp_port": 1,
+            "backend_qmp_tls": "gone",
+            "whpx_shm_client": "gone",
+            "whpx_shm_pipe": "gone",
+        }
+        changes = mem_snapshot.config_changes(old, vm)
+        assert bool(changes) == changed
+        if changed:
+            assert changes == [f"backend_store: {saved!r} -> '/mnt/d/ltvm'"]
+        assert mem_snapshot.config_changes(mem_snapshot.config_of(vm), vm) == []
 
 
 class TestFeatureGates:
     def test_dumps_from_the_host_over_tcp(self, store: Path) -> None:
-        vm = _vm(kdump=False, backend_qmp_tls=".co1-single.qmp-test")
+        vm = _vm(kdump=False, qmp_tls=".co1-single.qmp-test")
         assert not host_dump.kdump_wanted(vm)
         assert host_dump.kdump_wanted(_vm(kdump=True))
         args = host_dump.qemu_args(vm)
@@ -1351,7 +1481,7 @@ class TestFeatureGates:
         assert any("ivshmem on shared memory" in reason for reason in reasons)
 
     def test_restore_ignores_old_windows_process_id(self) -> None:
-        vm = _vm(backend_pid=101)
+        vm = _vm(windows_pid=101)
         saved = mem_snapshot.config_of(vm)
         assert "backend_pid" not in saved
         saved["backend_pid"] = 99
@@ -1555,7 +1685,7 @@ class TestLaunch:
 
         monkeypatch.setattr(whpx_qmp, "create_credentials", create)
         monkeypatch.setenv("LTVM_WHPX_QMP_BASE", "65000")
-        vm = _vm(backend_qmp_port=port, ip="192.168.100.250")
+        vm = _vm(qmp_port=port, ip="192.168.100.250")
         with pytest.raises(whpx.WhpxError, match="port out of range"):
             with whpx.qmp_credentials(vm):
                 pytest.fail("invalid QMP port")
@@ -1568,7 +1698,7 @@ class TestLaunch:
     def test_rejects_occupied_watch_port_before_spawn(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        vm = _vm(kdump=False, backend_qmp_tls=".co1-single.qmp-test")
+        vm = _vm(kdump=False, qmp_tls=".co1-single.qmp-test")
         monkeypatch.setattr(
             whpx, "_listening", lambda port, **_kw: port == whpx.watch_port(vm)
         )
@@ -1582,8 +1712,8 @@ class TestLaunch:
         self, store: Path, monkeypatch: pytest.MonkeyPatch, write_fails: bool
     ) -> None:
         vm = _vm(
-            backend_qmp_port=44050,
-            backend_qmp_tls=".co1-single.qmp-test",
+            qmp_port=44050,
+            qmp_tls=".co1-single.qmp-test",
             kdump=False,
         )
         vm.save()
@@ -1602,7 +1732,7 @@ class TestLaunch:
         class Monitor:
             def __init__(self, addr: whpx_qmp.Address, timeout: float) -> None:
                 assert addr.credentials is not None
-                assert addr.credentials.name == vm.backend_qmp_tls
+                assert addr.credentials.name == vm.backend_state.qmp_tls
                 operations.append(addr.port)
 
             def close(self) -> None:
@@ -1641,22 +1771,22 @@ class TestLaunch:
         if write_fails:
             assert operations[4:] == ["kill", "wait"]
             assert saved.pid == vm.pid == 0
-            assert saved.backend_pid == 0
-            assert not saved.backend_store
+            assert saved.backend_state.windows_pid == 0
+            assert not saved.backend_state.store
         else:
             assert operations[4:] == []
             assert saved.pid == vm.pid == 442
-            assert saved.backend_pid == 27608
+            assert saved.backend_state.windows_pid == 27608
             assert saved.last_boot > 0
-            assert saved.backend_store == str(store)
-            assert saved.backend_qmp_port == 44050
-            assert saved.whpx_shm_client == "daemon.exe"
-            assert saved.whpx_shm_pipe == "pipe"
+            assert saved.backend_state.store == str(store)
+            assert saved.backend_state.qmp_port == 44050
+            assert saved.backend_state.shm_client == "daemon.exe"
+            assert saved.backend_state.shm_pipe == "pipe"
 
     def test_authentication_failure_kills_and_reaps_qemu(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        vm = _vm(backend_qmp_tls=".co1-single.qmp-test", kdump=True)
+        vm = _vm(qmp_tls=".co1-single.qmp-test", kdump=True)
         operations: list[str] = []
 
         class Process:
@@ -1704,14 +1834,22 @@ class TestLaunch:
             shm_control: tuple[str, str],
         ) -> tuple[int, int]:
             seen.extend(argv)
-            vm.record_whpx_launch(
-                4242, 27608, 1, whpx.qmp_port(vm), *shm_control
+            whpx_state.record_launch(
+                vm,
+                4242,
+                1,
+                windows_pid=27608,
+                qmp_port=whpx.qmp_port(vm),
+                shm_client=shm_control[0],
+                shm_pipe=shm_control[1],
             )
             return 4242, 27608
 
         @contextmanager
         def credentials(vm: VMInfo) -> Iterator[str]:
-            vm.backend_qmp_tls = f".{vm.name}.qmp-test"
+            vm.backend_state = dataclasses.replace(
+                vm.backend_state, qmp_tls=f".{vm.name}.qmp-test"
+            )
             yield "tls-creds-x509,id=ltvm-qmp,endpoint=server,verify-peer=on,dir=fake"
 
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
@@ -1827,7 +1965,7 @@ class TestLaunch:
         vm, _argv = launched
         saved = VMInfo.load(vm.name)
         assert saved.pid == 4242
-        assert saved.backend_pid == 27608
+        assert saved.backend_state.windows_pid == 27608
 
     def test_p2pmem_is_a_private_pci_bar(
         self, launched: tuple[VMInfo, list[str]]
@@ -2024,7 +2162,7 @@ class TestDoctor:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        vm = _vm(p2pmem="64M", backend_qmp_tls=".co1-single.qmp-missing")
+        vm = _vm(p2pmem="64M", qmp_tls=".co1-single.qmp-missing")
         local = store / "local-qemu"
         _bundle(store).rename(local)
         executable = local / "qemu-system-x86_64.exe"
