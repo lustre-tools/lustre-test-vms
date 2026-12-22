@@ -834,6 +834,16 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
     return out
 
 
+def _guest_names(nodes: list[str]) -> dict[str, str]:
+    """The node each guest hostname belongs to.  A cluster fork's nodes
+    keep the names of the template's, and the guests log those."""
+    out = {}
+    for n in nodes:
+        with contextlib.suppress(OSError, ValueError, VMNotFound):
+            out[VMInfo.load(n).fork_hostname or n] = n
+    return out
+
+
 def query(
     t: SuiteTarget,
     run_id: str | None = None,
@@ -859,6 +869,10 @@ def query(
         for n in t.nodes:
             if n != t.exec_node:
                 uptimes[n], ids[n] = _uptime_and_boot(n)
+    if any(run["powered"] for run in runs):
+        names = _guest_names(t.nodes)
+        for run in runs:
+            run["powered"] = {names.get(n, n) for n in run["powered"]}
     return [classify(run, now, uptimes, ids, report_done) for run in runs]
 
 

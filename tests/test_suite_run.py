@@ -17,7 +17,12 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import suite_run, suite_trim
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNotFound, VMNotFound
+from ltvm_pkg.vm_state import (
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+)
 from tests.host_marks import needs_gnu_sed
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
@@ -898,6 +903,30 @@ class TestClassify:
             {"co2-mds": "x", "co2-oss": "y"},
         )
         assert s.rebooted == ["co2-oss"]
+
+    def test_a_forked_node_is_powered_by_its_guests_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The guests of a cluster fork keep the template's names.
+        for node, guest in (("vf1-c1", "t-c1"), ("vf1-mds", "t-mds")):
+            VMInfo(
+                node, "10.77.0.100", fork_ram="ram", fork_hostname=guest
+            ).save()
+
+        def ssh(node: str, command: str, **kw: Any) -> Any:
+            out = "9000\nnew\n"
+            if node == "vf1-c1":
+                out = (
+                    "node\t2000\t9000\tc\npower\t1500\tt-mds\n"
+                    f"run\t{RID}\t\t1\t1000\t\tvf1-c1=c vf1-mds=old\n"
+                )
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        t = suite_run.SuiteTarget(
+            "vf1", "cluster", "vf1-c1", ["vf1-c1", "vf1-mds"]
+        )
+        assert suite_run.query(t, RID)[0].rebooted == []
 
     def test_power_lines_count_from_the_start_of_the_run(self) -> None:
         out = (
