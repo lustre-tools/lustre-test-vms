@@ -368,7 +368,7 @@ class Host:
         *,
         wait_seconds: int,
         incoming: bool,
-        whpx_launch: Any = None,
+        plan: Any = None,
     ) -> None:
         assert incoming
         self.calls.append(("launch", vm.name))

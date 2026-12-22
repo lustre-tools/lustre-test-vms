@@ -19,10 +19,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from . import (
     guest_reclaim,
@@ -41,7 +41,6 @@ from . import (
     site_config,
     vcpu_pin,
     vm_state,
-    whpx,
     whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
@@ -60,6 +59,9 @@ from .vm_state import (
     qemu_binary_for_arch,
     qemu_machine_for_arch,
 )
+
+if TYPE_CHECKING:
+    from . import whpx_launch
 
 
 def run(
@@ -1541,12 +1543,6 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
             disk = vm.disk_path(vm.mdt_disks + n)
             if not disk.exists():
                 die(f"{drive_id} missing for '{vm.name}': {disk}")
-            if vm.backend:
-                with disk.open("rb") as image:
-                    if image.read(4) != b"QFI\xfb":
-                        die(
-                            f"{disk}: WHPX NVMe PI requires a qcow2 disk. Recreate the VM."
-                        )
             drive = _disk_arg(
                 drive_id,
                 disk,
@@ -1852,7 +1848,7 @@ def launch_qemu(
     *,
     wait_seconds: int = 0,
     incoming: bool = False,
-    whpx_launch: WhpxLaunch | None = None,
+    plan: whpx_launch.Launch | None = None,
 ) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
@@ -1884,71 +1880,12 @@ def launch_qemu(
             die(str(e))
 
     if vm.backend:
-        from . import disk_reserve
+        from . import whpx_launch
 
-        try:
-            prepared = whpx_launch or prepare_whpx_launch(vm)
-        except (OSError, whpx.WhpxError) as exc:
-            die(f"{vm.name}: {exc}")
-        deadline = time.monotonic() + wait_seconds
-        waited = False
-        ram_dir = prepared.ram_dir
-        reserve_dir = (
-            disk_reserve.reserve_dir() if ram_dir is not None else None
+        whpx_launch.launch(
+            vm, wait_seconds=wait_seconds, incoming=incoming, plan=plan
         )
-        while True:
-            try:
-                with whpx.network_launch():
-                    guest_socket = whpx.ensure_network()
-                    with (
-                        _launch_lock(),
-                        disk_reserve.host_lock(reserve_dir)
-                        if reserve_dir is not None
-                        else nullcontext(),
-                    ):
-                        if is_running(vm):
-                            return
-                        problem = whpx.memory_shortfall(
-                            [
-                                whpx.guest_memory_mb(
-                                    vm.mem, vm.p2pmem, prepared.ram_dir
-                                )
-                            ],
-                            build_helper=False,
-                            ram_files=(prepared.ram_dir, vm.mem)
-                            if prepared.ram_dir is not None
-                            else None,
-                        )
-                        if (
-                            problem is None
-                            and ram_dir is not None
-                            and reserve_dir is not None
-                        ):
-                            room = disk_reserve.ram_room(
-                                reserve_dir,
-                                {
-                                    vm.name: (
-                                        ram_dir,
-                                        whpx.ram_file_bytes(vm.mem),
-                                    )
-                                },
-                            )
-                            if room is not None and not room.ok:
-                                problem = (
-                                    f"no room for WHPX RAM backing: {room.reason}",
-                                    True,
-                                )
-                        if problem is None:
-                            _start_qemu_whpx(
-                                vm, prepared, guest_socket, incoming=incoming
-                            )
-                            return
-            except (OSError, whpx.WhpxError) as exc:
-                die(f"{vm.name}: {exc}")
-            _launch_wait(
-                vm, _Shortfall(*problem), wait_seconds, deadline, waited
-            )
-            waited = True
+        return
 
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
@@ -2035,7 +1972,7 @@ def _launch_wait(
 def _shmrdma_preflight(vm: VMInfo) -> None:
     """Refuse *vm* if the host or its image lacks what its shmrdma
     device, shmnet NICs or --host-node need, and start ltvm's shmrdmad
-    on native hosts."""
+    for it if it uses that one."""
     from . import shmrdma_req
 
     feats = shmrdma_req.features_of(
@@ -2270,6 +2207,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     """Launch native QEMU under the launch lock once memory is admitted."""
     boot_args = _boot_args(vm)
     extra_nics = vm.extra_nics()
+    # Every refusal comes before the TAPs below: nothing removes them
+    # if launch dies before QEMU starts.
     if not vm.kernel:
         die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
     kernel = Path(vm.kernel)
@@ -2523,8 +2462,18 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         f"unix:{vm.socket_path},server,nowait",
     ]
 
-    # Keep NICs in guest interface order because QEMU assigns PCI slots
-    # in argv order.
+    # Extra NICs: per-type dispatch.  The mgmt NIC (net0 / vm.tap /
+    # vm.mac) was already emitted above; here we append one netdev +
+    # one device for each entry in vm.nics.  IDs are net1, net2, ...
+    # so they correspond 1:1 to the guest's eth1, eth2, ... (QEMU
+    # assigns PCI slots in args order on q35 / aarch64 virt).
+    # The per-type dispatch shape is deliberate: softroce (-r55) will
+    # add a `softroce` branch that looks a lot like this tcp branch
+    # but with extra rxe-related guest-side setup; passthrough (-5a0)
+    # will add a `passthrough` branch that emits `-device vfio-pci,
+    # host=<BDF>` with no -netdev / no TAP.  The current CLI parser
+    # rejects both, so those branches aren't emitted today -- but the
+    # loop shape is what lets them slot in without reworking.
     if has_passthrough:
         # vfio-pci pins guest memory; QEMU needs -mem-prealloc up-front
         # so DMA translations are stable at launch time.  Harmless for
@@ -2750,210 +2699,6 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     elif l3 is not None and l3_prefix:
         vm.update_l3_cpus(vcpu_pin.format_cpulist(l3.cpus))
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
-
-
-@dataclass(frozen=True)
-class WhpxLaunch:
-    accel: str
-    boot_args: str
-    kernel: str
-    disk_args: list[str]
-    standalone_pipe: str
-    shm_endpoints: dict[str, tuple[str, int]]
-    ram_dir: Path | None = None
-
-
-def prepare_whpx_launch(vm: VMInfo) -> WhpxLaunch:
-    if problem := whpx.host_problem():
-        raise whpx.WhpxError(problem)
-    whpx.ensure_qemu()
-    if problem := whpx.vm_problem(vm):
-        raise whpx.WhpxError(problem)
-    if vm.shared_ram:
-        _shmrdma_preflight(vm)
-    boot_args = _boot_args(vm)
-    if not vm.kernel:
-        raise whpx.WhpxError(
-            f"VM '{vm.name}' has no kernel path set. Recreate with --target"
-        )
-    whpx.qmp_port(vm)
-    kernel = whpx.win_path(whpx.cached_kernel(vm.kernel))
-    disk_args = data_disk_args(vm) + nvme_disk_args(vm)
-    standalone_pipe = "" if vm.shmrdma == "auto" else vm.shmrdma
-    shm_sockets = {nic.socket for nic in vm.nics if nic.on_switch}
-    if vm.shmrdma:
-        shm_sockets.add(standalone_pipe)
-    shm_endpoints = {
-        sock: whpx.ensure_shmrdmad(sock) for sock in sorted(shm_sockets)
-    }
-    whpx.prepare_memory_check()
-    return WhpxLaunch(
-        whpx.accel(disable_nesting=vm.disable_nesting, arch=vm.arch),
-        boot_args,
-        kernel,
-        disk_args,
-        standalone_pipe,
-        shm_endpoints,
-        whpx.file_ram_dir(),
-    )
-
-
-def _start_qemu_whpx(
-    vm: VMInfo,
-    plan: WhpxLaunch,
-    guest_socket: str,
-    *,
-    incoming: bool = False,
-) -> None:
-    from . import p2pmem, whpx_placement
-    from .vm_commands import qmp_execute
-
-    shm_endpoints = plan.shm_endpoints
-    mtu = f",host_mtu={whpx.GUEST_MTU}"
-    backend = "memory-backend-win32-shared"
-    ram_options = ""
-    if plan.ram_dir is not None:
-        path = whpx.win_path(plan.ram_dir).replace(",", ",,")
-        ram_options = f",backing-dir={path}"
-
-    def shm_device(socket: str) -> str:
-        pipe, pid = shm_endpoints[socket]
-        return f"virtio-win32-shm-pci,pipe={pipe},daemon-pid={pid}"
-
-    shared_bar = bool(vm.p2pmem and p2pmem.rdma_nics(vm.shmrdma, vm.nics))
-    p2p = p2pmem.qemu_plan(
-        vm, backend if shared_bar else "memory-backend-ram", shared=shared_bar
-    )
-
-    def rdma_bus(nic: str) -> str:
-        return f",bus={p2p.rdma_bus}" if p2p and p2p.near == nic else ""
-
-    qemu_args = [
-        whpx.qemu_binary(vm.arch),
-        "-name",
-        vm.name,
-        "-machine",
-        whpx.machine(vm, plan.ram_dir),
-        "-accel",
-        plan.accel,
-        "-cpu",
-        "cortex-a57" if whpx.uses_tcg(vm.arch) else "host",
-        *smp_args(
-            vm.vcpus,
-            vm.mem,
-            vm.numa_nodes,
-            vm.numa_dist,
-            shared=bool(shm_endpoints),
-            shared_backend=backend,
-            host_node=vm.host_node,
-            host_policy="preferred",
-            ram_backend=backend if ram_options else "memory-backend-ram",
-            ram_options=ram_options,
-            ram_id=whpx.memory_id(vm),
-        ),
-        *(p2p.args if p2p else []),
-        "-kernel",
-        plan.kernel,
-        "-append",
-        plan.boot_args,
-        "-nodefaults",
-        "-no-user-config",
-        "-nographic",
-        "-object",
-        "rng-builtin,id=rng0",
-        "-device",
-        "virtio-rng-pci,rng=rng0",
-        "-device",
-        "vmcoreinfo",
-        # The console is QEMU's standard output, which is the VM's log.
-        "-serial",
-        "chardev:serial0",
-        "-chardev",
-        "stdio,id=serial0,signal=off",
-        "-device",
-        "virtio-blk-pci,drive=rootfs",
-        "-drive",
-        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
-        f"cache={vm.cache_mode}",
-        "-netdev",
-        whpx.netdev("net0", guest_socket),
-        "-device",
-        f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
-        + speed_device_opts(vm.eth0_speed),
-    ]
-    for idx, nic, _tap, mac in vm.extra_nics():
-        if nic.on_switch:
-            tso = "on" if nic.tso else "off"
-            device = (
-                f"{shm_device(nic.socket)},id=shmnet{idx},net=on,mac={mac},tso={tso},"
-                f"queues={nic.queues}"
-            )
-            qemu_args += ["-device", device]
-            if nic.type == "shmrdma":
-                qemu_args += [
-                    "-device",
-                    f"{shm_device(nic.socket)},tag=shmrdma@eth{idx}"
-                    + rdma_bus(f"eth{idx}"),
-                ]
-            continue
-        qemu_args += [
-            "-netdev",
-            whpx.netdev(f"net{idx}", guest_socket),
-            "-device",
-            f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
-            + speed_device_opts(nic.speed),
-        ]
-    if vm.shmrdma:
-        qemu_args += [
-            "-device",
-            f"{shm_device(plan.standalone_pipe)},tag=shmrdma"
-            + rdma_bus("eth0"),
-        ]
-    qemu_args += plan.disk_args
-    qemu_args += page_reporting.qemu_args(vm)
-    placement = whpx_placement.plan_for(vm)
-    if incoming or placement is not None:
-        qemu_args += ["-S"]
-    if incoming:
-        qemu_args += ["-incoming", "defer"]
-    _prepare_log(vm)
-    shm_control = ("", "")
-    if shm_endpoints:
-        shm_control = (
-            str((whpx.qemu_dir() / "shmrdmad.exe").resolve()),
-            shm_endpoints.get("", ("", 0))[0],
-        )
-    try:
-        with whpx.qmp_credentials(vm) as tls:
-            qemu_args += ["-object", tls, "-qmp", whpx.monitor_arg(vm)]
-            qemu_args += host_dump.qemu_args(vm)
-            with open(vm.log_path, "w") as log:
-                whpx.start(
-                    vm,
-                    whpx.windows_args(qemu_args),
-                    log,
-                    shm_control=shm_control,
-                )
-    except (OSError, whpx.WhpxError) as e:
-        die(f"QEMU failed to start for '{vm.name}': {e}; see {vm.log_path}")
-
-    if placement is None:
-        whpx.pin_vm(vm)
-    else:
-        try:
-            if not whpx_placement.apply(vm, placement):
-                whpx.pin_vm(vm)
-        finally:
-            if not incoming:
-                try:
-                    qmp_execute(vm.socket_path, "cont")
-                except (OSError, RuntimeError, ValueError) as e:
-                    kill_qemu(vm)
-                    die(
-                        f"{vm.name}: could not resume QEMU after CPU placement: {e}"
-                    )
-    if not host_dump.kdump_wanted(vm):
-        host_dump.start_watcher(vm, 0, [])
 
 
 def _pid_alive(pid: int) -> bool:

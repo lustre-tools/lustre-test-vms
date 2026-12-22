@@ -28,6 +28,7 @@ from ltvm_pkg import (
     vcpu_pin,
     vm_commands,
     whpx,
+    whpx_launch,
     whpx_placement,
     whpx_qmp,
 )
@@ -569,7 +570,7 @@ class TestHostProblem:
             "Windows QMP and the switch uplink listen on Windows 127.0.0.1"
         )
         with pytest.raises(whpx.WhpxError, match=message):
-            qemu_run.prepare_whpx_launch(_vm())
+            whpx_launch.prepare(_vm())
         assert vm_commands._check_whpx([]) == 1
         assert message in capsys.readouterr().out
 
@@ -1227,6 +1228,17 @@ class TestFeatureGates:
         assert any("logical_block_size=4096" in arg for arg in args)
         assert any("logical_block_size=512" in arg for arg in args)
 
+    def test_launch_refuses_a_raw_pi_disk(
+        self, store: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        vm = _vm(mdt_disks=1, ost_disks=2, ost_pi="mixed")
+        first, second = vm.disk_paths()[1:]
+        first.write_bytes(b"QFI\xfb")
+        second.write_bytes(b"\0" * 512)
+        with pytest.raises(SystemExit):
+            whpx_launch._check_pi_disks(vm)
+        assert f"{second}: WHPX NVMe PI" in capsys.readouterr().err
+
     def test_dump_is_written_on_windows_and_moved(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1663,10 +1675,8 @@ class TestLaunch:
             monkeypatch.setattr(
                 whpx, "file_ram_dir", _returns(Path("/mnt/c/ram,files"))
             )
-        plan = qemu_run.prepare_whpx_launch(vm)
-        qemu_run._start_qemu_whpx(
-            vm, plan, "C:/store/guest/s", incoming=incoming
-        )
+        plan = whpx_launch.prepare(vm)
+        whpx_launch._start(vm, plan, "C:/store/guest/s", incoming=incoming)
         return vm, seen
 
     def test_argv(self, launched: tuple[VMInfo, list[str]]) -> None:
@@ -1774,18 +1784,18 @@ class TestLaunch:
 
             return run
 
-        def prepare(*_args: Any, **_kwargs: Any) -> qemu_run.WhpxLaunch:
+        def prepare(*_args: Any, **_kwargs: Any) -> whpx_launch.Launch:
             step("prepare", False)()
-            return qemu_run.WhpxLaunch("whpx", "", "", [], "", {})
+            return whpx_launch.Launch("whpx", "", "", [], "", {})
 
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
         monkeypatch.setattr(qemu_run, "_launch_lock", launch_lock)
-        monkeypatch.setattr(qemu_run, "prepare_whpx_launch", prepare)
+        monkeypatch.setattr(whpx_launch, "prepare", prepare)
         monkeypatch.setattr(whpx, "ensure_network", step("network", False))
         monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
-        monkeypatch.setattr(qemu_run, "_start_qemu_whpx", step("spawn", True))
+        monkeypatch.setattr(whpx_launch, "_start", step("spawn", True))
         qemu_run.launch_qemu(vm)
         assert steps == ["prepare", "network", "admit", "spawn"]
 

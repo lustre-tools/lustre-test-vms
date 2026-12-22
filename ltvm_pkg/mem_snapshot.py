@@ -40,7 +40,7 @@ from .vm_state import (
 )
 
 if TYPE_CHECKING:
-    from .qemu_run import WhpxLaunch
+    from .whpx_launch import Launch
 
 FORMAT = 1
 MANIFEST = "manifest.json"
@@ -1066,9 +1066,9 @@ def restore_problems(
     return out
 
 
-def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, WhpxLaunch]:
-    from . import host_dump, whpx_qmp
-    from .qemu_run import _prepare_log, is_running, prepare_whpx_launch
+def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, Launch]:
+    from . import host_dump, whpx_launch, whpx_qmp
+    from .qemu_run import _prepare_log, is_running
 
     plans = {}
     ports: set[int] = set()
@@ -1077,7 +1077,7 @@ def _prepare_whpx_restore(vms: list[VMInfo]) -> dict[str, WhpxLaunch]:
         if vm.backend != whpx.BACKEND:
             continue
         try:
-            plan = prepare_whpx_launch(vm)
+            plan = whpx_launch.prepare(vm)
             _prepare_log(vm)
             active = is_running(vm)
             monitors = [False] if host_dump.kdump_wanted(vm) else [False, True]
@@ -1188,7 +1188,7 @@ def restore(
     return timings
 
 
-def _check_restore_ram(vms: list[VMInfo], plans: dict[str, WhpxLaunch]) -> None:
+def _check_restore_ram(vms: list[VMInfo], plans: dict[str, Launch]) -> None:
     """Check all backing on each volume after the old QEMUs have stopped."""
     requests = {}
     volumes: dict[int | Path, tuple[Path, int]] = {}
@@ -1219,7 +1219,7 @@ def _restore(
     vms: list[VMInfo],
     wait_seconds: int,
     ram: dict[str, Path],
-    plans: dict[str, WhpxLaunch],
+    plans: dict[str, Launch],
 ) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
 
@@ -1269,7 +1269,7 @@ def _restore(
                     vm,
                     wait_seconds=wait_seconds,
                     incoming=True,
-                    whpx_launch=plans[vm.name],
+                    plan=plans[vm.name],
                 )
             else:
                 launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
