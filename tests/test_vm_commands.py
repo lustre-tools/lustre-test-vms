@@ -637,6 +637,21 @@ class TestCmdDestroy:
         mock_kill.assert_not_called()
         assert "destroy: ghost not found" in capsys.readouterr().out
 
+    def test_destroy_missing_leaves_a_running_vm_its_name(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """One of that name runs from another VM directory."""
+        with (
+            patch.object(
+                vm_commands.bridge_addresses,
+                "running_nics",
+                return_value={"tap-x": "ghost"},
+            ),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg,
+        ):
+            vm_commands.cmd_destroy(argparse.Namespace(names=["ghost"]))
+        mock_unreg.assert_not_called()
+
     def test_destroy_live_vm_kills_and_unregisters(
         self,
         tmp_vmdir: Path,
@@ -649,7 +664,7 @@ class TestCmdDestroy:
         ):
             vm_commands.cmd_destroy(args)
         mock_kill.assert_called_once()
-        mock_unreg.assert_called_once_with("live")
+        mock_unreg.assert_called_once_with("live", vm.ip)
         assert not vm.info_path.exists()
         assert not vm.overlay_path.exists()
 

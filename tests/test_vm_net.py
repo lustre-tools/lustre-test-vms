@@ -761,6 +761,18 @@ class TestSshRegistry:
         """Unregistering a VM that was never registered is a no-op."""
         vm_net.unregister_ssh_name("never-existed")  # must not raise
 
+    def test_unregister_leaves_another_address_alone(self, fake_paths) -> None:
+        """A VM of the same name in another VM directory took the entry."""
+        fake_hosts, fake_ssh = fake_paths
+        vm_net.register_ssh_name("co1", "10.0.0.10")
+        before = fake_hosts.read_text(), (fake_ssh / "config").read_text()
+        vm_net.unregister_ssh_name("co1", "10.0.0.1")
+        after = fake_hosts.read_text(), (fake_ssh / "config").read_text()
+        assert after == before
+        vm_net.unregister_ssh_name("co1", "10.0.0.10")
+        assert "co1" not in fake_hosts.read_text()
+        assert "co1" not in (fake_ssh / "config").read_text()
+
     def test_register_two_vms_keeps_both(self, fake_paths) -> None:
         """Two distinct VMs get two distinct ssh config blocks."""
         _, fake_ssh = fake_paths
