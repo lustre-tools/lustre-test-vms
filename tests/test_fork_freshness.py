@@ -258,3 +258,111 @@ def test_a_tree_that_never_settles_is_built_once(
     log = (queue.qdir / "queue.log").read_text()
     assert "using ordinary VMs" in log
     assert suite_fork.STALE in log
+
+
+CPUINFO = """\
+processor\t: 0
+model name\t: Test CPU
+flags\t\t: fpu sse
+cpu MHz\t\t: 1000.0
+bogomips\t: 1.0
+
+processor\t: 1
+model name\t: Test CPU
+flags\t\t: fpu sse
+"""
+
+
+@pytest.fixture
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A copy of ltvm, a CPU, a kernel and /etc/ltvm.conf to change."""
+    root = tmp_path / "host"
+    (root / "ltvm_pkg" / "cli").mkdir(parents=True)
+    for name in ("ltvm", "ltvm_pkg/deploy.py", "ltvm_pkg/krb5-node.sh"):
+        (root / name).write_text("one\n")
+    (root / "cpuinfo").write_text(CPUINFO)
+    (root / "conf").write_text("")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "conf"))
+    monkeypatch.setattr(vm_fork, "CHECKOUT", root)
+    monkeypatch.setattr(vm_fork, "CPUINFO", root / "cpuinfo")
+    monkeypatch.setattr(
+        os, "uname", lambda: SimpleNamespace(release="6.1", version="#1")
+    )
+    vm_fork.code_id.cache_clear()
+    yield root
+    vm_fork.code_id.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "what",
+    [
+        "ltvm",
+        "ltvm_pkg/deploy.py",
+        "ltvm_pkg/krb5-node.sh",
+        "ltvm_pkg/cli/new.py",
+        "kernel",
+        "cpu",
+        "[crash]\nkdump = on\n",
+        "[host]\ntick = periodic\n",
+        "[memory]\nguest_reclaim = off\n",
+        "[storage]\ndisk_cache = none\n",
+    ],
+)
+def test_a_template_of_another_ltvm_or_host_is_dropped(
+    fork: _Fork, host: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    path = fork.publish()
+    assert fork.missing() == []
+    if what == "kernel":
+        monkeypatch.setattr(
+            os, "uname", lambda: SimpleNamespace(release="6.2", version="#1")
+        )
+    elif what == "cpu":
+        text = CPUINFO.replace("fpu sse", "fpu sse avx")
+        (host / "cpuinfo").write_text(text)
+    elif what.startswith("["):
+        (host / "conf").write_text(what)
+    else:
+        (host / what).write_text("two\n")
+        vm_fork.code_id.cache_clear()
+    assert fork.missing() == ["one", "two"]
+    assert not path.exists()
+
+
+def test_what_varies_without_mattering_keeps_the_template(
+    fork: _Fork, host: Path
+) -> None:
+    fork.publish()
+    text = CPUINFO.replace("1000.0", "2000.0").replace(": 1.0", ": 2.0")
+    (host / "cpuinfo").write_text(text)
+    (host / "conf").write_text("[build]\nslots = /x\n[memory]\nreserve = 1\n")
+    cache = host / "ltvm_pkg" / "__pycache__"
+    cache.mkdir()
+    (cache / "deploy.pyc").write_text("")
+    (host / "ltvm_pkg" / "_build_info.py").write_text("VERSION = 2\n")
+    vm_fork.code_id.cache_clear()
+    assert fork.missing() == []
+
+
+def test_another_checkouts_template_is_kept(
+    fork: _Fork, host: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = fork.publish()
+    other = tmp_path / "other"
+    shutil.copytree(host, other)
+    (other / "ltvm").write_text("two\n")
+    monkeypatch.setattr(vm_fork, "CHECKOUT", other)
+    assert fork.missing() == ["one", "two"]
+    assert path.exists()
+    shutil.rmtree(host)
+    vm_fork.code_id.cache_clear()
+    fork.queue.fork_cache.expire()
+    assert not path.exists()
+
+
+def test_the_real_host_gives_one_answer() -> None:
+    vm_fork.code_id.cache_clear()
+    first = vm_fork.host_inputs()
+    vm_fork.code_id.cache_clear()
+    assert vm_fork.host_inputs() == first == json.loads(json.dumps(first))
+    assert first["code"][1]

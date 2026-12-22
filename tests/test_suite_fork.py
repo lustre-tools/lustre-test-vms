@@ -624,7 +624,7 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     build.write_bytes(b"old")
     key = {name: vm_fork.file_id(build) for name in ("kernel", "image", "qemu")}
     key["staging"] = None
-    key["version"] = vm_fork.TEMPLATE_VERSION
+    key["host"] = vm_fork.host_inputs()
     digest = vm_fork.template_id(key)
     cache = fork_cache.Cache(tmp_path / "cache")
     directory = cache.root / digest

@@ -992,8 +992,11 @@ SSH forwarding port.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,
-Lustre build and mount settings. A fork-enabled queue prunes templates
-whose builds have changed once no workers use them.
+Lustre build and mount settings, made by the same ltvm code on the same
+host kernel and CPU with the same `/etc/ltvm.conf` settings for guests.
+A template is not used after its Lustre tree was edited: a new one is
+made, which builds the tree first. A fork-enabled queue prunes templates
+that no longer match once no workers use them.
 The cache limit defaults to a quarter of its filesystem size, up to
 128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
 the limit. The queue evicts the least recently used idle templates to
