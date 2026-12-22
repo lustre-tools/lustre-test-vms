@@ -17,6 +17,7 @@ from .vm_state import SOCKETS
 
 _MAX_FRAME = 1 << 17
 _MAX_BACKLOG = 1 << 20
+_LINGER = 0.5
 
 
 def _answers(path: Path) -> bool:
@@ -92,13 +93,17 @@ async def serve(path: Path, lease: int) -> None:
     ended = asyncio.Event()
     leased = True
 
+    def end_if_unused() -> None:
+        if not peers and not leased:
+            ended.set()
+
     def end_lease() -> None:
         nonlocal leased
         loop.remove_reader(lease)
         os.close(lease)
         leased = False
-        if not peers:
-            ended.set()
+        # A node that has just connected may still wait to be accepted.
+        loop.call_later(_LINGER, end_if_unused)
 
     async def forward(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -121,8 +126,7 @@ async def serve(path: Path, lease: int) -> None:
         finally:
             peers.discard(writer)
             writer.close()
-            if not peers and not leased:
-                ended.set()
+            loop.call_later(_LINGER, end_if_unused)
 
     loop = asyncio.get_running_loop()
     server = await asyncio.start_unix_server(forward, path=str(path))

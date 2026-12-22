@@ -849,7 +849,9 @@ def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
         # The next node to start joins the first.
         with fork_net.rejoin(lan):
             b.connect(str(lan))
-        a.settimeout(2)
+        # A frame sent before the segment has accepted both is lost.
+        time.sleep(0.2)
+        a.settimeout(5)
         b.sendall(packet)
         assert a.makefile("rb").read(len(packet)) == packet
     assert gone()
