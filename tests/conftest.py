@@ -263,6 +263,20 @@ def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test that did not move ARTIFACTS_DIR must not hold off, or wait
+    for, a fetch or a build of the machine it runs on."""
+    from ltvm_pkg import artifact_lock, target_config
+
+    real_dir, real_open = target_config.ARTIFACTS_DIR, artifact_lock._open
+
+    def open_lock(path: Path) -> int | None:
+        return None if path.parent == real_dir else real_open(path)
+
+    monkeypatch.setattr(artifact_lock, "_open", open_lock)
+
+
+@pytest.fixture(autouse=True)
 def _restore_umask() -> object:
     """Contain the group umask used by artifact-writing commands."""
     old = os.umask(0o022)

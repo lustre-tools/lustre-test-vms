@@ -2304,6 +2304,7 @@ def test_archives_saved_by_id_and_by_tag_load_under_the_tag(
         for archive in (by_id, by_tag):
             podman("rmi", "-f", src, f"localhost/{name}:latest")
             assert rp.container_image_id(name) is None
+            assert rp._names_its_image(archive) is (archive == by_tag)
             rp.load_container_archive(archive, name)
             assert rp.container_image_id(name) == image_id
     finally:
