@@ -71,7 +71,7 @@ PY
 nested_whpx_cleanup() {
     [[ -n "${OUTER_CREATED:-}" ]] || return 0
     (
-        cd "$REPO"
+        cd "$REPO" || exit
         ./ltvm vm console-log --no-update --lines 10000 "$OUTER_NAME" \
             > "$WORK/console.log"
         ./ltvm destroy --no-update "$OUTER_NAME"

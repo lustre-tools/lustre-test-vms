@@ -46,7 +46,7 @@ cp "$repo/shmrdma/daemon/"*.{c,h} "$work/shmrdma/daemon/"
 cp "$repo/shmrdma/include/"*.h "$work/shmrdma/include/"
 cd "$work/qemu"
 git -c user.name=ltvm -c user.email=ltvm@localhost am -q "$work/patches"/*.patch
-build_id=$(git rev-parse HEAD^{tree})
+build_id=$(git rev-parse 'HEAD^{tree}')
 
 cmp include/hw/virtio/win32-shm-protocol.h "$work/shmrdma/include/win32-shm-protocol.h"
 
