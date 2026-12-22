@@ -195,7 +195,7 @@ def _gh_next_link(headers: str) -> str | None:
 
 
 _RHEL_RE = re.compile(r"rhel(\d+)\.(\d+)")
-_SLES_RE = re.compile(r"sles(\d+)sp(\d+)")
+_SLES_RE = re.compile(r"sles(\d+)(?:sp|\.)(\d+)")
 _KVER_PREFIX_RE = re.compile(r"^(\d+\.\d+)")
 _KERNEL_RELEASE_TAILS = ("_lustre-default", "-lustre")
 
@@ -231,7 +231,8 @@ def _kernel_release_signature(kname: str) -> str | None:
       version, so ``5.14-rhel9.5`` -> ``el9_5``.
     - SLES releases start with the service pack, 6.4.0-150700.53.66
       for SLE 15 SP7, so ``6.4-sles15sp7`` -> ``-150700.``; SP6 and
-      SP7 share the 6.4 kernel.
+      SP7 share the 6.4 kernel.  SLE 16 names its minor release the
+      same way, so ``6.12-sles16.0`` -> ``-160000.``.
     - Non-RHEL (e.g. Ubuntu) fall back to the leading ``MAJOR.MINOR``
       kernel version, so ``6.8-ubuntu2404`` -> ``6.8``.  This only
       discriminates if the target's ``kernels.available`` entries
@@ -905,8 +906,8 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
     """Hold off other fetches of this target and arch.
 
     Its kernels and variants share directories, so one lock covers them
-    all.  Only fetch takes it: a build, a deploy or a publish that uses
-    the artifacts meanwhile is not held off.
+    all.  Only fetch takes it, for the whole download; what builds or
+    deploys meanwhile is held off by artifact_lock, for the install only.
     """
     from ltvm_pkg.lustre_build import _open_staging_lock
     from ltvm_pkg.release_package import remove_stale_staging
@@ -1290,41 +1291,69 @@ def _fetch(args: argparse.Namespace) -> int:
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
 
-    # Before anything is removed or extracted: a fetch that fails must
-    # not leave a tag behind.  A base --replace removes the kernel's
-    # variants too, so their tags go with it.
-    stale_tags = [tag_file]
-    if replace and variant == "base" and tag_file.parent.is_dir():
-        same_kernel = tag_file.name.removeprefix(variant)
-        stale_tags += [
-            f for f in tag_file.parent.iterdir() if f.name.endswith(same_kernel)
-        ]
-    for f in stale_tags:
-        f.unlink(missing_ok=True)
+    # What is on disk is not this release whole: whatever completes it
+    # later, this tag must not vouch for it.
+    if missing or not replace:
+        tag_file.unlink(missing_ok=True)
 
-    # --replace: clear this kernel's artifacts so a partial or
-    # mismatched prior fetch doesn't leave stale files behind the new
-    # extraction.  Scoped to the (kernel, variant) being fetched, plus
-    # the container, which is per-target and re-extracted by this same
-    # fetch.  Wiping all of artifacts/<target>/<arch> instead destroyed
-    # every *other* kernel the user had fetched -- and that wipe was
-    # what ltvm suggested when fetching a second kernel tripped the
-    # divergence check.
-    if replace:
-        import shutil as _shutil
+    import shutil as _shutil
+
+    aside: list[Path] = []
+
+    def clear() -> None:
+        """Remove what --replace replaces: called by fetch_target once
+        the new release is unpacked and ready to move in.  It holds the
+        artifacts' lock, so this only renames (*aside*), and what that
+        leaves is deleted when it has let go.
+
+        Clears this kernel's artifacts so a partial or mismatched prior
+        fetch doesn't leave stale files behind the new extraction.
+        Scoped to the (kernel, variant) being fetched, plus the
+        container, which is per-target and re-extracted by this same
+        fetch.  Wiping all of artifacts/<target>/<arch> instead destroyed
+        every *other* kernel the user had fetched -- and that wipe was
+        what ltvm suggested when fetching a second kernel tripped the
+        divergence check.
+        """
+        if not replace:
+            return
+        # The tags first: an install that fails must not leave one
+        # behind.  A base --replace removes the kernel's variants too, so
+        # their tags go with it.
+        stale_tags = [tag_file]
+        if variant == "base" and tag_file.parent.is_dir():
+            same_kernel = tag_file.name.removeprefix(variant)
+            stale_tags += [
+                f
+                for f in tag_file.parent.iterdir()
+                if f.name.endswith(same_kernel)
+            ]
+        for f in stale_tags:
+            f.unlink(missing_ok=True)
+
+        from ltvm_pkg.release_package import set_aside
 
         for victim in _replace_scope(target, arch, fetch_kver, variant):
             if victim.exists():
                 if not use_json:
                     print(f"  Removing existing {victim}...")
-                _shutil.rmtree(victim)
+                old = set_aside(victim, target, arch, tag_root)
+                if old == victim:
+                    _shutil.rmtree(victim)
+                else:
+                    aside.append(old)
 
     if not use_json:
         print(f"Fetching {target}...")
 
     try:
         target_dir = _cli_attr("fetch_target")(
-            target, url, ARTIFACTS_DIR, arch=arch, variant=variant
+            target,
+            url,
+            ARTIFACTS_DIR,
+            arch=arch,
+            variant=variant,
+            clear=clear,
         )
         # Record the release tag so repeat fetches are instant
         if release_tag:
@@ -1347,6 +1376,9 @@ def _fetch(args: argparse.Namespace) -> int:
                 # propagate so they surface with a traceback.
                 pass
         return _error(f"Fetch failed: {e}", use_json)
+    finally:
+        for old in aside:
+            _shutil.rmtree(old, ignore_errors=True)
 
     result = {"target": target, "path": str(target_dir)}
     _output(result, use_json)
@@ -2143,6 +2175,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
     _publish_refusal and _publish_input_mismatches say what is refused.
     The manifest is uploaded alongside so ``fetch`` can verify.
     """
+    with contextlib.ExitStack() as held:
+        return _publish(args, held)
+
+
+def _publish(args: argparse.Namespace, held: contextlib.ExitStack) -> int:
+    """cmd_publish.  *held* gets the artifacts' lock, from the check of
+    their inputs until they are packed."""
     import ltvm_pkg.cli as _cli
 
     use_json = args.json
@@ -2181,6 +2220,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
             use_json,
             hint="drop one of them",
         )
+    if not dry_run:
+        from ltvm_pkg.artifact_lock import using
+
+        held.enter_context(using(tc.output_dir))
     # The kernel being published, as package_target will resolve it.
     try:
         pub_kernel, pub_kernel_dir = _resolve_kernel(
@@ -2413,6 +2456,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         )
     except Exception as e:
         return _error(f"Package failed: {e}", use_json)
+    held.close()  # an upload can take hours
 
     if no_upload:
         _output(

@@ -534,6 +534,47 @@ class TestLaunchQemuCommand:
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert "fc_nic_ips=10.77.0.100" in append
 
+    @pytest.mark.parametrize("no_ksm", [False, True])
+    def test_ksm_merges_a_forks_private_memory(self, tmp_vmdir, no_ksm):
+        vm = _make_vm(tmp_vmdir)
+        vm.fork_ram = str(tmp_vmdir / "ram")
+        vm.fork_mb = 300
+        vm.no_ksm = no_ksm
+        vm.save()
+        h = _LaunchHarness()
+        _run_launch(vm, h, incoming=True)
+        wrapped = list(host_ksm.MERGE_ALL) == h.qemu_args[:3]
+        assert wrapped is not no_ksm
+        merge = "off" if no_ksm else "on"
+        assert f",merge={merge},share=off," in " ".join(h.qemu_args)
+        # Its budget is measured, so it is never stretched by overcommit.
+        assert vm.unmerged_ram
+
+    def test_merge_all_runs_the_command(self) -> None:
+        done = subprocess.run(
+            [*host_ksm.MERGE_ALL, "echo", "a b", "c"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert done.stdout == "a b c\n"
+
+    def test_a_stopped_fork_starts_on_ram_of_its_own(self, tmp_vmdir):
+        vm = _make_vm(tmp_vmdir)
+        ram = tmp_vmdir / "ram"
+        ram.write_bytes(b"template")
+        vm.fork_ram = str(ram)
+        vm.fork_mb = 300
+        vm.save()
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        joined = " ".join(h.qemu_args)
+        assert f"memory-backend-ram,id=pc.ram,size={vm.mem}M" in joined
+        assert "memory-backend=pc.ram" in joined
+        assert str(ram) not in joined
+        assert "-incoming" not in h.qemu_args
+        assert VMInfo.load(vm.name).fork_mb == vm.mem
+
     def test_extra_nic_taps_created(self, tmp_vmdir: Path) -> None:
         """Pre-launch: each extra NIC gets an ip-tuntap-add + master + up."""
         vm = _make_vm(tmp_vmdir, name="co1-two")

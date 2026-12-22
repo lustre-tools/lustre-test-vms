@@ -1,0 +1,4 @@
+# host: macos (Darwin arm64)
+> ltvm create co1-vm rocky9 --owner golden --host-node 1
+! error: --host-node 1: this host has no NUMA node 1 with CPUs (its nodes: none)
+exit 1

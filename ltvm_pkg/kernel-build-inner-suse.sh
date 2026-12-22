@@ -37,24 +37,10 @@ BUILD=/build/kernel-src
 # shellcheck disable=SC1091
 source /input/staging/cross-compile-env.sh
 source /input/staging/kernel-config-overlay.sh
+source /input/staging/kernel-build-common.sh
 
-echo "=== kernel-build-inner-suse.sh ==="
-echo "    Jobs: ${JOBS}"
-echo "    Target arch: ${TARGET_ARCH}"
-if [[ "$CROSSING" == "1" ]]; then
-	echo "    Cross-compiling: ${HOST_ARCH} -> ${TARGET_ARCH}"
-fi
-
-# Self-heal the ccache volume (see kernel-build-inner.sh).
-if [[ -d /ccache ]]; then
-	if ! { mkdir -p /ccache/tmp && touch /ccache/.ltvm-canary; } 2>/dev/null; then
-		echo "    Resetting unreachable ccache (uid-namespace drift)"
-		find /ccache -mindepth 1 -delete 2>/dev/null || true
-		mkdir -p /ccache/tmp
-	fi
-	rm -f /ccache/.ltvm-canary
-fi
-
+print_build_header kernel-build-inner-suse.sh
+heal_ccache
 cross_ensure_toolchain
 
 echo "    GCC: $(gcc --version | head -1)"
@@ -119,27 +105,11 @@ awk -F= '/^CONFIG_/ { if (!($1 in v)) k[++n] = $1; v[$1] = $0 }
 ./scripts/kconfig/merge_config.sh -m .config /build/config.fragment \
 	2>&1 | tail -5
 
-# merge_config.sh handles most cases, but olddefconfig can turn a =y
-# back into =m; force the fragment's values in before and after it, as
-# kernel-build-inner.sh does.
-force_fragment() {
-	local line key
-	while IFS= read -r line; do
-		key="${line%%=*}"
-		if grep -q "^${key}=" .config; then
-			sed -i "s|^${key}=.*|${line}|" .config
-		elif grep -q "^# ${key} is not set" .config; then
-			sed -i "s|^# ${key} is not set|${line}|" .config
-		else
-			echo "${line}" >> .config
-		fi
-	done < /build/config.fragment
-}
-force_fragment
+# olddefconfig can turn a =y back into =m; force the fragment's values in
+# before and after it.
+force_config_fragment /build/config.fragment
 
-echo "--- Running olddefconfig..."
-make "${MAKE_ARCH_FLAGS[@]}" olddefconfig 2>&1 | tail -3
-overlay_report
+run_olddefconfig
 
 echo "--- Verifying config overrides..."
 while IFS= read -r line; do
@@ -155,75 +125,18 @@ while IFS= read -r line; do
 	echo "      wanted: $line"
 	echo "      got:    $actual"
 done < /build/config.fragment
-force_fragment
+force_config_fragment /build/config.fragment
 
 # ------------------------------------------------------------------
 # 4. Build
 # ------------------------------------------------------------------
 
-echo "=== Building ${MAKE_TARGETS} (j${JOBS}) ==="
-make "${MAKE_ARCH_FLAGS[@]}" -j"$JOBS" $MAKE_TARGETS 2>&1
-
+build_image
 echo "--- Build complete"
-
-# Save vmlinux and vmlinuz before 'make modules', which may re-link
-# vmlinux and change its build-id (see kernel-build-inner.sh).
-echo "--- Installing outputs to /output/..."
-cp vmlinux /output/vmlinux
-cp "$KERNEL_IMAGE" /output/vmlinuz
-
-echo "=== Building modules (j${JOBS}) ==="
-make "${MAKE_ARCH_FLAGS[@]}" -j"$JOBS" modules 2>&1
-
+install_image
+build_modules
 echo "--- Modules complete"
-
-echo "--- Running modules_prepare..."
-make "${MAKE_ARCH_FLAGS[@]}" modules_prepare 2>&1 | tail -3
-
-KVER=$(make "${MAKE_ARCH_FLAGS[@]}" -s kernelrelease)
-echo "    Kernel version: $KVER"
-
-BUILD_TREE=/output/build-tree
-rm -rf "$BUILD_TREE"
-mkdir -p "$BUILD_TREE"
-
-echo "--- Populating build tree (full source)..."
-rsync -a \
-	--exclude='*.o' \
-	--exclude='*.ko' \
-	--exclude='*.cmd' \
-	--exclude='.tmp_*' \
-	--exclude='vmlinux' \
-	--exclude='vmlinuz' \
-	--exclude='bzImage' \
-	--exclude='*.a' \
-	./ "$BUILD_TREE/"
-
-cp Module.symvers "$BUILD_TREE/"
-cp .config "$BUILD_TREE/"
-# The Lustre build mounts the vmlinux here, for its modules' BTF.
-ln -sfn /vmlinux "$BUILD_TREE/vmlinux"
-if [[ -d scripts ]]; then
-	rsync -a scripts/ "$BUILD_TREE/scripts/"
-fi
-if [[ -d tools/objtool ]]; then
-	rsync -a tools/objtool/ "$BUILD_TREE/tools/objtool/"
-fi
-
-echo "$KVER" > "$BUILD_TREE/kernel-version"
-
-echo "--- Installing modules..."
-MODULES_DIR=/output/modules
-rm -rf "$MODULES_DIR"
-make "${MAKE_ARCH_FLAGS[@]}" INSTALL_MOD_PATH="$MODULES_DIR" \
-	INSTALL_MOD_STRIP=1 \
-	CONFIG_MODULE_SIG_ALL= \
-	modules_install 2>&1 | tail -5
-find "$MODULES_DIR" -maxdepth 3 \( -name build -o -name source \) -type l -exec rm -f {} +
-echo "    Modules: $(du -sh "$MODULES_DIR" | cut -f1)"
-
-echo "=== Kernel build complete ==="
-echo "    vmlinux: $(du -h /output/vmlinux | cut -f1)"
-echo "    vmlinuz: $(du -h /output/vmlinuz | cut -f1)"
-echo "    build-tree: $(du -sh "$BUILD_TREE" | cut -f1)"
-echo "    modules: $(du -sh "$MODULES_DIR" | cut -f1)"
+prepare_modules
+populate_build_tree
+install_modules
+print_build_summary

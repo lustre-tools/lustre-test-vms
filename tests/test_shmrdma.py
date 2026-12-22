@@ -3326,10 +3326,14 @@ def real_daemon(tmp_path: Path) -> Iterator[Path]:
         stderr=subprocess.DEVNULL,
     )
     ctl = tmp_path / "r.sock.ctl"
+    # bind() makes the file before listen(): wait for a connection.
     for _ in range(100):
-        if ctl.exists():
-            break
-        time.sleep(0.05)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.connect(str(ctl))
+                break
+            except OSError:
+                time.sleep(0.05)
     yield ctl
     proc.terminate()
     proc.wait(5)

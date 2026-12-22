@@ -799,7 +799,10 @@ class TestRestore:
         vms, _m, host = self._setup(fake, monkeypatch)
         fake.fail["load"] = qmp.SnapshotQmpError({"co1-b": "QEMU exited"})
         manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
-        with pytest.raises(ms.SnapshotError, match="nodes are stopped"):
+        with pytest.raises(
+            ms.SnapshotError,
+            match="after applying snapshot disks, the nodes are stopped",
+        ):
             ms.restore(manifest, vms)
         kills = [c for c in host.calls if c[0] == "kill"]
         assert len(kills) == 4
@@ -1164,6 +1167,16 @@ def test_interrupted_restore_copy_leaves_original_disk(
         ms._put_back(tmp_path / "saved", disk, sparse=True)
     assert disk.read_bytes() == b"original"
     assert list(tmp_path.iterdir()) == [disk]
+
+
+def test_a_qemu_that_does_not_run_has_no_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "qemu"
+    binary.write_text("#!/bin/sh\necho QEMU emulator version 9.2.2\nexit 3\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(ms, "qemu_binary_for_arch", lambda arch: str(binary))
+    assert ms.qemu_build("x86_64") == "unknown (exit status 3)"
 
 
 @pytest.mark.skipif(

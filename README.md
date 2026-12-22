@@ -978,14 +978,21 @@ A `--timewarp` queue forks its jobs too, from templates of its own
 forking off.
 
 A queue uses ordinary VMs on hosts that fail the capability check
-and for jobs that need failover, ZFS, custom devices, reboots or a
-shared network. It explains the fallback once. `--dry-run` shows
+and for jobs whose VMs a fork cannot stand in for: failover pairs, ZFS,
+NVMe or protection information disks, extra NICs, IPv6 and a shared
+network. Any suite can fork, those that format, mount or reboot nodes
+for themselves included. The queue explains the fallback once. `--dry-run` shows
 which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
 queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
 queue keeps its saved setting unless given `--no-fork`. Standalone
 `ltvm suite run` continues to run on the VM or cluster you supply.
 
-On a cold queue, eligible jobs wait for their mounted template.
+Single VM shapes with only a few jobs share one base template, which has
+Lustre deployed but not mounted and the disks of every shape. Each of
+their jobs mounts its own layout, so `lsblk` there shows disks the
+job does not use.
+
+On a cold queue, eligible jobs wait for their template.
 The queue builds the needed templates in parallel within its VM and
 cluster limits and reserves each source's full RAM, ordinary disks
 and the additional template files. Once the template is ready,
@@ -999,14 +1006,17 @@ SSH forwarding port.
 
 A worker's clocks resume at the values its template was saved with, so
 its uptime starts there. The wall clock is then set to the host's
-before the job starts, to within about a second. Lustre 2.15.52 to
-2.16.54 could evict clients at that step, so there the wall clock keeps
-running from the time the template was saved.
+before the job starts, to within about a second. Where Lustre has a
+`ping_interval` parameter, the step waits about 2 seconds for client
+pings, so the server does not evict them for the time they were saved.
+
+KSM merges the memory a fork has written, unless the queue was given
+`--no-ksm`. Pages it has not written stay shared with the template.
 
 One thing differs in a forked guest. It boots without `init_on_free=1`,
-which ordinary VMs get on a host with KSM, because KSM does not merge
-its memory. So a test that reads freed memory may see its old contents
-in a fork and zeroes in an ordinary VM.
+which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
+and saves little memory. So a test that reads freed memory may see its
+old contents in a fork and zeroes in an ordinary VM.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,
@@ -1058,6 +1068,12 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
                               # its current machines; target if set
 ltvm suite queue --status     # every queue running on this host
 ```
+
+A queue strips the debug info from the modules it deploys to its own
+machines, forked or not. Tests that reload Lustre would otherwise keep
+about 300 MB of module files in each guest's page cache. The staging and
+the build tree keep theirs, which is what crash analysis reads.
+`ltvm deploy-lustre` by itself does not strip.
 
 ### Chasing a flaky subtest: suite flake
 

@@ -67,6 +67,12 @@ def name_of(backend: str) -> str:
     return backend or "native"
 
 
+def node_option(backend: str) -> str | None:
+    """The --backend a cluster passes to its nodes' creates; None where
+    each would choose the same without it."""
+    return name_of(backend) if backend or whpx.site_default() else None
+
+
 # -- checks before a create ----------------------------------------------
 
 

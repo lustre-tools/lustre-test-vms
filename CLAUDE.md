@@ -427,9 +427,11 @@ Two layers of config go on top of the base config:
   it to the kernel's own config.
 
 The four inner scripts share the overlay logic through
-`targets/common/kernel-config-overlay.sh`, staged beside them with
-`cross-compile-env.sh`.  The overlay, its helper and the whiteouts are
-all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
+`targets/common/kernel-config-overlay.sh`, and the build steps that are
+the same for every family (forcing the fragment, the make runs, filling
+`/output`) through `targets/common/kernel-build-common.sh`, both staged
+beside them with `cross-compile-env.sh`.  The overlay, these helpers and
+the whiteouts are all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
 with a Rocky-vault fallback for older minors.
 
 The container's tar and `rsync -a` run as container root and keep a
@@ -728,6 +730,20 @@ SUSE paths stay in `targets/opensuse156/` (`setup-suse.sh` replaces
 build container points `CONFIG_SITE` at SUSE's site-config, the
 counterpart of EL's `/usr/share/config.site`, so Lustre installs under
 `/usr/lib64` there too, the path SLES's own Lustre packages use.
+
+**SLES 16** (`opensuse160`, kernel `6.12-sles16.0`, client, x86_64
+only) is the same build on a Leap 16.0 userspace, which differs from
+15.6 in ways kept inside `targets/opensuse160/`: the kernel is built
+with GCC 13 (`GCC_VERSION` in SUSE's rpm/config.sh; Leap 16's gcc is
+15), linked first on the container's PATH; site-config's file is
+`<arch>-pc-linux-gnu`; there is no rc-local generator, so the image
+has an `ltvm-rc-local.service`; PAM's and sudo's files live in
+/usr/lib/pam.d and /usr/etc, so `setup-ssh.sh` gets /etc copies; and
+Whamcloud's sles16 e2fsprogs RPMs carry /lib64 and /sbin links that
+collide on the merged /usr, so the target installs them with `rpm
+--excludepath` through its own `install-e2fsprogs-wc.sh`.  Its kernel
+installs modules under the container kmod's `/usr/lib/modules`, which
+`_move_usr_lib_modules` puts back at `modules/lib/modules`.
 
 ## ZFS
 
@@ -1032,12 +1048,12 @@ io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
 petabyte free.  Admission is host wide
 ([ltvm_pkg/disk_reserve.py](ltvm_pkg/disk_reserve.py)): under one flock
 (`disk-admit.lock` in the queue registry) each admitter subtracts every
-live reservation on the host, each queue's and each create's, then
-writes its own (a `d-*.json` it holds locked while it lives).  `cluster
-create` reserves the whole cluster before any node, so each node's
-create finds its VM reserved and adds nothing.  A reservation outlives
-its owner while one of its VMs runs, and is removed once none of its
-VMs exist.  What a VM's files hold is subtracted from its reservation,
+live reservation on the filesystems its own disks go on, each queue's
+and each create's, then writes its own (a `d-*.json` it holds locked
+while it lives).  `cluster create` reserves the whole cluster before any
+node, so each node's create finds its VM reserved and adds nothing.  A
+reservation outlives its owner while one of its VMs runs, and is removed
+once none of its VMs exist.  What a VM's files hold is subtracted from its reservation,
 and a file or VM listed twice counts once.
 
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
@@ -2519,6 +2535,32 @@ pending jobs. Timewarp jobs fork as well: the template is mounted in
 ordinary time and each worker loads its own clock module. The create
 options in the template key keep timewarp and ordinary templates apart.
 
+A job's VMs decide whether it can fork (`suite_fork.job_problem`), not
+what its suite does: in an ordinary run auster also mounts Lustre
+before the suite starts, and a suite that formats, reboots or power
+cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
+own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
+that a fork's timing breaks, with why.
+
+Jobs of every suite share a template when their shape, mount environment
+and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the
+template's mount is auster's own, made before any suite runs, and the
+suite's setup, `MOUNT_2` and SLOW come from the forked job.
+A run on a forked or kept mount also gets the variables auster's setup
+exported when it mounted (`suite_run.MOUNT_EXPORTS`), since a suite
+inherits them: without `ost2_FSTRIM` its first start of ost2 trims it,
+which hid a race in conf-sanity 71a.
+
+Single VM shapes with one to three jobs each (`BASE_MAX_JOBS`) fork an
+unmounted base template instead (`suite_fork.use_bases`), when at least
+two such shapes have the same node. It has the disks of every shape
+(`suite_shape.base_spec`). They are blank and of one size, so a shape
+takes the first of them and its targets have the device names of an
+ordinary VM. The rest are the fork's `spare_disks`; a shape with bigger
+disks grows them all. Each job writes its own `cfg/local.sh` and
+mounts, as on a new VM, which takes about 20 s longer than a mounted
+fork, where a mounted template takes about a minute to build.
+
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own
 `staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and
@@ -2774,7 +2816,8 @@ published as free at once (`DiskWatch.unreserve`).  A bisect round
 whose jobs all finished during a 4 minute disk wait used to make,
 deploy and destroy the second VM anyway.  The room is the host's:
 `admit` holds the host lock (`disk_reserve`), counts every other
-queue's and create's reservation, and publishes the queue's counted
+queue's and create's reservation on the filesystems the new machine
+uses, and publishes the queue's counted
 machines as its own; the tick refreshes it.  The floor is `--disk-floor`,
 else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
 assumes where the VM dir is.  The watcher's thread looks every 10 s
@@ -3700,6 +3743,18 @@ takes its scratch directories with `_scratch`, not
 before to pick a number, and five calls per test made setup quadratic:
 most of the suite's time.
 
+`tests/goldens/` pins what a launch, a memory snapshot, a fork and a
+failover do to the host: QEMU's argv in order, the QMP commands, signals
+and host commands.  [tests/golden_host.py](tests/golden_host.py) is the simulated
+Linux or macOS host they run on.  The order of QEMU's devices decides
+the guest's PCI addresses, so a changed golden is a behaviour change.
+When it is meant, regenerate and review the diff in the same commit:
+
+```bash
+LTVM_UPDATE_GOLDENS=1 uv run pytest --no-cov \
+	tests/test_launch_goldens.py tests/test_qmp_goldens.py
+```
+
 `make test` and `make test-fast` run the suite in parallel
 (pytest-xdist, up to eight workers: about 20 s, against a minute
 serially), and so does CI.  Each worker collects the whole suite
@@ -3820,13 +3875,15 @@ Admission runs under `.admit` in the same directory.  A directory this
 user cannot use falls back, with a warning, to a per-user one in the
 cache dir.  A build registers as waiting, waits `SETTLE_SECONDS` so
 builds started together see each other, then asks `plan` for jobs: its
-fair share of `[build] max_jobs` (default the usable CPUs) among the
-builds running and waiting, at least `min_jobs` (4), at most
-`max_jobs_per_build` (default all) and the jobs free; and memory, where
+fair share of `[build] max_jobs` (default the usable CPUs, or in a slot
+`build release` pins, all its slots' CPUs together, which it passes in
+`LTVM_BUILD_RUN_CPUS`) among the builds running and waiting, at least
+`min_jobs` (4), at most `max_jobs_per_build` (default `max_jobs` when
+that is set, else the usable CPUs) and the jobs free; and memory, where
 MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
 N%) less the charges of the running builds must hold `base +
-jobs * job_mb` (`job_mb` 512; base 1 GiB, 3 GiB for a kernel).  Running
-builds count at their whole charge although part of it is already out
+jobs * job_mb` (`job_mb` 512; base 1 GiB, 6 GiB for a kernel, whose
+pahole alone passed 5 GiB).  Running builds count at their whole charge although part of it is already out
 of MemAvailable, which errs towards fewer builds, never more.  A build
 alone always runs, at -j1 at worst; otherwise one that cannot get
 `min_jobs` waits, printing who holds what every ten minutes.  `--jobs`
@@ -3838,7 +3895,9 @@ memory_limit = off` drops them; so does a podman without the memory
 cgroup controller), and an `--entrypoint` that runs the build under a
 bash that turns a failure after an OOM kill in its own cgroup into exit
 137: the kernel usually kills one cc1 and make then exits 2.
-`Slot.run` runs a 137 once more at half the jobs under the same limit.
+`Slot.run` runs a 137 once more at half the jobs and, under a limit, at
+up to twice that limit, as far as MemAvailable (on macOS the podman
+machine's memory) less the reserve and the other builds' charges has it.
 Not covered: a holder killed with SIGKILL frees its slot while its
 container runs on, and a local user can hold `.admit` or plant slots to
 stall others' builds.
@@ -3884,6 +3943,27 @@ without ZFS, which on a tree a ZFS queue shared reconfigured away the
 ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
 ZFS takes a staging built with it (it has ldiskfs too).
 
+What `ltvm target fetch` replaces has a lock of its own,
+`artifacts/.use-<target>-<arch>.lock` ([ltvm_pkg/artifact_lock.py](ltvm_pkg/artifact_lock.py),
+which also gives the order of all these locks).  Fetch downloads and
+unpacks everything and loads the container first, then holds it
+exclusive while it tags the container, renames aside what `--replace`
+replaces and installs the files, so until then the old release is whole.
+What it renamed aside it deletes after the lock; the next fetch removes
+what an interrupted delete left.  (An
+archive saved by name moves the tag as it loads, so that one loads under
+the lock, with a time limit.)  Whatever reads or builds into
+`artifacts/<target>/<arch>` holds it shared: the kernel, ZFS, MOFED,
+kfabric, Lustre, image and container builds (`build all` from its first
+step to its last, `build release` per target and kernel), `make
+install`, the timewarp module build, publish until it has packed,
+export, a deploy that streams a bundled Lustre or a ZFS, and `create`
+from choosing the kernel until the VM's record names it.  A new command that does either
+must take it (`using`, or `@uses_artifacts`).  Shared holders do not
+hold each other off, so it is no protection between two builds, nor
+between a build and `ltvm clean`.  A fetch can wait an hour for a
+kernel build; it names the holder and says so again every five minutes.
+
 Copying a staging tree into a VM only adds and replaces.  Beyond the
 modules and the wildcard-installed test files, each deploy records what
 it installed in the guest's `/var/lib/ltvm/deployed-files`
@@ -3894,8 +3974,9 @@ record yet has nothing removed by it.
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
 `ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
-artifacts dir, with no lock and nothing written there: on a shared host
-or in a Patch Watcher run that dir is read-only.  It used to look under
+artifacts dir, with nothing written there but the lock file below: on a
+shared host or in a Patch Watcher run that dir is read-only, and a
+deploy there goes on without the lock.  It used to look under
 the target's default kernel whatever the VM booted, and to mirror the
 snapshot into a staging dir beneath itself, which failed with EROFS.
 With no bundle for the VM's kernel it falls back to the current

@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from . import kernel_store, release_package, shmrdma
+from . import artifact_lock, kernel_store, release_package, shmrdma
 from .target_config import TargetConfig
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo
 from .zfs_build import user_cache_root
@@ -58,7 +58,7 @@ def check_platform(target: str, arch: str) -> None:
     ):
         raise RuntimeError(
             "--timewarp requires an x86_64 Rocky 8/9/10, Debian 13, "
-            "mainline or Ubuntu 26.04 server guest"
+            "mainline or Ubuntu 26.04 server KVM guest"
         )
 
 
@@ -151,7 +151,8 @@ def build(vm: VMInfo) -> Path:
 def payload(vm: VMInfo, script: str) -> str:
     """One launch over the suite runner's existing text ssh transport."""
     try:
-        module = build(vm)
+        with artifact_lock.using(Path(vm.kernel)):
+            module = build(vm)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as archive:
             archive.add(module, arcname=module.name)

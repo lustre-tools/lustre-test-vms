@@ -294,6 +294,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
 # meant to skip, and 2 is the default VM's own.
 MDT_NEED = "mdts>=4"
 MAX_MDTS = 4
+BASE_OSTS = 8
 
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
@@ -807,6 +808,22 @@ def single_disks(shape: dict[str, Any]) -> tuple[int, int]:
     fs2 = int(shape.get("fs2") or 0)
     mdt = shape["mdts"] + int(shape.get("mgs") or 0) + fs2
     return mdt, shape["osts"] + 2 * fs2
+
+
+def base_spec(shape: dict[str, Any]) -> dict[str, Any]:
+    """The VM a base fork template of *shape* is made from: its node with
+    the most disks any shape uses.  All are blank and of one size, and a
+    shape takes the first single_disks() of them, so its targets have the
+    device names of an ordinary VM."""
+    return {
+        **shape,
+        "mdts": MAX_MDTS,
+        "osts": BASE_OSTS,
+        "mgs": 1,
+        "fs2": 1,
+        "slow": 0,
+        "disk": "",
+    }
 
 
 def single_env(shape: dict[str, Any]) -> list[str]:

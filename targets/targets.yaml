@@ -346,6 +346,25 @@ targets:
     os_name: opensuse-leap
     os_version: '15.6'
     status: experimental
+  # SLES 16 client: Leap 16.0 userspace with SLES 16's kernel, from
+  # SUSE's release tags as for opensuse156.  x86_64 only for now.
+  opensuse160:
+    configure_args:
+    - --enable-mpitests=/usr/lib64/mpi/gcc/openmpi4/bin/mpicc
+    container_image: registry.opensuse.org/opensuse/leap:16.0
+    kernel_suse_source: https://github.com/SUSE
+    kernels:
+      available:
+      - 6.12-sles16.0
+      config:
+        CONFIG_XEN_PVH: y
+      default: 6.12-sles16.0
+    lustre:
+      mode: client
+    os_family: suse
+    os_name: opensuse-leap
+    os_version: '16.0'
+    status: experimental
   ubuntu2404:
     container_image: docker.io/library/ubuntu:24.04
     kernel_deb_source: linux-source-6.8.0

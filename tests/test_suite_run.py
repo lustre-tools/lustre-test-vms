@@ -17,7 +17,12 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import suite_run, suite_trim
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNotFound, VMNotFound
+from ltvm_pkg.vm_state import (
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+)
 from tests.host_marks import needs_gnu_sed
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
@@ -213,11 +218,72 @@ class TestRunScript:
         )
         first = (tmp_path / "out").read_text().splitlines()[0]
         assert first == (
+            f". {d}/exports.sh names {d}/exports.names; "
             f"setup_if_needed; . {d}/state.sh {d}/state.start; "
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi; "
             f". {d}/drop-cache.sh {d}/drop-cache; exit 0"
         )
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+
+    def test_a_run_on_a_kept_mount_inherits_what_setup_exported(
+        self, tmp_path: Path
+    ) -> None:
+        # conf-sanity 71a raced differently on a fork: with ost2_FSTRIM
+        # unset, the first start of ost2 trims it.
+        (tmp_path / "h").write_text(
+            suite_run.MOUNT_EXPORTS_HOOK.replace(
+                suite_run.MOUNT_EXPORTS, str(tmp_path / "saved")
+            )
+        )
+        setup = (
+            "set -e; export OLD=1 HOST=template; . ./h names n; "
+            "export ost1_FSTRIM=yes mds1_opt='-o a,b  c' EMPTY= HOST=x\n"
+            "export LINES2=$'a\\nb' svc=setup; declare -ax ARR=(1 2)\n"
+            ". ./h save n"
+        )
+        run = (
+            "set -e; export svc=own; plain=1; . ./h load; "
+            "bash -c 'for v in OLD HOST ost1_FSTRIM mds1_opt EMPTY LINES2 "
+            'svc ARR ltvm_name; do printf "%s=%q\\n" $v "${!v-unset}"; '
+            "done'"
+        )
+        env = {"PATH": "/usr/bin:/bin"}
+        subprocess.run(["bash", "-c", setup], cwd=tmp_path, env=env, check=True)
+        out = subprocess.run(
+            ["bash", "-c", run],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        assert out == [
+            "OLD=unset",
+            "HOST=unset",
+            "ost1_FSTRIM=yes",
+            r"mds1_opt=-o\ a\,b\ \ c",
+            "EMPTY=''",
+            r"LINES2=$'a\nb'",
+            "svc=own",
+            "ARR=unset",
+            "ltvm_name=unset",
+        ]
+
+    def test_a_mount_without_its_exports_is_not_reused(self) -> None:
+        need = f"[[ -r {suite_run.MOUNT_EXPORTS} ]] &&\n"
+        for fork_mount in (None, "export mds1_dev=x\n"):
+            assert need in suite_run.run_script(
+                RID,
+                "/usr/lib64/lustre",
+                "sanity",
+                reuse=True,
+                fork_mount=fork_mount,
+            )
+        # It is made only where the suite runs, and a fork checks the
+        # mount on every client.
+        assert suite_run.MOUNT_EXPORTS not in suite_run.REUSE_CHECK
 
     def test_fork_reuses_the_checked_mount(self) -> None:
         exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
@@ -355,7 +421,9 @@ class TestRunScript:
         assert check < cleanup < auster
         assert lines[cleanup].lstrip().startswith("{ echo no >")
         # the check sees the suite's environment
-        assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
+        assert any(
+            x.lstrip().startswith("SHARED_KEY=true bash -c") for x in lines
+        )
 
     @pytest.mark.parametrize(
         "kw",
@@ -898,6 +966,30 @@ class TestClassify:
             {"co2-mds": "x", "co2-oss": "y"},
         )
         assert s.rebooted == ["co2-oss"]
+
+    def test_a_forked_node_is_powered_by_its_guests_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The guests of a cluster fork keep the template's names.
+        for node, guest in (("vf1-c1", "t-c1"), ("vf1-mds", "t-mds")):
+            VMInfo(
+                node, "10.77.0.100", fork_ram="ram", fork_hostname=guest
+            ).save()
+
+        def ssh(node: str, command: str, **kw: Any) -> Any:
+            out = "9000\nnew\n"
+            if node == "vf1-c1":
+                out = (
+                    "node\t2000\t9000\tc\npower\t1500\tt-mds\n"
+                    f"run\t{RID}\t\t1\t1000\t\tvf1-c1=c vf1-mds=old\n"
+                )
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        t = suite_run.SuiteTarget(
+            "vf1", "cluster", "vf1-c1", ["vf1-c1", "vf1-mds"]
+        )
+        assert suite_run.query(t, RID)[0].rebooted == []
 
     def test_power_lines_count_from_the_start_of_the_run(self) -> None:
         out = (

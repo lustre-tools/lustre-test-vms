@@ -1,0 +1,7 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden --shmrdma
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+! error: cannot snapshot:
+!   co1-vm: a shmrdma device (vhost-user, state in shmrdmad)
+exit 1

@@ -1,0 +1,51 @@
+# host: linux
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+> ltvm cluster snapshot co2 t1
+qmp co2-mds query-status
+qmp co2-oss query-status
+qmp co2-c1 query-status
+qmp co2-mds-fo query-status
+qmp co2-mds query-version
+qmp co2-oss query-version
+qmp co2-c1 query-version
+qmp co2-mds-fo query-version
+qmp co2-mds query-migrate-capabilities
+qmp co2-oss query-migrate-capabilities
+qmp co2-c1 query-migrate-capabilities
+qmp co2-mds-fo query-migrate-capabilities
+qmp co2-mds stop
+qmp co2-oss stop
+qmp co2-c1 stop
+qmp co2-mds-fo stop
+qmp co2-mds blockdev-snapshot-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+qmp co2-oss blockdev-snapshot-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+qmp co2-c1 blockdev-snapshot-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+qmp co2-mds-fo blockdev-snapshot-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co2-mds-disk1.img @ROOT@/snapshots/cluster-co2/.t1.partial/co2-mds-disk1.img
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co2-oss-disk1.img @ROOT@/snapshots/cluster-co2/.t1.partial/co2-oss-disk1.img
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co2-oss-disk2.img @ROOT@/snapshots/cluster-co2/.t1.partial/co2-oss-disk2.img
+qmp co2-mds migrate-set-parameters {"max-bandwidth": 10737418240, "multifd-channels": 4}
+qmp co2-mds migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-mds migrate {"uri": "file:@ROOT@/snapshots/cluster-co2/.t1.partial/co2-mds.ram"}
+qmp co2-mds query-migrate
+qmp co2-mds query-migrate
+qmp co2-oss migrate-set-parameters {"max-bandwidth": 10737418240, "multifd-channels": 4}
+qmp co2-oss migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-oss migrate {"uri": "file:@ROOT@/snapshots/cluster-co2/.t1.partial/co2-oss.ram"}
+qmp co2-oss query-migrate
+qmp co2-oss query-migrate
+qmp co2-c1 migrate-set-parameters {"max-bandwidth": 10737418240, "multifd-channels": 4}
+qmp co2-c1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-c1 migrate {"uri": "file:@ROOT@/snapshots/cluster-co2/.t1.partial/co2-c1.ram"}
+qmp co2-c1 query-migrate
+qmp co2-c1 query-migrate
+qmp co2-mds-fo migrate-set-parameters {"max-bandwidth": 10737418240, "multifd-channels": 4}
+qmp co2-mds-fo migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co2-mds-fo migrate {"uri": "file:@ROOT@/snapshots/cluster-co2/.t1.partial/co2-mds-fo.ram"}
+qmp co2-mds-fo query-migrate
+qmp co2-mds-fo query-migrate
+qmp co2-mds cont
+qmp co2-oss cont
+qmp co2-c1 cont
+qmp co2-mds-fo cont
+exit 0

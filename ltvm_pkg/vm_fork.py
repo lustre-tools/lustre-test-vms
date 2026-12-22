@@ -57,31 +57,65 @@ behind_ns = int(sys.argv[1])
 ping_was = sys.argv[2]
 ping = Path('/sys/fs/lustre/ping_interval')
 floor = Path('/sys/module/ptlrpc/parameters/ldlm_enqueue_min')
+multiplier = ping.with_name('evict_multiplier')
+
+
+def restart_stats():
+    # They print their age in wall time, which the step made longer than
+    # the guest's uptime.
+    for root in ('/sys/kernel/debug/lustre', '/proc/fs/lustre'):
+        for path in Path(root).rglob('*stats'):
+            try:
+                if 'elapsed_time' in path.read_text():
+                    path.write_text('clear')
+            except (OSError, UnicodeDecodeError):
+                pass
 
 
 def step():
     if behind_ns > 0:
-        now = time.time_ns()
-        time.clock_settime_ns(time.CLOCK_REALTIME, now + behind_ns)
+        # Python 3.6 has no clock_settime_ns.
+        time.clock_settime(time.CLOCK_REALTIME, time.time() + behind_ns / 1e9)
+        restart_stats()
 
 
 if not ping_was:
+    # The server gives late clients three ping intervals before it evicts.
     step()
-elif not ping.with_name('evict_multiplier').exists():
+else:
     # Lustre keeps export deadlines in wall time, and the first request
-    # after a step can evict every other export. Have the pings that arrive
-    # before the step extend the deadlines past it.
-    was = floor.read_text()
-    floor.write_text(str(max(behind_ns, 0) // 10**9 + 1 + int(was)))
+    # after a step can evict every other export. Newer servers fix the
+    # deadline at each ping, so the pings must come before the step. With a
+    # multiplier they work it out at each check, so the pings must follow it.
+    at_check = multiplier.exists()
+    limit = multiplier if at_check else floor
+    was = limit.read_text()
+    limit.write_text(str(max(behind_ns, 0) // 10**9 + 1 + int(was)))
     try:
+        if at_check:
+            step()
         time.sleep(2.2)
-        step()
+        if not at_check:
+            step()
     finally:
-        floor.write_text(was)
+        limit.write_text(was)
 if ping_was:
     ping.write_text(ping_was)
 """.lstrip()
-_GUEST = r"""
+# A cluster fork's nodes each have a management segment of their own, all
+# with the same subnet.  Software that picks interfaces by subnet (Open MPI)
+# takes it for a shared one and hangs, so route the peers' management
+# addresses over the segment they do share.
+_ROUTES = r"""
+#!/bin/bash
+sed -n 's/^10\.77\.0\.\([0-9]*\)[[:space:]].*/\1/p' /etc/hosts |
+while read -r node; do
+	[[ $(ip -4 -o addr show dev eth0) == *" 10.78.0.$node/"* ]] ||
+		ip route replace "10.78.0.$node" via "10.77.0.$node" dev eth1
+done
+""".lstrip()
+_GUEST = (
+    r"""
 #!/bin/bash
 set -euo pipefail
 exec 3<>/dev/virtio-ports/org.ltvm.fork
@@ -108,6 +142,21 @@ if [[ -e $ping_param ]]; then
 	ping_was=$(< "$ping_param")
 	echo 1 > "$ping_param"
 	sleep "$((ping_was + 1))"
+fi
+if grep -q ' fc_ip=10\.78\.' /proc/cmdline; then
+	cat > /usr/local/sbin/ltvm-fork-routes <<'EOF'
+@ROUTES@EOF
+	chmod 755 /usr/local/sbin/ltvm-fork-routes
+	cat > /etc/systemd/system/ltvm-fork-routes.service <<'EOF'
+[Unit]
+After=rc-local.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ltvm-fork-routes
+[Install]
+WantedBy=multi-user.target
+EOF
+	systemctl enable --quiet --now ltvm-fork-routes.service
 fi
 sync
 printf 'QUIESCED\n' >&3
@@ -159,12 +208,17 @@ if [[ $name != - ]]; then
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
+# A power cut must not lose the key the host is about to pin.
+sync -f /etc
 wait "$clock"
 start_ssh
 printf 'HOSTKEY ' >&3
 cat /etc/ssh/ssh_host_ed25519_key.pub >&3
 printf 'READY\n' >&3
-""".lstrip().replace("@CLOCK@", _CLOCK)
+""".lstrip()
+    .replace("@CLOCK@", _CLOCK)
+    .replace("@ROUTES@", _ROUTES)
+)
 
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -492,6 +546,21 @@ def template_id(key: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class Layout:
+    mdts: int
+    osts: int
+    disk_size: int
+
+
+def _grow_disks(vm: VMInfo) -> None:
+    # The guest drops a disk's old size when the device tells it.
+    for n in range(1, len(vm.disk_paths()) + 1):
+        mem_snapshot_qmp.default_qmp(
+            vm, "block_resize", {"device": f"disk{n}", "size": vm.disk_size}
+        )
+
+
 @dataclass
 class Template:
     path: Path
@@ -551,9 +620,21 @@ class Template:
         owner: str,
         link: Path | None,
         budget: int,
+        layout: Layout | None = None,
     ) -> VMInfo:
         disk = (self.path / source.name / ROOT).stat()
         mac = bytes([2]) + os.urandom(5)
+        if layout is not None:
+            spare = len(source.disk_paths()) - layout.mdts - layout.osts
+            if spare < 0 or layout.disk_size < source.disk_size:
+                raise ValueError(f"{source.name} cannot hold {layout}")
+            source = replace(
+                source,
+                mdt_disks=layout.mdts,
+                ost_disks=layout.osts,
+                spare_disks=spare,
+                disk_size=layout.disk_size,
+            )
         return replace(
             source,
             name=name,
@@ -566,6 +647,7 @@ class Template:
             last_boot=0,
             pin_cpus="",
             l3_cpus="",
+            no_ksm="--no-ksm" in self.key.get("create", []),
             fork_ram=str(self.path / source.name / RAM),
             fork_mb=budget,
             fork_network=str(link) if link else "",
@@ -579,7 +661,10 @@ class Template:
         wait: int,
         *,
         start_nodes: contextlib.AbstractContextManager[object] | None = None,
+        layout: Layout | None = None,
     ) -> list[VMInfo]:
+        """*layout* gives a fork of an unmounted template its own targets,
+        on the first of the template's disks."""
         for source in self.sources:
             _check_layout(source)
         with contextlib.ExitStack() as stack:
@@ -592,7 +677,7 @@ class Template:
                 for src in self.sources
             }
             vms = [
-                self._worker(src, names[src.name], owner, link, budget)
+                self._worker(src, names[src.name], owner, link, budget, layout)
                 for src, budget in zip(self.sources, self.budgets, strict=True)
             ]
             record = (
@@ -655,6 +740,10 @@ class Template:
             with start_nodes or contextlib.nullcontext():
                 _parallel(vms, load)
             mem_snapshot_qmp.resume_all(vms)
+            if layout is not None:
+                for vm, source in zip(vms, self.sources, strict=True):
+                    if vm.disk_size != source.disk_size:
+                        _grow_disks(vm)
             _parallel(vms, _identify)
             return vms
 

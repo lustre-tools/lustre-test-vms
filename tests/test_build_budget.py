@@ -179,6 +179,29 @@ class TestSettings:
         assert s.memory_limit
         assert s.slots == bb.DEFAULT_SLOTS
 
+    def test_pinned_release_slots_share_all_their_cpus(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Each slot sees 16 CPUs of the run's 64: with three builds
+        running, the fourth still gets its own 16."""
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 16)
+        monkeypatch.setenv("LTVM_BUILD_RUN_CPUS", "64")
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build) == (64, 16)
+        alone = bb.plan(s, base_mb=1024, avail_mb=None, others=[])
+        assert alone is not None and alone.jobs == 16
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[_running(16)] * 3)
+        assert g is not None and g.jobs == 16
+
+    def test_explicit_max_jobs_wins_over_a_release_run(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 16)
+        monkeypatch.setenv("LTVM_BUILD_RUN_CPUS", "64")
+        self._conf(tmp_path, "[build]\nmax_jobs = 24\n", monkeypatch)
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build) == (24, 24)
+
     def test_reserve_bounds(self, monkeypatch) -> None:
         monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 4000})
         assert bb.settings().reserve_mb == 1024
@@ -461,11 +484,90 @@ class TestOomRetry:
         run, seen = self._runner([bb.OOM_EXIT, 0])
         assert slot.run(["podman", "run", "img"], run).returncode == 0
         assert "JOBS=16" in seen[0] and "JOBS=8" in seen[1]
-        # the limit stays: each job gets twice the memory
+        # no recharge: the limit stays and each job gets twice the memory
         assert seen[1][seen[1].index("--memory") + 1] == "9216m"
         assert "ran out of its 9216 MB memory limit at -j16" in (
             capsys.readouterr().out
         )
+
+    def _limited_slot(self, monkeypatch, tmp_path: Path, info: dict):
+        monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "slots"))
+        monkeypatch.setattr(bb, "podman_limits_memory", lambda: True)
+        monkeypatch.setattr(bb, "_meminfo", lambda: info)
+        return bb.slot("kernel", want=4)
+
+    def test_a_kernels_limit_has_room_for_pahole(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """One pahole reached 5.1 GB; the limit at -j4 was 5120 MB."""
+        with self._limited_slot(monkeypatch, tmp_path, {}) as s:
+            assert s.mem_mb >= 5120 + 2048
+        assert bb.BASE_MB["kernel"] > 5120
+
+    @pytest.mark.parametrize(
+        ("avail", "limit"), [(64 * 1024, 16384), (12 * 1024, 11264)]
+    )
+    def test_retry_raises_the_limit_within_what_is_free(
+        self, monkeypatch, tmp_path: Path, avail: int, limit: int, capsys
+    ) -> None:
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        info = {"MemAvailable": avail}
+        with self._limited_slot(monkeypatch, tmp_path, info) as s:
+            assert s.mem_mb == 8192
+            assert s.run(["podman", "run", "img"], run).returncode == 0
+            [h] = bb.live_slots(tmp_path / "slots")
+            assert (h.jobs, h.mem_mb) == (2, limit)
+        assert "JOBS=2" in seen[1]
+        assert seen[1][seen[1].index("--memory") + 1] == f"{limit}m"
+        assert f"at -j2 with {limit} MB" in capsys.readouterr().out
+
+    def test_retry_leaves_other_builds_their_memory(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        info = {"MemAvailable": 24 * 1024}
+        with self._limited_slot(monkeypatch, tmp_path, info) as s:
+            monkeypatch.setattr(
+                bb, "live_slots", lambda d, own=None: [_running(8, 12 * 1024)]
+            )
+            s.run(["podman", "run", "img"], run)
+        assert seen[1][seen[1].index("--memory") + 1] == "11264m"
+
+    def test_retry_on_macos_goes_by_the_podman_machine(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        monkeypatch.setattr(
+            bb, "_podman_host", lambda: {"memTotal": 12 * 1024**3}
+        )
+        with self._limited_slot(monkeypatch, tmp_path, {}) as s:
+            s.run(["podman", "run", "img"], run)
+        assert seen[1][seen[1].index("--memory") + 1] == "11264m"
+
+    def test_the_limit_stays_when_nothing_more_is_free(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        info = {"MemAvailable": 4096}
+        with self._limited_slot(monkeypatch, tmp_path, info) as s:
+            s.run(["podman", "run", "img"], run)
+        assert "JOBS=2" in seen[1]
+        assert seen[1][seen[1].index("--memory") + 1] == "8192m"
+
+    def test_one_job_is_retried_when_the_limit_can_rise(self) -> None:
+        run, seen = self._runner([bb.OOM_EXIT, 0])
+        slot = self._slot(1)
+        slot.recharge = lambda jobs, mem_mb: mem_mb
+        slot.run(["podman", "run", "img"], run)
+        assert "JOBS=1" in seen[1]
+        assert seen[1][seen[1].index("--memory") + 1] == "3072m"
+
+    def test_the_error_names_the_limit_and_its_setting(self) -> None:
+        text = bb.Slot("kernel", 2, 5120, True).out_of_memory()
+        assert "5120 MB memory limit" in text
+        assert "[build] memory_limit" in text
+        text = bb.Slot("kernel", 2, 5120, False).out_of_memory()
+        assert "memory_limit" not in text
 
     def test_only_once(self) -> None:
         slot = self._slot()

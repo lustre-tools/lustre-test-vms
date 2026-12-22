@@ -317,21 +317,27 @@ def _container_status(target_config: _TargetConfig) -> dict[str, Any]:
     return {"built": True, "stale": stale, **meta}
 
 
-def _artifact_label(status_dict: dict[str, Any]) -> str:
+# What `build status` leaves uncompared when an artifact's staleness is
+# unknown.
+KERNEL_UNKNOWN = "Lustre tree not compared"
+IMAGE_UNKNOWN = "baked-in modules not compared"
+
+
+def _artifact_label(status_dict: dict[str, Any], unknown: str = "?") -> str:
     """Produce a human label like 'current', 'stale (config changed)',
     or 'not built'.
 
     `stale` may be None for kernel artifacts when called from cmd_status,
     which has no Lustre tree on hand to recompute the round-17
     Lustre-inputs hash -- in that case we can't honestly say whether the
-    cached vmlinuz is stale, so we render "built (?)" rather than lying
-    in either direction.
+    cached vmlinuz is stale, so we render "built (<unknown>)", which says
+    what was not compared, rather than lying in either direction.
     """
     if not status_dict.get("built", False):
         return "not built"
     stale = status_dict.get("stale", False)
     if stale is None:
-        return "built (?)"
+        return f"built ({unknown})"
     if stale:
         return "stale"
     return "current"
@@ -339,7 +345,7 @@ def _artifact_label(status_dict: dict[str, Any]) -> str:
 
 # Components whose inputs a given caller cannot reconstruct, and so
 # cannot honestly compare.  `build status` has no Lustre tree on hand,
-# which is the same reason kernel staleness itself shows as "built (?)"
+# which is the same reason kernel staleness itself shows as unknown
 # there (see kernel_status's extra_hash note).
 _UNCHECKABLE = {"kernel": ("lustre-tree-inputs",), "image": ("extra-inputs",)}
 

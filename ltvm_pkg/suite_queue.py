@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import (
+    deploy,
     disk_floor,
     disk_reserve,
     disk_usage,
@@ -217,6 +218,8 @@ class Ops:
     def spec(self, shape: str) -> dict[str, Any]:
         """The settings of shape *shape*.  A state from before shapes
         knows only single VMs."""
+        if shape.startswith(BASE_OF):
+            return suite_shape.base_spec(self.spec(shape[len(BASE_OF) :]))
         shapes = self.cfg.get("shapes") or {}
         if shape in shapes:
             out: dict[str, Any] = shapes[shape]
@@ -327,7 +330,7 @@ class Ops:
                 return p.wait(timeout=min(0.25, left))
             except subprocess.TimeoutExpired:
                 continue
-        kill_group(p.pid, grace=2, child=p)
+        kill_group(p.pid, child=p)
         p.wait()
         return None
 
@@ -500,7 +503,7 @@ class Ops:
     def deploy(
         self, name: str, shape: str = "single", fork_stamp: Path | None = None
     ) -> bool:
-        env = self._snapshot_env(shape)
+        env = {deploy.STRIP_MODULES: "1", **self._snapshot_env(shape)}
         if fork_stamp:
             env[vm_fork.DEPLOY_STAMP] = str(fork_stamp)
         return all(
@@ -779,7 +782,9 @@ class Ops:
                 run_id,
                 job["suite"],
                 env=env,
-                slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                # Jobs of any suite and either SLOW start from a template.
+                slow=not fresh
+                and bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
                 keep_mounted=True,
                 mount_only=True,
@@ -1197,6 +1202,10 @@ def paused_seconds(att: dict[str, Any], t: float) -> float:
     if att.get("paused_at"):
         held += max(0.0, t - float(att["paused_at"]))
     return held
+
+
+# Before a shape's name: the machine its base template is made on.
+BASE_OF = "base of "
 
 
 def job_shape(job: dict[str, Any]) -> str:
@@ -1664,7 +1673,7 @@ class Queue:
         job: dict[str, Any],
         checked: dict[Any, list[Any]] | None = None,
     ) -> dict[str, Any]:
-        shape = job_shape(job)
+        shape = template_shape(job)
         return suite_fork.inputs(
             self.cfg,
             self.ops.spec(shape),
@@ -1692,7 +1701,7 @@ class Queue:
         job: dict[str, Any],
         key: dict[str, Any],
     ) -> dict[str, Any]:
-        shape = job_shape(job)
+        shape = template_shape(job)
         started = time.monotonic()
         cache = self.fork_cache
         cache.trim(extra=self.template_disk_bytes(shape))
@@ -1730,12 +1739,19 @@ class Queue:
                 stamp = partial / "deployment.json"
                 if self.stopping or not self.ops.deploy(vm, shape, stamp):
                     raise RuntimeError("template deploy did not complete")
-                run_id = f"{job['id']}.fork-mount.{time.time_ns()}"
-                base = self.mount_for_snapshot(vm, job, run_id, preparing=True)
-                if base is None:
-                    raise RuntimeError(
-                        f"template mount failed; see mounts/{vm}/{run_id}"
+                if job.get("fork_base"):
+                    base = ""
+                    suite_run.trim_root(VMInfo.load(vm))
+                else:
+                    run_id = f"{job['id']}.fork-mount.{time.time_ns()}"
+                    mounted = self.mount_for_snapshot(
+                        vm, job, run_id, preparing=True
                     )
+                    if mounted is None:
+                        raise RuntimeError(
+                            f"template mount failed; see mounts/{vm}/{run_id}"
+                        )
+                    base = mounted
                 vms = self.ops._infos(vm, shape)
                 cluster = ClusterInfo.load(vm) if cluster_job else None
                 if len(vms) != len(nodes):
@@ -2077,18 +2093,28 @@ class Queue:
             if fresh_key != template.key:
                 raise RuntimeError("template inputs changed during the queue")
             started = time.monotonic()
+            spec = self.ops.spec(shape)
+            based = bool(job.get("fork_base"))
             workers = template.launch(
                 vm,
                 self.ops.owner,
                 int(self.cfg.get("create_wait", 1800)),
                 start_nodes=self.cluster_create if template.cluster else None,
+                layout=suite_fork.layout(spec) if based else None,
             )
-            env = suite_fork.mount_env(self.ops.spec(shape), job)
-            if self.cfg.get("short_timeouts"):
-                env = suite_run.short_timeouts_env(env)
-            mount = self.check_fork_mount(vm, shape, workers, env)
+            mounted = {}
+            if not based:
+                env = suite_fork.mount_env(spec, job)
+                if self.cfg.get("short_timeouts"):
+                    env = suite_run.short_timeouts_env(env)
+                mounted = {
+                    "fork_mount": self.check_fork_mount(
+                        vm, shape, workers, env
+                    ),
+                    "mounted": run_key(job),
+                }
             with self.lock:
-                if not template.measured:
+                if not based and not template.measured:
                     template.measure_workers(workers)
                     self.log(
                         f"{vm}: measured worker memory budgets "
@@ -2121,8 +2147,7 @@ class Queue:
                 nodes=len(workers),
                 fork_startup_s=round(time.monotonic() - started, 3),
                 fork_working_mb=template.working_mb,
-                fork_mount=mount,
-                mounted=run_key(job),
+                **mounted,
             )
             self.save()
         self.log(f"{vm}: fork ready in {rec['fork_startup_s']:.2f}s")
@@ -2505,7 +2530,7 @@ class Queue:
                     att["state_base"] = rec["state_base"]
             if rec and rec.get("fork_key"):
                 att["start"] = {
-                    "from": "fork",
+                    "from": "fork" if "fork_mount" in rec else "base",
                     "seconds": rec["fork_startup_s"],
                 }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
@@ -2516,6 +2541,7 @@ class Queue:
             "restore": ", from its restored snapshot",
             "snapshot": ", on the mount its snapshot holds",
             "fork": ", from a mounted fork template",
+            "base": ", mounting on a fork of the base template",
         }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
         if rec is not None and self.disk is not None:
@@ -4212,7 +4238,9 @@ class Queue:
         setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
         if forked:
             startup = 8.0 if kind == suite_shape.CLUSTER else 3.0
-            setup += startup + suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
+            setup += startup
+            if not j.get("fork_base"):
+                setup += suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
             if not vm:
                 setup -= suite_schedule.BRING_UP[kind]
         key = (j["suite"], *sorted(j.get("env") or []))
@@ -4752,6 +4780,11 @@ def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
         for rec in [*state.get("jobs", []), *state.get("vms", [])]
     }
     return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
+
+
+def template_shape(job: dict[str, Any]) -> str:
+    """The shape of the machine *job*'s fork template is made on."""
+    return (BASE_OF if job.get("fork_base") else "") + job_shape(job)
 
 
 def template_disk_bytes(spec: dict[str, Any]) -> int:
@@ -7795,6 +7828,7 @@ def plan_forks(
     pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
     for job in pending:
         job.pop("fork_group", None)
+        job.pop("fork_base", None)
         job.pop("fork_reason", None)
         job.pop("fork_fallback", None)
     if not cfg.get("fork") or not pending:
@@ -7804,21 +7838,20 @@ def plan_forks(
 
     specs = cfg.get("shapes") or {}
     ordinary = []
+    forked = []
     for job in pending:
         shape = job_shape(job)
         spec = specs.get(shape) or suite_shape.single_default(cfg)
-        tree = str(spec.get("lustre_tree") or scripts_tree(cfg) or "")
         reason = snapshot_shape_refusal(cfg, spec) or suite_fork.job_problem(
-            cfg, spec, job, tree
+            cfg, spec, job
         )
         if reason:
             job["fork_reason"] = reason
             ordinary.append(reason)
         else:
-            job["fork_group"] = json.dumps(
-                [spec, job["suite"], suite_fork.mount_env(spec, job)],
-                sort_keys=True,
-            )
+            job["fork_group"] = suite_fork.group(spec, job)
+            forked.append((job, suite_fork.base_group(cfg, spec)))
+    suite_fork.use_bases(forked)
     if ordinary:
         reasons = ", ".join(sorted(set(ordinary)))
         return (

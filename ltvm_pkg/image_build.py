@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import priv
+from .artifact_lock import uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
 from .podman_gc import Superseded, final_image_tag, remove_tag
@@ -963,6 +964,7 @@ def build_image_base(target_config: TargetConfig) -> str:
     return tag
 
 
+@uses_artifacts("target_config")
 def build_image(
     target_config: TargetConfig,
     force: bool = False,
@@ -1949,7 +1951,7 @@ def image_status(
     # input, so consult those before giving up: a moved package list or
     # Dockerfile is a definite "stale" even here.  Only when they all
     # match do we fall back to the tristate kernel_status uses
-    # (built=True, stale=None -> rendered "built (?)").
+    # (built=True, stale=None).
     stale: bool | None
     if meta.get("with_lustre") or meta.get("mofed_kmods"):
         stale = _stale_by_components(target_config, meta, kernel, variant_name)

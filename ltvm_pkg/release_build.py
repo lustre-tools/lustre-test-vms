@@ -39,6 +39,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 
+from . import artifact_lock, target_config
+from .build_budget import RUN_CPUS_ENV
+
 GIB = 1024**3
 # Measured on the #60 rebuild: about 5.4 GiB of artifacts per build,
 # and a kernel build's objects plus an image's rootfs (three copies)
@@ -928,7 +931,11 @@ class Runner:
         cpus = self.cpus[slot]
         if cpus is not None:
             cmd = ["taskset", "-c", format_cpulist(cpus)] + cmd
-        env = {**os.environ, "LTVM_NO_UPDATE": "1", **self.env}
+        env = {**os.environ, "LTVM_NO_UPDATE": "1"}
+        if cpus is not None:
+            union = {c for s in self.cpus for c in s or ()}
+            env[RUN_CPUS_ENV] = str(len(union))
+        env.update(self.env)
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "ab") as f:
             f.write(f"$ {' '.join(cmd)}\n".encode())
@@ -1144,6 +1151,23 @@ def run_parallel(
         return dict(results)
 
 
+def _holding(
+    work: Callable[[int, Build], Result], runner: Runner
+) -> Callable[[int, Build], Result]:
+    """*work* with the target's artifacts held (artifact_lock) from its
+    first command to its last."""
+
+    def held(slot: int, b: Build) -> Result:
+        # a release Runner always names its arch
+        assert runner.arch is not None
+        with artifact_lock.using(
+            target_config.ARTIFACTS_DIR / b.target / runner.arch
+        ):
+            return work(slot, b)
+
+    return held
+
+
 def preflight(
     builds: list[Build], jobs: int, runner: Runner, log_dir: Path
 ) -> dict[str, Result]:
@@ -1169,7 +1193,9 @@ def preflight(
         runner.say(f"{_clock()} preflight {b.target}: ok")
         return Result(b, "ok", None, time.monotonic() - t0, str(log))
 
-    res = run_parallel(firsts, jobs, work, runner, one_per_target=True)
+    res = run_parallel(
+        firsts, jobs, _holding(work, runner), runner, one_per_target=True
+    )
     return {b.target: r for b, r in res.items()}
 
 
@@ -1248,7 +1274,9 @@ def build_all(
         runner.say(f"{_clock()} ok {b.name} in {_mins(secs)}")
         return Result(b, "ok", None, secs, str(log), kernel_dir=kdir)
 
-    return run_parallel(builds, jobs, work, runner, one_per_target=True)
+    return run_parallel(
+        builds, jobs, _holding(work, runner), runner, one_per_target=True
+    )
 
 
 def summary_table(results: list[Result]) -> str:

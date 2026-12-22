@@ -273,6 +273,10 @@ def short_timeouts_run(dest: Path) -> bool:
         return False
 
 
+# Where the run that mounted Lustre leaves what its setup exported.  On
+# tmpfs, so that it goes with the mount when the node reboots.
+MOUNT_EXPORTS = "/run/ltvm-mount-exports"
+
 # Run in the guest before a suite that reuses the Lustre an earlier run of
 # it left mounted.  It fails unless the client is mounted and every
 # target answers, and prints the exports auster's own setup would have
@@ -298,6 +302,36 @@ for facet in $(get_facets MDS OST | tr , ' ') $mgs; do
 		echo "export ${failover}_saved=$raw ${failover}=$dm"
 done
 exit 0
+"""
+
+
+# Sourced by the run's copy of auster around setup_if_needed.  Setup
+# exports variables the suite inherits (ost1_FSTRIM, mds1_svc, mgs_dev),
+# but only when it mounts, so a run on a kept or forked mount would go
+# without them.  $1 is names (before setup), save (after a setup that
+# mounted) or load (after one that found Lustre mounted), $2 the file of
+# names.  load leaves what the run has set itself.  auster runs set -e.
+MOUNT_EXPORTS_HOOK = rf"""case $1 in
+names)
+	compgen -e > $2 || true
+	;;
+save)
+	for ltvm_name in $(compgen -e | grep -Fvx -f $2 || true); do
+		# an array does not reach a child process
+		[[ $(declare -p $ltvm_name) == "declare -"*([!\ ])[aA]* ]] ||
+			printf 'export %s=%q\n' $ltvm_name "${{!ltvm_name}}"
+	done > {MOUNT_EXPORTS}
+	;;
+load)
+	while IFS= read -r ltvm_line; do
+		ltvm_name=${{ltvm_line#export }}
+		ltvm_name=${{ltvm_name%%=*}}
+		[[ $(declare -p $ltvm_name 2>/dev/null) == "declare -"*([!\ ])x* ]] ||
+			eval "$ltvm_line"
+	done < {MOUNT_EXPORTS}
+	;;
+esac
+unset ltvm_name ltvm_line
 """
 
 
@@ -330,6 +364,19 @@ DROP_CACHE_HOOK = r"""(
 	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
 ) > $1 2>&1 || true
 """
+
+
+def trim_root(vm: VMInfo) -> None:
+    """What DROP_CACHE_HOOK does to a guest before it is saved, for one
+    that has not mounted Lustre."""
+    r = _ssh(
+        vm.name,
+        "fstrim / && touch /run/ltvm-root-trimmed; "
+        "sync -f / && echo 1 > /proc/sys/vm/drop_caches",
+        timeout=60,
+    )
+    if r.returncode:
+        raise RuntimeError(f"could not trim {vm.name}: {r.stderr.strip()}")
 
 
 def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
@@ -477,13 +524,16 @@ def run_script(
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
     if fork_mount is not None:
         lines += [
-            f"printf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            f"\tprintf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
         ]
     elif reuse:
         lines += [
-            " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            "\t"
+            + " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
@@ -520,11 +570,23 @@ def run_script(
         DROP_CACHE_HOOK.rstrip("\n"),
         "LTVM_DROP",
     ]
+    before_setup = ""
+    if keep_mounted or reuse or fork_mount is not None:
+        lines += [
+            f"cat > {d}/exports.sh <<'LTVM_EXPORTS'",
+            MOUNT_EXPORTS_HOOK.rstrip("\n"),
+            "LTVM_EXPORTS",
+        ]
+        before_setup = f". {d}/exports.sh names {d}/exports.names; "
+        setup_hooks.append(
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi"
+        )
     setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
     if mount_only:
         setup_hooks.append("exit 0")
     lines.append(
-        "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
+        f"sed -E -e 's|^setup_if_needed[[:space:]]*$|{before_setup}&; "
         + "; ".join(setup_hooks)
         + f"|'{cleanup_hook} auster > {d}/auster"
     )
@@ -834,6 +896,16 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
     return out
 
 
+def _guest_names(nodes: list[str]) -> dict[str, str]:
+    """The node each guest hostname belongs to.  A cluster fork's nodes
+    keep the names of the template's, and the guests log those."""
+    out = {}
+    for n in nodes:
+        with contextlib.suppress(OSError, ValueError, VMNotFound):
+            out[VMInfo.load(n).fork_hostname or n] = n
+    return out
+
+
 def query(
     t: SuiteTarget,
     run_id: str | None = None,
@@ -859,6 +931,10 @@ def query(
         for n in t.nodes:
             if n != t.exec_node:
                 uptimes[n], ids[n] = _uptime_and_boot(n)
+    if any(run["powered"] for run in runs):
+        names = _guest_names(t.nodes)
+        for run in runs:
+            run["powered"] = {names.get(n, n) for n in run["powered"]}
     return [classify(run, now, uptimes, ids, report_done) for run in runs]
 
 

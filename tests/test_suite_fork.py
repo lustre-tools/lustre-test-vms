@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import json
 import os
 import platform
@@ -181,7 +182,7 @@ def test_queue_dry_run_reports_one_fallback_note(
             "suite",
             "queue",
             "sanity",
-            "sanity:FAILURE_MODE=HARD",
+            "sanity:mds1_HOST=external",
             "--lustre-tree",
             str(tmp_path),
             "--dry-run",
@@ -245,47 +246,22 @@ def test_resume_keeps_the_saved_fork_setting(
 
 
 @pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize(
-    "helper",
-    [
-        "reset_guest() {\n\treboot\n}\n",
-        "reset_guest() { echo $#; reboot; }\n",
-        "reset_guest() { reboot_node mds1; }\n",
-        "reset_guest() { shutdown_node mds1; }\n",
-    ],
-)
-def test_reboot_in_a_selected_test_uses_the_ordinary_path(tmp_path, helper):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "sanity.sh").write_text(
-        helper + "test_1() {\n\ttrue\n}\ntest_2() {\n\treset_guest\n}\n"
-    )
-    spec = {"kind": "single"}
-    job = {"suite": "sanity", "tests": ["1"]}
-    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
-    job["tests"].append("2")
-    assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
+@pytest.mark.parametrize("env", [[], ["FAILURE_MODE=HARD"]])
+@pytest.mark.parametrize("suite", ["sanity", "conf-sanity", "a-new-suite"])
+@pytest.mark.parametrize("kind", ["single", "cluster"])
+def test_any_suite_can_fork(kind, suite, env):
+    job = {"suite": suite, "tests": None, "env": env}
+    assert suite_fork.job_problem({}, {"kind": kind}, job) is None
 
 
 @pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize(
-    "assignment", ["FAILURE_MODE=HARD", "local FAILURE_MODE='HARD'"]
+    ("tests", "forks"), [(["5b"], True), (["5b", "5c"], False), (None, False)]
 )
-def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "recovery-small.sh").write_text(
-        "test_135() { fail mds1; }\n"
-        f"kill_mds() {{ {assignment}; fail mds1; }}\n"
-        "test_136() { kill_mds; }\n"
-    )
-    spec = {"kind": "cluster"}
-    job = {"suite": "recovery-small", "tests": ["135"]}
-    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
-    job["tests"].append("136")
-    assert "hard failure mode" in suite_fork.job_problem(
-        {}, spec, job, str(tmp_path)
-    )
+def test_a_subtest_that_fails_on_a_fork_keeps_its_job_ordinary(tests, forks):
+    job = {"suite": "replay-vbr", "tests": tests}
+    problem = suite_fork.job_problem({}, {"kind": "single"}, job)
+    assert (problem is None) == forks
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -293,7 +269,7 @@ def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
 def test_shared_network_environment_is_ineligible(env):
     job = {"suite": "sanity", "tests": ["1"], "env": [env]}
     assert (
-        suite_fork.job_problem({}, {"kind": "single"}, job, "")
+        suite_fork.job_problem({}, {"kind": "single"}, job)
         == "shared network settings"
     )
 
@@ -304,7 +280,7 @@ def test_shared_network_environment_is_ineligible(env):
 def test_nvme_shapes_are_ineligible(spec, opts):
     job = {"suite": "sanity", "tests": ["1"]}
     assert suite_fork.job_problem(
-        {"create_opts": opts}, {"kind": "single", **spec}, job, ""
+        {"create_opts": opts}, {"kind": "single", **spec}, job
     )
 
 
@@ -312,9 +288,6 @@ def test_nvme_shapes_are_ineligible(spec, opts):
 def whpx_plan(tmp_path, monkeypatch):
     """Plans one job of a kind for a site default backend, on a host whose
     own QEMU can fork."""
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "sanity.sh").write_text("test_1() { true; }\n")
     monkeypatch.delenv("LTVM_FORK_SOURCE_NODES", raising=False)
     monkeypatch.delenv("LTVM_FORK_SOURCE_RAM", raising=False)
 
@@ -407,19 +380,13 @@ def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
         vm_fork.freeze([vm], tmp_path, tmp_path, {}, "", 0, None, {})
 
 
-@pytest.mark.usefixtures("x86_host")
-def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "sanity.sh").write_text("test_1() {\n\ttrue\n}\n")
+def test_timewarp_jobs_can_fork_but_snapshots_cannot(monkeypatch):
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
     cfg = {"timewarp": True}
-    assert suite_fork.job_problem(cfg, spec, job, str(tmp_path)) is None
+    assert suite_fork.job_problem(cfg, spec, job) is None
     cfg["snapshots"] = True
-    assert (
-        suite_fork.job_problem(cfg, spec, job, str(tmp_path))
-        == "per-VM snapshots"
-    )
+    assert suite_fork.job_problem(cfg, spec, job) == "per-VM snapshots"
 
 
 def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
@@ -454,7 +421,17 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
         suite_fork.staging_sources, "needs_refresh", lambda *a: False
     )
     spec, job = {"kind": "single"}, {"suite": "sanity"}
-    real = suite_fork.inputs({"lustre_tree": str(tree)}, spec, job, [], [])
+    cfg = {"lustre_tree": str(tree)}
+    real = suite_fork.inputs(cfg, spec, job, [], [])
+    # Jobs share a template whatever suite they run, but not a mount.
+    other = {"suite": "sanityn"}
+    assert real == suite_fork.inputs(cfg, {**spec, "slow": 1}, other, [], [])
+    for change in (
+        suite_fork.inputs(cfg, spec, {**job, "env": ["A=1"]}, [], []),
+        suite_fork.inputs({**cfg, "short_timeouts": True}, spec, job, [], []),
+        suite_fork.inputs(cfg, spec, job, ["--disk", "5G"], []),
+    ):
+        assert real != change
     linked = suite_fork.inputs({"lustre_tree": str(symlink)}, spec, job, [], [])
     assert linked["staging"] == real["staging"]
     assert not suite_fork.stale(real)
@@ -946,44 +923,161 @@ def test_private_cluster_segments_forward_only_to_their_members(
     assert not second.exists()
 
 
+def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    packet = (64).to_bytes(4, "big") + bytes(range(64))
+
+    def gone():
+        for _ in range(100):
+            if not lan.exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    with fork_net.network() as lan:
+        pass
+    assert gone()
+    with (
+        socket.socket(socket.AF_UNIX) as a,
+        socket.socket(socket.AF_UNIX) as b,
+    ):
+        with fork_net.rejoin(lan) as path:
+            assert path == lan
+            a.connect(str(lan))
+        # The next node to start joins the first.
+        with fork_net.rejoin(lan):
+            b.connect(str(lan))
+        # A frame sent before the segment has accepted both is lost.
+        time.sleep(0.2)
+        a.settimeout(5)
+        b.sendall(packet)
+        assert a.makefile("rb").read(len(packet)) == packet
+    assert gone()
+
+
+def test_a_segment_found_ending_stays_for_the_node_that_starts(
+    socket_dir, monkeypatch
+):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    with fork_net.network() as lan:
+        pass
+    # Its launcher just let go, so it still answers but is about to end.
+    with fork_net.rejoin(lan):
+        time.sleep(2 * fork_net._LINGER)
+        with socket.socket(socket.AF_UNIX) as node:
+            node.connect(str(lan))
+
+
+def test_a_new_segment_waits_for_the_old_one_to_clean_up(
+    socket_dir, monkeypatch
+):
+    lan = socket_dir / ".fn-old" / "s"
+    lan.parent.mkdir()
+    old = os.open(lan.parent, os.O_RDONLY)
+    fcntl.flock(old, fcntl.LOCK_EX)
+
+    def clean_up():
+        lan.parent.rmdir()
+        os.close(old)
+
+    timer = threading.Timer(0.5, clean_up)
+    timer.start()
+    with fork_net.rejoin(lan), socket.socket(socket.AF_UNIX) as node:
+        assert not timer.is_alive()
+        node.connect(str(lan))
+
+
 @pytest.mark.parametrize(
-    ("ping_was", "params", "behind_s", "stepped"),
+    ("ping_was", "multiplier", "behind_s", "order"),
     [
-        ("", {}, 86400, True),
-        ("5", {}, 86400, True),
-        ("5", {}, -3, False),
-        ("5", {"evict_multiplier": "3"}, 86400, False),
+        ("", "", 86400, ["step"]),
+        ("5", "", 86400, ["pings", "step"]),
+        ("5", "", -3, ["pings"]),
+        ("5", "6", 86400, ["step", "pings"]),
+        ("5", "6", -3, ["pings"]),
     ],
 )
 def test_worker_clock_step_outlives_no_export_deadline(
-    tmp_path, monkeypatch, ping_was, params, behind_s, stepped
+    tmp_path, monkeypatch, ping_was, multiplier, behind_s, order
 ):
     lustre = tmp_path / "fs/lustre"
     lustre.mkdir(parents=True)
     ping = lustre / "ping_interval"
     ping.write_text("1")
-    for name, value in params.items():
-        (lustre / name).write_text(value)
     floor = tmp_path / "module/ptlrpc/parameters/ldlm_enqueue_min"
     floor.parent.mkdir(parents=True)
-    floor.write_text("100\n")
-    steps, slept = [], []
-    monkeypatch.setattr(time, "time_ns", lambda: 1000)
-    monkeypatch.setattr(time, "sleep", slept.append)
-    monkeypatch.setattr(
-        time,
-        "clock_settime_ns",
-        lambda clock, ns: steps.append((clock, ns, floor.read_text())),
-    )
-    behind = behind_s * 10**9
-    monkeypatch.setattr(sys, "argv", ["-", str(behind), ping_was])
+    limits = {floor: "100\n"}
+    if multiplier:
+        limits[lustre / "evict_multiplier"] = f"{multiplier}\n"
+    for path, value in limits.items():
+        path.write_text(value)
+    # The parameter this server measures an export's silence with.
+    limit = list(limits)[-1]
+    done, clocks = [], []
+
+    def note(what):
+        done.append((what, limit.read_text()))
+
+    def clock_settime(clock, seconds):
+        clocks.append((clock, seconds))
+        note("step")
+
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    monkeypatch.setattr(time, "sleep", lambda s: note("pings"))
+    monkeypatch.setattr(time, "clock_settime", clock_settime)
+    monkeypatch.setattr(sys, "argv", ["-", str(behind_s * 10**9), ping_was])
     exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
-    held = "86501" if ping_was else "100\n"
-    want = [(time.CLOCK_REALTIME, 1000 + behind, held)] if stepped else []
-    assert steps == want
-    assert bool(slept) == bool(ping_was and not params)
-    assert floor.read_text() == "100\n"
+    was = limits[limit]
+    held = str(max(behind_s, 0) + 1 + int(was)) if ping_was else was
+    assert done == [(what, held) for what in order]
+    assert clocks == [(time.CLOCK_REALTIME, 1000.0 + behind_s)] * (
+        "step" in order
+    )
+    assert {path: path.read_text() for path in limits} == limits
     assert ping.read_text() == (ping_was or "1")
+
+
+@pytest.mark.parametrize("behind_s", [86400, -3])
+def test_a_clock_step_restarts_statistics_with_an_age(
+    tmp_path, monkeypatch, behind_s
+):
+    # sanity 127a: elapsed_time is wall time since the statistics began,
+    # and must stay below the guest's uptime.
+    aged = tmp_path / "kernel/debug/lustre/osc/x/stats"
+    other = aged.with_name("unstable_stats")
+    aged.parent.mkdir(parents=True)
+    aged.write_text("snapshot_time 9.0 secs.nsecs\nelapsed_time 5.0 secs\n")
+    other.write_text("unstable_pages: 0\n")
+    monkeypatch.setattr(time, "clock_settime", lambda clock, now: None)
+    monkeypatch.setattr(sys, "argv", ["-", str(behind_s * 10**9), ""])
+    exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
+    assert (aged.read_text() == "clear") == (behind_s > 0)
+    assert other.read_text() == "unstable_pages: 0\n"
+
+
+def test_cluster_fork_nodes_reach_each_other_on_every_address(tmp_path):
+    # large-scale 3a: MPI ranks on two clients hung connecting over eth0.
+    hosts = tmp_path / "hosts"
+    hosts.write_text(
+        "127.0.0.1 localhost\n10.77.0.100\tt-srv\n10.77.0.101\tt-c1\n"
+        "10.77.0.110\tt-c2\n"
+    )
+    ip = tmp_path / "ip"
+    ip.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = route ] && echo "$@" >> "$0.log" && exit\n'
+        "echo '2: eth0    inet 10.78.0.101/24 scope global eth0'\n"
+    )
+    ip.chmod(0o755)
+    subprocess.run(
+        ["bash", "-c", vm_fork._ROUTES.replace("/etc/hosts", str(hosts))],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        check=True,
+    )
+    assert (tmp_path / "ip.log").read_text().splitlines() == [
+        "route replace 10.78.0.100 via 10.77.0.100 dev eth1",
+        "route replace 10.78.0.110 via 10.77.0.110 dev eth1",
+    ]
 
 
 def test_guest_script_is_valid_bash():
@@ -1169,6 +1263,18 @@ def test_single_worker_keeps_the_inherited_nid(tmp_path, monkeypatch):
     assert worker.name == "vf1"
 
 
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_worker_merges_unless_the_queue_said_no_ksm(tmp_path, asked):
+    # Every template source is made with --no-ksm.
+    source = VMInfo("vf1-source", "10.77.0.15", no_ksm=True)
+    (tmp_path / source.name).mkdir()
+    (tmp_path / source.name / vm_fork.ROOT).touch()
+    key = {"create": ["create", "x", *(["--no-ksm"] if asked else [])]}
+    template = vm_fork.Template(tmp_path, [source], [512], 2, key)
+
+    assert template._worker(source, "vf1", "q", None, 512).no_ksm is asked
+
+
 def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
     """A template whose launch() stops short of QEMU."""
     monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
@@ -1256,3 +1362,122 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
     template.measure_workers([vm])
     assert template.working_mb == 600
     assert VMInfo.load(vm.name).fork_mb == 600
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_suites_on_one_shape_are_one_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_fork, "BASE_MAX_JOBS", 0)
+    shapes = {
+        "single": _single(),
+        "slow": _single(slow=1),
+        "disk5g": _single(disk="5G"),
+    }
+    jobs = [
+        {"suite": suite, "shape": shape, "env": env, "tests": ["1"]}
+        for suite, shape, env in (
+            ("sanity", "single", []),
+            ("sanityn", "single", []),
+            ("sanity", "slow", []),
+            ("sanity", "disk5g", []),
+            ("sanity", "single", ["SHARED_KEY=true"]),
+        )
+    ]
+    for job in jobs:
+        job["state"] = "pending"
+    cfg = {"fork": True, "lustre_tree": str(tmp_path), "shapes": shapes}
+    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    first, *others = [job["fork_group"] for job in jobs]
+    assert others[:2] == [first, first]
+    assert len({first, *others}) == 3
+
+
+def _single(**settings):
+    spec = {"kind": "single", "vcpus": 4, "mem": 1792, "mdts": 2, "osts": 4}
+    return spec | {"mgs": 0, "fs2": 0, "slow": 0, "disk": ""} | settings
+
+
+def _planned(shapes, names, **cfg):
+    jobs = [
+        {"id": str(i), "suite": "sanity", "shape": n, "tests": ["1"]}
+        for i, n in enumerate(names)
+    ]
+    for job in jobs:
+        job["state"] = "pending"
+    cfg = {"fork": True, "lustre_tree": "/t", "shapes": shapes} | cfg
+    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    return jobs, cfg
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_shapes_with_few_jobs_share_the_base_template():
+    shapes = {
+        "single": _single(),
+        "mgt": _single(mgs=1),
+        "osts8": _single(osts=8),
+        "disk5g": _single(disk="5G"),
+        "mem2560": _single(mem=2560),
+        "osts20": _single(osts=20),
+        "c2": {"kind": "cluster"},
+    }
+    names = ["single"] * 4 + ["mgt"] * 3 + list(shapes)[2:]
+    jobs, _ = _planned(shapes, names)
+    based = {j["shape"] for j in jobs if j.get("fork_base")}
+    # mem2560 is another node, for which one base would serve one shape.
+    assert based == {"mgt", "osts8", "disk5g"}
+    assert len({j["fork_group"] for j in jobs if j.get("fork_base")}) == 1
+    assert len({j["fork_group"] for j in jobs}) == 5
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_one_small_shape_keeps_its_mounted_template():
+    shapes = {"single": _single(), "mgt": _single(mgs=1)}
+    jobs, _ = _planned(shapes, ["single"] * 4 + ["mgt"])
+    assert not any(j.get("fork_base") for j in jobs)
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_time_warp_and_larger_queue_disks_stay_off_the_base():
+    shapes = {"mgt": _single(mgs=1), "osts8": _single(osts=8)}
+    for cfg in ({"timewarp_shapes": ["mgt"]}, {"disk_size": "1G"}):
+        jobs, _ = _planned(shapes, list(shapes), **cfg)
+        assert not any(j.get("fork_base") for j in jobs)
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_base_template_is_one_machine_for_its_shapes(tmp_path):
+    shapes = {
+        "fs2": _single(mgs=1, fs2=1),
+        "osts8": _single(osts=8),
+        "disk5g": _single(disk="5G", slow=1),
+    }
+    jobs, cfg = _planned(shapes, list(shapes))
+    ops = suite_queue.Ops(cfg, tmp_path)
+    argvs = {
+        tuple(ops.create_argv("t", suite_queue.template_shape(j))) for j in jobs
+    }
+    assert len(argvs) == 1
+    argv = argvs.pop()
+    # 4 MDTs, the MGT and fs2mds; 8 OSTs, fs2ost and fs3ost.
+    assert argv[argv.index("--mdt-disks") + 1] == "6"
+    assert argv[argv.index("--ost-disks") + 1] == "10"
+    assert "--disk-size" not in argv
+
+
+def test_a_base_fork_has_the_layout_of_its_shape(tmp_path, monkeypatch):
+    source = VMInfo("src", "10.77.0.15", mdt_disks=6, ost_disks=10)
+    template = _launchable(tmp_path, monkeypatch, [source])
+    grown = []
+    monkeypatch.setattr(
+        vm_fork, "_grow_disks", lambda vm: grown.append(vm.name)
+    )
+    want = suite_fork.layout(_single(mgs=1))
+    template.launch("vf1", "suite-queue:/q", 1, layout=want)
+    vm = VMInfo.load("vf1")
+    assert (vm.mdt_disks, vm.ost_disks, vm.spare_disks) == (3, 4, 9)
+    assert len(vm.disk_paths()) == 16
+    assert not grown
+
+    want = suite_fork.layout(_single(disk="5G"))
+    template.launch("vf2", "suite-queue:/q", 1, layout=want)
+    assert VMInfo.load("vf2").disk_size == 5 << 30
+    assert grown == ["vf2"]

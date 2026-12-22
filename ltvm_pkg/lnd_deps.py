@@ -51,6 +51,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .artifact_lock import uses_artifacts
 from .paths import load_meta_safe
 
 if TYPE_CHECKING:
@@ -215,6 +216,7 @@ def _kfabric_fresh(d: Path, want: str, kernel_meta: dict | None) -> bool:
     )
 
 
+@uses_artifacts("tc")
 def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
     """A kfabric tree for ``--with-kfi``, built for *kernel* if missing
     or stale.  Raises LndDepError when it cannot be had."""

@@ -82,8 +82,10 @@ one per user runs at all (see below for why); a second is refused.
 - **x86_64** on a large Linux host.  One with 128 threads in 8 NUMA
   nodes runs four slots, each on two nodes.
 - **aarch64** on an Apple Silicon Mac, one slot.  Give its podman
-  machine 8 GiB of memory: BTF generation for the SLES 6.4 kernels
-  (pahole) needs about 3.5 GiB, and is killed in a 4 GiB machine.
+  machine at least 8 GiB of memory, and more if the Mac has it to
+  spare: BTF generation (pahole) for the SLES 6.4 and Ubuntu 6.8
+  kernels needs more than 5 GiB in one process, and was killed at a
+  5120 MB limit.  A kernel build's limit at -j4 is 8192 MB.
   The run holds the Mac out of idle sleep with `caffeinate` while it
   lasts; a closed lid still sleeps it, so leave the lid open.
 
@@ -438,13 +440,15 @@ Linux specific and is enabled only for forked suite workers.
 
 On an Apple Silicon Mac, setup installs ltvm's own
 `qemu-system-aarch64` as well as Homebrew's QEMU.  It is released
-separately from the Linux packages, with its own version.  Build it on
-an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
+separately from the Linux packages, from the same QEMU version.  Build
+it on an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
 the Homebrew packages the build needs.
 
-1. Set `QEMU_MACOS_VERSION` in `ltvm_pkg/qemu_config.py`, which the
-   script reads.  Bump its revision (the `-2` in `11.1.3-2`) for changes
-   to the patches or configure flags.
+1. `QEMU_MACOS_VERSION` in `ltvm_pkg/qemu_config.py`, which the script
+   reads, is `QEMU_SOURCE_VERSION` and a package revision of its own, so
+   every host runs the same QEMU version: move both packages together.
+   Bump the revision for changes to the patches or configure flags, and
+   set it back to 1 for a new source version.
 2. Create an output directory and run
    `shmrdma/macos/build-qemu.sh <output directory>`.  It clones and
    builds QEMU in the current directory; `QEMU_SRC` names an existing

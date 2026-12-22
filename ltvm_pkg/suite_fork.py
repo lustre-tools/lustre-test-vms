@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import mmap
 import re
@@ -12,9 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    disk_floor,
     staging_sources,
-    suite_changes,
-    suite_plan,
     suite_run,
     suite_shape,
     vm_fork,
@@ -24,30 +22,22 @@ from .cli.util import arch_for
 from .lustre_build import staging_path
 from .vm_state import (
     DEFAULT_TARGET,
+    DISK_SIZE_BYTES,
     OSArtifacts,
     qemu_binary_for_arch,
     qemu_machine_for_arch,
     resolve_os_artifacts,
 )
 
-# Suites whose setup can use an inherited single-node mount. The test
-# bodies still need to be checked for power and network operations.
-_SUITES = {
-    "sanity",
-    "sanityn",
-    "sanity-dom",
-    "sanity-lfsck",
-    "replay-single",
-    "replay-ost-single",
-    "replay-dual",
-    "recovery-small",
+# Subtests that fail on a fork though Lustre does nothing wrong.
+_ORDINARY_TESTS = {
+    # It looks for an eviction with `lfs df`, which Lustre may answer from
+    # a statfs up to 2 s old.  A fork is about 0.2 s faster to get there,
+    # which is enough to do so on nearly every run.
+    ("replay-vbr", "5c"): "replay-vbr 5c races with the statfs cache",
 }
-_HOST_OP = re.compile(
-    r"\b(?:reboot(?:_node)?|kexec|shutdown(?:_node)?|poweroff|power_(?:off|on)|"
-    r"POWER_(?:DOWN|UP)|ltvm-power|sysrq-trigger|"
-    r"switch_net|lnet_selftest|lctl_lnet_selftest)\b"
-)
-_HARD_FAIL = re.compile(r"\bFAILURE_MODE=[\"']?HARD\b")
+# A mounted template that serves more jobs than this is worth its build.
+BASE_MAX_JOBS = 3
 _REMOTE_ENV = re.compile(
     r"^(?:R?CLIENTS?|(?:MDS|OSS|MGS|OST)(?:[0-9]+)?(?:_HOST|_NID)?|"
     r"NETTYPE|LNET_NETWORKS|PDSH|PDSH_RCMD_TYPE)=",
@@ -154,57 +144,18 @@ def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
     return env
 
 
-@functools.lru_cache(maxsize=32)
-def _suite_functions(tree: Path, suite: str) -> dict[str, str]:
-    script = suite_plan.suite_script(tree, suite)
-    if script is None:
-        return {}
-    functions, _ = suite_changes.functions(script.read_text(errors="replace"))
-    for path in script.with_suffix(".d").glob("*.ltsh"):
-        extra, _ = suite_changes.functions(path.read_text(errors="replace"))
-        functions.update(extra)
-    return functions
-
-
-def _test_problem(tree: str, job: dict[str, Any]) -> str | None:
-    suite = job["suite"]
-    if suite not in _SUITES:
-        return "the suite needs its own setup or network"
-    selected = job.get("tests") or job.get("only")
-    if not tree or not selected:
-        return "the job has no inspectable subtest selection"
-    try:
-        funcs = _suite_functions(Path(tree), suite)
-    except OSError:
-        return "the test scripts are unavailable"
-    todo = [f"test_{test}" for test in selected]
-    if any(name not in funcs for name in todo):
-        return "a subtest could not be checked for host operations"
-    seen = set()
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        body = re.sub(r"(?m)(?:^|[ \t]+)#.*$", "", funcs[name])
-        if _HARD_FAIL.search(body):
-            return "a subtest sets hard failure mode and can power cycle nodes"
-        if _HOST_OP.search(body):
-            return "a subtest needs guest reboot or a shared network"
-        todo.extend(
-            word for word in re.findall(r"[\w-]+", body) if word in funcs
-        )
-    return None
-
-
 def _create_opts(cfg: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     cluster = spec["kind"] == suite_shape.CLUSTER
     return cfg.get("cluster_create_opts" if cluster else "create_opts") or []
 
 
 def job_problem(
-    cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any], tree: str
+    cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any]
 ) -> str | None:
+    """Why *job* needs an ordinary VM.  What its suite does to the mount
+    or the nodes is never a reason: in an ordinary run auster also mounts
+    Lustre before the suite starts, and a suite that formats or reboots
+    does so on the fork's own disks."""
     cluster = spec["kind"] == suite_shape.CLUSTER
     opts = _create_opts(cfg, spec)
     if problem := whpx_create.fork_problem(opts):
@@ -233,11 +184,13 @@ def job_problem(
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
     if arch_for(target, None) != "x86_64":
         return "guest architecture"
-    if "FAILURE_MODE=HARD" in env:
-        return "hard failure mode can power cycle nodes"
     if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
-    return _test_problem(tree, job)
+    tests = job.get("tests") or job.get("only")
+    for (suite, test), why in _ORDINARY_TESTS.items():
+        if job["suite"] == suite and (not tests or test in tests):
+            return why
+    return None
 
 
 STALE = "the Lustre build is older than its source tree"
@@ -295,6 +248,57 @@ def artifacts(
     return target, variant, arts
 
 
+def group(spec: dict[str, Any], job: dict[str, Any]) -> str:
+    """The jobs of one queue with the same *inputs* have the same group."""
+    machine = {k: v for k, v in spec.items() if k != "slow"}
+    return json.dumps([machine, mount_env(spec, job)], sort_keys=True)
+
+
+def layout(spec: dict[str, Any]) -> vm_fork.Layout:
+    """The disks a fork of a base template uses for *spec*."""
+    disk = spec.get("disk")
+    return vm_fork.Layout(
+        *suite_shape.single_disks(spec),
+        disk_floor.parse_size(disk) if disk else DISK_SIZE_BYTES,
+    )
+
+
+def base_group(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """The jobs whose shapes can start from one base template: unmounted,
+    with the disks of every shape.  None when *spec* cannot."""
+    if spec["kind"] != suite_shape.SINGLE:
+        return None
+    # Time warp's guest options are part of its own templates.
+    if cfg.get("timewarp") or cfg.get("timewarp_shapes"):
+        return None
+    base = suite_shape.base_spec(spec)
+    want = layout(spec)
+    have = layout({**base, "disk": cfg.get("disk_size")})
+    # A guest takes a disk that grew, not one that shrank.
+    if (
+        want.mdts + want.osts > have.mdts + have.osts
+        or want.disk_size < have.disk_size
+    ):
+        return None
+    return json.dumps(["base", base], sort_keys=True)
+
+
+def use_bases(jobs: list[tuple[dict[str, Any], str | None]]) -> None:
+    """Move the forked *jobs*, each with its base_group, to the base
+    template where their own mounted ones would each serve few jobs."""
+    nodes: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for job, base in jobs:
+        if base:
+            groups = nodes.setdefault(base, {})
+            groups.setdefault(job["fork_group"], []).append(job)
+    for base, groups in nodes.items():
+        small = [g for g in groups.values() if len(g) <= BASE_MAX_JOBS]
+        if len(small) > 1:
+            for job in (job for group in small for job in group):
+                job["fork_group"] = base
+                job["fork_base"] = True
+
+
 def inputs(
     cfg: dict[str, Any],
     spec: dict[str, Any],
@@ -303,11 +307,14 @@ def inputs(
     deploy: list[list[str]],
     checked: dict[Any, list[Any]] | None = None,
 ) -> dict[str, Any]:
-    """What decides a template's content.  *checked* shares the staging
+    """What decides a template's content.  Not the suite or SLOW: auster
+    formats and mounts by itself, before it runs any suite, and only the
+    suites and their subtest filter read SLOW.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
     if problem := whpx_create.fork_problem(_create_opts(cfg, spec)):
         raise RuntimeError(problem)
+    base = bool(job.get("fork_base"))
     target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None
@@ -331,9 +338,8 @@ def inputs(
         "qemu": vm_fork.file_id(Path(qemu_binary_for_arch(arts.arch))),
         "machine": qemu_machine_for_arch(arts.arch),
         "backend": "ldiskfs",
-        "mount": mount_env(spec, job),
-        "suite": job["suite"],
-        "slow": bool(cfg.get("slow") or spec.get("slow")),
-        "short_timeouts": bool(cfg.get("short_timeouts")),
+        # A base is saved before the mount, which each fork makes.
+        "mount": None if base else mount_env(spec, job),
+        "short_timeouts": not base and bool(cfg.get("short_timeouts")),
         "staging": staging,
     }

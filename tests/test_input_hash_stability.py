@@ -27,47 +27,50 @@ from ltvm_pkg.target_config import TargetConfig
 # (target, artifact, kernel, variant, expected)
 GOLDEN = [
     ("rocky8", "container", None, None, "f4c47eb9eaee15b0"),
-    ("rocky8", "kernel", None, None, "e62e0946be2d3db1"),
+    ("rocky8", "kernel", None, None, "10ba08f5e6f02bef"),
     ("rocky8", "image", None, None, "ce954ea6857f0ba3"),
     ("rocky9", "container", None, None, "cfe920273a757480"),
-    ("rocky9", "kernel", None, None, "4beb2d0ec0f70610"),
+    ("rocky9", "kernel", None, None, "a3c3b00b4d1a881f"),
     ("rocky9", "image", None, None, "71ae1c50583ff981"),
     ("rocky9-64k", "container", None, None, "3f77b553f13af02e"),
-    ("rocky9-64k", "kernel", None, None, "786e9391c88aceba"),
+    ("rocky9-64k", "kernel", None, None, "86eb045b262c1de9"),
     ("rocky9-64k", "image", None, None, "60cf2189c047b173"),
     ("rocky10", "container", None, None, "2f29f43e435a0ce3"),
-    ("rocky10", "kernel", None, None, "e6384b12a794ccea"),
+    ("rocky10", "kernel", None, None, "7ec3795591624700"),
     ("rocky10", "image", None, None, "256644130dfed643"),
     ("rocky10-kasan", "container", None, None, "f760157a5903ed34"),
-    ("rocky10-kasan", "kernel", None, None, "4848f25cde52c2d9"),
+    ("rocky10-kasan", "kernel", None, None, "70c3e9cded010b82"),
     ("rocky10-kasan", "image", None, None, "c2675a49a6aa9c07"),
     ("rocky10-16k", "container", None, None, "f4a37bda25aa22fe"),
-    ("rocky10-16k", "kernel", None, None, "3a6a533a067d32fa"),
+    ("rocky10-16k", "kernel", None, None, "d29f35463f3e7546"),
     ("rocky10-16k", "image", None, None, "80d34579312076ef"),
     ("mainline", "container", None, None, "ee2b86e050178019"),
-    ("mainline", "kernel", None, None, "81c578336ff5347d"),
+    ("mainline", "kernel", None, None, "2b2852283466ad9b"),
     ("mainline", "image", None, None, "512477aa92ea7d42"),
     ("ubuntu2404", "container", None, None, "9bfc6a0f162c9e27"),
-    ("ubuntu2404", "kernel", None, None, "ed201b82db96affe"),
+    ("ubuntu2404", "kernel", None, None, "4441c12d3410f1cf"),
     ("ubuntu2404", "image", None, None, "0021db2c2369b592"),
     ("ubuntu2604", "container", None, None, "0d839710510a28b2"),
-    ("ubuntu2604", "kernel", None, None, "696340e355f7b088"),
+    ("ubuntu2604", "kernel", None, None, "4179230cd67fdf2e"),
     ("ubuntu2604", "image", None, None, "d397c6d411a629fa"),
     ("ubuntu2604-server", "container", None, None, "d6c71fe309a8242c"),
-    ("ubuntu2604-server", "kernel", None, None, "c0fcf626ff47c4b3"),
+    ("ubuntu2604-server", "kernel", None, None, "16681d3794475e04"),
     ("ubuntu2604-server", "image", None, None, "d8ec6f46919c3325"),
     ("debian13", "container", None, None, "f83f37725812a50b"),
-    ("debian13", "kernel", None, None, "4b83d73a29d20d07"),
+    ("debian13", "kernel", None, None, "870592bbf14f16f1"),
     ("debian13", "image", None, None, "98011ef025168d21"),
     ("opensuse156", "container", None, None, "139c2d5c7c1ab41d"),
-    ("opensuse156", "kernel", None, None, "930ab71dd34683ef"),
+    ("opensuse156", "kernel", None, None, "0eae0abe8aeec999"),
     ("opensuse156", "image", None, None, "a0ba01fef89c161b"),
+    ("opensuse160", "container", None, None, "daa532a99c56ce01"),
+    ("opensuse160", "kernel", None, None, "05a048bc748c8c6f"),
+    ("opensuse160", "image", None, None, "019f93ffbfef6bca"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
     ("rocky9", "container", None, "mofed-24", "043403c837b1857e"),
     ("rocky9", "image", None, "mofed-24", "6b8134395f33b2a5"),
     # An explicitly named kernel.
-    ("rocky9", "kernel", "5.14-rhel9.5", None, "9eb49d596d8e63eb"),
+    ("rocky9", "kernel", "5.14-rhel9.5", None, "09e5f6c3e6629020"),
     ("rocky9", "image", "5.14-rhel9.5", None, "cca06cf8ff636e47"),
 ]
 
@@ -114,7 +117,7 @@ def test_extra_bytes_still_fold_in() -> None:
     vmlinuz -- the exact workflow ltvm exists for.
     """
     tc = TargetConfig("rocky9")
-    assert tc.input_hash("kernel", extra=b"patchbytes") == "95528dd0d12650ab"
+    assert tc.input_hash("kernel", extra=b"patchbytes") == "44a3d353b06f3fdb"
     assert tc.input_hash("kernel", extra=b"patchbytes") != tc.input_hash(
         "kernel"
     )

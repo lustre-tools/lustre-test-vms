@@ -492,6 +492,8 @@ def qemu_build(platform: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"unknown ({e})"
+    if r.returncode != 0:
+        return f"unknown (exit status {r.returncode})"
     lines = (r.stdout or "").splitlines()
     return lines[0].strip() if lines else "unknown"
 
@@ -1079,7 +1081,8 @@ def _restore(
     errors = _parallel(vms, apply_root) + _parallel(manifest["disks"], put_disk)
     if errors:
         raise SnapshotError(
-            "restore failed, the nodes are stopped: " + "; ".join(errors)
+            "restore failed after starting disk rollback. The nodes are stopped. "
+            + "; ".join(errors)
         )
     timings["disks_s"] = round(time.monotonic() - t, 2)
 
@@ -1125,12 +1128,18 @@ def _restore(
         if isinstance(e, SystemExit):
             # launch_qemu has printed why (host memory, most often).
             raise SnapshotError(
-                f"restore failed, {state} (a node's QEMU did not start; "
+                f"restore failed after applying snapshot disks, {state} "
+                f"(a node's QEMU did not start; "
                 f"--wait SECONDS waits for host memory)"
             ) from e
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
-            raise SnapshotError(f"restore failed, {state}: {e}") from e
-        print(f"error: restore interrupted, {state}", file=sys.stderr)
+            raise SnapshotError(
+                f"restore failed after applying snapshot disks, {state}: {e}"
+            ) from e
+        print(
+            f"error: restore interrupted after applying snapshot disks, {state}",
+            file=sys.stderr,
+        )
         raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
     return timings

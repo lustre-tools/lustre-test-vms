@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import deploy
 from ltvm_pkg import lustre_version as lv
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -302,13 +303,10 @@ class TestOps:
         calls: list[list[str]] = []
 
         def fake(
-            name: str,
-            args: list[str],
-            timeout: float,
-            extra_env: dict[str, str],
+            name: str, args: list[str], timeout: float, env: dict[str, str]
         ) -> bool:
-            assert extra_env == {}
             calls.append(args)
+            assert env == {deploy.STRIP_MODULES: "1"}
             return "--server-only" not in args
 
         ops._ltvm = fake  # type: ignore[method-assign]

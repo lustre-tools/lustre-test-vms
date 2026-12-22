@@ -1,0 +1,5 @@
+# host: macos
+# after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+> ltvm cluster failover co2 co2-mds --how freeze
+! error: --how freeze needs a Linux host.  On macOS, SIGSTOP of QEMU stalls socket_vmnet for every VM, and QMP stop pauses the guest's clock, which hides the takeover from MMP (both nodes keep the targets).  Use --how kill
+exit 1

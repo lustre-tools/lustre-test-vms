@@ -350,7 +350,7 @@ class Scan:
 
     def keep_only(self, paths: Iterable[Path]) -> None:
         """Drop what is on none of the filesystems *paths* are on, so a
-        full WSL disk does not hold back a guest on a Windows drive."""
+        full disk holds back only the machines that use it."""
 
         def fs(path: Path) -> int | Path:
             return disk_floor.device_of(path) or path

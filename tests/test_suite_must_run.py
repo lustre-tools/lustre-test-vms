@@ -86,6 +86,22 @@ class TestFunctions:
         }
         assert top == ["X=1", 'run_test 1 "one"']
 
+    @pytest.mark.parametrize(
+        "first",
+        [
+            "test_1() (\n\ttrue\n)\n",  # sanity 133f
+            "test_1() {\n\ttrue\n\t}\n",  # recovery-small 57
+            "test_1() {\n\ttrue\n}; # done\n",
+        ],
+    )
+    def test_an_oddly_closed_function_ends(self, first: str) -> None:
+        second = "test_2() {\n\tfalse\n}\n"
+        funcs, top = sc.functions(
+            f'{first}run_test 1 "one"\n{second}run_test 2 "two"\n'
+        )
+        assert funcs == {"test_1": first, "test_2": second}
+        assert top == ['run_test 1 "one"', 'run_test 2 "two"']
+
 
 class TestCompareScript:
     def _ch(self, old: str, new: str) -> sc.Changes:

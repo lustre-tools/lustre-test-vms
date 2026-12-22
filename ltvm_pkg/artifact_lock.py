@@ -1,0 +1,220 @@
+"""The lock between ``ltvm target fetch`` and everything that uses a
+target's installed artifacts.
+
+One lock file per target and arch covers ``artifacts/<target>/<arch>``.
+Whatever reads or builds into that directory holds it shared
+(:func:`using`, :func:`uses_artifacts`), builders included: they do not
+hold each other off.  Fetch holds it exclusive (:func:`replacing`) while
+it removes or installs files, not while it downloads.
+
+Order.  The exclusive holder takes no other ltvm lock and waits for no
+other ltvm process.  That rule is what keeps this lock out of every
+cycle, wherever a shared holder takes it.  Take it first all the same:
+
+    fetch lock (cli.fetch) or build_turn (lustre_build)
+    podman usage lock (host_setup)
+    this lock
+    tree lock, staging_lock (lustre_build)
+    the ZFS, MOFED, kfabric and shmrdma directory locks
+    a build slot (build_budget), the address lock of create (vm_net)
+
+Never hold it while a VM runs or while waiting for the user.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import functools
+import inspect
+import os
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+# How often a waiter says again what it is waiting for.
+REPORT_SECONDS = 300.0
+
+# The lock files this thread holds.  flock counts each open as another
+# owner, so a nested exclusive request would wait for itself.
+_mine = threading.local()
+
+_warned: set[Path] = set()
+
+
+def lock_path(path: Path) -> Path | None:
+    """The lock file covering *path*, or None outside the artifacts."""
+    from . import target_config
+
+    root = target_config.ARTIFACTS_DIR
+    # A path a staging records may have been resolved.
+    for r in (root, root.resolve()):
+        try:
+            target, arch = Path(path).relative_to(r).parts[:2]
+        except ValueError:
+            continue
+        return root / f".use-{target}-{arch}.lock"
+    return None
+
+
+def _open(path: Path) -> int | None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
+    except OSError as e:
+        why = e
+    # Another user's file, or a read-only mount: flock needs only an fd.
+    try:
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        pass
+    # Silent on a shared tree this user only reads: there is nothing to
+    # put right, and every command would say it.
+    if why.errno not in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EROFS,
+    ) or os.access(path.parent, os.W_OK):
+        _warn(path, why)
+    return None
+
+
+def _warn(path: Path, e: OSError) -> None:
+    if path not in _warned:
+        _warned.add(path)
+        print(
+            f"warning: cannot lock {path} ({e.strerror}); going on without, "
+            f"so do not fetch this target meanwhile",
+            file=sys.stderr,
+        )
+
+
+def _holders(st: os.stat_result) -> list[str]:
+    """The commands holding the lock on a file, where /proc tells."""
+    ident = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        # "1: FLOCK  ADVISORY  WRITE 1234 08:30:5678 0 EOF"; a waiter's
+        # line has "->" after the number.
+        f = line.split()
+        if len(f) < 6 or f[1] != "FLOCK" or f[5] != ident:
+            continue
+        try:
+            raw = Path(f"/proc/{f[4]}/cmdline").read_bytes()
+        except OSError:
+            raw = b""
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        for i, a in enumerate(args[:3]):
+            if Path(a).name == "ltvm":
+                args = ["ltvm", *args[i + 1 :]]
+                break
+        cmd = " ".join(args)
+        out.append(f"pid {f[4]}" + (f" ({cmd[:120]})" if cmd else ""))
+    return sorted(set(out))
+
+
+def _acquire(fd: int, op: int, waiting: str) -> None:
+    """flock *fd*, saying while it waits what for and who holds it."""
+    try:
+        fcntl.flock(fd, op | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+
+    st = os.fstat(fd)
+
+    def say(prefix: str) -> None:
+        who = ", ".join(_holders(st))
+        print(
+            f"  {prefix} {waiting}" + (f": {who}" if who else "") + "...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    done = threading.Event()
+
+    def remind() -> None:
+        while not done.wait(REPORT_SECONDS):
+            say("still waiting for")
+
+    say("waiting for")
+    threading.Thread(target=remind, daemon=True).start()
+    try:
+        fcntl.flock(fd, op)
+    finally:
+        done.set()
+
+
+@contextlib.contextmanager
+def _hold(path: Path, op: int) -> Iterator[None]:
+    lock = lock_path(path)
+    what = lock.name.removeprefix(".use-").removesuffix(".lock") if lock else ""
+    waiting = (
+        f"a fetch of {what} to finish installing"
+        if op == fcntl.LOCK_SH
+        else f"what uses {what}'s artifacts, to replace them (Ctrl-C leaves "
+        f"them as they are)"
+    )
+    held: set[Path] = _mine.__dict__.setdefault("held", set())
+    if lock is None or (lock in held and op == fcntl.LOCK_SH):
+        yield
+        return
+    if lock in held:
+        raise RuntimeError(f"{lock} is already held by this thread")
+    fd = _open(lock)
+    if fd is None:
+        yield
+        return
+    try:
+        try:
+            _acquire(fd, op, waiting)
+        except OSError as e:
+            # A file system without flock.
+            _warn(lock, e)
+        held.add(lock)
+        try:
+            yield
+        finally:
+            held.discard(lock)
+    finally:
+        os.close(fd)
+
+
+def using(path: Path) -> contextlib.AbstractContextManager[None]:
+    """Hold off a fetch while *path*, in some target's artifacts, is read
+    or built into.  Does nothing for a path outside the artifacts."""
+    return _hold(path, fcntl.LOCK_SH)
+
+
+def replacing(path: Path) -> contextlib.AbstractContextManager[None]:
+    """Wait until nothing uses the artifacts *path* is in, and hold off
+    what would.  Take no other lock inside."""
+    return _hold(path, fcntl.LOCK_EX)
+
+
+def uses_artifacts(param: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Run the function under :func:`using` for its argument *param*: a
+    path, or a TargetConfig, which stands for its output directory."""
+
+    def wrap(fn: Callable[P, R]) -> Callable[P, R]:
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def locked(*args: P.args, **kwargs: P.kwargs) -> R:
+            arg = sig.bind(*args, **kwargs).arguments[param]
+            with using(Path(getattr(arg, "output_dir", arg))):
+                return fn(*args, **kwargs)
+
+        return locked
+
+    return wrap

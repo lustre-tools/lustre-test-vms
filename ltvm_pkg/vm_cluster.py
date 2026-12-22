@@ -1607,7 +1607,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
-                    backend=whpx_create.name_of(backend),
+                    backend=whpx_create.node_option(backend),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
@@ -2666,9 +2666,11 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
 
+    from . import artifact_lock
     from .lustre_build import build_turn, staging_lock
     from .lustre_build import staging_path as _staging_path
     from .lustre_version import version_warning
+    from .target_config import ARTIFACTS_DIR
 
     if userspace_only:
         print("--- Userspace-only deploy (skipping build and kernel modules)")
@@ -2789,6 +2791,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         zfs_by_node: dict[str, Path | None] = {}
         with contextlib.ExitStack() as stream_locks:
             for (target, kernel_name, arch, variant), members in groups.items():
+                if want_zfs:
+                    stream_locks.enter_context(
+                        artifact_lock.using(ARTIFACTS_DIR / target / arch)
+                    )
                 if kernel_name:
                     stream_locks.enter_context(
                         staging_lock(
