@@ -89,6 +89,51 @@ def _stdout_to_stderr(on: bool) -> Iterator[None]:
         os.close(saved)
 
 
+class _HeldError:
+    """A stderr that holds back an "error: ..." print until the next
+    write, so that _json_errors can replace the one a handler exits on."""
+
+    def __init__(self, err: Any) -> None:
+        self._err = err
+        self.held = ""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._err, name)
+
+    def release(self) -> None:
+        held, self.held = self.held, ""
+        self._err.write(held)
+
+    def write(self, text: str) -> int:
+        # print() writes its newline separately.
+        if self.held and text != "\n":
+            self.release()
+        if self.held or text.startswith("error: "):
+            self.held += text
+        else:
+            self._err.write(text)
+        return len(text)
+
+
+@contextlib.contextmanager
+def _json_errors(on: bool) -> Iterator[None]:
+    """Print the error that a handler's die() exits on as JSON."""
+    if not on:
+        yield
+        return
+    err: Any = _HeldError(sys.stderr)
+    try:
+        with contextlib.redirect_stderr(err):
+            yield
+    except SystemExit:
+        msg, err.held = err.held, ""
+        if msg:
+            _emit_error(msg.removeprefix("error: ").rstrip("\n"), True)
+        raise
+    finally:
+        err.release()
+
+
 def _emit_error(
     msg: str,
     use_json: bool,

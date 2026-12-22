@@ -419,17 +419,29 @@ REPLACED = ".replaced"
 _TOPS = ("container", "images", "kernels")
 
 
+STAGING = ".ltvm-fetch-"
+
+
 def staging_prefix(target: str, arch: str) -> str:
     """How the names of a fetch's temporary directories start."""
-    return f".ltvm-fetch-{target}-{arch}."
+    return f"{STAGING}{target}-{arch}."
+
+
+def staging_dirs(target: str, arch: str, arch_dir: Path) -> list[Path]:
+    """The temporary directories of this target and arch's fetches,
+    killed ones and a running one alike."""
+    return [
+        left
+        for d in (arch_dir, *(arch_dir / t for t in _TOPS))
+        for left in sorted(d.glob(f"{staging_prefix(target, arch)}*"))
+    ]
 
 
 def remove_stale_staging(target: str, arch: str, arch_dir: Path) -> None:
     """Remove what killed fetches of this target and arch left behind.
     Only for a caller that holds the lock against running ones."""
-    for d in (arch_dir, *(arch_dir / t for t in _TOPS)):
-        for left in d.glob(f"{staging_prefix(target, arch)}*"):
-            shutil.rmtree(left, ignore_errors=True)
+    for left in staging_dirs(target, arch, arch_dir):
+        shutil.rmtree(left, ignore_errors=True)
 
 
 def _staging_parent(arch_dir: Path, kind: str) -> Path:
@@ -1735,14 +1747,14 @@ def fetch_target(
 
         m_schema = manifest.get("schema")
         if m_schema != _schema_id():
-            from .release_tags import UPDATE_HINT
+            from .release_tags import update_hint
 
             made_by = manifest.get("ltvm_version")
             by = f" (published by ltvm {made_by})" if made_by else ""
             raise RuntimeError(
                 f"unrecognized manifest schema in {manifest_url}: "
                 f"got {m_schema!r}, this ltvm understands {_schema_id()!r}.\n"
-                f"  The release{by} needs a newer ltvm: {UPDATE_HINT}.\n"
+                f"  The release{by} needs a newer ltvm: {update_hint()}.\n"
                 f"  (If this ltvm is current, the release is in a format "
                 f"no longer supported: publish a fresh one.)"
             )

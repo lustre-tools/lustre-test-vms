@@ -373,6 +373,9 @@ def check_tap_collision(name: str, extra_nics: int) -> None:
 
 
 def mac_for_name(name: str) -> str:
+    # Every VM directory of a host shares one bridge.
+    if VM_DIR != bridge_addresses.HOST_STATE:
+        name = f"{VM_DIR}|{name}"
     h = hashlib.md5(name.encode()).hexdigest()
     return f"AA:FC:00:{h[0:2]}:{h[2:4]}:{h[4:6]}"
 

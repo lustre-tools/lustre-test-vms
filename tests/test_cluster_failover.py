@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from typing import Any
 from unittest.mock import Mock, call, patch
@@ -469,3 +470,54 @@ class TestFailbackFailure:
     ) -> None:
         after = {f: ("g-mds2", "mounted") for f in ("mds1", "mds2")}
         assert "mounted nowhere" not in self._run(after, capsys)
+
+
+class TestFailbackJson:
+    """`cluster failback --json` prints JSON, whatever comes of it."""
+
+    def _run(self, running: bool = True) -> int:
+        import argparse
+
+        from ltvm_pkg.cli import cluster
+
+        pair = object.__new__(cluster_failover._Pair)
+        pair.primary = cluster_failover.VMInfo(name="g-mds1", ip="10.0.0.10")
+        pair.partner = cluster_failover.VMInfo(name="g-mds2", ip="10.0.0.13")
+        pair.client = cluster_failover.VMInfo(name="g-c", ip="10.0.0.12")
+        pair.facets = ["mds1"]
+        args = argparse.Namespace(
+            name="g", node="g-mds1", timeout=60, json=True
+        )
+        info = argparse.Namespace(name="g")
+        with (
+            patch.object(
+                cluster_failover.ClusterInfo, "load", return_value=info
+            ),
+            patch.object(cluster_failover, "_require"),
+            patch.object(cluster_failover, "_Pair", return_value=pair),
+            patch.object(cluster_failover, "is_running", return_value=running),
+            patch.object(cluster_failover, "_unfault"),
+            patch.object(
+                pair, "active", return_value={"mds1": ("g-mds1", "mounted")}
+            ),
+        ):
+            return cluster.cmd_cluster_failback(args)
+
+    def test_nothing_to_move(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert self._run() == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "cluster": "g",
+            "action": "failback",
+            "from": "g-mds2",
+            "to": "g-mds1",
+            "facets": [],
+            "rc": 0,
+            "mount_secs": 0.0,
+            "output": "every target of g-mds1 is mounted on it",
+        }
+
+    def test_error(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert self._run(running=False) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "g-mds2 is not running"}

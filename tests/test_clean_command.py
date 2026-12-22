@@ -7,9 +7,12 @@ covered by test_build_commands.py and test_ltvm_cli.py.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -744,3 +747,126 @@ class TestBuildVolumes:
         assert rc == EXIT_OK
         out = capsys.readouterr().out
         assert "volume" not in out.lower()
+
+
+class TestKilledFetch:
+    """A killed fetch leaves what it had unpacked, several GB of it."""
+
+    @pytest.fixture
+    def left(self, tmp_targets: Path) -> list[Path]:
+        arch_dir = tmp_targets / "artifacts" / "rocky9" / "x86_64"
+        # kernels/ holds one when it is on another file system.
+        dirs = [
+            top / ".ltvm-fetch-rocky9-x86_64.abc"
+            for top in (arch_dir, arch_dir / "images", arch_dir / "kernels")
+        ]
+        for d in dirs:
+            d.mkdir(parents=True)
+            (d / "base.ext4").write_bytes(b"x" * 100)
+        return dirs
+
+    @pytest.fixture
+    def lock(self, tmp_targets: Path) -> Path:
+        path = tmp_targets / "artifacts" / ".fetch-rocky9-x86_64.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def test_offered_then_removed(
+        self,
+        tmp_targets: Path,
+        left: list[Path],
+        lock: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert _run_prune(tmp_targets, use_json=True) == EXIT_OK
+        got = json.loads(capsys.readouterr().out)["candidates"]
+        assert sorted((c["kind"], c["path"], c["bytes"]) for c in got) == [
+            ("fetch-temp", str(d), 100) for d in sorted(left)
+        ]
+        assert all(d.exists() for d in left)
+        assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        assert not any(d.exists() for d in left)
+
+    @pytest.mark.parametrize("locked", [True, False])
+    def test_a_running_fetch_keeps_its_own(
+        self,
+        tmp_targets: Path,
+        left: list[Path],
+        lock: Path,
+        locked: bool,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """One that cannot make the lock file runs without it."""
+        with lock.open() as f:
+            if locked:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            else:
+                lock.unlink()
+            assert _run_prune(tmp_targets, use_json=True) == EXIT_OK
+            got = json.loads(capsys.readouterr().out)
+            assert _run_prune(tmp_targets, apply=True, force=True) == EXIT_OK
+        assert all((d / "base.ext4").exists() for d in left)
+        assert got["candidates"] == []
+        assert sorted(k["path"] for k in got["fetch_temp_kept"]) == sorted(
+            str(d) for d in left
+        )
+        out = capsys.readouterr().out
+        assert "Nothing to prune" not in out
+        assert all(str(d) in out for d in left)
+        assert (
+            "a fetch is running" if locked else "cannot tell whether a fetch"
+        ) in out
+
+    @pytest.mark.parametrize("days", [0, 2])
+    def test_an_image_an_older_ltvm_was_unpacking(
+        self,
+        tmp_targets: Path,
+        days: int,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Its directory is beside the targets, and it took no lock."""
+        from ltvm_pkg.cli import clean
+
+        d = tmp_targets / "artifacts" / ".ltvm-fetch-image-x1"
+        (d / "rocky9").mkdir(parents=True)
+        (d / "rocky9" / "base.ext4").write_bytes(b"x" * 100)
+        os.utime(d / "rocky9" / "base.ext4", (1000, 1000))
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> Any:
+                return datetime.now(tz) + timedelta(days=days)
+
+        monkeypatch.setattr(clean, "datetime", Later)
+        assert _run_prune(tmp_targets, use_json=True) == EXIT_OK
+        got = json.loads(capsys.readouterr().out)
+        assert [c["path"] for c in got["candidates"]] == [str(d)] * bool(days)
+        assert [k["path"] for k in got["fetch_temp_kept"]] == (
+            [] if days else [str(d)]
+        )
+        assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        assert d.exists() is not bool(days)
+
+    def test_a_fetch_that_starts_after_the_scan_keeps_its_own(
+        self,
+        tmp_targets: Path,
+        left: list[Path],
+        lock: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg.cli import clean
+
+        with lock.open() as f:
+            monkeypatch.setattr(
+                clean,
+                "_volume_report",
+                lambda *a: (
+                    fcntl.flock(f, fcntl.LOCK_EX) or clean._VolumeReport()
+                ),
+            )
+            assert _run_prune(tmp_targets, apply=True) != EXIT_OK
+        assert all((d / "base.ext4").exists() for d in left)
+        assert "a fetch is running" in capsys.readouterr().out

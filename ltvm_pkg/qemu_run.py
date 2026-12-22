@@ -2374,6 +2374,10 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         import getpass as _getpass
 
         _user = _getpass.getuser()
+        try:
+            bridge_addresses.refuse_running("TAP device", all_taps)
+        except bridge_addresses.AddressError as exc:
+            die(str(exc))
         for _tap in all_taps:
             sudo_run(["ip", "link", "del", _tap], check=False, quiet=True)
         sudo_run(
@@ -2983,7 +2987,10 @@ def kill_qemu(vm: VMInfo) -> None:
         return
     if is_macos() or vm.fork_ram:
         return
+    # This VM's QEMU is gone, so one in use is another VM directory's.
+    in_use = bridge_addresses.running_nics()
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
+    taps = [t for t in taps if t not in in_use]
     if os.geteuid() != 0 and rootless.readiness().ok:
         # A helper-attached tap closes with QEMU.  Only one left by an
         # earlier privileged start can still be here, and removing it

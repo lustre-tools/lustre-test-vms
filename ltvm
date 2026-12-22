@@ -229,6 +229,7 @@ if __name__ == "__main__" and _VENV_PY.exists():
 # which case any imports here are wasted in the doomed parent process.
 # E402 (module level import not at top) is suppressed for that reason.
 import argparse  # noqa: E402
+import copy  # noqa: E402
 import logging  # noqa: E402
 from typing import Any, NoReturn  # noqa: E402
 
@@ -473,14 +474,14 @@ def _add_disk_option_args(
 ) -> None:
     """--disk-dir, --disk-cache and --disk-prealloc, for create and
     cluster create."""
-    each = " on every node with its own disks" if every_node else ""
+    each = "  Applies to every node with its own disks." if every_node else ""
     disk_dir = parser.add_argument(
         "--disk-dir",
         dest="disk_dir",
         default=None,
         metavar="DIR",
         help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
-        "instead of the overlays directory, e.g. on another filesystem" + each,
+        "instead of the overlays directory, e.g. on another filesystem." + each,
     )
     disk_dir.completer = complete_directories  # type: ignore[attr-defined]
     parser.add_argument(
@@ -492,7 +493,7 @@ def _add_disk_option_args(
         "VM's overlay or data disks would keep less than SIZE free once "
         "the VM has grown (its root overlay and half its data disks); 0 "
         "turns the check off (default [storage] vm_free_floor in "
-        "/etc/ltvm.conf, else 15G)" + each,
+        "/etc/ltvm.conf, else 15G)." + each,
     )
     parser.add_argument(
         "--disk-cache",
@@ -505,7 +506,7 @@ def _add_disk_option_args(
         + ", ".join(DISK_CACHE_MODES)
         + ".  Unset is unsafe (no host fsync on guest flushes), or "
         "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
-        "page cache.  Shared failover disks are always none" + each,
+        "page cache.  Shared failover disks are always none." + each,
     )
     parser.add_argument(
         "--disk-prealloc",
@@ -515,10 +516,10 @@ def _add_disk_option_args(
         choices=DISK_PREALLOC_MODES,
         default=None,
         metavar="MODE",
-        help="Create MDT/OST and NVMe disks fully allocated: "
-        "falloc (the default; full when the filesystem will not) or "
-        "--disk-prealloc=full to write them out.  The guest's discards "
-        "then leave them allocated" + each,
+        help="Create MDT/OST and NVMe disks fully allocated (without this "
+        "option they are sparse): falloc, when no MODE is given (full when "
+        "the filesystem will not), or --disk-prealloc=full to write them "
+        "out.  The guest's discards then leave them allocated." + each,
     )
 
 
@@ -543,6 +544,55 @@ def _attach_completers(parser: argparse.ArgumentParser) -> None:
             if completer is not None:
                 action.completer = completer  # type: ignore[attr-defined]
                 break
+
+
+# What --arch does on the commands where it does not default to the arch
+# the target declares, else this host's.
+_ARCH_HELP: dict[tuple[str, ...], str] = {
+    ("clean",): "Prune only this CPU architecture (default: every one on disk)",
+    ("target", "archive"): "Move only this CPU architecture (default: every "
+    "one on disk)",
+    ("target", "restore"): "Move only this CPU architecture (default: every "
+    "one on disk)",
+    ("target", "list"): "List only this CPU architecture (default: this "
+    "host's, and with --json or --all-arches every one)",
+    ("target", "promote"): "Promote only releases for this CPU architecture "
+    "(default: every one)",
+    ("doctor",): "With --shmrdma, the target's CPU architecture (default: "
+    "the one it declares, else this host's)",
+    ("build", "status"): "CPU architecture to report on (default: this "
+    "host's, whatever the target declares)",
+    ("build", "release"): "CPU architecture to build (default: this host's, "
+    "whatever the target declares)",
+}
+
+
+def _set_arch_help(
+    parser: argparse.ArgumentParser, path: tuple[str, ...] = ()
+) -> None:
+    """Give each command its own --arch help, and leave it out of the
+    help of those that refuse it."""
+    text = _ARCH_HELP.get(path[1:] if path[:1] == ("vm",) else path)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                _set_arch_help(sub, (*path, name))
+            text = "Target CPU architecture for the action, whose own help "
+            text += "gives the default"
+    if path and not _reads_arch(*path[:2]):
+        text = argparse.SUPPRESS
+    arch = parser._option_string_actions.get("--arch")
+    if arch is None or text is None:
+        return
+    # `parents=[common]` puts one Action object in every parser.
+    own = copy.copy(arch)
+    own.help = text
+    parser._option_string_actions["--arch"] = own
+    for actions in (
+        parser._actions,
+        *(g._group_actions for g in parser._action_groups),
+    ):
+        actions[:] = [own if a is arch else a for a in actions]
 
 
 class _HideSuppressedSubcommands(argparse.HelpFormatter):
@@ -822,7 +872,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--arch",
         default=argparse.SUPPRESS,
         help="Target CPU architecture override (e.g. aarch64). "
-        "Defaults to the target's configured arch (usually x86_64).",
+        "Defaults to the arch the target declares, else this host's.",
     )
 
     # Shared --kernel flag for subcommands that operate on
@@ -1066,7 +1116,8 @@ def build_parser() -> argparse.ArgumentParser:
         "build",
         parents=[common],
         help="Build artifacts "
-        "(all/check/container/kernel/image/lustre/shell/status)",
+        "(all/check/container/kernel/image/release/lustre/zfs/mofed-kmods/"
+        "shell/status)",
     )
     build_sub = build_parser.add_subparsers(
         dest="build_action", metavar="<action>"
@@ -1273,7 +1324,11 @@ def build_parser() -> argparse.ArgumentParser:
         "network: both need hardware.",
     )
     blp.add_argument(
-        "--jobs", type=int, default=None, help="Parallel jobs (default: nproc)"
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
     )
     blp.add_argument(
         "--compile-only",
@@ -1405,7 +1460,11 @@ def build_parser() -> argparse.ArgumentParser:
         "<META version>-src-<digest of its files>",
     )
     bzp.add_argument(
-        "--jobs", type=int, default=None, help="Parallel jobs (default: nproc)"
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
     )
     bzp.set_defaults(func=cmd_build_zfs)
 
@@ -1441,7 +1500,8 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         parents=[common],
         help="Target OS management "
-        "(list/show/clean/archive/restore/validate/fetch/publish/promote)",
+        "(list/show/build/clean/delete/archive/restore/validate/fetch/export/"
+        "publish/promote)",
     )
     target_sub = target_parser.add_subparsers(
         dest="target_action", metavar="<action>"
@@ -1723,9 +1783,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="ssh_key",
         default=None,
         help="Public key file to append to root's authorized_keys "
-        "inside the image.  Recommended for --format gce: GCE's "
-        "metadata key injection needs a guest agent the image "
-        "doesn't ship.",
+        "inside the image.  Recommended for --format gce, whose metadata "
+        "key injection needs the guest agent that only the gce variant "
+        "(--variant gce) ships.",
     )
     tep.add_argument(
         "--force",
@@ -1987,7 +2047,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(bind a PCI device to vfio-pci and hand it to the guest; "
             "needs a host IOMMU).  Options follow the ':' as "
             "comma-separated key=value pairs; passthrough's BDF may "
-            "omit its 'bdf=' key.  node=N (tcp, softroce) puts the NIC "
+            "omit its 'bdf=' key.  node=N (not passthrough) puts the NIC "
             "on guest NUMA node N of --numa-nodes. net= groups NICs on "
             "one LNet network; subnet= and subnet6= choose their IPv4 "
             "and IPv6 data networks (not passthrough).  "
@@ -2227,8 +2287,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
+            "When the host has no room for the VM (memory, CPU or disk "
+            "space), wait up to SECONDS for it instead of failing at once "
             "(default: 0)"
         ),
     )
@@ -2259,9 +2319,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
-            "(default: 0)"
+            "When the host has no room for the VM (memory or CPU), wait up "
+            "to SECONDS for it instead of failing at once (default: 0)"
         ),
     )
     sp.set_defaults(func=cmd_vm_start)
@@ -2390,8 +2449,10 @@ def build_parser() -> argparse.ArgumentParser:
     vccp.add_argument(
         "--wait",
         type=int,
-        default=120,
-        help="Seconds to wait for VM to come back (default: 120)",
+        default=None,
+        help="Seconds to wait for the VM to come back after --trigger "
+        "(default: 120, or 600 when the guest writes the dump itself, with "
+        "kdump, before it reboots)",
     )
     vccp.add_argument(
         "--mod-dir",
@@ -2632,6 +2693,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="status",
         choices=["status", "start", "stop"],
+        help="What to do (default: status)",
     )
     vshp.add_argument(
         "--force",
@@ -2663,6 +2725,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="show",
         choices=["show", "down", "up", "set"],
+        help="What to do with the link (default: show)",
     )
     vlinkp.add_argument(
         "--delay", type=float, metavar="MS", help="added one-way latency"
@@ -2855,8 +2918,14 @@ def build_parser() -> argparse.ArgumentParser:
     # -- deploy-lustre --
     sp = sub.add_parser(
         "deploy-lustre",
-        parents=[common, kernel_arg, force_compat_arg],
+        parents=[common, force_compat_arg],
         help="Deploy Lustre to a VM",
+    )
+    sp.add_argument(
+        "--kernel",
+        default=None,
+        help="Kernel to deploy for; it must be the one the VM boots, which "
+        "is the default",
     )
     _dep_vm = sp.add_argument("vm", help="VM name")
     _dep_vm.completer = complete_vms  # type: ignore[attr-defined]
@@ -3192,7 +3261,7 @@ def build_parser() -> argparse.ArgumentParser:
     ccp = cluster_sub.add_parser(
         "create",
         parents=[common, _nesting_args],
-        help="Create a cluster from node specs (needs root)",
+        help="Create a cluster from node specs",
     )
     ccp.add_argument("name", help="Cluster name (e.g. co2)")
     # One nargs="+" rather than an optional TARGET positional followed by
@@ -3462,9 +3531,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, each node waits up "
-            "to SECONDS for running VMs to free it instead of failing at "
-            "once (default: 0)"
+            "When the host has no room for a node (memory, CPU or disk "
+            "space), the node waits up to SECONDS for it instead of failing "
+            "at once (default: 0)"
         ),
     )
     ccp.set_defaults(func=cmd_cluster_create)
@@ -3472,7 +3541,7 @@ def build_parser() -> argparse.ArgumentParser:
     cdp = cluster_sub.add_parser(
         "destroy",
         parents=[common],
-        help="Destroy one or more clusters and every node in them (needs root)",
+        help="Destroy one or more clusters and every node in them",
     )
     _cdp_names = cdp.add_argument("names", nargs="+", help="Cluster name(s)")
     _cdp_names.completer = complete_clusters  # type: ignore[attr-defined]
@@ -3494,9 +3563,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
-            "(default: 0)"
+            "When the host has no room for the VM (memory or CPU), wait up "
+            "to SECONDS for it instead of failing at once (default: 0)"
         ),
     )
     cstartp.set_defaults(func=cmd_cluster_start)
@@ -3911,7 +3979,7 @@ def build_parser() -> argparse.ArgumentParser:
         "suite",
         parents=[common],
         help="Run Lustre test suites on VMs or clusters "
-        "(run/status/collect/queue/timings)",
+        "(run/status/collect/queue/flake/dial/timings/waits)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -4144,8 +4212,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--review",
         action="store_true",
         help="Also queue every suite Autotest's review testing runs on a "
-        "patch for the backend: the full groups less the optional "
-        "performance and scale suites (bundled suite-data/full-suites.json)",
+        "patch for the backend (the review lists in the bundled "
+        "suite-data/full-suites.json)",
     )
     sqp.add_argument(
         "--lustre-tree",
@@ -4226,15 +4294,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="OSTs per single VM (default 4; subtests that need more get "
         "their own jobs)",
     )
-    sqp.add_argument("--disk-size", dest="disk_size", default=None)
-    sqp.add_argument("--root-size", dest="root_size", default=None)
+    sqp.add_argument(
+        "--disk-size",
+        dest="disk_size",
+        default=None,
+        help="Size of each MDT and OST disk, suffix M or G (a shape's disk= "
+        "overrides it)",
+    )
+    sqp.add_argument(
+        "--root-size",
+        dest="root_size",
+        default=None,
+        help="Root (OS) disk size per VM, suffix M or G",
+    )
     sqp.add_argument(
         "--disk-cache",
         dest="disk_cache",
         default=None,
         choices=["none", "writeback", "writethrough", "directsync", "unsafe"],
+        help="QEMU cache= mode for the VMs' disks, as `ltvm create "
+        "--disk-cache`",
     )
-    sqp.add_argument("--no-ksm", dest="no_ksm", action="store_true")
+    sqp.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help="Keep the VMs' memory out of the host's page merging (KSM), as "
+        "`ltvm create --no-ksm`",
+    )
     sqp.add_argument(
         "--create-opt",
         dest="create_opt",
@@ -4827,13 +4914,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sfp_target.completer = complete_targets  # type: ignore[attr-defined]
     sfp.add_argument("--kernel", default=None, help="Kernel for the VMs")
-    sfp.add_argument("--vcpus", type=int, default=None)
+    sfp.add_argument(
+        "--vcpus", type=int, default=None, help="As for suite queue"
+    )
     sfp.add_argument("--mem", type=int, default=None, help="MiB per VM")
-    sfp.add_argument("--mdt-disks", dest="mdt_disks", type=int, default=None)
-    sfp.add_argument("--ost-disks", dest="ost_disks", type=int, default=None)
-    sfp.add_argument("--disk-size", dest="disk_size", default=None)
-    sfp.add_argument("--no-ksm", dest="no_ksm", action="store_true")
-    sfp.add_argument("--zfs", action="store_true")
+    sfp.add_argument(
+        "--mdt-disks",
+        dest="mdt_disks",
+        type=int,
+        default=None,
+        help="MDTs per single VM (default 2)",
+    )
+    sfp.add_argument(
+        "--ost-disks",
+        dest="ost_disks",
+        type=int,
+        default=None,
+        help="OSTs per single VM (default 4)",
+    )
+    sfp.add_argument(
+        "--disk-size",
+        dest="disk_size",
+        default=None,
+        help="As for suite queue",
+    )
+    sfp.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help="As for suite queue",
+    )
+    sfp.add_argument(
+        "--zfs", action="store_true", help="Targets on ZFS (deploy --zfs)"
+    )
     sfp.add_argument(
         "--create-wait",
         dest="create_wait",
@@ -5025,8 +5138,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--setup-fail-is-bad",
             dest="setup_fail_is_bad",
             action="store_true",
-            help="Count a run whose auster setup failed (nothing mounted) as a "
-            "failure of the commit rather than infrastructure",
+            help="bisect commits only: count a run whose auster setup failed "
+            "(nothing mounted) as a failure of the commit rather than "
+            "infrastructure",
         )
         _bp_target = bp.add_argument(
             "--target",
@@ -5051,9 +5165,26 @@ def build_parser() -> argparse.ArgumentParser:
         )
         bp.add_argument("--vcpus", type=int, default=None, help="vCPUs a VM")
         bp.add_argument("--mem", type=int, default=None, help="MiB a VM")
-        bp.add_argument("--mdt-disks", dest="mdt_disks", type=int, default=None)
-        bp.add_argument("--ost-disks", dest="ost_disks", type=int, default=None)
-        bp.add_argument("--disk-size", dest="disk_size", default=None)
+        bp.add_argument(
+            "--mdt-disks",
+            dest="mdt_disks",
+            type=int,
+            default=None,
+            help="MDTs per single VM (default 2)",
+        )
+        bp.add_argument(
+            "--ost-disks",
+            dest="ost_disks",
+            type=int,
+            default=None,
+            help="OSTs per single VM (default 4)",
+        )
+        bp.add_argument(
+            "--disk-size",
+            dest="disk_size",
+            default=None,
+            help="Size of each MDT and OST disk, suffix M or G",
+        )
         bp.add_argument(
             "--slow",
             action="store_true",
@@ -5370,6 +5501,7 @@ def build_parser() -> argparse.ArgumentParser:
     _alias_subcommands(sub, vm_sub, _VM_ALIASES)
 
     _attach_completers(p)
+    _set_arch_help(p)
     return p
 
 
@@ -5478,6 +5610,36 @@ def _join_dash_valued_options(
     return out
 
 
+# The commands that read --arch, by subcommand action (None: every
+# action).  The rest refuse it: a VM keeps the arch it was created with.
+_ARCH_COMMANDS: dict[str, frozenset[str] | None] = {
+    "build": None,
+    "target": None,
+    "clean": None,
+    "create": None,
+    "doctor": None,
+    "vm": frozenset({"create", "doctor"}),
+    "cluster": frozenset({"create"}),
+}
+
+
+def _reads_arch(command: str, action: str | None = None) -> bool:
+    """Whether the command, or without *action* any of a group's, does."""
+    if command not in _ARCH_COMMANDS:
+        return False
+    actions = _ARCH_COMMANDS[command]
+    return actions is None or action is None or action in actions
+
+
+def _takes_arch(args: argparse.Namespace) -> bool:
+    action = getattr(args, f"{args.command}_action", None)
+    if not _reads_arch(args.command, action):
+        return False
+    if "doctor" in (args.command, action):
+        return bool(args.shmrdma)
+    return True
+
+
 def parse_cli(
     parser: argparse.ArgumentParser, argv: list[str]
 ) -> argparse.Namespace:
@@ -5504,6 +5666,17 @@ def parse_cli(
         _invoked_parser(parser, args).error(
             "unrecognized arguments: " + " ".join(extras)
         )
+    if args.command and args.arch and not _takes_arch(args):
+        if hasattr(args, "shmrdma"):
+            msg = "--arch is taken only with --shmrdma"
+        else:
+            msg = "this command does not take --arch"
+            if args.command in ("vm", "cluster", *_VM_ALIASES):
+                msg += (
+                    ": a VM keeps the architecture `ltvm create` or `ltvm "
+                    "cluster create` gave it"
+                )
+        _invoked_parser(parser, args).error(msg)
     return args
 
 

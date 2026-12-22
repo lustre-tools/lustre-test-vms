@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import guest_reclaim as _reclaim
-from . import numa_dist, shmrdma_req, vm_claim, whpx_create
+from . import host_dump, numa_dist, shmrdma_req, vm_claim, whpx_create
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
@@ -2456,6 +2457,11 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         die(f"--image-lustre builds and installs nothing; drop {given[0]}")
     if getattr(args, "fstype", None) == "zfs":
         die("--image-lustre runs on ldiskfs: the published images have no ZFS")
+    if getattr(args, "zfs_arc_max", None) is not None:
+        die(
+            "--image-lustre runs on ldiskfs: the published images have no "
+            "ZFS; drop --zfs-arc-max"
+        )
     cluster = ClusterInfo.load(args.name)
     nodes = cluster.get_nodes()
     names = [n.name for n in nodes]
@@ -3138,6 +3144,12 @@ def _check_mounted(
                 capture_output=True,
                 timeout=60,
             )
+            if r.returncode != 0:
+                die(
+                    f"cannot read the Lustre mounts on {name} "
+                    f"(rc={r.returncode}): "
+                    f"{(r.stderr or '').strip() or '(no stderr)'}"
+                )
             t, c = (int(x) for x in r.stdout.split())
         except (subprocess.TimeoutExpired, ValueError) as e:
             die(f"cannot read the Lustre mounts on {name}: {e}")
@@ -3158,6 +3170,61 @@ def _check_mounted(
             f"the mount exited 0, but {' and '.join(problems)}; the output "
             f"above says why"
         )
+
+
+class _NodeWatch:
+    """Ends a cluster-wide script when a node dies.
+
+    The scripts wait on a node that stopped answering for as long as they
+    are let, and ssh does not notice that its own guest rebooted.
+    """
+
+    def __init__(self, names: list[str]) -> None:
+        self.nodes = []
+        for name in names:
+            vm = VMInfo.load(name)
+            try:
+                size = vm.log_path.stat().st_size
+            except OSError:
+                size = 0
+            self.nodes.append((vm, host_dump.Console(vm.log_path, size)))
+
+    def check(self, script: str) -> None:
+        """Die if a node panicked since the watch began, or its QEMU
+        exited."""
+        for vm, console in self.nodes:
+            if console.saw(host_dump.PANIC_MARKER):
+                die(
+                    f"{vm.name} panicked during {script}\n"
+                    f"  `ltvm vm console-log {vm.name}` shows the panic and "
+                    f"`ltvm vm crash-collect {vm.name}` collects the vmcore"
+                )
+            if not is_running(vm):
+                die(
+                    f"{vm.name}'s QEMU exited during {script}\n"
+                    f"  `ltvm vm console-log {vm.name}` shows its last output"
+                )
+
+    def run(
+        self, argv: list[str], script: str, timeout: int, *, quiet: bool = False
+    ) -> int:
+        """Run *argv* and return its status; raises TimeoutExpired."""
+        out = subprocess.DEVNULL if quiet else None
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(argv, stdout=out, stderr=out) as p:
+            try:
+                while True:
+                    left = deadline - time.monotonic()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=max(0, min(1, left)))
+                    self.check(script)
+                    if p.returncode is not None:
+                        return p.returncode
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+            except BaseException:
+                p.kill()
+                raise
 
 
 def _run_llmount(
@@ -3198,6 +3265,7 @@ def _run_llmount(
             f"{shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
         )
 
+    watch = _NodeWatch([n.name for n in cluster.get_nodes()])
     if not cleanup:
         # A mounted cluster first comes down as llumount takes it down,
         # from the same node; then every node is swept for what that
@@ -3208,14 +3276,15 @@ def _run_llmount(
         down = cluster.local_node()
         print(f"Cleaning up previous Lustre state from {down.name}...")
         with contextlib.suppress(subprocess.TimeoutExpired):
-            run(
+            watch.run(
                 sshpass_ssh_argv(
                     VMInfo.load(down.name).ssh_host,
                     f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} "
                     "bash llmountcleanup.sh; true",
                 ),
-                capture_output=True,
-                timeout=timeout,
+                "llmountcleanup.sh",
+                timeout,
+                quiet=True,
             )
         for n in cluster.get_nodes():
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -3226,14 +3295,11 @@ def _run_llmount(
                     capture_output=True,
                     timeout=180,
                 )
+            watch.check(f"the sweep before {script}")
 
     print(f"Running {script} from {node.name}...", flush=True)
     try:
-        r = run(
-            sshpass_ssh_argv(node_vm.ssh_host, cmd),
-            capture_output=False,
-            timeout=timeout,
-        )
+        rc = watch.run(sshpass_ssh_argv(node_vm.ssh_host, cmd), script, timeout)
     except subprocess.TimeoutExpired as e:
         die(
             f"{script} timed out after {e.timeout}s on {node.name}\n"
@@ -3243,8 +3309,8 @@ def _run_llmount(
             f"`ltvm cluster llmount {cluster.name} --timeout <seconds>`",
             EXIT_TIMEOUT,
         )
-    if r.returncode != 0:
-        die(f"{script} failed (rc={r.returncode})")
+    if rc != 0:
+        die(f"{script} failed (rc={rc})")
     if not cleanup:
         _check_mounted(
             cluster,

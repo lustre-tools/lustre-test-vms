@@ -437,7 +437,23 @@ def cmd_cluster_failback(args: argparse.Namespace) -> None:
     ]
     if not back and not remount:
         # After --hold, the failback only had to restore the primary.
-        print(f"every target of {pair.primary.name} is mounted on it")
+        done = f"every target of {pair.primary.name} is mounted on it"
+        if not use_json:
+            print(done)
+            return
+        _report(
+            {
+                "cluster": cluster.name,
+                "action": "failback",
+                "from": pair.partner.name,
+                "to": pair.primary.name,
+                "facets": [],
+                "rc": 0,
+                "mount_secs": 0.0,
+                "output": done,
+            },
+            use_json,
+        )
         return
 
     # A primary that froze or lost its link may still hold the targets

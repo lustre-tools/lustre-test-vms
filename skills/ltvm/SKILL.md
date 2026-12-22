@@ -430,10 +430,10 @@ ltvm checks weekly for a newer version and, when one is available,
 prints one line to stderr on any command:
 
 ```
-ltvm: update available (0.5.1.abc1234 -> def5678).  Run: sudo ltvm update
+ltvm: update available (0.5.1.abc1234 -> def5678).  Run: sudo /usr/local/bin/ltvm update
 ```
 
-Surface it to the user and offer to run `sudo ltvm update`. Do not run
+Surface it to the user and offer to run the command it gives. Do not run
 it mid-task on your own initiative: the update replaces `targets.yaml`,
 the host-config templates and the kernel build scripts under a process
 that has already imported the old code, so the rest of the task then
@@ -992,7 +992,7 @@ rather than looping `ONLY=` by hand.  Reach for it whenever the job is
 (auster `ONLY_REPEAT`, no remount between iterations) on `--workers`
 machines until the stop rule is met, and the machine that fails is
 caught before cleanup: its auster logs with the debug logs dumped at
-the failure, `lctl dk`, dmesg and any kdump crash from every node are
+the failure, `lctl dk`, dmesg and any crash dump from every node are
 saved, its nodes are paused with QMP stop, and `--dump` writes each
 node's memory to a vmcore that `lustre-crash`/drgn open.  A VM that
 dies or loses ssh is counted as infrastructure trouble, not as a
@@ -1463,7 +1463,7 @@ procedure.
 `ltvm target fetch` finds the published release built from this
 checkout's inputs and downloads it.  Without one it takes the newest
 published release, saying it was built from other inputs (`build
-status` may show it stale), and asks for `sudo ltvm update` when that
+status` may show it stale), and asks for an ltvm update when that
 release came from a newer ltvm.  Re-running when the local tree is
 current finishes in under a second.
 A publish from a branch makes draft releases, which `ltvm target
@@ -1590,19 +1590,20 @@ released, and a hand deploy never claims.
 
 ## Flags that apply everywhere
 
-`--json` for machine-readable output, `--verbose`, `--arch <arch>` to
-override the target's configured architecture, `--kernel <name>` on the
-commands that act on one kernel, and `--force-compat` on the build,
-validate and deploy commands.
+`--json` for machine-readable output, and `--verbose`.  Some commands
+also take `--arch <arch>` to override the target's architecture (`build`,
+`target`, `clean`, `create`, `cluster create`, `doctor --shmrdma`; the
+rest refuse it), `--kernel <name>` (those that act on one kernel) and
+`--force-compat` (build, validate and deploy).
 
 `--json` is accepted everywhere but only some commands have anything
 structured to say.  The ones worth parsing: `list`, `host capacity`,
 `build status`, `target show/validate/fetch/delete`, `create`,
-`deploy-lustre`, `suite status`, `suite queue --status`, and `cluster
-status/list/exec/failover/failback/snapshot/restore` (`failback` with
-nothing to move prints a plain line).  The other `cluster` actions
-stream human progress under `--json` too, and `cluster ssh` execs an
-interactive session, so don't parse those.
+`deploy-lustre`, `llmount`, `llumount`, `doctor`, `vm crash-collect`,
+`suite status`, `suite queue --status`, and `cluster
+status/list/exec/llmount/llumount/failover/failback/snapshot/restore`.
+The other `cluster` actions stream human progress under `--json` too, and
+`cluster ssh` execs an interactive session, so don't parse those.
 
 ## Where the detail lives
 

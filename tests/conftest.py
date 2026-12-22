@@ -435,6 +435,37 @@ def _isolate_user_state(
 
 
 @pytest.fixture(autouse=True)
+def running_qemu(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> object:
+    """Hide the host's QEMUs from the bridge checks, and return a function
+    that adds one of another VM directory: ``add(name, netdev, mac)``."""
+    proc = tmp_path_factory.mktemp("proc")
+    monkeypatch.setattr("ltvm_pkg.bridge_addresses.PROC", proc)
+
+    def add(
+        name: str, netdev: str = "", mac: str = "AA:FC:00:FF:FF:FF"
+    ) -> None:
+        netdev = netdev or f"tap,id=net0,ifname=tap-{name},script="
+        argv = [
+            "/usr/bin/qemu-system-x86_64",
+            "-name",
+            name,
+            "-append",
+            "fc_ip=192.168.100.78",
+            "-netdev",
+            netdev,
+            "-device",
+            f"virtio-net-pci,netdev=net0,mac={mac},romfile=",
+        ]
+        pid = proc / str(100 + len(list(proc.iterdir())))
+        pid.mkdir()
+        (pid / "cmdline").write_text("\0".join(argv))
+
+    return add
+
+
+@pytest.fixture(autouse=True)
 def _isolate_vm_state(_scratch_base: Path) -> object:
     """Keep VM and cluster records out of the host's real sockets dir.
 

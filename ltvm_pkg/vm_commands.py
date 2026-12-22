@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import itertools
 import json
 import os
@@ -15,7 +16,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -2723,21 +2724,41 @@ def cmd_destroy(args: argparse.Namespace) -> None:
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
+    from .cli.util import _stdout_to_stderr
+
     # cli.py parser positional is 'vm'; older call sites used 'name'
     name = getattr(args, "vm", None) or args.name
+    use_json = bool(getattr(args, "json", False))
+    with _stdout_to_stderr(use_json):
+        rc = _llmount(args, name, use_json)
+    if use_json:
+        action = "unmount" if getattr(args, "cleanup", False) else "mount"
+        print(json.dumps({"vm": name, "action": action, "rc": rc}))
+    sys.exit(rc)
+
+
+def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
+    from .cli.util import _claim_error, _emit_error
+
     timeout = getattr(args, "timeout", 300)
     cleanup = getattr(args, "cleanup", False)
 
     try:
         vm = VMInfo.load(name)
     except VMNotFound:
-        print(f"error: VM '{name}' not found", file=sys.stderr)
-        sys.exit(EXIT_NOT_FOUND)
-    vm_claim.require(name, "unmount" if cleanup else "mount")
+        sys.exit(
+            _emit_error(f"VM '{name}' not found", use_json, code=EXIT_NOT_FOUND)
+        )
+    err = _claim_error([name], "unmount" if cleanup else "mount", use_json)
+    if err is not None:
+        sys.exit(err)
 
     if not is_running(vm):
-        print(f"error: VM '{name}' not running", file=sys.stderr)
-        sys.exit(EXIT_UNREACHABLE)
+        sys.exit(
+            _emit_error(
+                f"VM '{name}' not running", use_json, code=EXIT_UNREACHABLE
+            )
+        )
 
     # Debian targets put Lustre under /usr/lib, RHEL under /usr/lib64.
     # Resolve from the VM's recorded os_id; fall back to rhel with a
@@ -2766,8 +2787,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
             if uses_own_lnet(vm):
                 configure_single_lnet(vm.ssh_host, os_family=os_family)
         except (RuntimeError, subprocess.TimeoutExpired) as e:
-            print(f"error: {e}", file=sys.stderr)
-            sys.exit(EXIT_ERROR)
+            sys.exit(_emit_error(str(e), use_json))
         # The cleanup deploy-lustre --mount runs: llmount.sh alone cannot
         # reformat disks a mounted Lustre's dm-flakey maps still hold.
         command = (
@@ -2778,20 +2798,23 @@ def cmd_llmount(args: argparse.Namespace) -> None:
     try:
         r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=sys.stdout)
     except subprocess.TimeoutExpired:
-        print(f"error: timeout after {timeout}s", file=sys.stderr)
-        sys.exit(EXIT_TIMEOUT)
+        sys.exit(
+            _emit_error(
+                f"timeout after {timeout}s", use_json, code=EXIT_TIMEOUT
+            )
+        )
     if not cleanup and r.returncode == 0 and vm.ost_pi:
         from . import nvme_pi
 
         try:
             print(nvme_pi.verify_mount(vm.ssh_host, libdir))
         except (RuntimeError, subprocess.TimeoutExpired) as e:
-            die(str(e))
+            sys.exit(_emit_error(str(e), use_json))
     if not cleanup and r.returncode == 0:
         from .deploy import drop_page_cache
 
         drop_page_cache({name: vm.ssh_host})
-    sys.exit(r.returncode)
+    return r.returncode
 
 
 # ── info + observability ─────────────────────────────────
@@ -3686,12 +3709,29 @@ def _vm_kernel_build_id(vm: VMInfo) -> str | None:
 # ── crash-collect ────────────────────────────────────────
 
 
-# How long `crash-collect --trigger` waits for the host to write a dump.
+# How long `crash-collect --trigger` waits for a dump to be written, by the
+# host or by the guest's kdump.
 HOST_DUMP_WAIT = 600
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
-    vm_claim.require(args.name, "collect a crash from")
+    from .cli.util import _claim_error, _stdout_to_stderr
+
+    use_json = bool(getattr(args, "json", False))
+    err = _claim_error([args.name], "collect a crash from", use_json)
+    if err is not None:
+        return err
+    result: dict[str, Any] = {}
+    with _stdout_to_stderr(use_json):
+        rc = _crash_collect(args, result)
+    if use_json and result:
+        print(json.dumps({"vm": args.name, **result, "rc": rc}))
+    return rc
+
+
+def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
+    """Collect the dump; *result* gets what --json prints once there is
+    one."""
     vm = VMInfo.load(args.name)
     raw_outdir = getattr(args, "outdir", None)
     outdir = Path(raw_outdir) if raw_outdir else Path.home() / "ltvm-crashes"
@@ -3742,13 +3782,17 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
             print("waiting for reboot...", end="", flush=True)
         else:
             print("waiting for kdump + reboot...", end="", flush=True)
+        wait = args.wait
+        if wait is None:
+            wait = 120 if host else HOST_DUMP_WAIT
+        began = time.monotonic()
         time.sleep(5)
-        for i in range(args.wait):
+        while time.monotonic() - began < wait + 5:
             try:
                 # The loop retries; run_ssh's backoff would stall it.
                 r = run_ssh(vm.ssh_host, "true", timeout=3, retry_connect=False)
                 if r.returncode == 0:
-                    print(f" up after {i + 5}s")
+                    print(f" up after {time.monotonic() - began:.0f}s")
                     break
             except subprocess.TimeoutExpired:
                 pass
@@ -3757,7 +3801,9 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         else:
             return _handler_error(
                 args,
-                f"\nVM '{args.name}' did not come back after {args.wait + 5}s",
+                f"\nVM '{args.name}' did not come back after {wait + 5}s; "
+                "once it does, collect the dump with `ltvm vm crash-collect "
+                f"{args.name}`, without --trigger",
                 EXIT_TIMEOUT,
             )
 
@@ -3791,7 +3837,10 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
 
-    return _triage_vmcore(args, vm, local_dir, running_build_id)
+    result.update(
+        dir=str(local_dir), vmcore=str(local_vmcore), vmlinux=None, match=None
+    )
+    return _triage_vmcore(args, vm, local_dir, running_build_id, result)
 
 
 def _fetch_guest_vmcore(
@@ -3868,6 +3917,7 @@ def _triage_vmcore(
     vm: VMInfo,
     local_dir: Path,
     running_build_id: str | None,
+    result: dict[str, Any],
 ) -> int:
     """Pair the collected vmcore with its vmlinux, and triage it with
     --mod-dir."""
@@ -3938,6 +3988,7 @@ def _triage_vmcore(
     else:
         match = "yes"
         problem = ""
+    result.update(vmlinux=str(vmlinux), match=match)
     if problem:
         print(
             f"warning: using {vmlinux}, which {problem}\n"
@@ -4939,10 +4990,11 @@ def _check_host_setup_version(fix: bool) -> tuple[int, int]:
     if not rep["stale"]:
         return 0, 0
     if not hsv.is_installed_copy():
+        sudo = "" if is_macos() else "sudo "
         print(
             f"note: host setup is behind this checkout, but the installed "
             f"ltvm is {hsv.installed_script() or 'none'}, so doctor leaves "
-            f"it (to install this one: {hsv.this_script()} install)"
+            f"it (to install this one: {sudo}{hsv.this_script()} install)"
         )
         return 0, 0
     print(f"host setup is behind this ltvm: run {hsv.install_command()}")
@@ -5036,7 +5088,11 @@ def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
+    """Run every check, printing what each finds.
+
+    Returns (issues found, repairs that failed).
+    """
     issues = 0
     # Counts repairs that were attempted and did not work, so --fix
     # can't claim "found and fixed" for something still broken.
@@ -5241,6 +5297,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # No --fix for partial degradation: the user may want to
             # recreate the missing nodes manually.
 
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
     hosts = HOSTS_FILE
     if hosts.exists():
         for line in hosts.read_text().splitlines():
@@ -5250,7 +5309,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             if m:
                 hname = m.group(1)
-                if not (SOCKETS / f"{hname}.info").exists():
+                if (
+                    not (SOCKETS / f"{hname}.info").exists()
+                    and hname not in in_use.values()
+                ):
                     print(f"stale hosts entry: {hname}")
                     issues += 1
                     if args.fix:
@@ -5288,7 +5350,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # every extra-NIC TAP.  Anything under tap-* that isn't in
             # this set (and is currently visible to `ip link`) is an
             # orphan.
-            live_taps: set[str] = set()
+            live_taps: set[str] = set(in_use)
             for name in unreadable:
                 # Its QEMU may be running; never take its TAPs for orphans.
                 live_taps |= _unreadable_vm_taps(name)
@@ -5445,7 +5507,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             if m:
                 sname = m.group(1)
-                if not (SOCKETS / f"{sname}.info").exists():
+                if (
+                    not (SOCKETS / f"{sname}.info").exists()
+                    and sname not in in_use.values()
+                ):
                     print(f"stale ssh config: {sname}")
                     issues += 1
                     if args.fix:
@@ -5478,7 +5543,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     found, failed = _check_host_setup_version(args.fix)
     issues += found
     fix_failures += failed
+    return issues, fix_failures
 
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        from .cli.util import _stdout_to_stderr
+
+        # What a repair runs (install, a build) prints to fd 1.
+        report = io.StringIO()
+        with _stdout_to_stderr(True), redirect_stdout(report):
+            issues, fix_failures = _doctor_checks(args)
+        print(
+            json.dumps(
+                {
+                    "issues": issues,
+                    "fix": bool(args.fix),
+                    "fix_failures": fix_failures,
+                    "report": report.getvalue().splitlines(),
+                },
+                indent=2,
+            )
+        )
+        unfixed = fix_failures if args.fix else issues
+        return EXIT_ERROR if unfixed else EXIT_OK
+
+    issues, fix_failures = _doctor_checks(args)
     if issues == 0:
         print("no issues found")
         return EXIT_OK
@@ -5495,7 +5585,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # non-zero exit so they can gate on it.
     from .update_check import _is_interactive
 
-    if not args.json and _is_interactive():
+    if _is_interactive():
         try:
             resp = input("Fix them now? [y/N] ").strip().lower()
         except EOFError:

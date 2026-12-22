@@ -268,6 +268,8 @@ ltvm build mofed-kmods rocky9 --variant mofed-24 # MOFED kmods per variant
 
 All build commands accept `--arch <arch>` to override
 the target's configured architecture (e.g. `aarch64`).
+Commands that do not read it refuse it (`_ARCH_COMMANDS` in `ltvm`):
+a VM keeps the arch it was created with.
 
 ### Pruning stale artifacts
 
@@ -289,6 +291,13 @@ kernel and any variant-pinned kernel.  Preserved even with
 `KERNEL`), and any image file an overlay is backed by.
 Distinct from `ltvm target clean`, which wipes a single
 target's whole arch dir in one shot.
+
+It also offers what a killed `target fetch` had unpacked
+(`.ltvm-fetch-*`, several GB), but only while it can hold
+that target's fetch lock (`artifacts/.fetch-<target>-<arch>.lock`),
+so a running fetch keeps its own; it lists those it leaves and why.
+An image an older ltvm was unpacking (`artifacts/.ltvm-fetch-image-*`)
+has no lock: a full scan offers it a day after its last write.
 
 A scan of every target also offers the dead ltvm podman
 images (`podman_gc.dead_tags`): an image build's `-final`

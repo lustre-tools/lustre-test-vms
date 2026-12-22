@@ -23,6 +23,7 @@ HOST_STATE = Path("/opt/qemu-vms")
 NIC_TYPES = ("tcp", "softroce")
 
 
+PROC = Path("/proc")
 _REGISTRY_MODE = 0o2770
 _warned: set[str] = set()
 
@@ -85,15 +86,15 @@ def vm_ips(vm: VMInfo) -> list[str]:
     ]
 
 
-def _booting_addresses(proc: Path = Path("/proc")) -> set[str]:
-    """Find addresses of older QEMUs that may be too early to answer ARP."""
-    addresses = set()
+def _bridge_qemus(proc: Path) -> Iterator[tuple[list[bytes], set[bytes]]]:
+    """The arguments of every running QEMU with a NIC on the bridge, and
+    the ids of the netdevs it has there."""
     for cmdline in proc.glob("[0-9]*/cmdline"):
         try:
             argv = cmdline.read_bytes().split(b"\0")
         except OSError:
             continue
-        if b"qemu-system-" not in argv[0] or b"-append" not in argv:
+        if b"qemu-system-" not in argv[0]:
             continue
         bridge_ids = {
             item[3:]
@@ -102,7 +103,15 @@ def _booting_addresses(proc: Path = Path("/proc")) -> set[str]:
             for item in netdev.split(b",")
             if item.startswith(b"id=")
         }
-        if not bridge_ids:
+        if bridge_ids:
+            yield argv, bridge_ids
+
+
+def _booting_addresses(proc: Path = PROC) -> set[str]:
+    """Find addresses of older QEMUs that may be too early to answer ARP."""
+    addresses = set()
+    for argv, bridge_ids in _bridge_qemus(proc):
+        if b"-append" not in argv:
             continue
         idx = argv.index(b"-append") + 1
         if idx < len(argv):
@@ -122,6 +131,42 @@ def _booting_addresses(proc: Path = Path("/proc")) -> set[str]:
             )
     addresses.discard("")
     return addresses
+
+
+def running_nics() -> dict[str, str]:
+    """The TAP devices and lower case MACs of the running QEMUs' bridge
+    NICs, from every VM directory, with the name of the VM that has each."""
+    nics = {}
+    for argv, bridge_ids in _bridge_qemus(PROC):
+        args = [arg.decode(errors="replace") for arg in argv]
+        name = next((v for f, v in zip(args, args[1:]) if f == "-name"), "?")
+        for flag, value in zip(args, args[1:]):
+            opts = dict(o.split("=", 1) for o in value.split(",") if "=" in o)
+            if flag == "-netdev" and opts.get("id", "").encode() in bridge_ids:
+                key = opts.get("ifname", "")
+            elif (
+                flag == "-device"
+                and opts.get("netdev", "").encode() in bridge_ids
+            ):
+                key = opts.get("mac", "").lower()
+            else:
+                continue
+            if key:
+                nics[key] = name
+    return nics
+
+
+def refuse_running(what: str, keys: list[str]) -> None:
+    """Refuse the TAPs or MACs in *keys* that a running VM has.  They come
+    from the VM's name, which another VM directory may use too."""
+    running = running_nics()
+    for key in keys:
+        if other := running.get(key):
+            raise AddressError(
+                f"{what} {key} is in use by a running VM named "
+                f"{other!r}, probably in another VM directory; stop "
+                f"that VM, or create this one under another name"
+            )
 
 
 def _legacy_addresses(info: Path) -> set[str]:
@@ -351,3 +396,10 @@ def verify_start(vm: VMInfo) -> None:
                     raise AddressError(
                         f"IP {address} already used by another VM"
                     )
+            if bridge.check:
+                macs = [vm.mac] + [
+                    mac
+                    for _i, nic, _tap, mac in vm.extra_nics()
+                    if nic.type in NIC_TYPES
+                ]
+                refuse_running("MAC", [mac.lower() for mac in macs])
