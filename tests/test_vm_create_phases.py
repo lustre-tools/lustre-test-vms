@@ -620,7 +620,7 @@ class TestCreateRollback:
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
             patch("ltvm_pkg.vm_commands.kill_qemu"),
-            patch("ltvm_pkg.vm_commands.unregister_ssh_name"),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name") as unregister,
             patch(
                 "ltvm_pkg.vm_commands.load_meta_safe",
                 return_value={"kernel_version": "5.14.0-test"},
@@ -628,6 +628,7 @@ class TestCreateRollback:
             pytest.raises(RuntimeError, match="qemu boom"),
         ):
             vm_commands.cmd_create(_create_args(name="co1-fails", mdt_disks=1))
+        unregister.assert_called_once_with("co1-fails", "192.168.100.60")
         # .info gone, overlay gone, disk gone
         assert not (tmp_vmdir / "sockets" / "co1-fails.info").exists()
         assert not (tmp_vmdir / "overlays" / "co1-fails.qcow2").exists()
