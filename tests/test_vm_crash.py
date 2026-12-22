@@ -17,12 +17,15 @@ into phase helpers can't silently regress.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -505,7 +508,7 @@ class TestVmlinuxPairing:
         out = kdir.parent / "out"
         out.mkdir()
         rc = vm_commands._triage_vmcore(
-            _args(vm.name), vm, out, running.hex() if running else None
+            _args(vm.name), vm, out, running.hex() if running else None, {}
         )
         assert rc == EXIT_OK
         return (out / "kernel-build-id.txt").read_text()
@@ -621,7 +624,7 @@ class TestCrashTriageScript:
         ):
             assert (
                 vm_commands._triage_vmcore(
-                    _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+                    _args("triage-vm", mod_dir=None), vm, tmp_path, "booted", {}
                 )
                 == EXIT_OK
             )
@@ -658,7 +661,7 @@ class TestCrashTriageScript:
 
         assert (
             vm_commands._triage_vmcore(
-                _args("triage-vm", mod_dir=None), vm, tmp_path, "booted"
+                _args("triage-vm", mod_dir=None), vm, tmp_path, "booted", {}
             )
             == EXIT_OK
         )
@@ -954,6 +957,66 @@ class TestCrashTriageScript:
         assert f"did not come back after {ends}s" in err
         assert "`ltvm vm crash-collect triage-vm`, without --trigger" in err
         assert ends <= clock["now"] - 1000 < ends + 5
+
+    @pytest.mark.parametrize("have_dump", [True, False])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        have_dump: bool,
+    ) -> None:
+        """Its progress and the JSON of an error shared stdout, and a
+        success gave no JSON."""
+        self._setup_vm(tmp_vmdir, tmp_path)
+        outdir = tmp_path / "out"
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+        def _ssh(ip: str, cmd: str, **kw: Any) -> MagicMock:
+            found = "/var/crash/1/vmcore" if have_dump else ""
+            return MagicMock(returncode=0, stdout=found, stderr="")
+
+        def _scp(argv: list[str], **kw: Any) -> MagicMock:
+            subprocess.run(["echo", "scp output"], check=True)
+            Path(argv[-1]).write_bytes(b"core")
+            return MagicMock(returncode=0)
+
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.run_ssh", side_effect=_ssh),
+            patch("ltvm_pkg.vm_commands.run", side_effect=_scp),
+        ):
+            rc = vm_commands.cmd_crash_collect(
+                _args("triage-vm", outdir=str(outdir), json=True)
+            )
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert "finding vmcore..." in err
+        if not have_dump:
+            assert (rc, out) == (1, "")
+            assert json.loads(err.splitlines()[-1]) == {
+                "error": "no vmcore found in /var/crash/"
+            }
+            return
+        got = json.loads(out)
+        (core,) = outdir.glob("crash-triage-vm-*/vmcore")
+        assert (got["vm"], got["rc"]) == ("triage-vm", rc)
+        assert (got["dir"], got["vmcore"]) == (str(core.parent), str(core))
+        assert got["vmlinux"].endswith("/vmlinux")
+        assert got["match"] == "unknown"
+        assert "scp output" in err
+
+    def test_json_error_for_a_vm_another_session_claimed(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        held = vm_commands.vm_claim.ClaimHeld("held")
+        with patch("ltvm_pkg.vm_claim.check", side_effect=held):
+            assert vm_commands.cmd_crash_collect(_args("x", json=True)) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "held"}
 
     def test_triage_script_failure_warns_but_succeeds(
         self,
