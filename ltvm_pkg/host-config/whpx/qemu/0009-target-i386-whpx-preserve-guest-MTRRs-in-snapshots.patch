@@ -1,0 +1,135 @@
+From b3bf4f836ffb7d4e14201493ef1e9afffb27e736 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:37:23 -0600
+Subject: [PATCH 09/23] target/i386/whpx: preserve guest MTRRs in snapshots
+
+Working message for human revision. Save fixed and variable range
+registers and the default type in a versioned VP subsection.
+
+AI-used-for: Codex assisted with implementation and tests.
+---
+ target/i386/whpx/whpx-all.c | 87 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 87 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index a24179c..d481c81 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2837,6 +2837,29 @@ static const WHV_REGISTER_NAME whpx_snapshot_regs[] = {
+     WHvX64RegisterPendingDebugException,
+ };
+ 
++static const WHV_REGISTER_NAME whpx_mtrr_regs[] = {
++    WHvX64RegisterMsrMtrrDefType,
++    WHvX64RegisterMsrMtrrFix64k00000,
++    WHvX64RegisterMsrMtrrFix16k80000,
++    WHvX64RegisterMsrMtrrFix16kA0000,
++    WHvX64RegisterMsrMtrrFix4kC0000,
++    WHvX64RegisterMsrMtrrFix4kC8000,
++    WHvX64RegisterMsrMtrrFix4kD0000,
++    WHvX64RegisterMsrMtrrFix4kD8000,
++    WHvX64RegisterMsrMtrrFix4kE0000,
++    WHvX64RegisterMsrMtrrFix4kE8000,
++    WHvX64RegisterMsrMtrrFix4kF0000,
++    WHvX64RegisterMsrMtrrFix4kF8000,
++    WHvX64RegisterMsrMtrrPhysBase0, WHvX64RegisterMsrMtrrPhysMask0,
++    WHvX64RegisterMsrMtrrPhysBase1, WHvX64RegisterMsrMtrrPhysMask1,
++    WHvX64RegisterMsrMtrrPhysBase2, WHvX64RegisterMsrMtrrPhysMask2,
++    WHvX64RegisterMsrMtrrPhysBase3, WHvX64RegisterMsrMtrrPhysMask3,
++    WHvX64RegisterMsrMtrrPhysBase4, WHvX64RegisterMsrMtrrPhysMask4,
++    WHvX64RegisterMsrMtrrPhysBase5, WHvX64RegisterMsrMtrrPhysMask5,
++    WHvX64RegisterMsrMtrrPhysBase6, WHvX64RegisterMsrMtrrPhysMask6,
++    WHvX64RegisterMsrMtrrPhysBase7, WHvX64RegisterMsrMtrrPhysMask7,
++};
++
+ static const WHV_REGISTER_NAME whpx_synic_regs[] = {
+     WHvRegisterVpAssistPage,
+     WHvRegisterScontrol,
+@@ -2863,6 +2886,7 @@ typedef struct WhpxSnapshotCpu {
+     uint32_t xsave_len;
+     uint8_t xsave[16384];
+     uint64_t xss;
++    uint64_t mtrr[ARRAY_SIZE(whpx_mtrr_regs)];
+     uint8_t synic_messages[4096];
+     uint8_t synic_events[4096];
+     uint8_t synic_timers[WHPX_SYNIC_TIMER_BYTES];
+@@ -3030,6 +3054,68 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
+     return true;
+ }
+ 
++static bool whpx_mtrr_needed(void *opaque)
++{
++    WhpxSnapshotCpu *state = opaque;
++
++    return cpu_env(state->cpu)->features[FEAT_1_EDX] & CPUID_MTRR;
++}
++
++static bool whpx_mtrr_get(void *opaque, Error **errp)
++{
++    WhpxSnapshotCpu *state = opaque;
++    WHV_REGISTER_VALUE values[ARRAY_SIZE(whpx_mtrr_regs)];
++    unsigned int vp = state->cpu->cpu_index;
++    HRESULT hr;
++
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++        whpx_global.partition, vp, whpx_mtrr_regs, ARRAY_SIZE(whpx_mtrr_regs),
++        values);
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: could not save VP %u MTRRs, hr=%08lx", vp, hr);
++        return false;
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(values); i++) {
++        state->mtrr[i] = values[i].Reg64;
++    }
++
++    return true;
++}
++
++static bool whpx_mtrr_put(void *opaque, int version, Error **errp)
++{
++    WhpxSnapshotCpu *state = opaque;
++    WHV_REGISTER_VALUE values[ARRAY_SIZE(whpx_mtrr_regs)] = {};
++    unsigned int vp = state->cpu->cpu_index;
++    HRESULT hr;
++
++    for (size_t i = 0; i < ARRAY_SIZE(values); i++) {
++        values[i].Reg64 = state->mtrr[i];
++    }
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        whpx_global.partition, vp, whpx_mtrr_regs, ARRAY_SIZE(whpx_mtrr_regs),
++        values);
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: could not load VP %u MTRRs, hr=%08lx", vp, hr);
++        return false;
++    }
++
++    return true;
++}
++
++static const VMStateDescription whpx_snapshot_mtrr = {
++    .name = "whpx-vcpu/mtrr",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = whpx_mtrr_needed,
++    .pre_save_errp = whpx_mtrr_get,
++    .post_load_errp = whpx_mtrr_put,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64_ARRAY(mtrr, WhpxSnapshotCpu, ARRAY_SIZE(whpx_mtrr_regs)),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool whpx_synic_needed(void *opaque)
+ {
+     return whpx_global.hyperv_enlightenments_enabled;
+@@ -3236,6 +3322,7 @@ static const VMStateDescription whpx_snapshot_cpu = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &whpx_snapshot_synic,
++        &whpx_snapshot_mtrr,
+         NULL,
+     },
+ };
+-- 
+2.43.0
+

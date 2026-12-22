@@ -32,6 +32,7 @@ from ltvm_pkg import (
     telemetry,
     vcpu_pin,
     vm_state,
+    whpx,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -70,6 +71,7 @@ READERS: dict[str, tuple[Callable[[], Any], bool]] = {
     "telemetry_settings": (telemetry._site_settings, False),
     "vcpu_pin": (vcpu_pin.site_default, False),
     "vm_state": (vm_state.default_disk_cache, True),
+    "whpx": (whpx.site_default, False),
 }
 
 

@@ -25,9 +25,9 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import disk_floor
+from . import disk_floor, disk_reserve, p2pmem, whpx, whpx_state
 from . import mem_snapshot_qmp as qmp
 from .vm_state import (
     OVERLAYS,
@@ -37,6 +37,9 @@ from .vm_state import (
     VMNotFound,
     qemu_binary_for_arch,
 )
+
+if TYPE_CHECKING:
+    from . import whpx_snapshot
 
 FORMAT = 1
 MANIFEST = "manifest.json"
@@ -56,6 +59,8 @@ _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _VOLATILE = frozenset(
     {
         "pid",
+        "backend_state",
+        *whpx_state.LAUNCH_FIELDS,
         "last_boot",
         "last_deploy",
         "build_path",
@@ -79,17 +84,42 @@ class SnapshotError(Exception):
     """A refusal or failure, with the message to print."""
 
 
-def root() -> Path:
-    env = os.environ.get("LTVM_SNAPSHOT_DIR")
-    return Path(env) if env else OVERLAYS / "snapshots"
+def root(*, backend: str = "") -> Path:
+    override = os.environ.get("LTVM_SNAPSHOT_DIR")
+    if override:
+        return Path(override)
+    base = whpx.store() if backend == whpx.BACKEND else OVERLAYS
+    return base / "snapshots"
 
 
-def scope_dir(kind: str, name: str) -> Path:
-    return root() / f"{kind}-{name}"
+def scope_dir(kind: str, name: str, *, backend: str = "") -> Path:
+    return root(backend=backend) / f"{kind}-{name}"
+
+
+def _scope_dirs(kind: str, name: str) -> tuple[Path, ...]:
+    return tuple(
+        dict.fromkeys(
+            scope_dir(kind, name, backend=backend)
+            for backend in ("", whpx.BACKEND)
+        )
+    )
+
+
+def _new_scope(kind: str, name: str, vms: list[VMInfo]) -> Path:
+    """Where a new snapshot of *vms* goes."""
+    backend = next((vm.backend for vm in vms if vm.backend), "")
+    return scope_dir(kind, name, backend=backend)
 
 
 def snapshot_dir(kind: str, name: str, tag: str) -> Path:
-    return scope_dir(kind, name) / tag
+    dirs = [d / tag for d in _scope_dirs(kind, name)]
+    existing = [d for d in dirs if d.exists()]
+    if len(existing) > 1:
+        raise SnapshotError(
+            f"snapshot {tag!r} is in both stores. "
+            "Set LTVM_SNAPSHOT_DIR to the store you want to use."
+        )
+    return existing[0] if existing else dirs[0]
 
 
 def check_tag(tag: str) -> None:
@@ -117,6 +147,7 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
         if f.name == "nics":
             value = [str(n) for n in value]
         out[f.name] = value
+    out["backend_store"] = vm.backend_state.store
     return out
 
 
@@ -131,7 +162,11 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
         "page_reporting": page_reporting.wanted(vm),
         "kdump": host_dump.kdump_wanted(vm),
     }
-    if vm.host_node >= 0:
+    if vm.backend:
+        from . import whpx_snapshot
+
+        out.update(whpx_snapshot.effective(vm))
+    elif vm.host_node >= 0:
         # QEMU names the RAM differently when it binds it to a node.
         out["bound_node"] = bound_node(vm, qemu_binary_for_arch(vm.arch))
     if vm.shmrdma or any(n.type == "shmrdma" for n in vm.nics):
@@ -159,7 +194,10 @@ def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
     """What differs between the snapshot's record of a node and *vm* now."""
     now = config_of(vm)
     changes = []
-    for key in sorted(set(saved) | set(now)):
+    for key in sorted((set(saved) | set(now)) - _VOLATILE):
+        if key == "backend_store" and not saved.get(key):
+            # An older record obtained the overlay directory from the host.
+            continue
         if key not in saved:
             # A field newer than the snapshot: fine at its default.
             default = _field_default(key)
@@ -187,6 +225,10 @@ def _field_default(name: str) -> Any:
 
 def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
+    if vm.backend:
+        from . import whpx_snapshot
+
+        return whpx_snapshot.unsupported(vm)
     why = []
     if vm.p2pmem:
         why.append("--p2pmem (ivshmem on shared memory)")
@@ -280,7 +322,7 @@ def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
                     f"{vm.name}: QEMU reports {state or 'no answer'}, not "
                     f"running; resume it (or wait for whoever paused it)"
                 )
-            elif vm.shared_ram:
+            elif vm.shared_ram and not vm.backend:
                 out += _shmrdmad_problems(vm)
         if single and vm.name in clustered:
             out.append(
@@ -324,6 +366,8 @@ def data_disks(vms: list[VMInfo]) -> list[tuple[str, Path]]:
 def _copy(src: Path, dst: Path, *, sparse: bool) -> None:
     """Copy *src* to *dst*, keeping holes (or not), reflinked where the
     filesystem can."""
+    if sparse and whpx.copy_snapshot_disk(src, dst):
+        return
     r = subprocess.run(
         [
             "cp",
@@ -407,8 +451,13 @@ def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
 def snapshot_bytes(vms: list[VMInfo]) -> int:
     """The most a snapshot of *vms* writes: each guest's RAM and the
     blocks its data disks hold."""
-    need = sum(vm.mem for vm in vms) * 1024 * 1024
+    need = sum(_ram_bytes(vm) for vm in vms)
     return need + disk_floor.allocated(p for _o, p in data_disks(vms))
+
+
+def _ram_bytes(vm: VMInfo) -> int:
+    bar = p2pmem.parse(vm.p2pmem).size_mb if vm.p2pmem else 0
+    return (vm.mem + bar) * disk_floor.MIB
 
 
 def _space_problem(
@@ -419,10 +468,9 @@ def _space_problem(
     The reservation names the snapshot, not its nodes, so it adds to
     what their own reservations hold; it lasts while this process
     runs, which covers the write."""
-    from . import disk_reserve
-
     need = snapshot_bytes(vms)
-    where = root()
+    scope = _new_scope(kind, name, vms)
+    where = scope.parent
     r = disk_reserve.admit(
         floor,
         disk_reserve.Machine(
@@ -432,7 +480,7 @@ def _space_problem(
             0,
             where,
             0,
-            scope_dir(kind, name),
+            scope,
             need,
         ),
     )
@@ -444,11 +492,24 @@ def _space_problem(
     )
 
 
-def qemu_build(arch: str) -> str:
-    """The first line of ``qemu-system-ARCH --version``: a restore needs
-    the QEMU that saved the snapshot, or a newer one when the VM records
-    its machine type (_qemu_problem)."""
-    binary = qemu_binary_for_arch(arch or "x86_64")
+def _qemu_platform(vm: VMInfo) -> str:
+    if vm.backend:
+        from . import whpx_snapshot
+
+        return whpx_snapshot.platform(vm)
+    return vm.arch
+
+
+def qemu_build(platform: str) -> str:
+    """The version line of the QEMU selected for an architecture or WHPX:
+    a restore needs the QEMU that saved the snapshot, or a newer one when
+    the VM records its machine type (_qemu_problem)."""
+    if platform.startswith(whpx.BACKEND):
+        from . import whpx_snapshot
+
+        binary = whpx_snapshot.qemu_binary(platform)
+    else:
+        binary = qemu_binary_for_arch(platform or "x86_64")
     try:
         r = subprocess.run(
             [binary, "--version"],
@@ -466,7 +527,10 @@ def qemu_build(arch: str) -> str:
 
 
 def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
-    return {arch: qemu_build(arch) for arch in sorted({vm.arch for vm in vms})}
+    return {
+        platform: qemu_build(platform)
+        for platform in sorted({_qemu_platform(vm) for vm in vms})
+    }
 
 
 _VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
@@ -491,6 +555,9 @@ def _qemu_problem(built: str, running: str, vms: list[VMInfo]) -> str | None:
     if running == built:
         return None
     changed = f"QEMU changed since the snapshot: {built!r} -> {running!r}"
+    if any(vm.backend for vm in vms):
+        # The machine type does not cover the WHPX accelerator's state.
+        return changed
     plain = [vm.name for vm in vms if not vm.machine]
     if plain:
         return (
@@ -524,6 +591,13 @@ def _version_problems(
                 f"{vm.name}: crash policy changed since QEMU started; stop "
                 f"and start it first"
             )
+        if vm.backend:
+            from . import whpx_snapshot
+
+            out += whpx_snapshot.running_problems(
+                vm, effective[vm.name], builds[_qemu_platform(vm)]
+            )
+            continue
         if vm.machine and not _runs_recorded_machine(vm):
             out.append(
                 f"{vm.name}: its QEMU was not started with machine type "
@@ -617,8 +691,7 @@ def create(
     the manifest.  The nodes are running again when it returns, or
     raises."""
     check_tag(tag)
-    final = snapshot_dir(kind, name, tag)
-    if final.exists():
+    if snapshot_dir(kind, name, tag).exists():
         raise SnapshotError(
             f"snapshot {tag!r} of {name} exists; delete it first "
             f"(--delete {tag})"
@@ -628,15 +701,22 @@ def create(
         raise SnapshotError(
             "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
         )
+    final = _new_scope(kind, name, vms) / tag
     space = _space_problem(kind, name, vms, floor)
     if space:
         raise SnapshotError(space)
     with _locked(vms):
-        if final.exists():
+        if snapshot_dir(kind, name, tag).exists():
             raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
         effective = {vm.name: effective_of(vm) for vm in vms}
         builds = _qemu_builds(vms)
         versions = _version_problems(vms, effective, builds)
+        build_id = ""
+        if any(vm.backend for vm in vms):
+            from . import whpx_snapshot
+
+            build_id = whpx.qemu_build_id()
+            versions += whpx_snapshot.bundle_problems(builds, build_id)
         if versions:
             raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
         return _create(
@@ -649,6 +729,8 @@ def create(
             log,
             effective,
             builds,
+            floor,
+            build_id,
         )
 
 
@@ -662,6 +744,8 @@ def _create(
     log: Callable[[str], None],
     effective: dict[str, dict[str, Any]],
     builds: dict[str, str],
+    floor: int,
+    build_id: str,
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -685,7 +769,14 @@ def _create(
     t0 = time.monotonic()
     needs_resume = True
     stuck: qmp.SnapshotQmpError | None = None
+    stage: whpx_snapshot.Stage | None = None
     try:
+        if any(vm.backend for vm in vms):
+            from . import whpx_snapshot
+
+            needs_resume = False  # still running
+            stage = whpx_snapshot.stage_save(vms, ram, floor)
+            needs_resume = True
         try:
             qmp.pause_all(vms)
         except qmp.SnapshotQmpError as e:
@@ -705,7 +796,10 @@ def _create(
             raise SnapshotError("; ".join(errors))
         timings["disks_s"] = round(time.monotonic() - t_disk, 2)
         t_ram = time.monotonic()
-        sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
+        paths = stage.paths if stage is not None else ram
+        sizes = qmp.save_all(
+            vms, paths, mapped_ram=mapped, timeout=SAVE_TIMEOUT
+        )
         timings["ram_s"] = round(time.monotonic() - t_ram, 2)
         timings["paused_s"] = round(time.monotonic() - paused, 2)
 
@@ -716,10 +810,14 @@ def _create(
             stuck = e
         else:
             needs_resume = False
+        if stage is not None:
+            stage.finish(timings)
     except BaseException as e:
         # Interrupted too: never leave the guests paused.
         if needs_resume:
             _resume_after_failure(vms)
+        if stage is not None:
+            stage.abort()
         for vm in rooted:
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
@@ -737,6 +835,7 @@ def _create(
         "created": int(time.time()),
         "mapped_ram": mapped,
         "qemu": builds,
+        **({"whpx_build_id": build_id} if build_id else {}),
         "root_id": root_id,
         "root_snapshot": qmp.root_snapshot_name(root_id),
         "nodes": {
@@ -881,7 +980,12 @@ def restore_problems(
         effective = effective_of(vm)
         for key, was in (node.get("effective") or {}).items():
             here = effective.get(key)
-            if here != was:
+            matches = here == was
+            if vm.backend:
+                from . import whpx_snapshot
+
+                matches = whpx_snapshot.same_effective(key, here, was)
+            if not matches:
                 out.append(
                     f"{vm.name}: {key} is {here!r} on this host now, "
                     f"{was!r} at the snapshot"
@@ -914,9 +1018,15 @@ def restore_problems(
                 f"disk copy {disk['copy']} is {copy.stat().st_size} bytes, "
                 f"the snapshot wrote {disk['bytes']}"
             )
-    for arch, built in (manifest.get("qemu") or {}).items():
+    if build_id := manifest.get("whpx_build_id"):
+        from . import whpx_snapshot
+
+        out += whpx_snapshot.build_id_problems(build_id)
+    for platform, built in (manifest.get("qemu") or {}).items():
         why = _qemu_problem(
-            built, qemu_build(arch), [vm for vm in vms if vm.arch == arch]
+            built,
+            qemu_build(platform),
+            [vm for vm in vms if _qemu_platform(vm) == platform],
         )
         if why:
             out.append(why)
@@ -935,12 +1045,20 @@ def restore(
     """Bring *vms* back to *manifest*'s state and resume them; return
     the timings."""
     with _locked(vms, "restore"):
+        windows = any(vm.backend for vm in vms)
+        if windows:
+            from . import whpx_snapshot
+
+            whpx_snapshot.restore_ready()
         problems = restore_problems(manifest, vms, cluster=cluster)
         if problems:
             raise SnapshotError(
                 "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
             )
-        timings = _restore(manifest, vms, wait_seconds)
+        if windows:
+            timings = whpx_snapshot.restore(manifest, vms, wait_seconds)
+        else:
+            timings = _restore(manifest, vms, wait_seconds)
         _record_deploy(manifest, vms, cluster)
     log(
         f"restored {manifest['name']} to '{manifest['tag']}' in "
@@ -950,7 +1068,10 @@ def restore(
 
 
 def _restore(
-    manifest: dict[str, Any], vms: list[VMInfo], wait_seconds: int
+    manifest: dict[str, Any],
+    vms: list[VMInfo],
+    wait_seconds: int,
+    staged: whpx_snapshot.Restore | None = None,
 ) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
 
@@ -962,6 +1083,9 @@ def _restore(
     for vm in vms:
         kill_qemu(vm)
     timings["kill_s"] = round(time.monotonic() - t0, 2)
+
+    if staged is not None:
+        staged.check_room(vms)
 
     t = time.monotonic()
     name = manifest["root_snapshot"]
@@ -993,12 +1117,21 @@ def _restore(
     t = time.monotonic()
     try:
         for vm in vms:
-            launch_qemu(vm, wait_seconds=wait_seconds, incoming=True)
+            launch_qemu(
+                vm,
+                wait_seconds=wait_seconds,
+                incoming=True,
+                plans=staged.plans if staged else None,
+            )
         timings["launch_s"] = round(time.monotonic() - t, 2)
         t = time.monotonic()
         qmp.load_all(
             vms,
-            {vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms},
+            staged.paths
+            if staged
+            else {
+                vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms
+            },
             mapped_ram=bool(manifest.get("mapped_ram")),
             timeout=LOAD_TIMEOUT,
             alive=is_running,
@@ -1075,10 +1208,13 @@ def _record_deploy(
 
 def list_snapshots(kind: str, name: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    base = scope_dir(kind, name)
-    if not base.is_dir():
-        return out
-    for d in sorted(base.iterdir()):
+    dirs = [
+        d
+        for base in _scope_dirs(kind, name)
+        if base.is_dir()
+        for d in base.iterdir()
+    ]
+    for d in sorted(dirs, key=lambda d: d.name):
         if not d.is_dir() or d.name.startswith("."):
             continue
         try:
@@ -1174,13 +1310,13 @@ def delete(kind: str, name: str, tag: str) -> None:
 
 def remove_scope(kind: str, name: str) -> None:
     """Delete every snapshot of a scope whose VMs are going away."""
-    d = scope_dir(kind, name)
-    if not d.is_dir():
-        return
-    try:
-        shutil.rmtree(d)
-    except OSError as e:
-        print(
-            f"warning: could not remove the memory snapshots in {d}: {e}",
-            file=sys.stderr,
-        )
+    for d in _scope_dirs(kind, name):
+        if not d.is_dir():
+            continue
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            print(
+                f"warning: could not remove the memory snapshots in {d}: {e}",
+                file=sys.stderr,
+            )

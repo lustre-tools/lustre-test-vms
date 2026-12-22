@@ -32,6 +32,9 @@ from . import (
     shmrdma,
     shmrdma_req,
     vm_claim,
+    whpx,
+    whpx_create,
+    whpx_report,
 )
 from .deploy import (
     configure_single_lnet,
@@ -1140,6 +1143,7 @@ def _allocate_and_persist_vm(
     file.  Returns the saved VMInfo.  The lock is released on exit.
     """
     name = args.name
+    backend = whpx_create.backend_for(args)
     fork_ram = os.environ.get("LTVM_FORK_SOURCE_RAM", "")
     private = os.environ.get("LTVM_FORK_SOURCE_NODES")
     fork_network = ""
@@ -1177,6 +1181,7 @@ def _allocate_and_persist_vm(
         # `ltvm create <same name>` could both pass it.
         if info_path.exists():
             die(f"VM '{name}' already exists")
+        backing = whpx_create.base_image(image) if backend else image
         vm = VMInfo(
             name=name,
             ip=ip,
@@ -1194,7 +1199,7 @@ def _allocate_and_persist_vm(
             kernel=kernel,
             created=int(time.time()),
             base_image=base_name,
-            image_id=_image_id(image),
+            image_id=_image_id(backing),
             kernel_id=_image_id(kernel),
             shmrdma_kmod=shmrdma.image_has_kmod(image),
             os_id=os_id,
@@ -1235,16 +1240,25 @@ def _allocate_and_persist_vm(
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
-            machine=newest_machine(os_arts.arch),
+            machine=newest_machine(
+                os_arts.arch, whpx.qemu_binary(os_arts.arch) if backend else ""
+            ),
             eth0_speed=getattr(args, "eth0_speed", None),
+            backend=backend,
         )
         problem = numa_problem(
-            vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
+            vm.vcpus,
+            vm.mem,
+            vm.numa_nodes,
+            vm.shared_ram and not backend,
+            vm.arch,
         )
         if problem:
             die(problem)
+        if backend:
+            whpx_create.check_vm(vm)
 
-        if _create_disks(vm, image):
+        if _create_disks(vm, backing):
             _chown_disks_to_sudo_user(vm)
 
         vm.save()
@@ -1328,6 +1342,7 @@ def _print_create_plan(
     plan: dict[str, Any] = {
         "action": "would-create",
         "name": args.name,
+        "backend": whpx_create.name_of(whpx_create.backend_for(args)),
         "already_exists": exists,
         "target": os_target,
         "variant": variant,
@@ -1375,6 +1390,8 @@ def _print_create_plan(
             f"(and start it if stopped) rather than build the below."
         )
     print(f"Would create VM: {args.name}")
+    if plan["backend"] == whpx.BACKEND:
+        print("  backend: whpx")
     print(f"  target:  {os_target} (variant={variant})")
     print(f"  kernel:  {kver}")
     print(f"           {kernel}")
@@ -1534,6 +1551,9 @@ def _resolve_os_and_kernel(
         getattr(args, "host_node", -1),
         getattr(args, "p2pmem", "") or "",
     )
+    backend = whpx_create.backend_for(args)
+    if backend:
+        feats -= {shmrdma_req.HOST_NODE, shmrdma_req.P2PMEM}
     if feats:
         target = shmrdma_req.Target(
             os_target,
@@ -1542,7 +1562,7 @@ def _resolve_os_and_kernel(
             kernel_dir=Path(kernel).parent,
             arch=arch,
         )
-        why = shmrdma_req.refusal(feats, target)
+        why = shmrdma_req.refusal(feats, target, backend=backend)
         if why:
             die(why)
     if getattr(args, "p2pmem", "") and shmrdma.image_has_p2pmem(image) is False:
@@ -1589,7 +1609,9 @@ def _check_shmrdma_image(vm: VMInfo, shm: str) -> None:
         arch=vm.arch or None,
         has_kmod=shmrdma.vm_has_kmod(vm),
     )
-    why = shmrdma_req.refusal(shmrdma_req.features_of(shm, [], -1), t)
+    why = shmrdma_req.refusal(
+        shmrdma_req.features_of(shm, [], -1), t, backend=vm.backend
+    )
     if why:
         die(why)
 
@@ -1610,7 +1632,8 @@ def _validate_create_bounds(
         die(f"--mem must be > 0 (got {args.mem})")
     if getattr(args, "shmrdma", ""):
         _check_shmrdma_socket(args.shmrdma)
-    problem = host_node_problem(getattr(args, "host_node", -1))
+    backend = whpx_create.backend_for(args)
+    problem = host_node_problem(getattr(args, "host_node", -1), backend=backend)
     if problem:
         die(problem)
 
@@ -1644,6 +1667,9 @@ def _validate_create_bounds(
         )
         if problem:
             die(problem)
+
+    if backend:
+        whpx_create.check_args(args, extra_nic_types)
 
     # Passthrough NICs: pre-flight checks (no side effects) so a bad
     # spec or a missing IOMMU fails before we touch VM state on disk.
@@ -1703,6 +1729,11 @@ def _validate_failover_disks(args: argparse.Namespace) -> VMInfo | None:
         owner = VMInfo.load(owner_name)
     except VMNotFound:
         die(f"--disks-from {owner_name}: no such VM")
+    if whpx_create.backend_for(args) != owner.backend:
+        die(
+            f"--disks-from {owner_name}: Windows and native QEMU "
+            "cannot share the data disks"
+        )
     if owner.disks_from:
         die(
             f"--disks-from {owner_name}: that VM attaches the disks of "
@@ -1777,6 +1808,8 @@ def _validate_disk_options(args: argparse.Namespace) -> None:
                 f"--disk-cache {cache}: shared disks are always cache=none, "
                 f"so that both QEMUs see each other's writes"
             )
+    if whpx_create.backend_for(args):
+        whpx_create.check_disk_options(args, disk_dir)
     args.disk_dir = disk_dir
     args.disk_cache = cache
     args.disk_prealloc = prealloc
@@ -1902,9 +1935,9 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
                 "-f",
                 "qcow2",
                 "-b",
-                image,
+                whpx.backing_ref(vm, image) if vm.backend else image,
                 "-F",
-                "raw",
+                "qcow2" if vm.backend else "raw",
                 str(vm.overlay_path),
             ],
         )
@@ -1915,7 +1948,9 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
         make([QEMU_IMG, "resize", str(vm.overlay_path), str(vm.root_size)])
 
         for disk, size in zip(disks, sizes):
-            if vm.disk_prealloc:
+            if vm.backend:
+                whpx_create.data_disk(vm, disk, size, make_disk)
+            elif vm.disk_prealloc:
                 _create_preallocated_disk(vm, disk, size, make_disk)
             else:
                 make_disk(["truncate", "-s", str(size), str(disk)])
@@ -2208,6 +2243,9 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
+    backend = whpx_create.backend_for(args)
+    if backend:
+        whpx_create.check_platform(os_arts.arch)
     if getattr(args, "timewarp", False):
         from .timewarp import check_platform
 
@@ -2246,6 +2284,9 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
             root_size=root_size,
         )
         return
+
+    if backend:
+        whpx_create.prepare_host(os_arts.arch)
 
     wait = getattr(args, "wait", 0) or 0
     waited = _wait_for_disk(
@@ -2321,11 +2362,23 @@ def _wait_for_disk(
     data = data_disks * disk_size + nvme
     if not getattr(args, "disk_prealloc", None):
         data = int(data * disk_floor.DATA_FILL)
-    data_dir = Path(getattr(args, "disk_dir", "") or disk_floor.overlays_dir())
+    room = whpx_create.disk_room(
+        whpx_create.backend_for(args), lambda: {args.name: args.mem}
+    )
+    data_dir = Path(
+        getattr(args, "disk_dir", "")
+        or room.get("root_dir")
+        or disk_floor.overlays_dir()
+    )
     return wait_for_disk_room(
         args.name,
         lambda: disk_floor.create_shortfall(
-            floor, data_dir, disk_floor.ROOT_GROWTH, data, nodes=[args.name]
+            floor,
+            data_dir,
+            disk_floor.ROOT_GROWTH,
+            data,
+            nodes=[args.name],
+            **room,
         ),
         wait_seconds,
     )
@@ -2554,6 +2607,7 @@ def _destroy_vm_artifacts(name: str) -> None:
         vm = None
     if vm is not None and vm.disk_dir and vm.disk_dir_path != OVERLAYS:
         targets += _disk_dir_files(vm.disk_dir_path, name)
+    targets += whpx_create.artifacts(vm, name)
     for ext in (
         "qmp",
         "watch.qmp",
@@ -2585,6 +2639,7 @@ def _destroy_vm_artifacts(name: str) -> None:
     from . import mem_snapshot
 
     mem_snapshot.remove_scope(mem_snapshot.VM, name)
+    whpx_create.prune_after_destroy(vm)
 
 
 _DISK_IMAGE_SUFFIX = r"-(?:disk|nvme)\d+"
@@ -2808,6 +2863,12 @@ def _rss_mb(pid: int) -> int | None:
     return resident_mb(pid)
 
 
+def _vm_rss_mb(vm: VMInfo) -> int | None:
+    """_rss_mb for *vm*.  A whpx guest's pid is a stub; its memory is
+    its Windows process's working set."""
+    return whpx.working_set_mb(vm) if vm.backend else _rss_mb(vm.pid)
+
+
 def _host_total_mem_mb() -> int:
     if is_macos():
         try:
@@ -2878,6 +2939,7 @@ def cmd_list(args: argparse.Namespace) -> None:
     total_vcpus = 0
     total_mem = 0
     total_rss = 0
+    windows = whpx_report.Totals()
     running_count = 0
     stopped_count = 0
     entries: list[dict[str, Any]] = []
@@ -2915,12 +2977,14 @@ def cmd_list(args: argparse.Namespace) -> None:
         if paused:
             paused_vms.append((vm, paused))
 
-        rss = _rss_mb(vm.pid) if status == "running" else None
+        rss = _vm_rss_mb(vm) if status == "running" else None
+        windows.add(vm, rss, running=status == "running")
         if status == "running":
             running_count += 1
             total_vcpus += vm.vcpus
-            total_mem += charged_mb(vm.mem, vm.unmerged_ram, overcommit)
-            total_rss += rss or 0
+            if not vm.backend:
+                total_mem += charged_mb(vm.mem, vm.unmerged_ram, overcommit)
+                total_rss += rss or 0
         else:
             stopped_count += 1
 
@@ -2938,6 +3002,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "paused": paused,
                 "pid": vm.pid,
                 "vcpus": vm.vcpus,
+                "backend": whpx_create.name_of(vm.backend),
                 "mem": vm.mem,
                 "mem_rss_mb": rss,
                 "no_ksm": vm.no_ksm,
@@ -3010,6 +3075,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                         ),
                         "mem_budget": budget.describe() if budget else "",
                         "mem_host_mb": host_mem_mb,
+                        **windows.as_json(),
                     },
                 }
             )
@@ -3048,7 +3114,9 @@ def cmd_list(args: argparse.Namespace) -> None:
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
             shown = e.get("paused") or e["status"]
-            if e.get("no_ksm"):
+            if e.get("backend") == whpx.BACKEND:
+                cluster += " whpx"
+            elif e.get("no_ksm"):
                 cluster += " no-ksm"
             if e.get("pin_cpus"):
                 cluster += f" pinned={e['pin_cpus']}"
@@ -3064,11 +3132,12 @@ def cmd_list(args: argparse.Namespace) -> None:
         print(
             f"{running_count} running, {stopped_count} stopped | "
             f"vcpus: {total_vcpus}/{host_cpus} | "
-            f"mem: {total_mem}M/{mem_limit_mb}M committed"
+            f"{'WSL ' if windows.vms else ''}mem: {total_mem}M/{mem_limit_mb}M committed"
             f"{f' ({total_rss}M resident)' if total_rss else ''}"
             f"{f' + {podman_mb}M podman machine' if podman_mb else ''}"
             f"{f' | budget: {budget.describe()}' if budget else ''}"
         )
+        windows.print_line()
         for vm, state in paused_vms:
             print(f"warning: {paused_hint(vm, state)}", file=sys.stderr)
 
@@ -3307,7 +3376,7 @@ def run_state(vm: VMInfo) -> str | None:
     to is_running(), which only looks at the process.
     """
     path = vm.socket_path
-    if not os.access(path, os.R_OK | os.W_OK):
+    if vm.backend != whpx.BACKEND and not os.access(path, os.R_OK | os.W_OK):
         return None
     try:
         status = qmp_execute(path, "query-status", timeout=2)
@@ -4106,12 +4175,17 @@ def cmd_set(args: argparse.Namespace) -> None:
     recreating it.  The VM must be stopped: a running QEMU would keep
     its old size, and `list` would then report values it isn't using.
     """
+    if getattr(args, "live", False):
+        whpx_create.set_live(args)
+        return
     numa = getattr(args, "numa_nodes", None)
     dist_inline = getattr(args, "numa_dist", None)
     dist_file = getattr(args, "numa_dist_file", None)
     cache = getattr(args, "disk_cache", None)
     shm = getattr(args, "shmrdma", None)
     host_node = getattr(args, "host_node", None)
+    if host_node is not None:
+        host_node = max(host_node, -1)
     p2p = getattr(args, "p2pmem", None)
     ksm = getattr(args, "ksm", None)
     pin = getattr(args, "pin", None)
@@ -4119,11 +4193,6 @@ def cmd_set(args: argparse.Namespace) -> None:
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
     kdump = getattr(args, "kdump", None)
-    if host_node is not None:
-        problem = host_node_problem(host_node)
-        if problem:
-            die(problem)
-        host_node = max(host_node, -1)
     speed_arg = getattr(args, "eth0_speed", None)
     set_kernel = bool(getattr(args, "current_kernel", None))
     if (
@@ -4179,6 +4248,8 @@ def cmd_set(args: argparse.Namespace) -> None:
         vm = VMInfo.load(args.name)
         if is_running(vm):
             die(f"{vm.name} is running; stop it first (`ltvm stop {vm.name}`)")
+        if vm.backend:
+            whpx_create.check_set(vm, args)
 
         changes = []
         if args.vcpus is not None and args.vcpus != vm.vcpus:
@@ -4196,6 +4267,9 @@ def cmd_set(args: argparse.Namespace) -> None:
             changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
             vm.shmrdma = shm
         if host_node is not None and host_node != vm.host_node:
+            problem = host_node_problem(host_node, backend=vm.backend)
+            if problem:
+                die(problem)
             changes.append(f"host node {vm.host_node} -> {host_node}")
             vm.host_node = host_node
         if p2p is not None:
@@ -4308,8 +4382,16 @@ def cmd_set(args: argparse.Namespace) -> None:
                 vm.kernel = str(cur)
                 vm.kernel_id = ident
         problem = numa_problem(
-            vm.vcpus, vm.mem, vm.numa_nodes, vm.shared_ram, vm.arch
+            vm.vcpus,
+            vm.mem,
+            vm.numa_nodes,
+            vm.shared_ram and not vm.backend,
+            vm.arch,
         ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
+        if vm.backend and (shm is not None or numa is not None):
+            problem = problem or whpx.shm_problem(
+                vm.shmrdma, vm.nics, vm.numa_nodes
+            )
         if problem:
             die(problem)
         if not changes:
@@ -5005,6 +5087,7 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
     # and left alone, as `ltvm list` does.  Doctor stopping at the first
     # one checked nothing else on the host.
     unreadable: list[str] = []
+    readable: list[VMInfo] = []
     for name in VMInfo.all_names():
         try:
             vm = VMInfo.load(name)
@@ -5015,12 +5098,14 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
             issues += 1
             unreadable.append(name)
             continue
+        readable.append(vm)
         if vm.pid > 0 and not is_running(vm):
             print(f"stale PID: {name} (pid {vm.pid} dead)")
             issues += 1
             if args.fix:
                 vm.update_pid(0)
                 print("  fixed: reset PID to 0")
+    issues += whpx_report.doctor(readable)
 
     for overlay in sorted(OVERLAYS.glob("*.qcow2")):
         oname = overlay.stem

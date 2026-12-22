@@ -917,6 +917,17 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 removed.append(c)
             except OSError as e:
                 apply_errors.append((c.path, str(e)))
+    if full_scan:
+        from ltvm_pkg import whpx_report
+
+        copies, errors = whpx_report.prune(
+            apply=apply, older_than_days=older_than_days or 0
+        )
+        all_candidates += copies
+        total_bytes += sum(c.bytes for c in copies)
+        apply_errors += errors
+        if apply:
+            removed += [c for c in copies if c.path not in dict(errors)]
     removed_podman: list[str] = []
     removed_volumes: list[str] = []
     if apply:

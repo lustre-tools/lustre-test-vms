@@ -54,9 +54,13 @@ data disks' allocated blocks.
 | MDT/OST data disks (raw) | sparse copy into the snapshot directory | sparse copy to a temporary beside the disk, renamed over it |
 | ltvm's own records | `.info` and `.cluster` fields, in `manifest.json` | deploy fields written back; configuration compared |
 
-Snapshots live in `OVERLAYS/snapshots/<scope>/<tag>/` (`cluster-<name>`
-or `vm-<name>`), on the same filesystem as the overlays, so the copies
-go as fast as the disks they came from.  `LTVM_SNAPSHOT_DIR` moves it.
+Snapshots live under `snapshots/<scope>/<tag>/` (`cluster-<name>` or
+`vm-<name>`). The default base is the Linux overlay directory for a
+native VM and the Windows store for WHPX. With no override, ltvm also
+looks in the other default store for earlier snapshots.
+`LTVM_SNAPSHOT_DIR` selects another location. If a WHPX snapshot is
+stored on WSL, ltvm stages its RAM files under the Windows store.
+See [WHPX memory snapshots](WHPX.md#memory-snapshots).
 
 The internal root snapshot's name carries a random suffix, so a VM's
 own snapshot and its cluster's can share a tag.  The disk-only `ltvm vm
@@ -170,6 +174,10 @@ clocks of a guest on the TSC jump forward by the length of the pause,
 and Lustre's timers see that time pass.  This is from the QEMU 11.2.0
 source and was not tried on a guest.
 
+WHPX suspends partition time and saves the guest TSC and Hyper-V
+reference time, so a restored guest continues from the snapshot in the
+same way.  The WHPX checks used the Hyper-V reference TSC page.
+
 ### Network
 
 The cut between nodes is a lossy link: all nodes are paused within
@@ -198,7 +206,8 @@ A loaded device waits, stopped, until its VM resumes.  Peers that resume
 first hold their sends to it, as they do for a VM that is paused.  A
 restore refuses a snapshot whose daemon wrote another state format.
 Live migration to another host stays refused by the daemon: it does not
-log the pages it writes.
+log the pages it writes.  All of this is for native guests; a WHPX guest
+with such a device is refused (below).
 
 ### Refused, and verified
 
@@ -207,7 +216,12 @@ Refused, each naming the node and the feature:
 - shmrdma and shmnet devices on a shmrdmad that an older ltvm started,
   which cannot save them, and any link with a fault on it (`ltvm vm
   link`): the fault is the daemon's and would not be rewound.
+- All shmrdma and shmnet devices of a WHPX guest: the Windows QEMU
+  marks them as not migratable, and its daemon has no command to save
+  or load their state.
 - `--p2pmem` (ivshmem on shared memory) and passthrough NICs (vfio).
+  WHPX can snapshot `--p2pmem` backed by private RAM with the
+  `ivshmem-plain` QEMU feature.
 - `--ost-pi`: QEMU saves an NVMe disk only when it has no separate
   namespace device, which protection information needs.
 - Local NVMe disks (`--nvme`) on QEMU before 11.1, the first that can
@@ -315,6 +329,10 @@ fields) is written back, since the disks now hold that deploy.
   allocated blocks, counting what every other machine and snapshot on
   the host has reserved and not yet written (`disk_reserve`).  Its own
   reservation lasts while the command runs.
+- A WHPX snapshot on WSL storage also reserves space for the staging
+  files on the Windows drive. Create checks the space before pausing.
+  Restore checks it before replacing any disk. The Windows reservation
+  is released after the staging files are removed.
 - The internal root snapshot pins the overlay's blocks as they were, so
   a node's overlay grows by what it rewrites afterwards until the
   snapshot is deleted.
@@ -367,7 +385,9 @@ wall time compares with a job that formats.
 **Shapes.**  Shapes the snapshot cannot save run as without the flag,
 and the plan says which: failover pairs (a target may be on either
 node of a pair, and these never keep a mount), `--no-keep-mounted`,
-and passthrough NICs, `--p2pmem` and `--ost-pi` given through `--create-opt` or `--cluster-create-opt`.  Each
+and passthrough NICs, `--p2pmem` and `--ost-pi` given through `--create-opt` or `--cluster-create-opt`.
+On WHPX, shmrdma and shmnet are refused as well, and `--p2pmem` only
+together with them.  Each
 machine also asks `mem_snapshot.unsupported` of its nodes once made,
 and a machine refused there formats, with the reason in the log and
 the summary.

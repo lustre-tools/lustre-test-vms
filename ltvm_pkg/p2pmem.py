@@ -144,21 +144,27 @@ class QemuPlan:
     rdma_bus: str
 
 
-def qemu_plan(vm: VMInfo, backend: str) -> QemuPlan | None:
+def qemu_plan(
+    vm: VMInfo, backend: str, *, shared: bool = True
+) -> QemuPlan | None:
     """The devices for *vm*'s --p2pmem, or None without one.
 
-    *backend* is the shared RAM backend (memory-backend-memfd on Linux).
+    *backend* backs BAR 2. With shmrdma it must be shared.
     """
     if not vm.p2pmem:
         return None
     p = parse(vm.p2pmem)
     near = near_nic(vm, p)
+    sharing = ",share=on" if shared else ""
     args = [
         "-object",
-        f"{backend},id=p2pmem0,size={p.size_mb}M,share=on",
+        f"{backend},id=p2pmem0,size={p.size_mb}M{sharing}",
     ]
+    device = "ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0"
+    if not shared:
+        device += ",master=on"
     if near is None:
-        args += ["-device", "ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0"]
+        args += ["-device", device]
         return QemuPlan(args, None, "")
     args += [
         "-device",
@@ -172,7 +178,7 @@ def qemu_plan(vm: VMInfo, backend: str) -> QemuPlan | None:
         f"xio3130-downstream,id=p2pdn1,bus=p2psw0,chassis={_CHASSIS + 2},"
         "slot=1",
         "-device",
-        "ivshmem-plain,id=p2pmemdev0,memdev=p2pmem0,bus=p2pdn0",
+        f"{device},bus=p2pdn0",
     ]
     return QemuPlan(args, near, "p2pdn1")
 

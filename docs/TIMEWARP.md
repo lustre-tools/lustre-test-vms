@@ -10,7 +10,9 @@ for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
 Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
-or Ubuntu 26.04 server guest under Linux KVM. The measurements below are
+or Ubuntu 26.04 server guest under Linux KVM or WHPX. Under WHPX,
+mainline and Ubuntu 26.04 server need a kernel built with the Hyper-V
+drivers `targets.yaml` now enables. The measurements below are
 from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
 or `python3.11`; the Rocky 8 image has the latter.
 For example, to run a recovery suite on one VM, use the following
@@ -67,11 +69,13 @@ cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
 configuration and Module.symvers. The guest needs neither headers nor a
 compiler. A missing tree, failed build or rejected module fails the run.
 
-The guest needs kvm-clock, kernel tracepoints and kprobes. A guest that
-booted on the TSC (`[host] clock`) is switched to kvm-clock and stays on
-it after the run. The supervisor checks `/proc/timer_list` for high
-resolution timers and a local APIC device using `hrtimer_interrupt` in
-one-shot mode on every online CPU.
+The guest needs kernel tracepoints and kprobes, plus a clocksource and
+per-CPU timer it can use. Under KVM these are kvm-clock and the local
+APIC timer. If a KVM guest booted on the TSC (`[host] clock`), the
+supervisor switches it to kvm-clock for the run and leaves it there.
+Under WHPX the guest uses the Hyper-V reference TSC page and synthetic
+timer. The supervisor checks `/proc/timer_list` for high resolution
+timers using `hrtimer_interrupt` in one-shot mode on every online CPU.
 It refuses active broadcast timers. Use a VM whose idle states leave
 the local timer running, as on the published microVMs. The module rejects
 a kernel enforcing IBT before looking up any function. Some internal
@@ -104,7 +108,8 @@ systemd cannot restart that service.
 
 The supervisor loads the module and selects ltvm for auster's setup,
 tests and cleanup. On stop or exit it revokes the grant, switches to
-kvm-clock, unloads the module and restores both keepalive settings.
+the original clocksource, unloads the module and restores both keepalive
+settings.
 An active clocksource pins the module, so rmmod while selected fails
 as busy. Monotonic time keeps the elapsed interval.
 
@@ -235,13 +240,16 @@ following conditions under a raw spinlock.
   run and sets the overflow flag.
 * A current grant from the guest runner covers the latest network
   packet. External TCP sockets still connecting also block jumps.
-  The lease runs on unmodified kvm-clock time.
+  The lease runs on the unmodified base clock.
 
 The offset advances to the earliest programmed event, with a maximum
 step of one second and never past the runaway guard's ceiling. Intervals shorter than 100 microseconds run normally.
 A required tick, disk timeout or kernel housekeeping timer can still
 be the first event. Each jump clears all idle indications and raises
-the local timer vector on every CPU, including the caller. A pending
+the timer interrupt on every CPU, including the caller: the local APIC
+timer vector under KVM, the synthetic timer's own vector under WHPX.
+The module refuses a Hyper-V guest whose synthetic timer has no vector
+of its own (no direct mode). A pending
 interrupt wakes a halted CPU so its ordinary timer handler runs due
 timers and programs the next event. An idle VM can keep a host core
 busy doing this.
@@ -259,7 +267,7 @@ added about 10% to wall time on replay-single 70b and 70c alone.
 The other CPUs' quiescent states are sampled at the decision point.
 An interrupt may change one immediately after that sample.
 
-The clocksource reads kvm-clock plus the shared offset, retrying if
+The clocksource reads the base clock plus the shared offset, retrying if
 a jump crossed the read. Its rating of one leaves higher rated sources
 ahead of it. Linux picks the highest rated eligible watchdog. The ltvm
 clock has no vDSO fast mode. On the tested guests `CLOCK_MONOTONIC`

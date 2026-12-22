@@ -153,6 +153,6 @@ def kernel_args(vm: VMInfo) -> str:
         info = _modinfo(vm)
         if info is None or _HAS_ORDER in info:
             parts.append(REPORTING_ORDER)
-    if not vm.unmerged_ram and _ksm_may_run():
+    if not vm.backend and not vm.unmerged_ram and _ksm_may_run():
         parts.append(INIT_ON_FREE)
     return "".join(f" {p}" for p in parts)

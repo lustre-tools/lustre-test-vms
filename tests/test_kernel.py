@@ -695,6 +695,18 @@ class TestEnsureContainerImage:
 
 
 class TestBuildConfigFragment:
+    @pytest.mark.parametrize(
+        "target", ["mainline", "ubuntu2404", "ubuntu2604", "ubuntu2604-server"]
+    )
+    def test_whpx_timers_and_balloon_in_defconfig_targets(
+        self, target: str
+    ) -> None:
+        cfg = TargetConfig(target, arch="x86_64")
+        fragment = _build_config_fragment(cfg).splitlines()
+        assert "CONFIG_HYPERVISOR_GUEST=y" in fragment
+        assert "CONFIG_HYPERV=y" in fragment
+        assert "CONFIG_VIRTIO_BALLOON=m" in fragment
+
     def test_contains_common_fragment(self, tmp_targets: Path) -> None:
         cfg = _make_config(tmp_targets)
         frag = _build_config_fragment(cfg)

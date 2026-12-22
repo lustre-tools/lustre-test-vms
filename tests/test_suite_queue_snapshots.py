@@ -326,6 +326,28 @@ class TestFallbacks:
 
 
 class TestPlanAndRoom:
+    def test_snapshot_environment_on_eligible_machines(
+        self, tmp_path: Path
+    ) -> None:
+        from ltvm_pkg.whpx import SNAPSHOT_QUEUE_ENV
+
+        cfg = {"vcpus": 2, "mem": 1024, "snapshots": True}
+        assert sq.Ops(cfg, tmp_path)._snapshot_env("single") == {
+            SNAPSHOT_QUEUE_ENV: "1"
+        }
+        assert (
+            sq.Ops(
+                {**cfg, "create_opts": ["--ost-pi"]}, tmp_path
+            )._snapshot_env("single")
+            == {}
+        )
+        assert (
+            sq.Ops({**cfg, "snapshots": False}, tmp_path)._snapshot_env(
+                "single"
+            )
+            == {}
+        )
+
     def test_shapes_it_cannot_save(self) -> None:
         cfg: dict[str, Any] = {"vcpus": 2, "mem": 3072}
         single = {"kind": "single", "mdts": 1, "osts": 2}

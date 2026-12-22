@@ -279,6 +279,9 @@ O_DIRECT I/O through it and checks the data.
 
 ## Requirements
 
+These requirements cover native Linux and macOS VMs. For Windows
+QEMU, see [Windows (WHPX)](#windows-whpx).
+
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these
 features need and `--fix` sets up what it can.  `create` and `start`
 refuse a VM whose features lack one, naming what is missing and that
@@ -315,6 +318,63 @@ it loads, so it runs without them.  Guest RAM is POSIX shared memory
 kqueue and pipes (`shmrdma/daemon/plat_macos.h`).  `--host-node` does
 not apply: macOS has no NUMA nodes.  Intel Macs keep Homebrew's QEMU
 and cannot use these features.
+
+### Windows (WHPX)
+
+Use ltvm's Windows QEMU bundle and its
+matching `shmrdmad.exe`. The WHPX launch path starts a daemon for the
+user and bundle automatically. It logs under the WHPX store's `log/`
+and exits on its next 30-second idle check after the VMs disconnect. Management NICs still connect to
+`ltvm-vswitch`. Shared-memory switch ports and RDMA peers must use the
+same Windows daemon. A native VM on the WSL side can reach a WHPX VM's
+ordinary NICs but cannot join these shared-memory fabrics.
+
+`--nic shmnet` exposes a virtio-net NIC on the daemon's switch.
+`--nic shmrdma` adds the same NIC plus a `shmrdma@ethN` device.
+`--shmrdma` adds an RDMA device bound to the ordinary eth0. Both RDMA
+forms use the same guest module and verbs provider as native VMs.
+
+WHPX shares guest RAM through a Windows pagefile-backed section.
+QEMU gives the Windows daemon the section handle, the address ranges
+within that section, and handles for kick and call events. The control
+pipe accepts the current Windows user. The daemon maps the section in
+its own process and uses the same ring, Ethernet switch and RDMA code
+as the native daemon. RDMA copies go directly between registered guest
+buffers.
+
+The Windows bundle supports `shmnet:queues=N` up to eight pairs,
+`tso=off`, guest NUMA, and P2P BAR memory next to an RDMA device.
+These require the matching `shmnet-mq` or `shmrdma-regions` QEMU
+feature. The daemon maps each section once per QEMU and knows where
+its guest physical ranges, including the P2P BAR, appear. Windows
+supports up to 24 guest NUMA nodes with shared RAM. The remaining
+mapping slots cover the Q35 address splits and the P2P BAR.
+
+With `shmrdma-control`, `ltvm vm link` controls faults and shared
+Ethernet carrier. A custom daemon listens on a local named pipe, for
+example `shmrdmad.exe \\.\pipe\vm-lab` from the QEMU bundle.
+Use `--nic shmnet:socket=//./pipe/vm-lab` or
+`--shmrdma=//./pipe/vm-lab` to connect to it. The process must come
+from the same Windows QEMU bundle. ltvm starts its default daemon
+automatically and looks up a custom daemon when the VM starts. Link
+commands use the daemon client and pipe recorded at that start.
+
+The `shmrdma-reclaim` feature discards pages in QEMU's view and tells
+each daemon which ranges to trim from its working set. Reclaim reduces
+resident memory. Windows keeps the section's commit reservation until
+all handles and views close.
+
+The daemon keeps the live RDMA queue, registration and switch state.
+Restart the attached VMs if it exits unexpectedly. Unlike the native
+daemon, it cannot save its devices, so memory snapshots of VMs attached
+to it are refused.
+
+The named pipe grants access to the Windows user who ran the daemon.
+The default name includes the ltvm user and bundle, so distinct WSL
+users normally get separate switches. WSL users who launch Windows
+processes under the same account share the Windows permission
+boundary. Different Windows accounts have separate pipe permissions.
+
 
 ## SMC sockets over shmrdma
 

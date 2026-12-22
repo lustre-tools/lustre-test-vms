@@ -88,7 +88,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from . import host_dump
+from . import host_dump, whpx_create
 from .nvme_pi import layout_problem
 from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
@@ -359,7 +359,9 @@ def snapshot_shape_refusal(
         else cfg.get("create_opts")
     ) or []
     for opt in opts:
-        for word, what in _SNAPSHOT_OPTS.items():
+        for word, what in whpx_create.snapshot_opts(
+            opts, _SNAPSHOT_OPTS
+        ).items():
             if word in str(opt):
                 return what
     return None

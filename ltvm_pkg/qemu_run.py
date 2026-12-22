@@ -26,7 +26,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from . import (
     bridge_addresses,
@@ -47,6 +47,7 @@ from . import (
     site_config,
     vcpu_pin,
     vm_state,
+    whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import fork_nics, network_names, prefixes
@@ -64,6 +65,9 @@ from .vm_state import (
     qemu_binary_for_arch,
     qemu_machine_for_arch,
 )
+
+if TYPE_CHECKING:
+    from . import whpx_launch
 
 
 def run(
@@ -545,6 +549,15 @@ def _inspect_podman_machines() -> list[tuple[str, int]]:
     return found
 
 
+def _memory_vms(skip: str = "") -> list[VMInfo]:
+    """The running VMs but ``skip`` whose memory is this host's.
+
+    A whpx guest's memory is Windows', outside the WSL virtual machine
+    whose numbers the budget reads.
+    """
+    return [vm for vm in _running_vms(skip) if not vm.backend]
+
+
 def _running_vms(skip: str = "") -> list[VMInfo]:
     """Every running ltvm VM but ``skip``."""
     running: list[VMInfo] = []
@@ -590,7 +603,7 @@ def running_vm_memory(
     the podman machine on macOS."""
     return [
         (vm.name, charged_mb(working_mb(vm), vm.unmerged_ram, overcommit))
-        for vm in _running_vms(skip)
+        for vm in _memory_vms(skip)
     ] + podman_machine_memory()
 
 
@@ -723,7 +736,7 @@ def _reserved_room(live: LiveMemory, skip: str, new: int) -> int:
     untouched = 0.0
     growth = []
     overcommit = _memory_overcommit()
-    for other in _running_vms(skip=skip):
+    for other in _memory_vms(skip=skip):
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
@@ -798,7 +811,7 @@ def _measured_headroom(
                 working_mb(o), o.unmerged_ram, o.pid, packing
             ),
         )
-        for o in _running_vms(skip=skip)
+        for o in _memory_vms(skip=skip)
     ]
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
     room = live.available_mb - sum(up for _, _, up in growth) - reserve
@@ -854,7 +867,7 @@ def pooled_inputs(
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
     forecasts: dict[Path, dict[str, mem_watch.Forecast]] = {}
-    for o in _running_vms(skip=skip):
+    for o in _memory_vms(skip=skip):
         pids.add(o.pid)
         evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
         forecast = (
@@ -1474,17 +1487,18 @@ def machine_types(qemu_bin: str) -> dict[str, bool]:
     }
 
 
-def newest_machine(arch: str) -> str:
-    """The newest upstream machine type of the installed QEMU, such as
-    pc-q35-11.2, or "" when it has none.
+def newest_machine(arch: str, qemu_bin: str = "") -> str:
+    """The newest upstream machine type of *qemu_bin* (the installed
+    QEMU), such as pc-q35-11.2, or "" when it has none.
 
     A distro's own alias (Ubuntu's pc-q35-noble) is passed over: no other
     QEMU has it.
     """
     prefix = "virt-" if arch == "aarch64" else "pc-q35-"
+    qemu_bin = qemu_bin or qemu_binary_for_arch(arch)
     found = [
         (int(m[1]), int(m[2]), name)
-        for name, current in machine_types(qemu_binary_for_arch(arch)).items()
+        for name, current in machine_types(qemu_bin).items()
         if current
         and name.startswith(prefix)
         and (m := _MACHINE_RE.match(name))
@@ -1568,7 +1582,7 @@ def _settle_machine(vm: VMInfo, qemu_bin: str) -> None:
     types = machine_types(qemu_bin)
     if not vm.machine or not types or vm.machine in types:
         return
-    new = newest_machine(vm.arch or "x86_64")
+    new = newest_machine(vm.arch or "x86_64", qemu_bin)
     if not new:
         die(f"'{vm.name}' needs machine type {vm.machine}, not in {qemu_bin}")
     print(
@@ -1608,8 +1622,12 @@ def host_node_prefix(node: int, qemu_binds: bool) -> list[str]:
     return ["taskset", "-c", host_node_cpus(node)]
 
 
-def host_node_problem(node: int) -> str | None:
+def host_node_problem(node: int, *, backend: str = "") -> str | None:
     """Why *node* cannot hold a VM on this host, or None if it can."""
+    if backend:
+        from . import whpx_placement
+
+        return whpx_placement.host_node_problem(node)
     if node < 0:
         return None
     if not host_node_cpus(node):
@@ -1631,6 +1649,11 @@ def smp_args(
     dist: str = "",
     shared: bool = False,
     host_node: int = -1,
+    shared_backend: str = "",
+    host_policy: str = "bind",
+    ram_backend: str = "memory-backend-ram",
+    ram_options: str = "",
+    ram_id: str = "ram0",
 ) -> list[str]:
     """-smp, -m and, for a simulated NUMA layout, -numa arguments.
 
@@ -1642,22 +1665,24 @@ def smp_args(
 
     *shared* backs guest RAM with a shared memfd (POSIX shm on macOS),
     which a vhost-user backend (shmrdmad) can map.  *host_node* binds
-    guest RAM to that host NUMA node.  Either makes, without NUMA nodes,
-    the backend ``ram0``, which -machine must name.
+    guest RAM to that host NUMA node. Without guest NUMA nodes, -machine
+    must name the explicit backend using *ram_id*.
     """
-    backend = shmrdma.SHARED_RAM_BACKEND if shared else "memory-backend-ram"
+    shared_backend = shared_backend or shmrdma.SHARED_RAM_BACKEND
+    backend = shared_backend if shared else ram_backend
     share = ",share=on" if shared else ""
+    options = share + ram_options
     if host_node >= 0:
-        share += f",host-nodes={host_node},policy=bind"
+        options += f",host-nodes={host_node},policy={host_policy}"
     if nodes <= 1:
-        if shared or host_node >= 0:
+        if shared or ram_options or host_node >= 0:
             return [
                 "-smp",
                 str(vcpus),
                 "-m",
                 str(mem),
                 "-object",
-                f"{backend},id=ram0,size={mem}M{share}",
+                f"{backend},id={ram_id},size={mem}M{options}",
             ]
         return ["-smp", str(vcpus), "-m", str(mem)]
     per_cpu = vcpus // nodes
@@ -1674,7 +1699,7 @@ def smp_args(
         cpus = f"{first}-{first + per_cpu - 1}" if per_cpu > 1 else f"{first}"
         args += [
             "-object",
-            f"{backend},id=numa{i},size={size}M{share}",
+            f"{backend},id=numa{i},size={size}M{options}",
             "-numa",
             f"node,nodeid={i},cpus={cpus},memdev=numa{i}",
         ]
@@ -1683,14 +1708,16 @@ def smp_args(
     return args
 
 
-def _raw_disk_arg(drive_id: str, disk: Path, cache: str, prealloc: str) -> str:
+def _disk_arg(
+    drive_id: str, disk: Path, cache: str, prealloc: str, fmt: str = "raw"
+) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
     zeroes = (
         "discard=ignore,detect-zeroes=off"
         if prealloc
         else "discard=unmap,detect-zeroes=unmap"
     )
-    drive = f"id={drive_id},file={disk},format=raw,if=none,{zeroes}"
+    drive = f"id={drive_id},file={disk},format={fmt},if=none,{zeroes}"
     return f"{drive},cache={cache}" if cache else drive
 
 
@@ -1716,6 +1743,11 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
             die(
                 f"'{vm.name}' attaches the disks of '{vm.disks_from}', "
                 f"which does not exist"
+            )
+        if vm.backend != owner.backend:
+            die(
+                f"'{vm.name}' and '{owner.name}' use different backends: "
+                "Windows and native QEMU cannot share the data disks"
             )
         if not owner.share_disks:
             die(
@@ -1743,10 +1775,9 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         device = f"{blk_driver},drive=disk{n}"
         if shared:
             device += ",share-rw=on"
-        drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
         # Two QEMUs cannot both write a qcow2, so a pair has raw copies.
-        if vm.fork_mb and not shared:
-            drive = drive.replace(",format=raw,", ",format=qcow2,", 1)
+        fmt = "qcow2" if vm.fork_mb and not shared else "raw"
+        drive = _disk_arg(f"disk{n}", disk, cache, source.disk_prealloc, fmt)
         args += ["-device", device, "-drive", drive]
     return args
 
@@ -1765,7 +1796,7 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _raw_disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
+        drive = _disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
         args += [
             "-drive",
             drive,
@@ -1780,8 +1811,12 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
             disk = vm.disk_path(vm.mdt_disks + n)
             if not disk.exists():
                 die(f"{drive_id} missing for '{vm.name}': {disk}")
-            drive = _raw_disk_arg(
-                drive_id, disk, vm.cache_mode, vm.disk_prealloc
+            drive = _disk_arg(
+                drive_id,
+                disk,
+                vm.cache_mode,
+                vm.disk_prealloc,
+                "qcow2" if vm.backend else "raw",
             )
             args += [
                 "-drive",
@@ -2081,7 +2116,11 @@ def _scope_refused(log_path: Path, offset: int) -> bool:
 
 
 def launch_qemu(
-    vm: VMInfo, *, wait_seconds: int = 0, incoming: bool = False
+    vm: VMInfo,
+    *,
+    wait_seconds: int = 0,
+    incoming: bool = False,
+    plans: dict[str, whpx_launch.Launch] | None = None,
 ) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
@@ -2090,7 +2129,9 @@ def launch_qemu(
     starts it paused, waiting for a memory snapshot to be loaded
     (mem_snapshot).
     """
-    launch_together([vm], wait_seconds=wait_seconds, incoming=incoming)
+    launch_together(
+        [vm], wait_seconds=wait_seconds, incoming=incoming, plans=plans
+    )
 
 
 def _launchable(vm: VMInfo, incoming: bool) -> bool:
@@ -2117,6 +2158,9 @@ def _launchable(vm: VMInfo, incoming: bool) -> bool:
         except RuntimeError as e:
             die(str(e))
 
+    if vm.backend:
+        return True
+
     if vm.fork_mb and not incoming:
         # Nothing of the template's RAM is left to share.
         vm.fork_mb = vm.mem
@@ -2141,6 +2185,7 @@ def launch_together(
     wait_seconds: int = 0,
     incoming: bool = False,
     waits: dict[str, float] | None = None,
+    plans: dict[str, whpx_launch.Launch] | None = None,
     ram: dict[str, Path] | None = None,
 ) -> None:
     """launch_qemu for all of *vms* or, while the host has no room for
@@ -2149,6 +2194,10 @@ def launch_together(
     *waits*, by reason.  *ram* names, by VM, the file that is the RAM of a
     fork with shared RAM."""
     vms = [vm for vm in vms if _launchable(vm, incoming)]
+    if any(vm.backend for vm in vms):
+        from . import whpx_launch
+
+        vms = whpx_launch.launch_ours(vms, wait_seconds, incoming, plans or {})
     if not vms:
         return
     vm, *others = vms
@@ -2292,10 +2341,11 @@ def _shmrdma_preflight(vm: VMInfo) -> None:
         feats,
         target if rdma and vm.image else None,
         arch=vm.arch or None,
+        backend=vm.backend,
     )
     if why:
         die(f"{vm.name}: {why}")
-    if vm.shared_ram:
+    if vm.shared_ram and not vm.backend:
         shmrdma.start_for(vm)
 
 
@@ -2539,7 +2589,7 @@ def _start_qemu(
     # Every refusal comes before the TAPs below: nothing removes them
     # if launch dies before QEMU starts.
     if not vm.kernel:
-        die(f"VM '{vm.name}' has no kernel path set — recreate with --target")
+        die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
     kernel = Path(vm.kernel)
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
@@ -3177,6 +3227,9 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
+    if vm.backend:
+        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_state.qmp_tls)
+        return
     if is_macos() or vm.fork_ram:
         return
     # This VM's QEMU is gone, so one in use is another VM directory's.

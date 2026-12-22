@@ -23,6 +23,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
 KVER="${KVER:-}"            # default: the target's default kernel
+BACKEND="${BACKEND:-native}" # or whpx, see docs/WHPX.md
 source "$HERE/test-nested-pci-common.sh"
 nested_artifacts
 QEMU_BIN=$(nested_qemu_bin)
@@ -39,6 +40,7 @@ NUMVFS="${NUMVFS:-4}"
 
 cleanup() {
     set +e
+    [[ "$BACKEND" == whpx ]] && { nested_whpx_cleanup; return; }
     echo "[cleanup] tearing down outer VM + tap"
     if sudo test -f "$WORK/qemu.pid"; then
         sudo kill "$(sudo cat "$WORK/qemu.pid")" 2>/dev/null
@@ -51,53 +53,57 @@ trap cleanup EXIT
 
 mkdir -p "$WORK"
 echo "[1/5] preflight"
-[[ -e /dev/kvm ]]                            || { echo "no /dev/kvm"; exit 1; }
-[[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
-    || { echo "nested KVM disabled"; exit 1; }
-[[ -r "$VMLINUZ" ]]                          || { echo "no vmlinuz: $VMLINUZ"; exit 1; }
-[[ -r "$BASE_IMG" ]]                         || { echo "no base.ext4: $BASE_IMG"; exit 1; }
-"$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
-    || { echo "qemu has no igb model"; exit 1; }
-command -v sshpass >/dev/null                || { echo "need sshpass"; exit 1; }
-ip -br link show "$BRIDGE" >/dev/null        || { echo "need bridge $BRIDGE (run ltvm install)"; exit 1; }
+if [[ "$BACKEND" == whpx ]]; then
+    nested_whpx_start 1024 4G
+else
+    [[ -e /dev/kvm ]]                            || { echo "no /dev/kvm"; exit 1; }
+    [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
+        || { echo "nested KVM disabled"; exit 1; }
+    [[ -r "$VMLINUZ" ]]                          || { echo "no vmlinuz: $VMLINUZ"; exit 1; }
+    [[ -r "$BASE_IMG" ]]                         || { echo "no base.ext4: $BASE_IMG"; exit 1; }
+    "$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
+        || { echo "qemu has no igb model"; exit 1; }
+    command -v sshpass >/dev/null                || { echo "need sshpass"; exit 1; }
+    ip -br link show "$BRIDGE" >/dev/null        || { echo "need bridge $BRIDGE (run ltvm install)"; exit 1; }
 
-echo "[2/5] clone base.ext4 -> $WORK/root.ext4"
-cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
+    echo "[2/5] clone base.ext4 -> $WORK/root.ext4"
+    cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
 
-echo "[3/5] create TAP $OUTER_TAP on $BRIDGE"
-sudo ip link del "$OUTER_TAP" 2>/dev/null || true
-sudo ip tuntap add dev "$OUTER_TAP" mode tap
-sudo ip link set "$OUTER_TAP" master "$BRIDGE"
-sudo ip link set "$OUTER_TAP" up
+    echo "[3/5] create TAP $OUTER_TAP on $BRIDGE"
+    sudo ip link del "$OUTER_TAP" 2>/dev/null || true
+    sudo ip tuntap add dev "$OUTER_TAP" mode tap
+    sudo ip link set "$OUTER_TAP" master "$BRIDGE"
+    sudo ip link set "$OUTER_TAP" up
 
-echo "[4/5] launch outer VM (q35 + guest IOMMU + igb PF)"
-# --- QEMU flags of interest ---
-# -machine q35,kernel-irqchip=split   required for intel-iommu intremap
-# -device intel-iommu,caching-mode=on,intremap=on
-#                                     guest-visible IOMMU (enables vfio in guest)
-# -device igb                         emulated 82576; upstream QEMU 8.2+ auto-
-#                                     exposes SR-IOV cap with 8 VFs per PF
-# -cpu host -accel kvm                nested hw accel
-sudo "$QEMU" \
-    -name "$OUTER_NAME" \
-    -machine q35,kernel-irqchip=split \
-    -cpu host -accel kvm \
-    -smp 2 -m 2048 \
-    -kernel "$VMLINUZ" \
-    -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
+    echo "[4/5] launch outer VM (q35 + guest IOMMU + igb PF)"
+    # --- QEMU flags of interest ---
+    # -machine q35,kernel-irqchip=split   required for intel-iommu intremap
+    # -device intel-iommu,caching-mode=on,intremap=on
+    #                                     guest-visible IOMMU (enables vfio in guest)
+    # -device igb                         emulated 82576; upstream QEMU 8.2+ auto-
+    #                                     exposes SR-IOV cap with 8 VFs per PF
+    # -cpu host -accel kvm                nested hw accel
+    sudo "$QEMU" \
+        -name "$OUTER_NAME" \
+        -machine q35,kernel-irqchip=split \
+        -cpu host -accel kvm \
+        -smp 2 -m 2048 \
+        -kernel "$VMLINUZ" \
+        -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
 intel_iommu=on iommu=pt net.ifnames=0 biosdevname=0 \
 fc_ip=$OUTER_IP fc_gw=192.168.100.1 fc_name=$OUTER_NAME" \
-    -nodefaults -no-user-config -nographic \
-    -serial "file:$WORK/console.log" \
-    -device intel-iommu,caching-mode=on,intremap=on \
-    -device virtio-blk-pci,drive=rootfs \
-    -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
-    -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
-    -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
-    -device pcie-root-port,id=rp1,chassis=1 \
-    -device "igb,bus=rp1,id=igb0" \
-    -daemonize -pidfile "$WORK/qemu.pid" \
-    -monitor none
+        -nodefaults -no-user-config -nographic \
+        -serial "file:$WORK/console.log" \
+        -device intel-iommu,caching-mode=on,intremap=on \
+        -device virtio-blk-pci,drive=rootfs \
+        -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
+        -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
+        -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
+        -device pcie-root-port,id=rp1,chassis=1 \
+        -device "igb,bus=rp1,id=igb0" \
+        -daemonize -pidfile "$WORK/qemu.pid" \
+        -monitor none
+fi
 
 echo "  waiting for SSH on $OUTER_IP ..."
 for i in {1..60}; do

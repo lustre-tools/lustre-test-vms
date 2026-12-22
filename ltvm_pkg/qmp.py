@@ -12,9 +12,12 @@ import itertools
 import json
 import os
 import socket
+import ssl
 import time
 from pathlib import Path
 from typing import Any
+
+from . import whpx, whpx_qmp
 
 _IDS = itertools.count(1)
 
@@ -23,8 +26,11 @@ class QmpClosed(RuntimeError):
     pass
 
 
-def connect(path: Path, timeout: float) -> socket.socket:
+def connect(path: Path | whpx_qmp.Address, timeout: float) -> socket.socket:
     """A connection to the monitor that QEMU serves at *path*."""
+    addr = whpx.qmp_address(path) if isinstance(path, Path) else path
+    if addr:
+        return addr.connect(timeout)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout)
@@ -44,7 +50,11 @@ class Qmp:
     """
 
     def __init__(
-        self, path: Path, timeout: float = 10, *, tag: str = ""
+        self,
+        path: Path | whpx_qmp.Address,
+        timeout: float = 10,
+        *,
+        tag: str = "",
     ) -> None:
         self.sock = connect(path, timeout)
         self.timeout = timeout
@@ -98,7 +108,7 @@ class Qmp:
             self.sock.settimeout(wait)
             try:
                 chunk = self.sock.recv(65536)
-            except (TimeoutError, BlockingIOError):
+            except (TimeoutError, BlockingIOError, ssl.SSLWantReadError):
                 return None
             finally:
                 self.sock.settimeout(self.timeout)

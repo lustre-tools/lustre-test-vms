@@ -354,6 +354,14 @@ def _isolate_user_state(
         qemu_run, "HOST_CLOCKSOURCE", root / "no-such-clocksource"
     )
     monkeypatch.delenv("LTVM_LOCAL_TARGETS", raising=False)
+    # Pruning must only inspect a test's Windows store.
+    from ltvm_pkg import whpx
+
+    for var in os.environ.copy():
+        if var.startswith("LTVM_WHPX_"):
+            monkeypatch.delenv(var)
+    monkeypatch.delenv("LTVM_BACKEND", raising=False)
+    monkeypatch.setattr(whpx, "DEFAULT_STORE", str(root / "whpx"))
     # Memory snapshots: destroy deletes a VM's, so never the host's.
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(root / "snapshots"))
     # Whether the host has /dev/vhost-net must not change QEMU's args;

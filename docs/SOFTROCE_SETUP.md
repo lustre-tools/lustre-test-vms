@@ -118,9 +118,11 @@ overhead, not the wire.
 
 ### 5. MTU
 
-The NICs stay at 1500 bytes, because the host taps and bridge are 1500
-and drop anything larger: a guest MTU above that lets LNet ping work
-but ends every bulk transfer in retry-exceeded.
+On a native Linux host with 1500-byte taps and bridge, keep the guest
+NIC at 1500 bytes. LNet ping can succeed even when larger bulk packets
+are dropped. With `--backend whpx`, the virtio NIC advertises 65521
+bytes and the Windows switch carries jumbo frames between WHPX guests.
+The Rocky 9 RXE devices in the WHPX test used a 4096-byte RDMA MTU.
 
 ## Gotchas
 

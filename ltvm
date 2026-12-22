@@ -1921,8 +1921,8 @@ def build_parser() -> argparse.ArgumentParser:
     _nesting_args.add_argument(
         "--disable-nesting",
         action="store_true",
-        help="Keep Arm EL2 unavailable to guests on macOS HVF. "
-        "Fixed at create time.",
+        help="Keep Arm EL2 unavailable on macOS HVF or disable nested "
+        "virtualization on WHPX. Fixed at create time.",
     )
     _vm_create_args = argparse.ArgumentParser(
         add_help=False, parents=[_nesting_args]
@@ -2081,6 +2081,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_numa_dist_args(_vm_create_args, "for --numa-nodes")
     _vm_create_args.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the VM runs. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--no-ksm",
         dest="no_ksm",
         action="store_true",
@@ -2089,6 +2099,7 @@ def build_parser() -> argparse.ArgumentParser:
             "for timing runs: a merged page costs a host fault when the "
             "guest writes it.  Costs host memory: the VM counts in full "
             "against the memory budget, [memory] overcommit or not.  "
+            "WHPX guests always run without page merging. "
             "`ltvm vm set --ksm on|off` changes it on a stopped VM."
         ),
     )
@@ -2103,7 +2114,8 @@ def build_parser() -> argparse.ArgumentParser:
             "there and QEMU runs on that node's CPUs.  On a multi-node "
             "host, VMs that talk to each other (and shmrdmad, see "
             "[shmrdma] nodes in /etc/ltvm.conf) on one node move data "
-            "several times faster.  `ltvm vm set` changes it."
+            "several times faster.  WHPX accepts node 0 on a single-node "
+            "Windows host.  `ltvm vm set` changes it."
         ),
     )
     _vm_create_args.add_argument(
@@ -2114,7 +2126,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Have the guest give back the memory it has free: free page "
             "reporting down to 32 KiB blocks, and freed pages zeroed for "
-            "KSM (guest kernel arguments; --kernel-args can override "
+            "KSM on native Linux (guest kernel arguments; --kernel-args can override "
             "each).  On by "
             "default; --no-guest-reclaim overrides [memory] guest_reclaim "
             "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
@@ -2166,7 +2178,7 @@ def build_parser() -> argparse.ArgumentParser:
             "unpinned, with a warning.  Pinned cores are not reserved "
             "against unpinned VMs or other processes, which may still "
             "run on them.  --no-pin overrides [host] pin = on in "
-            "/etc/ltvm.conf.  Linux only; `ltvm vm set --pin` changes it."
+            "/etc/ltvm.conf.  Linux and WHPX; `ltvm vm set --pin` changes it."
         ),
     )
     _vm_create_args.add_argument(
@@ -2177,8 +2189,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Run all of QEMU's threads on the CPUs of one L3 cache group "
             "(an EPYC CCX), the one with the fewest bound vCPUs, so the "
-            "vCPUs keep their cache.  On by default on a bare-metal "
-            "Linux host with more than one L3 group; on a dual EPYC "
+            "vCPUs keep their cache.  On by default on bare-metal Linux "
+            "and WHPX hosts with more than one L3 group; on a dual EPYC "
             "7551 it cut host CPU 9%% and test time 5%%.  Not done for "
             "a --pin VM or one with more vCPUs than a group has CPUs.  "
             "--no-l3-bind overrides [host] l3_bind in /etc/ltvm.conf; "
@@ -2548,13 +2560,18 @@ def build_parser() -> argparse.ArgumentParser:
         "set",
         parents=[common],
         help="Change the vCPUs, memory, NUMA layout, disk cache or "
-        "kernel of a stopped VM (next start)",
+        "kernel of a stopped VM, or balloon a running WHPX VM",
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
     _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
     vsetp.add_argument("--vcpus", type=int, default=None, help="New vCPU count")
     vsetp.add_argument(
         "--mem", type=int, default=None, help="New memory size in MB"
+    )
+    vsetp.add_argument(
+        "--live",
+        action="store_true",
+        help="Use --mem as a balloon target for this running WHPX VM",
     )
     vsetp.add_argument(
         "--numa-nodes",
@@ -2841,7 +2858,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "clean",
         parents=[common],
-        help="Prune stale per-target artifacts (default: dry-run preview)",
+        help="Prune stale artifacts and Windows store copies (default: dry-run)",
     )
     _clean_target = sp.add_argument(
         "target",
@@ -3391,6 +3408,16 @@ def build_parser() -> argparse.ArgumentParser:
         "`ltvm create --numa-nodes`",
     )
     _add_numa_dist_args(ccp, "for every node")
+    ccp.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the nodes run. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
+        ),
+    )
     ccp.add_argument(
         "--no-ksm",
         dest="no_ksm",

@@ -35,6 +35,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
 KVER="${KVER:-}"            # default: the target's default kernel
+BACKEND="${BACKEND:-native}" # or whpx, see docs/WHPX.md
 source "$HERE/test-nested-pci-common.sh"
 nested_artifacts
 QEMU_BIN=$(nested_qemu_bin)
@@ -55,6 +56,7 @@ NUMVFS="${NUMVFS:-2}"
 cleanup() {
     rc=$?
     set +e
+    [[ "$BACKEND" == whpx ]] && { nested_whpx_cleanup; exit $rc; }
     echo "[cleanup] tearing down outer VM + tap"
     if sudo test -f "$WORK/qemu.pid"; then
         sudo kill "$(sudo cat "$WORK/qemu.pid")" 2>/dev/null
@@ -73,53 +75,57 @@ pass() { echo; echo "PASS: $*"; }
 mkdir -p "$WORK"
 
 echo "[1/7] preflight"
-[[ -e /dev/kvm ]]                           || fail "no /dev/kvm"
-[[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
-                                            || fail "nested KVM disabled"
-[[ -r "$VMLINUZ" ]]                         || fail "no vmlinuz: $VMLINUZ"
-[[ -r "$BASE_IMG" ]]                        || fail "no base.ext4: $BASE_IMG"
-[[ -x "$QEMU" ]]                            || fail "no qemu at $QEMU"
-"$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
-                                            || fail "qemu has no igb model"
-command -v sshpass >/dev/null               || fail "need sshpass on host"
-ip -br link show "$HOST_BRIDGE" >/dev/null 2>&1 \
-                                            || fail "host bridge $HOST_BRIDGE missing (run ltvm install)"
+if [[ "$BACKEND" == whpx ]]; then
+    nested_whpx_start 1536 8G
+else
+    [[ -e /dev/kvm ]]                           || fail "no /dev/kvm"
+    [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
+                                                || fail "nested KVM disabled"
+    [[ -r "$VMLINUZ" ]]                         || fail "no vmlinuz: $VMLINUZ"
+    [[ -r "$BASE_IMG" ]]                        || fail "no base.ext4: $BASE_IMG"
+    [[ -x "$QEMU" ]]                            || fail "no qemu at $QEMU"
+    "$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
+                                                || fail "qemu has no igb model"
+    command -v sshpass >/dev/null               || fail "need sshpass on host"
+    ip -br link show "$HOST_BRIDGE" >/dev/null 2>&1 \
+                                                || fail "host bridge $HOST_BRIDGE missing (run ltvm install)"
 
-echo "[2/7] clone base.ext4 -> $WORK/root.ext4"
-cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
-# Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
-# is just truncate; e2fsck + resize2fs expand the inner ext4.
-"$QEMU_BIN/qemu-img" resize -f raw "$WORK/root.ext4" 6G
-e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
-resize2fs "$WORK/root.ext4" >/dev/null 2>&1
+    echo "[2/7] clone base.ext4 -> $WORK/root.ext4"
+    cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
+    # Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
+    # is just truncate; e2fsck + resize2fs expand the inner ext4.
+    "$QEMU_BIN/qemu-img" resize -f raw "$WORK/root.ext4" 6G
+    e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
+    resize2fs "$WORK/root.ext4" >/dev/null 2>&1
 
-echo "[3/7] create TAP $OUTER_TAP on $HOST_BRIDGE"
-sudo ip link del "$OUTER_TAP" 2>/dev/null || true
-sudo ip tuntap add dev "$OUTER_TAP" mode tap
-sudo ip link set "$OUTER_TAP" master "$HOST_BRIDGE"
-sudo ip link set "$OUTER_TAP" up
+    echo "[3/7] create TAP $OUTER_TAP on $HOST_BRIDGE"
+    sudo ip link del "$OUTER_TAP" 2>/dev/null || true
+    sudo ip tuntap add dev "$OUTER_TAP" mode tap
+    sudo ip link set "$OUTER_TAP" master "$HOST_BRIDGE"
+    sudo ip link set "$OUTER_TAP" up
 
-echo "[4/7] launch outer VM (q35 + guest IOMMU + igb PF, 4 GB RAM)"
-sudo "$QEMU" \
-    -name "$OUTER_NAME" \
-    -machine q35,kernel-irqchip=split \
-    -cpu host -accel kvm \
-    -smp 2 -m 4096 \
-    -kernel "$VMLINUZ" \
-    -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
+    echo "[4/7] launch outer VM (q35 + guest IOMMU + igb PF, 4 GB RAM)"
+    sudo "$QEMU" \
+        -name "$OUTER_NAME" \
+        -machine q35,kernel-irqchip=split \
+        -cpu host -accel kvm \
+        -smp 2 -m 4096 \
+        -kernel "$VMLINUZ" \
+        -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
 intel_iommu=on iommu=pt net.ifnames=0 biosdevname=0 \
 fc_ip=$OUTER_IP fc_gw=192.168.100.1 fc_name=$OUTER_NAME" \
-    -nodefaults -no-user-config -nographic \
-    -serial "file:$WORK/console.log" \
-    -device intel-iommu,caching-mode=on,intremap=on \
-    -device virtio-blk-pci,drive=rootfs \
-    -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
-    -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
-    -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
-    -device pcie-root-port,id=rp1,chassis=1 \
-    -device "igb,bus=rp1,id=igb0" \
-    -daemonize -pidfile "$WORK/qemu.pid" \
-    -monitor none
+        -nodefaults -no-user-config -nographic \
+        -serial "file:$WORK/console.log" \
+        -device intel-iommu,caching-mode=on,intremap=on \
+        -device virtio-blk-pci,drive=rootfs \
+        -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
+        -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
+        -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
+        -device pcie-root-port,id=rp1,chassis=1 \
+        -device "igb,bus=rp1,id=igb0" \
+        -daemonize -pidfile "$WORK/qemu.pid" \
+        -monitor none
+fi
 
 echo "  waiting for SSH on $OUTER_IP ..."
 for i in {1..60}; do
@@ -148,6 +154,8 @@ echo "[5/7] inside outer VM: install deps, stage repo + /opt/qemu, configure bri
 # artifacts we need) and /opt/qemu into the outer VM.  tar-over-ssh is
 # fast enough (~10s for 500 MB over the host bridge).
 $SSH "mkdir -p /ltvm /opt/qemu /opt/qemu-vms/overlays /opt/qemu-vms/sockets"
+# The default reserve leaves no room for the inner VM in a 1.5 GiB guest.
+$SSH "printf '[memory]\nreserve = 256M\n' > /etc/ltvm.conf"
 
 echo "  staging repo -> /ltvm (excluding artifacts/, .git)"
 (cd "$REPO" && tar --exclude=./artifacts --exclude=./.git --exclude=./.venv -cf - .) \
@@ -279,7 +287,7 @@ python3.11 /ltvm/ltvm create $INNER_NAME \\
     --kernel $KVER \\
     --ip $INNER_IP \\
     --vcpus 1 --mem 512 \\
-    --mdt-disks 0 --ost-disks 0 \\
+    --mdt-disks 0 --ost-disks 0 --disk-floor 0 \\
     --nic passthrough:$VF0_BDF \\
     2>&1
 " > "$WORK/inner-create.log" 2>&1 || true  # may non-zero on SSH-provision timeout

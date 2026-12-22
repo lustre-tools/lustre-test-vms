@@ -650,7 +650,11 @@ def features_of(
 
 
 def refusal(
-    feats: set[str], t: Target | None = None, arch: str | None = None
+    feats: set[str],
+    t: Target | None = None,
+    arch: str | None = None,
+    *,
+    backend: str = "",
 ) -> str | None:
     """One message naming what *feats* lack here, or None if nothing.
 
@@ -661,9 +665,12 @@ def refusal(
     if not feats:
         return None
     arch = arch or (t.arch if t is not None else None)
-    reqs = host_checks(arch) + (target_checks(t) if t is not None else [])
+    native = backend != "whpx"
+    reqs = host_checks(arch) if native else []
+    if t is not None:
+        reqs += target_checks(t)
     missing = [r for r in reqs if r.hard and not r.ok and r.needed_by(feats)]
-    running = _root_daemon_check() if OWN_DAEMON in feats else None
+    running = _root_daemon_check() if native and OWN_DAEMON in feats else None
     if running is not None and not running.ok:
         missing.append(running)
     if not missing:

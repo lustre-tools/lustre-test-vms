@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, vm_cluster, vm_commands
+from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 from tests.test_qemu_run import (  # noqa: F401
@@ -563,6 +563,57 @@ class TestCreateDisks:
             assert vm_commands._create_disks(vm, "/x") is True
         assert [c[0] for c in sudo.cmds] == ["truncate"]
         assert all(c[0] != "truncate" for c in rec.cmds)
+
+    def test_windows_pi_preallocation_keeps_extended_l2(
+        self, tmp_path: Path
+    ) -> None:
+        vm = VMInfo(
+            name="d-a",
+            ip="",
+            backend="whpx",
+            ost_pi="mixed",
+            ost_disks=2,
+            disk_dir=str(tmp_path),
+            disk_prealloc="falloc",
+        )
+        calls: list[list[str]] = []
+        size = 4096
+        disk = vm.disk_path(1)
+
+        def make(cmd: list[str]) -> None:
+            calls.append(cmd)
+            disk.write_bytes(bytes(size))
+
+        whpx_create.data_disk(vm, disk, size, make)
+        assert calls[0][4:7] == [
+            "qcow2",
+            "-o",
+            "preallocation=metadata,extended_l2=on,cluster_size=16384",
+        ]
+
+    def test_windows_pi_preallocation_falls_back_to_writing(
+        self, tmp_path: Path
+    ) -> None:
+        vm = VMInfo(
+            name="d-a",
+            ip="",
+            backend="whpx",
+            ost_pi="mixed",
+            ost_disks=2,
+            disk_dir=str(tmp_path),
+            disk_prealloc="falloc",
+        )
+        size = 4096
+        disk = vm.disk_path(2)
+        modes: list[str] = []
+
+        def make(cmd: list[str]) -> None:
+            modes.append(cmd[cmd.index("-o") + 1].split(",")[0])
+            disk.write_bytes(bytes(size if len(modes) > 1 else 0))
+
+        whpx_create.data_disk(vm, disk, size, make)
+        assert modes == ["preallocation=metadata", "preallocation=full"]
+        assert vm.disk_prealloc == "full"
 
     def test_prealloc_uses_qemu_img(self, vm_dirs: Any) -> None:
         vm = VMInfo(name="d-a", ip="", ost_disks=1, disk_prealloc="falloc")

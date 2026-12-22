@@ -31,6 +31,7 @@ from ltvm_pkg import (
     vm_commands,
 )
 from ltvm_pkg.vm_state import VMInfo
+from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree, results_yml
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -359,6 +360,7 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
     )
 
 
+@pytest.mark.usefixtures("x86_host")
 def test_queue_forks_with_the_clock_and_keeps_templates_apart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -742,7 +744,8 @@ def test_active_masked_sync_refused_before_suspend(
     state = tmp_path / "state"
     monkeypatch.setattr(guest, "STATE", state)
     monkeypatch.setattr(guest, "check_cmdline", lambda: None)
-    monkeypatch.setattr(guest, "check_timers", lambda: None)
+    monkeypatch.setattr(guest, "check_source", lambda: "kvm-clock")
+    monkeypatch.setattr(guest, "check_timers", lambda source: None)
     suspend = Mock()
     monkeypatch.setattr(guest, "suspend_sync", suspend)
     for mask in ("masked", "masked-runtime"):
@@ -1297,7 +1300,7 @@ def test_timer_device(
     timers.write_text(data)
     guest.check_timers()
     timers.write_text(data.replace(bad, "broken", 1))
-    with pytest.raises(RuntimeError, match="local APIC"):
+    with pytest.raises(RuntimeError, match="local timer"):
         guest.check_timers()
 
 

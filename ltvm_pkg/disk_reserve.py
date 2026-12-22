@@ -8,8 +8,8 @@ queue and a create) each saw the same free space and each took it.
 Now every admitter takes one host lock (an flock on ADMIT_LOCK in the
 queue registry, queue_share.registry_dir), reads every reservation,
 subtracts them as well as its own, and writes its own reservation
-before letting the lock go.  The lock covers reads, statvfs and a
-small write: nothing slow (no boot, no deploy) runs under it.
+before letting the lock go. For WHPX file-backed RAM the same lock
+covers QEMU allocating the backing and publishing that it is running.
 
 A reservation is a file ``d-*.json`` per process: its owner, and per
 machine the VMs it is made of and what it is expected to write in the
@@ -138,11 +138,15 @@ class Machine:
     root_estimate: resource_estimate.Estimate | None = None
     data_estimate: resource_estimate.Estimate | None = None
     evicted: bool = field(default=False, kw_only=True)
+    ram_dir: Path | None = field(default=None, kw_only=True)
+    ram: dict[str, int] = field(default_factory=dict, kw_only=True)
 
     def paths(self) -> set[Path]:
         paths = {self.root_dir, self.data_dir}
         if self.snap_dir is not None:
             paths.add(self.snap_dir)
+        if self.ram_dir is not None:
+            paths.add(self.ram_dir)
         return paths
 
     def new(
@@ -154,7 +158,17 @@ class Machine:
         ]
         if self.snap_dir is not None and self.snap:
             out.append((self.snap_dir, self.snap))
+        if self.ram_dir is not None and self.ram:
+            out.append((self.ram_dir, sum(self.ram.values())))
         return out
+
+    def pending_ram(self, active: set[str]) -> dict[str, tuple[Path, int]]:
+        path = self.ram_dir
+        if path is None:
+            return {}
+        return {
+            n: (path, size) for n, size in self.ram.items() if n not in active
+        }
 
     def running(
         self,
@@ -246,6 +260,9 @@ class Machine:
             d["data_limit"] = self.capacity.data
         if self.evicted:
             d["evicted"] = True
+        if self.ram_dir is not None and self.ram:
+            d["ram_dir"] = str(self.ram_dir)
+            d["ram"] = self.ram
         return d
 
     @classmethod
@@ -274,6 +291,12 @@ class Machine:
                 resource_estimate.Estimate.of(d.get("root_estimate")),
                 resource_estimate.Estimate.of(d.get("data_estimate")),
                 evicted=d.get("evicted") is True,
+                ram_dir=Path(str(d["ram_dir"])) if d.get("ram_dir") else None,
+                ram={
+                    n: max(0, int(size))
+                    for n, size in (d.get("ram") or {}).items()
+                    if n in nodes
+                },
             )
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -320,6 +343,7 @@ class Scan:
     running: list[tuple[Path, int, list[Path]]] = field(default_factory=list)
     # VMs a live owner has reserved.
     live_nodes: set[str] = field(default_factory=set)
+    ram: dict[str, tuple[Path, int]] = field(default_factory=dict)
     evicting: set[Path] = field(default_factory=set)
     bases: set[SharedBase] = field(default_factory=set)
     claims: list[disk_floor.DiskClaim] = field(default_factory=list)
@@ -357,7 +381,8 @@ def scan(
     of a machine with a VM in *seen_nodes* (already counted).  Call
     with host_lock held."""
     out = Scan()
-    seen = set(seen_nodes)
+    ignored = set(seen_nodes)
+    seen = set(ignored)
     try:
         names = sorted(os.listdir(directory))
     except OSError:
@@ -392,26 +417,32 @@ def scan(
         exists = False
         for raw in data["machines"]:
             m = Machine.of(raw)
-            if m is None or seen & set(m.nodes):
+            if m is None or ignored & set(m.nodes):
                 continue
-            disks = [nodes_of(n) for n in m.nodes]
-            present = [d for d in disks if d is not None]
+            disks = {n: nodes_of(n) for n in m.nodes}
+            present = [d for d in disks.values() if d is not None]
             exists = exists or bool(present)
+            if alive:
+                out.live_nodes.update(m.nodes)
+                active = {n for n, d in disks.items() if d and d.running}
+                for n, claim in m.pending_ram(active).items():
+                    out.ram.setdefault(n, claim)
+            if seen & set(m.nodes):
+                continue
             if not alive and not any(d.running for d in present):
                 continue
             seen |= set(m.nodes)
             if m.base is not None:
                 out.bases.add(m.base)
-            if alive:
-                out.live_nodes |= set(m.nodes)
-                if m.evicted:
-                    out.evicting.update(m.paths())
+            if alive and m.evicted:
+                out.evicting.update(m.paths())
             roots = [p for d in present for p in d.roots]
             datas = [p for d in present for p in d.datas]
             out.running.extend(m.running(roots, datas, alive, out.claims))
         if not alive and not exists:
             with contextlib.suppress(OSError):
                 path.unlink()
+    out.running.extend((path, size, []) for path, size in out.ram.values())
     return out
 
 
@@ -529,3 +560,13 @@ def admit(
         except OSError as e:
             disk_floor._warn(f"cannot reserve disk space in {d}: {e}")
         return r
+
+
+def forget(name: str) -> None:
+    """Release this process's reservation for a finished operation."""
+    directory = reserve_dir()
+    with host_lock(directory):
+        own = _mine.get(directory)
+        if own is not None and own.machines.pop(name, None) is not None:
+            with contextlib.suppress(OSError):
+                own.write()

@@ -102,6 +102,14 @@ def watch_socket(name: str) -> Path:
     return vm_state.SOCKETS / f"{name}.watch.qmp"
 
 
+def _watch_arg(vm: VMInfo) -> str:
+    if vm.backend:
+        from . import whpx
+
+        return whpx.monitor_arg(vm, watch=True)
+    return f"unix:{watch_socket(vm.name)},server=on,wait=off"
+
+
 def boot_args(vm: VMInfo) -> str:
     """The panic and crash dump part of the guest kernel command line."""
     if kdump_wanted(vm):
@@ -117,7 +125,7 @@ def qemu_args(vm: VMInfo) -> list[str]:
         return []
     args = [
         "-qmp",
-        f"unix:{watch_socket(vm.name)},server=on,wait=off",
+        _watch_arg(vm),
         "-action",
         "panic=none",
     ]
@@ -136,6 +144,8 @@ def booted_with(vm: VMInfo) -> bool:
         argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return not kdump_wanted(vm)
+    if vm.backend:
+        return _watch_arg(vm).encode() in argv
     return any(b".watch.qmp," in a for a in argv)
 
 
@@ -288,27 +298,39 @@ def fix_kdump_header(path: Path, machine: str) -> None:
             f.write(value.encode()[: _UTS_LEN - 1].ljust(_UTS_LEN, b"\0"))
 
 
-def write_dump(qmp: Qmp, dest: Path, arch: str) -> str:
+def write_dump(
+    qmp: Qmp, dest: Path, arch: str, staging: Path | None = None
+) -> str:
     """Dump the guest's memory to ``dest/vmcore``; return the format.
 
     QEMU stops the guest while it writes and starts it again only if it
     was running.  The file is opened here and handed to QEMU, so it
-    belongs to this user whoever QEMU runs as.
+    belongs to this user whoever QEMU runs as.  A Windows QEMU takes no
+    descriptor: it writes *staging*, on a Windows drive, and the file
+    is moved from there.
     """
     caps = qmp.execute("query-dump-guest-memory-capability")
     have = caps.get("formats", []) if isinstance(caps, dict) else []
     fmt = next((f for f in DUMP_FORMATS if f in have), "elf")
     part = dest / f"{VMCORE}.part"
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    try:
-        qmp.execute("getfd", {"fdname": "ltvm-dump"}, fds=[fd])
-    finally:
-        os.close(fd)
+    if staging is not None:
+        from . import whpx
+
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        staging.unlink(missing_ok=True)
+        protocol = f"file:{whpx.win_path(staging)}"
+    else:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            qmp.execute("getfd", {"fdname": "ltvm-dump"}, fds=[fd])
+        finally:
+            os.close(fd)
+        protocol = "fd:ltvm-dump"
     qmp.execute(
         "dump-guest-memory",
         {
             "paging": False,
-            "protocol": "fd:ltvm-dump",
+            "protocol": protocol,
             "detach": True,
             "format": fmt,
         },
@@ -319,11 +341,15 @@ def write_dump(qmp: Qmp, dest: Path, arch: str) -> str:
         if status == "completed":
             break
         if status == "failed":
-            part.unlink(missing_ok=True)
+            (staging or part).unlink(missing_ok=True)
             raise RuntimeError("QEMU reports the dump failed")
         if time.monotonic() > deadline:
             raise RuntimeError(f"dump not done after {DUMP_TIMEOUT}s")
         time.sleep(0.25)
+    if staging is not None:
+        shutil.move(staging, part)
+        # QEMU creates the file read-only, and the copy kept that.
+        part.chmod(0o644)
     if fmt.startswith("kdump-raw"):
         fix_kdump_header(part, arch or "x86_64")
     part.rename(dest / VMCORE)
@@ -430,7 +456,12 @@ def handle_panic(qmp: Qmp, vm: VMInfo, console: Console, how: str) -> None:
         _log(f"{vm.name} panicked ({how}); dumping to {d}")
         t0 = time.monotonic()
         try:
-            fmt = write_dump(qmp, d, vm.arch)
+            staging = None
+            if vm.backend:
+                from . import whpx
+
+                staging = whpx.dump_staging(vm)
+            fmt = write_dump(qmp, d, vm.arch, staging)
         except Exception:
             shutil.rmtree(d, ignore_errors=True)
             raise

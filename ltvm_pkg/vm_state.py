@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from . import whpx_state
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
 from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
@@ -788,6 +789,11 @@ class VMInfo:
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
     eth0_speed: int | None = None
 
+    # "" is the host's native accelerator (KVM, HVF); "whpx" is a
+    # Windows QEMU started from WSL2 (whpx.py).
+    backend: str = ""
+    backend_state: whpx_state.State = field(default_factory=whpx_state.State)
+
     fork_ram: str = ""
     fork_network: str = ""
     fork_hostname: str = ""
@@ -823,12 +829,18 @@ class VMInfo:
         return SOCKETS / f"{self.name}.qmp"
 
     @property
+    def _overlays(self) -> Path:
+        if self.backend:
+            return whpx_state.overlays_of(self)
+        return OVERLAYS
+
+    @property
     def overlay_path(self) -> Path:
-        return OVERLAYS / f"{self.name}.qcow2"
+        return self._overlays / f"{self.name}.qcow2"
 
     @property
     def disk_dir_path(self) -> Path:
-        return Path(self.disk_dir) if self.disk_dir else OVERLAYS
+        return Path(self.disk_dir) if self.disk_dir else self._overlays
 
     def disk_path(self, n: int) -> Path:
         return self.disk_dir_path / f"{self.name}-disk{n}.img"
@@ -987,6 +999,8 @@ class VMInfo:
             f"OST_PI={self.ost_pi}\n"
             f"MACHINE={self.machine}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
+            f"BACKEND={self.backend}\n"
+            f"{whpx_state.dump(self.backend_state)}"
         )
         _atomic_write(self.info_path, text)
 
@@ -1228,6 +1242,8 @@ class VMInfo:
             ost_pi=vals.get("OST_PI", ""),
             machine=vals.get("MACHINE", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
+            backend=vals.get("BACKEND", ""),
+            backend_state=whpx_state.load(vals),
         )
 
     @staticmethod

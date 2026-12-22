@@ -57,6 +57,8 @@ def wanted(vm: VMInfo) -> bool:
     on = site_default() if vm.page_reporting is None else vm.page_reporting
     if not on:
         return False
+    if vm.backend:
+        return True
     if is_macos():
         if vm.page_reporting:
             print(

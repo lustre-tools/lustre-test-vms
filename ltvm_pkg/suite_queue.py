@@ -484,7 +484,7 @@ class Ops:
         with contextlib.suppress(OSError):
             waits.unlink()
         argv = self.create_argv(name, shape)
-        env = {launch_waits.ENV: str(waits)}
+        env = {launch_waits.ENV: str(waits), **self._snapshot_env(shape)}
         if fork_source is not None:
             argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
@@ -508,7 +508,7 @@ class Ops:
     def deploy(
         self, name: str, shape: str = "single", fork_stamp: Path | None = None
     ) -> bool:
-        env = {deploy.STRIP_MODULES: "1"}
+        env = {deploy.STRIP_MODULES: "1", **self._snapshot_env(shape)}
         if fork_stamp:
             env[vm_fork.DEPLOY_STAMP] = str(fork_stamp)
         return all(
@@ -749,6 +749,15 @@ class Ops:
         return ok
 
     # Memory snapshots (--snapshots; mem_snapshot).
+    def _snapshot_env(self, shape: str) -> dict[str, str]:
+        if self.cfg.get("snapshots") and not snapshot_shape_refusal(
+            self.cfg, self.spec(shape)
+        ):
+            from .whpx import SNAPSHOT_QUEUE_ENV
+
+            return {SNAPSHOT_QUEUE_ENV: "1"}
+        return {}
+
     def snapshot_refusal(self, name: str, shape: str) -> str | None:
         """Why machine *name* cannot run from a memory snapshot of its
         mount, or None."""
@@ -794,9 +803,13 @@ class Ops:
             return ["cluster", what, name, SNAPSHOT_TAG, "--json"]
         return ["vm", what, name, SNAPSHOT_TAG, "--memory", "--json"]
 
-    def _json_of(self, name: str, argv: list[str], timeout: float) -> Any:
+    def _json_of(
+        self, name: str, shape: str, argv: list[str], timeout: float
+    ) -> Any:
         out: list[str] = []
-        if not self._ltvm(name, argv, timeout, out=out):
+        if not self._ltvm(
+            name, argv, timeout, self._snapshot_env(shape), out=out
+        ):
             return None
         try:
             return json.loads("".join(out) or "{}")
@@ -809,7 +822,7 @@ class Ops:
         with the machine (DiskWatch), so the command checks no floor of
         its own."""
         argv = self._snapshot_argv(name, shape, "snapshot")
-        got = self._json_of(name, [*argv, "--disk-floor", "0"], 1800)
+        got = self._json_of(name, shape, [*argv, "--disk-floor", "0"], 1800)
         return got if isinstance(got, dict) else None
 
     def restore(self, name: str, shape: str) -> dict[str, Any] | None:
@@ -817,7 +830,9 @@ class Ops:
         prints, or None when it failed."""
         wait = int(self.cfg.get("create_wait", 1800))
         argv = self._snapshot_argv(name, shape, "restore")
-        got = self._json_of(name, [*argv, "--wait", str(wait)], wait + 1800)
+        got = self._json_of(
+            name, shape, [*argv, "--wait", str(wait)], wait + 1800
+        )
         return got if isinstance(got, dict) else None
 
     # The disk watch's view (disk_floor).
@@ -4769,6 +4784,38 @@ class QueueWatch:
                 self._resume(name, t)
 
 
+def queue_create_opts(cfg: dict[str, Any], kind: str) -> list[str]:
+    key = (
+        "cluster_create_opts" if kind == suite_shape.CLUSTER else "create_opts"
+    )
+    return list(cfg.get(key) or [])
+
+
+def queue_backend(cfg: dict[str, Any], kind: str) -> str:
+    from . import whpx_create
+
+    return whpx_create.backend_of_opts(queue_create_opts(cfg, kind))
+
+
+def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
+    from . import whpx
+
+    root = (
+        whpx.overlays()
+        if queue_backend(cfg, kind) == whpx.BACKEND
+        else disk_floor.overlays_dir()
+    )
+    return root, disk_floor.disk_dir_of(queue_create_opts(cfg, kind)) or root
+
+
+def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
+    kinds = {
+        str(rec.get("kind") or suite_shape.SINGLE)
+        for rec in [*state.get("jobs", []), *state.get("vms", [])]
+    }
+    return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
+
+
 def template_shape(job: dict[str, Any]) -> str:
     """The shape of the machine *job*'s fork template is made on."""
     return (BASE_OF if job.get("fork_base") else "") + job_shape(job)
@@ -4806,20 +4853,21 @@ class DiskWatch:
         floor: int,
         statvfs: Callable[[str], Any] = os.statvfs,
     ) -> None:
+        from . import whpx
+
         self.q = q
         self.floor = floor
         self.statvfs = statvfs
-        self.root_dir = disk_floor.overlays_dir()
-        cfg = q.cfg
-        self.data_dirs = {
-            suite_shape.SINGLE: disk_floor.disk_dir_of(
-                cfg.get("create_opts") or []
-            )
-            or self.root_dir,
-            suite_shape.CLUSTER: disk_floor.disk_dir_of(
-                cfg.get("cluster_create_opts") or []
-            )
-            or self.root_dir,
+        self.paths = {
+            kind: queue_disk_paths(q.cfg, kind)
+            for kind in (suite_shape.SINGLE, suite_shape.CLUSTER)
+        }
+        self.kinds = queue_disk_kinds(q.state)
+        self.fork_dir = disk_floor.overlays_dir()
+        self.ram_dirs = {
+            kind: whpx.file_ram_dir()
+            for kind in self.kinds
+            if queue_backend(q.cfg, kind) == whpx.BACKEND
         }
         # Machine -> its nodes QEMU paused on a write error.
         self.io_error: dict[str, list[str]] = {}
@@ -4850,15 +4898,18 @@ class DiskWatch:
     def for_queue(cls, q: Queue) -> DiskWatch:
         floor = disk_floor.floor_of(q.cfg)
         w = cls(q, floor)
-        dirs = sorted({str(w.root_dir), *map(str, w.data_dirs.values())})
+        dirs = sorted({str(path) for kind in w.kinds for path in w.paths[kind]})
         q.log(
             f"disk: keeping {disk_floor.fmt(floor)} free under "
             f"{' and '.join(dirs)}"
         )
         return w
 
+    def root_dir(self, shape: str) -> Path:
+        return self.paths[self.q.kind_of(shape)][0]
+
     def data_dir(self, shape: str) -> Path:
-        return self.data_dirs.get(self.q.kind_of(shape), self.root_dir)
+        return self.paths[self.q.kind_of(shape)][1]
 
     def _counted(self, rec: dict[str, Any]) -> bool:
         """A machine that holds room: up, booted, or let through."""
@@ -5004,6 +5055,7 @@ class DiskWatch:
                 forecast = rec.get("disk_forecast", {})
         else:
             growth = disk_floor.Growth.of(self.q.ops.spec(shape))
+        nodes = tuple(self._nodes(name, shape))
         root_estimate = resource_estimate.Estimate.of(
             forecast.get(resource_estimate.ROOT)
         )
@@ -5018,15 +5070,16 @@ class DiskWatch:
         snap_dir: Path | None
         if rec.get("template"):
             snap_dir = Path(
-                rec.get("template_path") or self.root_dir / ".unused-fork-build"
+                rec.get("template_path")
+                or self.root_dir(shape) / ".unused-fork-build"
             )
             snap = self.q.template_disk_bytes(shape)
         else:
             snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
             name,
-            tuple(self._nodes(name, shape)),
-            self.root_dir,
+            nodes,
+            self.root_dir(shape),
             growth.root,
             self.data_dir(shape),
             growth.data,
@@ -5037,6 +5090,8 @@ class DiskWatch:
             root_estimate,
             data_estimate,
             evicted=bool(rec.get("disk_evicted")),
+            ram_dir=self.ram_dirs.get(self.q.kind_of(shape)),
+            ram=self._ram(nodes, shape),
         )
 
     def _files(self, name: str, shape: str) -> tuple[list[Path], list[Path]]:
@@ -5099,9 +5154,11 @@ class DiskWatch:
             if used is not None:
                 sample.update(root=used.root, data=used.data)
             try:
-                pids = sorted(
-                    {VMInfo.load(n).pid for n in self._nodes(name, shape)}
-                )
+                vms = [VMInfo.load(n) for n in self._nodes(name, shape)]
+                # A WHPX guest's pid here is only the stub of a Windows
+                # process, which says nothing of its memory or CPU.
+                native = not any(vm.backend for vm in vms)
+                pids = sorted({vm.pid for vm in vms}) if native else []
             except (OSError, VMNotFound, ValueError):
                 pids = []
             cpu = None
@@ -5234,7 +5291,7 @@ class DiskWatch:
                 and r["name"] in attempts
                 and not attempts[r["name"]].get("ending")
                 and (
-                    self.root_dir in low_paths
+                    self.root_dir(r["shape"]) in low_paths
                     or self.data_dir(r["shape"]) in low_paths
                 )
             ]
@@ -5254,8 +5311,9 @@ class DiskWatch:
 
     def _held_on(self, rec: dict[str, Any], paths: set[Path]) -> int:
         root, data = rec.get("disk_held", rec.get("disk_peak", (0, 0)))
-        return (root if self.root_dir in paths else 0) + (
-            data if self.data_dir(rec["shape"]) in paths else 0
+        shape = rec["shape"]
+        return (root if self.root_dir(shape) in paths else 0) + (
+            data if self.data_dir(shape) in paths else 0
         )
 
     def room(self, new: disk_reserve.Machine | None = None) -> disk_floor.Room:
@@ -5297,7 +5355,7 @@ class DiskWatch:
         running: list[tuple[Path, int, list[Path]]] = []
         freed: list[tuple[Path, list[Path]]] = []
         if release_ours and (cache := getattr(q, "fork_cache", None)):
-            freed.append((self.root_dir, cache.reclaimable()))
+            freed.append((self.fork_dir, cache.reclaimable()))
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -5321,6 +5379,15 @@ class DiskWatch:
                     )
             else:
                 running.extend(machine.running(roots, datas, claims=claims))
+                active = {
+                    n
+                    for n in machine.ram
+                    if (node := disk_reserve.node_disks(n)) and node.running
+                }
+                running.extend(
+                    (path, size, [])
+                    for path, size in machine.pending_ram(active).values()
+                )
             mine.update(machine.nodes)
             if machine.evicted:
                 evicting.update(machine.paths())
@@ -5368,11 +5435,17 @@ class DiskWatch:
 
     def _watched(self) -> list[Path]:
         """Every directory the queue's machines can write in."""
-        paths = [self.root_dir, *self.data_dirs.values()]
+        paths = [
+            path for kind in sorted(self.kinds) for path in self.paths[kind]
+        ]
+        paths += [path for path in self.ram_dirs.values() if path is not None]
         if self.q.cfg.get("snapshots"):
             from .mem_snapshot import root as snapshot_root
 
-            paths.append(snapshot_root())
+            paths += [
+                snapshot_root(backend=queue_backend(self.q.cfg, kind))
+                for kind in self.kinds
+            ]
         return paths
 
     def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
@@ -5394,7 +5467,9 @@ class DiskWatch:
         data = disk_floor.Growth.of(spec).data + disk_floor.nvme_bytes(
             spec, q.cfg
         )
-        return mem_snapshot.scope_dir(kind, name), mb * disk_floor.MIB + data
+        return mem_snapshot.scope_dir(
+            kind, name, backend=queue_backend(q.cfg, spec["kind"])
+        ), mb * disk_floor.MIB + data
 
     def _nodes(self, name: str, shape: str) -> list[str]:
         nodes = getattr(self.q.ops, "nodes", None)
@@ -5404,6 +5479,18 @@ class DiskWatch:
             return list(nodes(name, shape))
         except (OSError, RuntimeError, ValueError):
             return [name]
+
+    def _ram(self, nodes: tuple[str, ...], shape: str) -> dict[str, int]:
+        """The Windows files that back the nodes' RAM ([whpx] ram_dir)."""
+        from . import whpx_create
+
+        kind = self.q.kind_of(shape)
+        if self.ram_dirs.get(kind) is None:
+            return {}
+        opts = queue_create_opts(self.q.cfg, kind)
+        return whpx_create.queue_ram(
+            nodes, opts, int(self.q.ops.spec(shape)["mem"])
+        )
 
     def publish(self) -> None:
         """Write the queue's counted machines as its host-wide
@@ -5497,7 +5584,7 @@ class DiskWatch:
                         + r.need[str(fs.path)]
                         - fs.free
                         for fs in r.filesystems
-                        if self.root_dir in fs.paths
+                        if self.fork_dir in fs.paths
                     ),
                     default=0,
                 )
@@ -5564,7 +5651,7 @@ class DiskWatch:
                     (
                         self.floor + DISK_GUARD - fs.free
                         for fs in r.filesystems
-                        if self.root_dir in fs.paths
+                        if self.fork_dir in fs.paths
                     ),
                     default=0,
                 )
@@ -8841,14 +8928,10 @@ def queue_status(
 def disk_status(cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """Free space on the filesystems the queue's disks go on, now, and
     the guests QEMU paused on a write error at the runner's last look."""
-    root = disk_floor.overlays_dir()
-    dirs = [root] + [
-        d
-        for d in (
-            disk_floor.disk_dir_of(cfg.get("create_opts") or []),
-            disk_floor.disk_dir_of(cfg.get("cluster_create_opts") or []),
-        )
-        if d is not None
+    dirs = [
+        path
+        for kind in sorted(queue_disk_kinds(state))
+        for path in queue_disk_paths(cfg, kind)
     ]
     try:
         floor = disk_floor.floor_of(cfg)

@@ -391,6 +391,36 @@ class TestSetCommand:
 
 
 class TestDiskWatch:
+    def test_whpx_queue_checks_windows_disk_space(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        native = tmp_path / "native"
+        native.mkdir()
+        windows = tmp_path / "windows"
+        overlays = windows / "overlays"
+        overlays.mkdir(parents=True)
+        monkeypatch.setattr(qd, "overlays_dir", lambda: native)
+        monkeypatch.setenv("LTVM_WHPX_STORE", str(windows))
+        q = _queue(
+            tmp_path,
+            [_job("a", ["1"], 60)],
+            HookOps({}),
+            disk_size="2G",
+            create_opts=["--backend=whpx"],
+        )
+        free = _statvfs({str(native): 1 * G, str(windows): 30 * G})
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=free)
+        q.vm_record("tt-q1", 1)
+        assert q.disk.admit("tt-q1", "single").ok
+        assert q.disk.reservation is not None
+        record = json.loads(q.disk.reservation.path.read_text())["machines"][0]
+        assert record["root_dir"] == record["data_dir"] == str(overlays)
+        monkeypatch.setattr(qd, "_statvfs", free)
+        status = sq.disk_status(q.cfg, q.state)
+        assert [
+            (item["path"], item["low"]) for item in status["filesystems"]
+        ] == [(str(overlays), False)]
+
     def test_admits_one_at_a_time(self, tmp_path: Path) -> None:
         q = _queue(tmp_path, [], HookOps({}), disk_size="2G")
         # A single VM: 3G of root and 6G of data; 15G floor.

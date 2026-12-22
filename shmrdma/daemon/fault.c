@@ -57,8 +57,11 @@ struct fault {
 
 static struct fault g_faults[FAULT_MAX];
 static int g_nfaults;		/* rules in use, under wlock */
+#ifndef _WIN32
 static const char *g_ctl_path;
 static int g_lsock_ctl = -1;
+
+#endif
 
 static uint64_t dev_port_mac(struct vdev *d);
 
@@ -655,6 +658,7 @@ bad:
 	ctl_printf(o, "error: bad argument %s\n", tok);
 }
 
+#ifndef _WIN32
 /* a control connection: one request, one reply */
 static void ctl_accept(void)
 {
@@ -697,3 +701,5 @@ static void ctl_accept(void)
 	}
 	close(s);
 }
+
+#endif /* !_WIN32 */

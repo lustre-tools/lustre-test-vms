@@ -35,6 +35,7 @@ from . import (
     suite_run,
     vm_claim,
     vm_state,
+    whpx_state,
 )
 from .nic_spec import NicSpec
 from .vm_net import _ip_alloc_lock
@@ -548,6 +549,8 @@ def _copy_disk(source: Path, dest: Path, *, reflink: str) -> None:
 
 
 def _check_layout(vm: VMInfo) -> None:
+    if vm.backend:
+        raise ValueError(f"{vm.name}: a WHPX VM cannot be forked")
     if vm.ost_pi or vm.nvme_paths():
         raise ValueError(f"{vm.name}: NVMe disks cannot be forked")
 
@@ -613,7 +616,13 @@ class Template:
         return cls(
             path,
             [
-                VMInfo(**{**vm, "nics": [NicSpec(**n) for n in vm["nics"]]})
+                VMInfo(
+                    **{
+                        **vm,
+                        "backend_state": whpx_state.State(),
+                        "nics": [NicSpec(**n) for n in vm["nics"]],
+                    }
+                )
                 for vm in saved["sources"]
             ],
             budgets,

@@ -132,7 +132,7 @@ def wanted(vm: VMInfo) -> bool:
     return True
 
 
-def group_load(name: str, groups: list[Group]) -> list[int]:
+def group_load(name: str, groups: list[Group], backend: str = "") -> list[int]:
     """vCPUs of running ltvm VMs other than *name* bound to each group.
 
     A pinned VM counts against every group its cores are in.
@@ -149,7 +149,7 @@ def group_load(name: str, groups: list[Group]) -> list[int]:
         except (VMNotFound, OSError, ValueError):
             continue
         held = vm.l3_cpus or vm.pin_cpus
-        if not held or not is_running(vm):
+        if vm.backend != backend or not held or not is_running(vm):
             continue
         try:
             cpus = set(parse_cpulist(held))

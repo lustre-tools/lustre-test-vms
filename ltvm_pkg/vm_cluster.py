@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import guest_reclaim as _reclaim
-from . import host_dump, numa_dist, shmrdma_req, vm_claim
+from . import host_dump, numa_dist, shmrdma_req, vm_claim, whpx_create
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
@@ -666,6 +666,7 @@ def _create_one_node(
     disk_prealloc: str = "",
     disk_floor: str | None = None,
     eth0_speed: int | None = None,
+    backend: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
@@ -760,6 +761,8 @@ def _create_one_node(
         cmd.append("--disable-nesting")
     if no_ksm:
         cmd.append("--no-ksm")
+    if backend:
+        cmd += ["--backend", backend]
     if numa_nodes:
         cmd += ["--numa-nodes", str(numa_nodes)]
     if numa_dist:
@@ -1026,6 +1029,7 @@ def _print_cluster_plan(
     disk_floor: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
+    backend: str = "",
 ) -> None:
     """Report what `cluster create` would do, for --dry-run.
 
@@ -1067,6 +1071,8 @@ def _print_cluster_plan(
     )
     variant_desc = f" variant={variant}" if variant != "base" else ""
     print(f"  target:  {os_target or 'default'}{arch_desc}{variant_desc}")
+    if backend:
+        print(f"  backend: {backend}")
     print(f"  kernel:  {kernel or 'target default'}")
     print(f"  cpu/mem: {vcpus} vcpus, {mem_desc}")
     if disk_size:
@@ -1105,6 +1111,7 @@ def _require_cluster_disk(
     wait_seconds: int,
     *,
     preallocate: bool = False,
+    room: dict[str, Any] | None = None,
 ) -> None:
     """Admit the cluster's disk growth as one unit (disk_reserve), or
     wait up to *wait_seconds* for it: each node's create then finds its
@@ -1125,7 +1132,10 @@ def _require_cluster_disk(
             mgs_disk = 1 if (n.is_mgs and not n.is_mds) else 0
             disks = n.mdt_disks + mgs_disk + n.ost_disks
         data += disks * size + sum(node_nvme.get(n.name) or [])
-    data_dir = Path(disk_dir or disk_floor.overlays_dir())
+    room = room or {}
+    data_dir = Path(
+        disk_dir or room.get("root_dir") or disk_floor.overlays_dir()
+    )
     nodes = [n.name for n in node_specs]
     wait_for_disk_room(
         cluster_name,
@@ -1136,6 +1146,7 @@ def _require_cluster_disk(
             data if preallocate else int(data * disk_floor.DATA_FILL),
             nodes=nodes,
             name=cluster_name,
+            **room,
         ),
         wait_seconds,
     )
@@ -1150,6 +1161,8 @@ def _require_cluster_memory(
     unmerged_ram: bool = False,
     owner_id: str | None = None,
     reclaim: bool = False,
+    backend: str = "",
+    p2pmem: str = "",
 ) -> None:
     """Refuse a cluster whose nodes cannot all start, before any does.
 
@@ -1168,6 +1181,11 @@ def _require_cluster_memory(
     )
     from .target_config import TargetConfig
 
+    if backend:
+        whpx_create.cluster_memory(
+            node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
+        )
+        return
     budget = guest_memory_budget()
     if budget is None:
         return
@@ -1434,13 +1452,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     shmrdma_flag = getattr(args, "shmrdma", "") or ""
     host_node = getattr(args, "host_node", -1)
     shared_ram = bool(shmrdma_flag) or any(n.on_switch for n in nic_specs)
+    backend = whpx_create.backend_for(args)
+    if backend:
+        whpx_create.check_shared(args, nic_specs)
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
-        host_node_problem(host_node)
+        host_node_problem(host_node, backend=backend)
         or (
             shared_numa_problem(numa_nodes, _node_arch(os_target, arch))
-            if shared_ram
+            if shared_ram and not backend
             else None
         )
         or shmrdma_req.refusal(
@@ -1451,6 +1472,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 getattr(args, "p2pmem", "") or "",
             ),
             arch=_node_arch(os_target, arch),
+            backend=backend,
         )
     )
     if problem:
@@ -1496,6 +1518,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             owner_id=owner_id,
             disable_nesting=disable_nesting,
             no_ksm=no_ksm,
+            backend=backend,
             **disk_opts,
         )
         return
@@ -1518,6 +1541,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 guest_reclaim=getattr(args, "guest_reclaim", None),
             )
         ),
+        backend=backend,
+        p2pmem=getattr(args, "p2pmem", "") or "",
     )
 
     _require_cluster_disk(
@@ -1529,6 +1554,12 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         disk_opts["disk_floor"],
         wait_seconds,
         preallocate=bool(args.disk_prealloc),
+        room=whpx_create.disk_room(
+            backend,
+            lambda: whpx_create.cluster_sizes(
+                node_specs, mem, node_targets, os_target
+            ),
+        ),
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
@@ -1577,6 +1608,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
+                    backend=whpx_create.node_option(backend),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],

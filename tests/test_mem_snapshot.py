@@ -8,15 +8,17 @@ import shutil
 import sys
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ltvm_pkg import mem_snapshot as ms
 from ltvm_pkg import mem_snapshot_qmp as qmp
-from ltvm_pkg import qemu_run, vm_state
+from ltvm_pkg import qemu_run, vm_state, whpx_snapshot
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.conftest import _returns
 
 GB = 1024**3
 
@@ -32,6 +34,7 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(tmp_path / "snaps"))
     monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
     monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr("ltvm_pkg.page_reporting.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.qemu_run._cluster_nodes", lambda: set())
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
@@ -399,6 +402,53 @@ class TestCreate:
         assert not ms.scope_dir(ms.CLUSTER, "co1").joinpath("mounted").exists()
         assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
 
+    @pytest.mark.parametrize(
+        ("step", "resumes"),
+        [("pause", False), ("root", True), ("save", True), ("finish", True)],
+    )
+    def test_a_failed_whpx_save_drops_its_staged_files(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        vmdir: Path,
+        step: str,
+        resumes: bool,
+    ) -> None:
+        events = []
+
+        class Stage:
+            def __init__(self, ram: dict[str, Path]) -> None:
+                self.paths = {n: vmdir / p.name for n, p in ram.items()}
+
+            def finish(self, timings: dict[str, float]) -> None:
+                assert fake.order()[-1] == "resume"
+                events.append("finish")
+                raise ms.SnapshotError("copy failed")
+
+            def abort(self) -> None:
+                events.append("abort")
+
+        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
+        monkeypatch.setattr(ms, "effective_of", lambda vm: {})
+        monkeypatch.setattr(ms, "unsupported", lambda vm: [])
+        monkeypatch.setattr(
+            ms, "scope_dir", lambda kind, name, backend="": vmdir / "scope"
+        )
+        monkeypatch.setattr(ms.whpx, "qemu_build_id", lambda: "id")
+        monkeypatch.setattr(whpx_snapshot, "bundle_problems", lambda b, i: [])
+        monkeypatch.setattr(
+            whpx_snapshot, "stage_save", lambda vms, ram, floor: Stage(ram)
+        )
+        if step != "finish":
+            fake.fail[step] = qmp.SnapshotQmpError({"co1-a": "broken"})
+        with pytest.raises(ms.SnapshotError, match="broken|copy failed"):
+            _snap([_vm("co1-a", backend="whpx")])
+        assert events[-1] == "abort"
+        assert ("finish" in events) == (step == "finish")
+        assert ("resume" in fake.order()) == resumes
+        assert ("root-delete" in fake.order()) == (step in ("save", "finish"))
+        assert list((vmdir / "scope").iterdir()) == []
+
     def test_a_failed_pause_leaves_nothing(self, fake: FakeQmp) -> None:
         fake.fail["pause"] = qmp.SnapshotQmpError({"co1-a": "no reply"})
         with pytest.raises(ms.SnapshotError, match="could not pause"):
@@ -519,7 +569,14 @@ class Host:
         self.calls.append(("kill", vm.name))
         self.killed.add(vm.name)
 
-    def launch(self, vm: VMInfo, *, wait_seconds: int, incoming: bool) -> None:
+    def launch(
+        self,
+        vm: VMInfo,
+        *,
+        wait_seconds: int,
+        incoming: bool,
+        plans: Any = None,
+    ) -> None:
         assert incoming
         self.calls.append(("launch", vm.name))
         self.killed.discard(vm.name)
@@ -580,6 +637,91 @@ class TestRestore:
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
 
+    def test_missing_whpx_prerequisite_preserves_guest_and_disk(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        disk = vms[0].disk_path(1)
+        disk.write_bytes(b"after snapshot")
+        vms[0].backend = "whpx"
+        monkeypatch.setattr(ms.whpx, "host_problem", lambda: "needs openssl")
+        monkeypatch.setattr(ms, "restore_problems", lambda *a, **kw: [])
+        with pytest.raises(
+            ms.SnapshotError, match="prerequisites failed: needs openssl"
+        ):
+            ms.restore(manifest, vms)
+        assert host.calls == [] and fake.calls == []
+        assert disk.read_bytes() == b"after snapshot"
+
+    @pytest.mark.parametrize("released_mb", [60, 80])
+    def test_whpx_restore_checks_aggregate_backing_before_disk_rollback(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        vmdir: Path,
+        released_mb: int,
+    ) -> None:
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        disk = vms[0].disk_path(1)
+        disk.write_bytes(b"after snapshot")
+        # Both launch paths are on the same volume. Each VM alone fits
+        # before stopping, but both fit only if enough is actually freed.
+        paths = (vmdir / "ram-a", vmdir / "ram-b")
+        for path in paths:
+            path.mkdir()
+        plans = {
+            vm.name: SimpleNamespace(ram_dir=path)
+            for vm, path in zip(vms, paths, strict=True)
+        }
+        for vm in vms:
+            vm.backend = "whpx"
+            manifest["nodes"][vm.name]["config"]["backend"] = "whpx"
+        for name, value in {
+            "overlays": vm_state.OVERLAYS,
+            "file_ram_dir": None,
+            "host_problem": None,
+            "ensure_qemu": None,
+            "qemu_tls_problem": None,
+        }.items():
+            monkeypatch.setattr(ms.whpx, name, _returns(value))
+        monkeypatch.setattr(ms.whpx, "win_path", str)
+        monkeypatch.setattr(whpx_snapshot, "_prepare_launches", lambda _: plans)
+        probes = []
+
+        def usage(path: Path) -> Any:
+            assert disk.read_bytes() == b"after snapshot"
+            assert all(op == "kill" for op, _ in host.calls)
+            probes.append(path)
+            free_mb = 450 + (released_mb if vms[0].name in host.killed else 0)
+            return SimpleNamespace(free=free_mb << 20, total=64 * GB)
+
+        monkeypatch.setattr(ms.whpx.shutil, "disk_usage", usage)
+        if released_mb == 60:
+            with pytest.raises(
+                ms.SnapshotError, match=r"510 MiB free.*514 MiB"
+            ):
+                ms.restore(manifest, vms)
+            assert fake.calls == []
+            assert disk.read_bytes() == b"after snapshot"
+        else:
+            ms.restore(manifest, vms, log=lambda _: None)
+            assert disk.read_bytes() == b"blocks of co1-a"
+        assert set(host.killed) == (
+            {vm.name for vm in vms} if released_mb == 60 else set()
+        )
+        assert probes == [paths[0]]
+
+    def test_restore_compares_build_id_with_same_package_version(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, manifest, _host = self._setup(fake, monkeypatch)
+        manifest["whpx_build_id"] = "first"
+        monkeypatch.setattr(ms.whpx, "qemu_build_id", lambda: "second")
+        problems = ms.restore_problems(manifest, vms)
+        assert problems == [
+            "Windows QEMU build-id changed since the snapshot: first -> second"
+        ]
+
     def test_restore_compares_effective_crash_policy(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -594,6 +736,55 @@ class TestRestore:
         ):
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
+
+    @pytest.mark.parametrize(
+        ("saved", "current", "compatible"),
+        [
+            ("q35,memory-backend=pc.ram", "q35", True),
+            ("q35", "q35,memory-backend=pc.ram", True),
+            ("q35,accel=kvm", "q35,memory-backend=pc.ram", True),
+            ("q35,memory-backend=ram0", "q35", False),
+            ("q35", "virt,gic-version=max,memory-backend=mach-virt.ram", False),
+            ("q35", "pc-q35-11.2,hpet=off", False),
+            ("pc-q35-11.2,hpet=off", "pc-q35-11.3,hpet=off", False),
+            (
+                "pc-q35-11.2,hpet=off",
+                "pc-q35-11.2,hpet=off,memory-backend=pc.ram",
+                True,
+            ),
+            (
+                "virt-11.2,gic-version=max,memory-backend=mach-virt.ram",
+                "virt-11.2,gic-version=max",
+                True,
+            ),
+            (
+                "virt,gic-version=max,memory-backend=mach-virt.ram",
+                "virt,gic-version=max",
+                True,
+            ),
+        ],
+    )
+    def test_restore_compares_effective_whpx_ram_block(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        saved: str,
+        current: str,
+        compatible: bool,
+    ) -> None:
+        vms, manifest, _host = self._setup(fake, monkeypatch)
+        vms[0].backend = "whpx"
+        node = manifest["nodes"][vms[0].name]
+        node["config"]["backend"] = "whpx"
+        node["effective"] = {"machine": saved}
+        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
+        monkeypatch.setattr(ms.whpx, "machine", lambda *args: current)
+        problems = ms.restore_problems(manifest, vms)
+        if compatible:
+            assert problems == []
+        else:
+            assert len(problems) == 1
+            assert "machine" in problems[0]
 
     def test_problems_are_all_named(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch

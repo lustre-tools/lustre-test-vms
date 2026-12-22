@@ -1,0 +1,172 @@
+From 33b4714ef32c902a95f677c02a0e25c69b67a47e Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:38:00 -0600
+Subject: [PATCH 10/23] target/i386/whpx: preserve nested virtualization state
+
+Working message for human revision. Use the Windows nested state API
+and preserve the extended pending-event registers.
+
+AI-used-for: Codex assisted with implementation and tests.
+---
+ target/i386/whpx/whpx-all.c | 110 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index d481c81..b72e3a7 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -61,6 +61,7 @@
+ 
+ static bool is_modern_os = true;
+ static bool whpx_msr_exits_available = true;
++static bool whpx_nested_enabled;
+ static OnOffAuto whpx_snapshot_mode = ON_OFF_AUTO_OFF;
+ 
+ static const WHV_REGISTER_NAME whpx_register_names[] = {
+@@ -2887,6 +2888,12 @@ typedef struct WhpxSnapshotCpu {
+     uint8_t xsave[16384];
+     uint64_t xss;
+     uint64_t mtrr[ARRAY_SIZE(whpx_mtrr_regs)];
++    bool nested_loaded;
++    uint8_t nested[sizeof(WHV_X64_NESTED_STATE)];
++    union {
++        WHV_REGISTER_VALUE nested_events[2];
++        uint8_t nested_event_data[2 * sizeof(WHV_REGISTER_VALUE)];
++    };
+     uint8_t synic_messages[4096];
+     uint8_t synic_events[4096];
+     uint8_t synic_timers[WHPX_SYNIC_TIMER_BYTES];
+@@ -2969,6 +2976,97 @@ static bool whpx_snapshot_cpu_get(void *opaque, Error **errp)
+     return true;
+ }
+ 
++static const WHV_REGISTER_NAME whpx_nested_event_regs[] = {
++    WHvRegisterPendingEvent2,
++    WHvRegisterPendingEvent3,
++};
++
++static bool whpx_nested_needed(void *opaque)
++{
++    return whpx_nested_enabled;
++}
++
++static bool whpx_nested_get(void *opaque, Error **errp)
++{
++    WhpxSnapshotCpu *state = opaque;
++    WHV_PARTITION_HANDLE partition = whpx_global.partition;
++    unsigned int vp = state->cpu->cpu_index;
++    UINT32 bytes = 0;
++    HRESULT hr;
++
++    hr = whp_dispatch.WHvGetVirtualProcessorState(
++        partition, vp, WHvVirtualProcessorStateTypeNestedState, state->nested,
++        sizeof(state->nested), &bytes);
++    if (FAILED(hr) || bytes != sizeof(state->nested)) {
++        error_setg(errp, "WHPX: saving VP %u nested state, hr=%08lx, size=%u",
++                   vp, hr, bytes);
++        return false;
++    }
++
++    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++        partition, vp, whpx_nested_event_regs,
++        ARRAY_SIZE(whpx_nested_event_regs), state->nested_events);
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: cannot save VP %u nested events, hr=%08lx",
++                   vp, hr);
++        return false;
++    }
++    return true;
++}
++
++static bool whpx_nested_loaded(void *opaque, int version, Error **errp)
++{
++    WhpxSnapshotCpu *state = opaque;
++
++    if (!whpx_nested_enabled) {
++        error_setg(errp, "WHPX: destination lacks nested virtualization");
++        return false;
++    }
++    state->nested_loaded = true;
++    return true;
++}
++
++static bool whpx_nested_put(WhpxSnapshotCpu *state, Error **errp)
++{
++    WHV_PARTITION_HANDLE partition = whpx_global.partition;
++    unsigned int vp = state->cpu->cpu_index;
++    HRESULT hr;
++
++    hr = whp_dispatch.WHvSetVirtualProcessorState(
++        partition, vp, WHvVirtualProcessorStateTypeNestedState, state->nested,
++        sizeof(state->nested));
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: cannot load VP %u nested state, hr=%08lx",
++                   vp, hr);
++        return false;
++    }
++
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++        partition, vp, whpx_nested_event_regs,
++        ARRAY_SIZE(whpx_nested_event_regs), state->nested_events);
++    if (FAILED(hr)) {
++        error_setg(errp, "WHPX: cannot load VP %u nested events, hr=%08lx",
++                   vp, hr);
++        return false;
++    }
++    state->nested_loaded = false;
++    return true;
++}
++
++static const VMStateDescription whpx_snapshot_nested = {
++    .name = "whpx-vcpu/nested",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = whpx_nested_needed,
++    .pre_save_errp = whpx_nested_get,
++    .post_load_errp = whpx_nested_loaded,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BUFFER(nested, WhpxSnapshotCpu),
++        VMSTATE_BUFFER(nested_event_data, WhpxSnapshotCpu),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
+ {
+     WhpxSnapshotCpu *state = opaque;
+@@ -3050,6 +3148,11 @@ static bool whpx_snapshot_cpu_put(void *opaque, int version, Error **errp)
+         return false;
+     }
+ 
++    /* Nested state depends on the restored outer registers and APIC. */
++    if (state->nested_loaded && !whpx_nested_put(state, errp)) {
++        return false;
++    }
++
+     state->cpu->accel->snapshot_regs_loaded = true;
+     return true;
+ }
+@@ -3323,6 +3426,7 @@ static const VMStateDescription whpx_snapshot_cpu = {
+     .subsections = (const VMStateDescription * const []) {
+         &whpx_snapshot_synic,
+         &whpx_snapshot_mtrr,
++        &whpx_snapshot_nested,
+         NULL,
+     },
+ };
+@@ -3872,8 +3976,10 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+             WHvPartitionPropertyCodeNestedVirtualization,
+             &prop,
+             sizeof(WHV_PARTITION_PROPERTY));
+-            if (FAILED(hr)) {
+-                warn_report("WHPX: Failed to enable nested virtualization, hr=%08lx", hr);
++        if (FAILED(hr)) {
++            warn_report("WHPX: enabling nesting failed, hr=%08lx", hr);
++        } else {
++            whpx_nested_enabled = true;
+         }
+     }
+ 
+-- 
+2.43.0
+

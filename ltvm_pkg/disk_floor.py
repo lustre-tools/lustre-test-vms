@@ -125,6 +125,10 @@ def create_shortfall(
     statvfs: Callable[[str], Any] | None = None,
     nodes: Iterable[str] = (),
     name: str = "",
+    root_dir: Path | None = None,
+    *,
+    ram_dir: Path | None = None,
+    ram: dict[str, int] | None = None,
 ) -> str | None:
     """Why `ltvm create` should not make a VM (or a cluster of VMs
     *nodes*) expected to write *root* bytes of overlays and *data*
@@ -136,7 +140,14 @@ def create_shortfall(
     r = disk_reserve.admit(
         floor,
         disk_reserve.Machine(
-            name or nodes[0], nodes, overlays_dir(), root, data_dir, data
+            name or nodes[0],
+            nodes,
+            root_dir or overlays_dir(),
+            root,
+            data_dir,
+            data,
+            ram_dir=ram_dir,
+            ram=ram or {},
         ),
         statvfs=statvfs,
     )

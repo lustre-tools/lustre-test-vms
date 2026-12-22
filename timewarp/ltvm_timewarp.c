@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Idle time skipping for a single x86 KVM test guest. */
+/* Idle time skipping for a single x86 KVM or Hyper-V test guest. */
 #include <linux/blk-mq.h>
 #include <linux/clocksource.h>
 #include <linux/context_tracking_state.h>
@@ -53,6 +53,9 @@ static unsigned long jumps, skipped_ns, longest_ns, packets;
 static unsigned long allowed, lease_end;
 static unsigned int external_connects;
 static bool selected;
+static char *base_clock = "kvm-clock";
+static unsigned int ns_per_cycle = 1;
+static int timer_vector = LOCAL_TIMER_VECTOR;
 
 enum wall_reason {
 	WALL_BUSY,
@@ -129,10 +132,11 @@ module_param(longest_ns, ulong, 0444);
 module_param(packets, ulong, 0444);
 module_param(vetoes, ulong, 0444);
 module_param(nudges, ulong, 0444);
+module_param(base_clock, charp, 0);
 
 static u64 real_ns(void)
 {
-	return base->read(base);
+	return base->read(base) * ns_per_cycle;
 }
 
 static u64 clock_read(struct clocksource *cs)
@@ -531,7 +535,7 @@ static void idle(void *data, unsigned int state, unsigned int cpu)
 
 	/* The timer vector stays pending through the local STI and HLT. */
 	if (reason == WALL_JUMP)
-		apic->send_IPI_all(LOCAL_TIMER_VECTOR);
+		apic->send_IPI_all(timer_vector);
 	else if (!cpumask_empty(stale))
 		apic->send_IPI_mask(stale, RESCHEDULE_VECTOR);
 }
@@ -647,13 +651,28 @@ static int __init clock_init(void)
 		return -ENODEV;
 	}
 #endif
-	base = (void *)lookup("kvm_clock");
+	if (!strcmp(base_clock, "kvm-clock")) {
+		base = (void *)lookup("kvm_clock");
+#ifdef HYPERV_STIMER0_VECTOR
+	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
+		void (**handler)(void) = (void *)lookup("hv_stimer0_handler");
+
+		/* Set only while the synthetic timer has its own vector. */
+		if (!handler || !READ_ONCE(*handler)) {
+			pr_err("ltvm_timewarp: no direct Hyper-V timer interrupt\n");
+			return -EOPNOTSUPP;
+		}
+		base = (void *)lookup("hyperv_cs_tsc");
+		ns_per_cycle = 100;
+		timer_vector = HYPERV_STIMER0_VECTOR;
+#endif
+	}
 	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
 	iowait = (void *)lookup("nr_iowait");
 	running = (void *)lookup("nr_running");
 	call_queue = (typeof(call_queue))lookup("call_single_queue");
 	irq_work_queue = (typeof(irq_work_queue))lookup("raised_list");
-	if (!base || strcmp(base->name, "kvm-clock") || !next_event ||
+	if (!base || strcmp(base->name, base_clock) || !next_event ||
 	    !iowait || !running || !call_queue || !irq_work_queue)
 		return -ENODEV;
 

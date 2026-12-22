@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
-from ltvm_pkg import cluster_failover
+from ltvm_pkg import cluster_failover, whpx_failover
 from ltvm_pkg.vm_state import ClusterInfo
 
 
@@ -140,6 +141,29 @@ def _pair_with_primary() -> Any:
     return pair
 
 
+def test_freeze_is_refused_for_windows_tcg(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    pair.primary.arch = "aarch64"
+    pair.client = pair.partner = pair.primary
+    with (
+        patch.object(cluster_failover.sys, "platform", "linux"),
+        patch.object(
+            cluster_failover.ClusterInfo, "load", return_value=_cluster()
+        ),
+        patch.object(cluster_failover, "_require"),
+        patch.object(cluster_failover, "_Pair", return_value=pair),
+        pytest.raises(SystemExit),
+    ):
+        cluster_failover.cmd_cluster_failover(args)
+    assert "needs WHPX acceleration" in capsys.readouterr().err
+
+
 def test_a_kill_that_cannot_signal_stops_before_the_move() -> None:
     with (
         patch.object(cluster_failover, "_signal_qemu", return_value=False),
@@ -161,6 +185,160 @@ def test_a_failed_sigstop_gives_the_link_back() -> None:
     ):
         cluster_failover._fault(_pair_with_primary(), "freeze", 60)
     assert [a["up"] for _, a in calls] == [False, True]
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_whpx_freeze_restores_the_link_only_if_stop_fails(
+    stop_fails: bool,
+) -> None:
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def qmp(vm: Any, cmd: str, **args: Any) -> None:
+        calls.append((cmd, args))
+        if stop_fails and cmd == "x-stop-keep-clock-running":
+            raise RuntimeError("stop refused")
+
+    with (
+        patch.object(cluster_failover, "_qmp", side_effect=qmp),
+        patch.object(whpx_failover, "_qmp", side_effect=qmp),
+    ):
+        if stop_fails:
+            with pytest.raises(SystemExit):
+                cluster_failover._fault(pair, "freeze", 60)
+        else:
+            cluster_failover._fault(pair, "freeze", 60)
+
+    assert calls[:2] == [
+        ("set_link", {"name": "net0", "up": False}),
+        ("x-stop-keep-clock-running", {"timeout": 60}),
+    ]
+    expected = [("cont", {}), ("set_link", {"name": "net0", "up": True})]
+    assert calls[2:] == (expected if stop_fails else [])
+
+
+def test_whpx_failback_resets_a_held_guest_without_a_new_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    states = iter(("paused", "paused", "prelaunch"))
+    calls = []
+
+    def qmp(_vm: object, command: str, **kwargs: Any) -> dict[str, str]:
+        calls.append(command)
+        if command == "query-status":
+            return {"status": next(states)}
+        return {}
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("reset should not require a new QEMU process")
+
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(whpx_failover, "_qmp", qmp)
+    monkeypatch.setattr(whpx_failover, "kill_qemu", unexpected)
+    monkeypatch.setattr(cluster_failover.subprocess, "run", unexpected)
+    monkeypatch.setattr(whpx_failover.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        cluster_failover, "_wait_ssh", lambda *_: calls.append("ssh")
+    )
+    cluster_failover._unfault(vm, 60)
+
+    assert calls == [
+        "query-status",
+        "system_reset",
+        "query-status",
+        "query-status",
+        "cont",
+        "set_link",
+        "ssh",
+    ]
+
+
+@pytest.mark.parametrize(
+    "failing_command", ["query-status", "system_reset", "cont"]
+)
+def test_whpx_failback_waits_for_admission_when_reset_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_command: str,
+) -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    calls = []
+
+    def qmp(_vm: object, command: str, **_kwargs: Any) -> dict[str, str]:
+        if command == failing_command:
+            raise TimeoutError(f"{command} timed out")
+        assert command == "query-status"
+        return {
+            "status": "prelaunch" if failing_command == "cont" else "paused"
+        }
+
+    def start(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append(argv[-4:])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(whpx_failover, "_qmp", qmp)
+    monkeypatch.setattr(
+        whpx_failover, "kill_qemu", lambda _: calls.append("kill")
+    )
+    monkeypatch.setattr(cluster_failover.subprocess, "run", start)
+    monkeypatch.setattr(
+        cluster_failover, "_wait_ssh", lambda *_: calls.append("ssh")
+    )
+    cluster_failover._unfault(vm, 60, frozen=True)
+
+    assert calls == ["kill", ["start", vm.name, "--wait", "60"], "ssh"]
+
+
+def test_whpx_failback_continues_a_completed_reset_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = _pair_with_primary().primary
+    vm.backend = "whpx"
+    commands = Mock(side_effect=[{"status": "prelaunch"}, {}, {}])
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(whpx_failover, "_qmp", commands)
+    monkeypatch.setattr(cluster_failover, "_wait_ssh", Mock())
+    cluster_failover._unfault(vm, 60)
+
+    assert commands.call_args_list == [
+        call(vm, "query-status"),
+        call(vm, "cont"),
+        call(vm, "set_link", name="net0", up=True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("arch", "message"),
+    [
+        ("aarch64", "needs WHPX acceleration"),
+        ("x86_64", "needs the first client on a node"),
+    ],
+)
+def test_whpx_freeze_checks_requirements_before_faulting(
+    arch: str, message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    pair = _pair_with_primary()
+    pair.primary.backend = "whpx"
+    pair.primary.arch = arch
+    pair.client = pair.primary
+    args = argparse.Namespace(name="g", node="g-oss1", how="freeze")
+    with (
+        patch.object(cluster_failover.sys, "platform", "linux"),
+        patch.object(ClusterInfo, "load"),
+        patch.object(cluster_failover, "_require"),
+        patch.object(cluster_failover, "_Pair", return_value=pair),
+        patch.object(cluster_failover, "_fault") as fault,
+        pytest.raises(SystemExit),
+    ):
+        cluster_failover.cmd_cluster_failover(args)
+    fault.assert_not_called()
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

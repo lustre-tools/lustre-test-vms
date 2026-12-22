@@ -124,6 +124,10 @@ install` included. WSL2 needs a few settings first:
   (see [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#wsl2-windows)).
   Windows 10's WSL2 has no nested virtualization, so VMs there would run
   without KVM and are too slow to use.
+- **Faster guests, optionally.** `--backend whpx` runs a guest as a
+  Windows QEMU instead of nesting it in WSL, about twice as fast on
+  sanity; see [docs/WHPX.md](docs/WHPX.md) for the setup and its limits.
+  This backend is experimental, and no CI job runs a Windows guest.
 - **Enough memory.** WSL2 gets half of Windows' RAM by default, and every
   VM's memory comes out of that. Raise it with `memory=` under `[wsl2]`
   in `.wslconfig`.
@@ -1159,7 +1163,7 @@ to rerun.
 
 `ltvm suite run co1-clock recovery-small --timewarp --wait` skips
 idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
-Debian 13, mainline or Ubuntu 26.04 server KVM guest.
+Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX.
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.

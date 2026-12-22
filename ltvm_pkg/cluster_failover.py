@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import vm_claim
+from . import vm_claim, whpx_failover
 from .qemu_run import _signal_qemu, die, is_running
 from .vm_net import run_ssh, sshpass_ssh_argv
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
@@ -38,8 +38,8 @@ HOWS = {
     "umount": "unmount the targets (a planned move)",
     "kill": "SIGKILL the QEMU process (power loss)",
     "panic": "crash the kernel; a vmcore is saved, then the node reboots",
-    "freeze": "SIGSTOP the QEMU process (a hung node); resumed after the "
-    "takeover.  Linux hosts only",
+    "freeze": "stop the guest while its clock runs (a hung node). WHPX "
+    "restarts the primary and requires the freeze-failover QEMU feature",
     "split-brain": "take the link down while the node runs, then try the "
     "takeover: MMP must refuse it.  Exit 0 when it did",
 }
@@ -282,7 +282,9 @@ def _fault(pair: _Pair, how: str, timeout: int) -> None:
         # The link goes down first: the partner then sees the node stop
         # answering at the same moment as it stops.
         _qmp(vm, "set_link", name=_NETDEV, up=False)
-        if not _signal_qemu(vm, signal.SIGSTOP):
+        if vm.backend:
+            whpx_failover.freeze(vm, timeout)
+        elif not _signal_qemu(vm, signal.SIGSTOP):
             _qmp(vm, "set_link", name=_NETDEV, up=True)
             die(f"cannot send SIGSTOP to the QEMU of {vm.name}; nothing moved")
     elif how == "split-brain":
@@ -318,6 +320,8 @@ def _report(result: dict[str, Any], use_json: bool) -> None:
         f"{result['action']} {result['from']} -> {result['to']}: "
         f"{', '.join(result['facets'])} {state} in {result['mount_secs']}s"
     )
+    if result.get("primary_restarted"):
+        print(f"Restarted the frozen primary {result['from']}")
 
 
 def _require(cluster: ClusterInfo) -> None:
@@ -333,6 +337,8 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
     cluster = ClusterInfo.load(args.name)
     _require(cluster)
     pair = _Pair(cluster, args.node)
+    if args.how == "freeze" and pair.primary.backend:
+        whpx_failover.check_freeze(pair.primary, pair.client)
     for vm in (pair.primary, pair.partner, pair.client):
         if not is_running(vm):
             die(f"{vm.name} is not running")
@@ -364,8 +370,12 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
         rc = 1 if split else 0
     resumed = False
     if args.how in ("freeze", "split-brain") and not args.hold:
-        _resume(pair.primary, args.how)
-        resumed = True
+        if args.how == "freeze" and pair.primary.backend:
+            _unfault(pair.primary, args.timeout, frozen=True)
+            extra["primary_restarted"] = True
+        else:
+            _resume(pair.primary, args.how)
+            resumed = True
 
     _report(
         {
@@ -388,19 +398,23 @@ def cmd_cluster_failover(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
-def _unfault(vm: VMInfo, timeout: int) -> None:
+def _unfault(vm: VMInfo, timeout: int, *, frozen: bool = False) -> None:
     """Bring the primary back from any fault that failover left on it."""
     from .vm_cluster import _ltvm, _sudo_prefix
 
-    if not is_running(vm):
+    running = is_running(vm)
+    if running and vm.backend:
+        running = whpx_failover.recover(vm, timeout, frozen=frozen)
+    if not running:
+        wait = ["--wait", str(timeout)] if vm.backend else []
         r = subprocess.run(
-            [*_sudo_prefix(), *_ltvm(), "start", vm.name],
+            [*_sudo_prefix(), *_ltvm(), "start", vm.name, *wait],
             capture_output=True,
             text=True,
         )
         if r.returncode != 0:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
-    else:
+    elif not vm.backend:
         _resume(vm, "freeze")
     _wait_ssh(vm, timeout)
 

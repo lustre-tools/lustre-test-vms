@@ -144,6 +144,8 @@ def root_snapshot_delete(
 
 
 def mapped_ram_supported(vm: VMInfo, *, qmp: Qmp = default_qmp) -> bool:
+    if vm.backend:
+        return False
     capabilities = qmp(vm, "query-migrate-capabilities", None, _QMP_TIMEOUT)
     return any(cap["capability"] == "mapped-ram" for cap in capabilities)
 
@@ -198,6 +200,14 @@ def _deadline_qmp(
     return execute
 
 
+def _file_args(vm: VMInfo, path: Path) -> dict[str, Any]:
+    if vm.backend:
+        from . import whpx_snapshot
+
+        return whpx_snapshot.file_args(path)
+    return {"uri": f"file:{path.absolute()}"}
+
+
 def save_ram(
     vm: VMInfo,
     path: Path,
@@ -214,7 +224,7 @@ def save_ram(
     execute = _deadline_qmp(qmp, deadline, clock, "RAM save")
     _configure_migration(vm, mapped_ram, execute, saving=True)
     try:
-        execute(vm, "migrate", {"uri": f"file:{path.absolute()}"}, timeout)
+        execute(vm, "migrate", _file_args(vm, path), timeout)
         while True:
             migration = execute(vm, "query-migrate", None, timeout)
             status = migration["status"]
@@ -267,9 +277,7 @@ def load_ram(
         raise RuntimeError(exited)
     try:
         _configure_migration(vm, mapped_ram, execute, saving=False)
-        execute(
-            vm, "migrate-incoming", {"uri": f"file:{path.absolute()}"}, timeout
-        )
+        execute(vm, "migrate-incoming", _file_args(vm, path), timeout)
     except (OSError, RuntimeError) as error:
         if not alive():
             raise RuntimeError(exited) from error

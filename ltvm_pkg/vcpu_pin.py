@@ -17,9 +17,9 @@ least busy over the last half second are chosen, all on one NUMA node
 when one node has enough.
 
 ``[host] pin = on`` in /etc/ltvm.conf pins every VM that does not say
-otherwise (``--no-pin``).  Linux only: macOS has no thread affinity,
-and WSL2's CPUs are Hyper-V virtual processors whose SMT pairs and load
-say nothing about the physical cores beneath.
+otherwise (``--no-pin``). Native pinning uses Linux CPU topology and
+affinity. The WHPX backend reuses the placement logic with Windows
+topology and thread affinity (whpx_placement.py).
 """
 
 from __future__ import annotations
@@ -197,7 +197,7 @@ def cpu_busy(interval: float = LOAD_INTERVAL) -> dict[int, float]:
     return busy
 
 
-def held_cpus(name: str) -> set[int]:
+def held_cpus(name: str, backend: str = "") -> set[int]:
     """CPUs that running pinned VMs other than *name* hold."""
     from .qemu_run import is_running
 
@@ -209,7 +209,7 @@ def held_cpus(name: str) -> set[int]:
             vm = VMInfo.load(peer)
         except (VMNotFound, OSError, ValueError):
             continue
-        if not vm.pin_cpus or not is_running(vm):
+        if vm.backend != backend or not vm.pin_cpus or not is_running(vm):
             continue
         try:
             held.update(parse_cpulist(vm.pin_cpus))
