@@ -553,6 +553,8 @@ def install_staging_into_root(staging: Path, root: Path = Path("/")) -> None:
                     "-C",
                     str(root),
                     "--keep-directory-symlink",
+                    # Or / and /usr take the staging tree's modes.
+                    "--no-overwrite-dir",
                     "--no-same-owner",
                 ]
             ),
