@@ -1032,12 +1032,12 @@ io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
 petabyte free.  Admission is host wide
 ([ltvm_pkg/disk_reserve.py](ltvm_pkg/disk_reserve.py)): under one flock
 (`disk-admit.lock` in the queue registry) each admitter subtracts every
-live reservation on the host, each queue's and each create's, then
-writes its own (a `d-*.json` it holds locked while it lives).  `cluster
-create` reserves the whole cluster before any node, so each node's
-create finds its VM reserved and adds nothing.  A reservation outlives
-its owner while one of its VMs runs, and is removed once none of its
-VMs exist.  What a VM's files hold is subtracted from its reservation,
+live reservation on the filesystems its own disks go on, each queue's
+and each create's, then writes its own (a `d-*.json` it holds locked
+while it lives).  `cluster create` reserves the whole cluster before any
+node, so each node's create finds its VM reserved and adds nothing.  A
+reservation outlives its owner while one of its VMs runs, and is removed
+once none of its VMs exist.  What a VM's files hold is subtracted from its reservation,
 and a file or VM listed twice counts once.
 
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`

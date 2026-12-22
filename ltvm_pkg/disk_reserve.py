@@ -324,6 +324,18 @@ class Scan:
     bases: set[SharedBase] = field(default_factory=set)
     claims: list[disk_floor.DiskClaim] = field(default_factory=list)
 
+    def keep_only(self, paths: Iterable[Path]) -> None:
+        """Drop what is on none of the filesystems *paths* are on, so a
+        full disk holds back only the machines that use it."""
+
+        def fs(path: Path) -> int | Path:
+            return disk_floor.device_of(path) or path
+
+        keep = {fs(path) for path in paths}
+        self.running = [r for r in self.running if fs(r[0]) in keep]
+        self.claims = [c for c in self.claims if fs(c.path) in keep]
+        self.evicting = {path for path in self.evicting if fs(path) in keep}
+
 
 def _probe(fd: int) -> bool:
     """Whether the file's owner holds its lock (is alive)."""
@@ -487,8 +499,8 @@ def admit(
     directory: Path | None = None,
     nodes_of: Callable[[str], NodeDisks | None] = node_disks,
 ) -> disk_floor.Room | None:
-    """Reserve *machine* for this process when every filesystem keeps
-    *floor* free after it and every reservation on the host have grown.
+    """Reserve *machine* when its filesystems keep *floor* free after
+    the machine and every reservation on those filesystems have grown.
     The Room, refused or not; None when nothing was checked: a live
     owner already reserved the machine's VMs (a queue's or a cluster's
     child create), or *floor* is 0 (reserved all the same)."""
@@ -499,9 +511,11 @@ def admit(
             return None
         r = None
         if floor > 0:
+            new = machine.new(s.claims)
+            s.keep_only(path for path, _ in machine.new())
             r = disk_floor.room(
                 floor,
-                machine.new(s.claims),
+                new,
                 s.running,
                 statvfs=statvfs,
                 claims=s.claims,
