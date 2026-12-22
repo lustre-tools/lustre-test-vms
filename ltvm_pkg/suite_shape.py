@@ -301,7 +301,6 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "108d": ZFS,
         "141": ZFS,
         "166": ZFS,
-        "802a": ZFS,
     },
     "sanity-lfsck": {"34a": ZFS},
     "sanity-flr": {"50e": "osts>=8"},

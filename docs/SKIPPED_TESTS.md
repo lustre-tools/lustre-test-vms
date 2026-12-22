@@ -48,7 +48,8 @@ To do: a separate SLOW run, not part of every review.
 Each one needs a look: fix it, or remove it. lustre-rsync-test 2b;
 pjdfstest chown_00, utimensat_08; replay-dual 14b; replay-single 36, 59;
 sanity 42a, 42b, 42c, 119i, 216, 407, 817, 906; sanity-ec 41d, 53a;
-sanity-flr 6a, 6b, 44c, 201; sanity-lnet 253, 254, 410; sanity-pcc 33, 102.
+sanity-flr 6a, 6b, 44c, 201; sanity-lnet 253, 254, 410; sanity-pcc 33, 102. On ZFS also
+conf-sanity 802a (LU-18652).
 
 ## Not ours to run
 
@@ -64,7 +65,7 @@ These skip for a good reason on this configuration.
 
 ## Done
 
-- ZFS only: conf-sanity 108a, 108d, 141, 166, 802a; sanity 104c, 119l, 154k,
+- ZFS only: conf-sanity 108a, 108d, 141, 166; sanity 104c, 119l, 154k,
   312, 805a; sanity-lfsck 2i, 34a. They run on a VM with ZFS targets
   (`zfs=1`) when the Lustre build has ZFS (`ltvm build lustre --zfs`).
   Without it, the queue names them when it plans.
