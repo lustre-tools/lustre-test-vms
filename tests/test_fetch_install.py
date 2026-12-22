@@ -20,6 +20,7 @@ import ltvm_pkg.target_config as cfg
 from ltvm_pkg import cli as cli_mod
 from ltvm_pkg import release_package as rp
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK, cmd_fetch
+from ltvm_pkg.cli.util import read_release_tag
 from tests.test_package import needs_host_tools
 
 pytestmark = needs_host_tools
@@ -235,6 +236,67 @@ def test_a_fetch_keeps_what_the_release_does_not_carry(
     assert releases.fetch(K7) == EXIT_OK
     assert [f.read_text() for f in mine] == ["local", "local"]
     assert (kdir / "modules/lib/lnet.ko").read_text() == "module b1"
+
+
+def _tag(root: Path, variant: str = "base", kver: str = K7) -> str:
+    return read_release_tag(root, "rocky9", "x86_64", kver, variant)
+
+
+def test_a_variants_other_kernel_build_unvouches_the_base(
+    root: Path, releases: Releases, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The base's image holds the modules of the kernel it came with."""
+    assert releases.fetch(K7) == EXIT_OK
+    assert releases.fetch(K5) == EXIT_OK
+    capsys.readouterr()
+    assert releases.fetch(K7, MOFED, build="b2") == EXIT_OK
+
+    vmlinuz = root / "kernels" / KDIR[K7] / "vmlinuz"
+    assert vmlinuz.read_text() == "vmlinuz b2"
+    assert _tag(root) == ""
+    assert _tag(root, MOFED)
+    assert _tag(root, kver=K5)
+    err = capsys.readouterr().err
+    assert "warning" in err
+    assert "base" in err
+
+    # So the base is fetched, not called up to date, and says the same
+    # of the variant.
+    assert releases.fetch(K7) == EXIT_OK
+    assert vmlinuz.read_text() == "vmlinuz b1"
+    assert _tag(root)
+    assert _tag(root, MOFED) == ""
+
+
+def test_a_variant_of_the_same_kernel_build_keeps_the_base(
+    root: Path, releases: Releases, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert releases.fetch(K7) == EXIT_OK
+    assert releases.fetch(K7, MOFED) == EXIT_OK
+    assert _tag(root)
+    assert _tag(root, MOFED)
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_a_variant_retried_after_dying_keeps_the_base(
+    root: Path,
+    releases: Releases,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The dead install took meta.json, not what is known of the build."""
+    assert releases.fetch(K7) == EXIT_OK
+    with _dying_at(monkeypatch, "vmlinuz"):
+        releases.fetch(K7, MOFED)
+    capsys.readouterr()
+    assert releases.fetch(K7, MOFED) == EXIT_OK
+    assert _tag(root)
+    assert "warning" not in capsys.readouterr().err
+
+    with _dying_at(monkeypatch, "vmlinuz"):
+        releases.fetch(K7, MOFED, replace=True, force=True)
+    assert releases.fetch(K7, MOFED, build="b2") == EXIT_OK
+    assert _tag(root) == ""
 
 
 def test_dying_before_the_containers_meta_is_back_is_seen(

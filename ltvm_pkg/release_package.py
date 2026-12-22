@@ -530,6 +530,43 @@ def _move(src: Path, to: Path, moved: list[Path]) -> None:
     moved.append(to)
 
 
+def _forget_other_kernel_build(
+    arch_dir: Path, kdir: Path, incoming: Path
+) -> None:
+    """Drop the release tags that vouch for the kernel in *kdir* when
+    the one about to replace it is another build of the same version.
+
+    Every variant of a kernel shares *kdir*, but each has an image with
+    the modules of the build it was released with.
+    """
+    from .cli.util import release_tag_dir, release_tag_file
+
+    new = load_meta_safe(incoming / "meta.json")
+    # After an install that died: that one compared itself with the same.
+    old = load_meta_safe(kdir / "meta.json") or load_meta_safe(
+        kdir / f"meta.json{REPLACED}"
+    )
+    if new is None or old is None or new == old:
+        return
+    kver = str(new.get("kernel_version", ""))
+    suffix = release_tag_file(arch_dir, kver, "").name
+    dropped = []
+    for tag in sorted(release_tag_dir(arch_dir).glob("*")):
+        if tag.name.endswith(suffix):
+            tag.unlink(missing_ok=True)
+            dropped.append(tag.name.removesuffix(suffix))
+    if dropped:
+        print(
+            f"warning: this release brings its own build of kernel {kver}, "
+            f"and these variants fetched before were made for another: "
+            f"{', '.join(dropped)}.  New VMs of theirs may fail to load "
+            f"modules.  Fetching one again brings its kernel back, for every "
+            f"variant: they work side by side only when published from one "
+            f"kernel build.",
+            file=sys.stderr,
+        )
+
+
 def _zstd_file(src: Path, dst: Path) -> None:
     """Compress a single file (not a directory) to ``dst``.zst.
     Used for the bootable qcow2 asset where wrapping a qcow2 in a
@@ -1878,6 +1915,11 @@ def fetch_target(
                         kdir = _variant_paths(
                             arch_dir, manifest["kernel"], variant
                         )["kernel_dir"]
+                        _forget_other_kernel_build(
+                            arch_dir,
+                            kdir,
+                            staging / kdir.relative_to(output_base),
+                        )
                         with kernel_store.replacing(kdir):
                             _install_unpacked(staging, output_base)
                     else:
