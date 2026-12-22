@@ -1636,6 +1636,25 @@ class TestCheckMounted:
             self._check()
         assert "2 of 3 targets" in capsys.readouterr().err
 
+    def test_an_ssh_failure_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: the empty output of a failed ssh was parsed, and
+        reported as "not enough values to unpack"."""
+        failed = subprocess.CompletedProcess(
+            [], 255, "", "ssh: connect to host 10.0.0.1 port 22: No route\n"
+        )
+        with (
+            patch.object(vm_cluster, "run", return_value=failed),
+            pytest.raises(SystemExit),
+        ):
+            self._check()
+        err = capsys.readouterr().err
+        assert "on co1-cli" in err
+        assert "rc=255" in err
+        assert "No route" in err
+        assert "unpack" not in err
+
     def test_no_client(self, capsys: pytest.CaptureFixture[str]) -> None:
         self.mounts["co1-cli"] = "0 0"
         with pytest.raises(SystemExit):
