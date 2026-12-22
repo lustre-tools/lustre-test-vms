@@ -1367,17 +1367,18 @@ def machine_types(qemu_bin: str) -> dict[str, bool]:
     }
 
 
-def newest_machine(arch: str) -> str:
-    """The newest upstream machine type of the installed QEMU, such as
-    pc-q35-11.2, or "" when it has none.
+def newest_machine(arch: str, qemu_bin: str = "") -> str:
+    """The newest upstream machine type of *qemu_bin* (the installed
+    QEMU), such as pc-q35-11.2, or "" when it has none.
 
     A distro's own alias (Ubuntu's pc-q35-noble) is passed over: no other
     QEMU has it.
     """
     prefix = "virt-" if arch == "aarch64" else "pc-q35-"
+    qemu_bin = qemu_bin or qemu_binary_for_arch(arch)
     found = [
         (int(m[1]), int(m[2]), name)
-        for name, current in machine_types(qemu_binary_for_arch(arch)).items()
+        for name, current in machine_types(qemu_bin).items()
         if current
         and name.startswith(prefix)
         and (m := _MACHINE_RE.match(name))
@@ -1410,7 +1411,7 @@ def _settle_machine(vm: VMInfo, qemu_bin: str) -> None:
     types = machine_types(qemu_bin)
     if not vm.machine or not types or vm.machine in types:
         return
-    new = newest_machine(vm.arch or "x86_64")
+    new = newest_machine(vm.arch or "x86_64", qemu_bin)
     if not new:
         die(f"'{vm.name}' needs machine type {vm.machine}, not in {qemu_bin}")
     print(

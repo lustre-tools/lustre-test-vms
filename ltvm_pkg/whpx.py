@@ -192,7 +192,15 @@ def memory_id(vm: vm_state.VMInfo) -> str:
 
 
 def machine(vm: vm_state.VMInfo, ram_dir: Path | None = None) -> str:
-    model = "virt,gic-version=max" if uses_tcg(vm.arch) else MACHINE
+    """The -machine value. A record without a machine type keeps the
+    unversioned one its memory snapshots were made with."""
+    if uses_tcg(vm.arch):
+        model = f"{vm.machine or 'virt'},gic-version=max"
+    elif vm.machine:
+        # QEMU wakes the host 1000 times a second to run an unused HPET.
+        model = f"{vm.machine},hpet=off"
+    else:
+        model = MACHINE
     if vm.numa_nodes <= 1 and (
         ram_dir is not None or vm.shared_ram or vm.host_node >= 0
     ):

@@ -152,6 +152,8 @@ def launch(
         qemu_run.die(f"{vm.name}: {exc}")
     deadline = time.monotonic() + wait_seconds
     waited = False
+    if vm.machine and not incoming:
+        qemu_run._settle_machine(vm, whpx.qemu_binary(vm.arch))
     reserve_dir = (
         disk_reserve.reserve_dir() if plan.ram_dir is not None else None
     )
@@ -193,7 +195,10 @@ def _start(
     except bridge_addresses.AddressError as exc:
         qemu_run.die(str(exc))
     shm_endpoints = plan.shm_endpoints
-    mtu = f",host_mtu={whpx.GUEST_MTU}"
+    # The guest never boots from a NIC (see qemu_run's nic_opts).
+    nic_opts = f",host_mtu={whpx.GUEST_MTU}" + (
+        ",romfile=" if vm.machine else ""
+    )
     backend = "memory-backend-win32-shared"
     ram_options = ""
     if plan.ram_dir is not None:
@@ -262,7 +267,7 @@ def _start(
         "-netdev",
         whpx.netdev("net0", guest_socket),
         "-device",
-        f"virtio-net-pci,netdev=net0,mac={vm.mac}{mtu}"
+        f"virtio-net-pci,netdev=net0,mac={vm.mac}{nic_opts}"
         + speed_device_opts(vm.eth0_speed),
     ]
     for idx, nic, _tap, mac in vm.extra_nics():
@@ -284,7 +289,7 @@ def _start(
             "-netdev",
             whpx.netdev(f"net{idx}", guest_socket),
             "-device",
-            f"virtio-net-pci,netdev=net{idx},mac={mac}{mtu}"
+            f"virtio-net-pci,netdev=net{idx},mac={mac}{nic_opts}"
             + speed_device_opts(nic.speed),
         ]
     if vm.shmrdma:

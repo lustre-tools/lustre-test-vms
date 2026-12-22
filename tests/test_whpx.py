@@ -12,7 +12,7 @@ import ssl
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -330,6 +330,65 @@ class TestVmProblem:
         assert (
             "missing required features: aarch64-tcg" in capsys.readouterr().err
         )
+
+    @pytest.mark.parametrize(
+        ("backend", "arch", "exe"),
+        [
+            ("whpx", "x86_64", "/mnt/c/qemu/qemu-system-x86_64.exe"),
+            ("whpx", "aarch64", "/mnt/c/qemu/qemu-system-aarch64.exe"),
+            ("native", "x86_64", ""),
+        ],
+    )
+    def test_create_records_the_machine_type_of_the_qemu_it_uses(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        backend: str,
+        arch: str,
+        exe: str,
+    ) -> None:
+        asked = []
+
+        def newest(arch: str, qemu: str = "") -> str:
+            asked.append((arch, qemu))
+            return "typed"
+
+        monkeypatch.setattr(vm_commands, "newest_machine", newest)
+        monkeypatch.setattr(
+            vm_commands,
+            "alloc_ip",
+            lambda *_a, **_kw: nullcontext(["192.168.100.5"]),
+        )
+        monkeypatch.setattr(vm_commands, "_create_disks", _returns(False))
+        for name in ("base_image", "check_vm"):
+            monkeypatch.setattr(whpx_create, name, _returns(""))
+        args = argparse.Namespace(
+            name="co1-x",
+            vcpus=1,
+            mem=512,
+            mdt_disks=0,
+            ost_disks=0,
+            owner_id=None,
+            backend=backend,
+        )
+        vm_commands._allocate_and_persist_vm(
+            args,
+            store.parent / "sockets" / "co1-x.info",
+            "tap-x",
+            "52:54:00:00:00:01",
+            SimpleNamespace(arch=arch),
+            "root.ext4",
+            "vmlinuz",
+            "5.14",
+            "rocky9",
+            "",
+            "base",
+            [],
+            1 << 20,
+            1 << 30,
+        )
+        assert VMInfo.load("co1-x").machine == "typed"
+        assert asked == [(arch, exe)]
 
     @pytest.mark.parametrize("nic_type", ["tcp", "softroce"])
     def test_stream_nic_is_supported(self, store: Path, nic_type: str) -> None:

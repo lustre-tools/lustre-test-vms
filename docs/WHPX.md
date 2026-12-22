@@ -405,6 +405,12 @@ snapshots. Restore requires the same Windows QEMU build ID from
 `LTVM-QEMU`, accelerator options and crash policy. The [snapshot guide](CLUSTER_SNAPSHOTS.md)
 covers disk and cluster consistency, restore, and cleanup.
 
+`ltvm create` records the newest machine type of the Windows QEMU in the
+VM's `.info`, as it does for a native VM. Such an x86 VM runs without the
+HPET, which QEMU otherwise wakes the host 1000 times a second to run. A
+VM made before ltvm recorded the type keeps its old command line, so its
+snapshots still restore. Recreate it to get the versioned type.
+
 WHPX uses QEMU's sequential file migration. Snapshots default to
 `<store>/snapshots` so QEMU can open the RAM files directly. Set
 `LTVM_SNAPSHOT_DIR` to use another directory. On WSL storage, ltvm
@@ -476,8 +482,8 @@ and Ubuntu 26.04 server.
 
 - Host PCI assignment needs QEMU VPCI support and an assignable device.
   The nested VFIO test uses an emulated VF inside the outer guest.
-- Memory snapshot migration excludes shmnet, shmrdma and `--ost-pi`. The shared-memory daemon owns device state outside
-  QEMU. Windows WHPX snapshots also require the WHP capabilities above.
+- Memory snapshot migration excludes shmnet, shmrdma and `--ost-pi`.
+  The shared-memory daemon owns device state outside QEMU. Windows WHPX snapshots also require the WHP capabilities above.
 - Windows shared RAM supports up to 24 guest NUMA nodes. External
   shmrdma daemons use Windows named pipes.
 - The Windows backend lacks KSM-style guest page sharing. Live ballooning

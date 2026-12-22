@@ -90,9 +90,8 @@ def check_platform(arch: str) -> None:
 
 
 def prepare_host(arch: str) -> None:
-    """Fetch the QEMU that emulates *arch* before anything is written."""
-    if not whpx.uses_tcg(arch):
-        return
+    """Fetch the Windows QEMU, whose machine type the record takes,
+    before anything is written."""
     _refuse(whpx.host_problem())
     try:
         whpx.ensure_qemu()

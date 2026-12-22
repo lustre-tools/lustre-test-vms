@@ -50,7 +50,7 @@ def _machine_signature(machine: str) -> tuple[tuple[str, ...], str]:
     if machine in ("q35,accel=kvm", "q35,accel=tcg"):
         machine = "q35"
     model, *options = machine.split(",")
-    ram_id = {"q35": "pc.ram", "virt": "mach-virt.ram"}.get(model, "")
+    ram_id = "mach-virt.ram" if model.startswith("virt") else "pc.ram"
     ordered = [model]
     for option in options:
         key, _, value = option.partition("=")

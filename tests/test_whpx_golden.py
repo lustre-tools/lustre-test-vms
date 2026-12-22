@@ -71,6 +71,16 @@ CASES: dict[str, dict[str, Any]] = {
     "aarch64": {**PLAIN, "arch": "aarch64"},
     "aarch64-incoming": {**PLAIN, "arch": "aarch64"},
 }
+# The cases above are VMs made before ltvm recorded a machine type. Their
+# command line must never change: their memory snapshots depend on it.
+Q35 = {"machine": "pc-q35-11.2"}
+CASES |= {
+    "recorded-x86_64": {**PLAIN, **Q35},
+    "recorded-x86_64-ram-dir": {**CASES["x86_64-ram-dir"], **Q35},
+    "recorded-x86_64-incoming": {**PLAIN, **Q35},
+    "recorded-x86_64-options": {**CASES["x86_64-options"], **Q35},
+    "recorded-aarch64": {**CASES["aarch64"], "machine": "virt-11.2"},
+}
 
 
 @pytest.fixture
@@ -96,6 +106,13 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         "pin_vm",
     ):
         monkeypatch.setattr(whpx, name, _returns())
+    monkeypatch.setattr(
+        qemu_run,
+        "machine_types",
+        lambda qemu: {
+            "virt-11.2" if "aarch64" in qemu else "pc-q35-11.2": True
+        },
+    )
     monkeypatch.setattr(whpx, "network_launch", nullcontext)
     monkeypatch.setattr(whpx, "ensure_network", _returns("C:/s/guest/sock"))
     monkeypatch.setattr(
@@ -174,6 +191,50 @@ def test_launch(
     if os.environ.get("LTVM_WRITE_GOLDEN"):
         golden[case] = got
     assert got == golden[case]
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if "recorded" in c])
+def test_what_a_recorded_machine_type_changes(
+    golden: dict[str, Any], case: str
+) -> None:
+    old = golden[case.removeprefix("recorded-")]["argv"]
+    new = golden[case]["argv"]
+    want = []
+    for flag, arg in zip(["", *old], old):
+        if flag == "-machine":
+            model, comma, options = arg.partition(",")
+            typed = {"q35": "pc-q35-11.2,hpet=off", "virt": "virt-11.2"}
+            arg = typed[model] + comma + options
+        elif arg.startswith("virtio-net-pci,"):
+            arg = arg.replace("host_mtu=65521", "host_mtu=65521,romfile=")
+        want.append(arg)
+    assert new == want != old
+
+
+def test_a_cold_start_leaves_a_machine_type_windows_qemu_lacks(
+    host: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = []
+
+    def newest(arch: str, qemu: str) -> str:
+        asked.append((arch, qemu))
+        return "pc-q35-11.2"
+
+    monkeypatch.setattr(qemu_run, "newest_machine", newest)
+    monkeypatch.setattr(VMInfo, "_update_fields", _returns())
+    vm = VMInfo(
+        name="co1-single",
+        ip="192.168.100.50",
+        arch="x86_64",
+        kernel="/k",
+        backend="whpx",
+        machine="pc-q35-12.0",
+    )
+    qemu_run.launch_qemu(vm, incoming=True)
+    assert "pc-q35-12.0,hpet=off" in host[0]
+    qemu_run.launch_qemu(vm)
+    assert "pc-q35-11.2,hpet=off" in host[1]
+    assert asked == [("x86_64", "/mnt/c/qemu/qemu-system-x86_64.exe")]
 
 
 def test_an_address_in_use_stops_the_launch(

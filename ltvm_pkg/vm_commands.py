@@ -1232,7 +1232,9 @@ def _allocate_and_persist_vm(
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
-            machine="" if backend else newest_machine(os_arts.arch),
+            machine=newest_machine(
+                os_arts.arch, whpx.qemu_binary(os_arts.arch) if backend else ""
+            ),
             eth0_speed=getattr(args, "eth0_speed", None),
             backend=backend,
         )

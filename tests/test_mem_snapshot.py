@@ -672,6 +672,18 @@ class TestRestore:
             ("q35,accel=kvm", "q35,memory-backend=pc.ram", True),
             ("q35,memory-backend=ram0", "q35", False),
             ("q35", "virt,gic-version=max,memory-backend=mach-virt.ram", False),
+            ("q35", "pc-q35-11.2,hpet=off", False),
+            ("pc-q35-11.2,hpet=off", "pc-q35-11.3,hpet=off", False),
+            (
+                "pc-q35-11.2,hpet=off",
+                "pc-q35-11.2,hpet=off,memory-backend=pc.ram",
+                True,
+            ),
+            (
+                "virt-11.2,gic-version=max,memory-backend=mach-virt.ram",
+                "virt-11.2,gic-version=max",
+                True,
+            ),
             (
                 "virt,gic-version=max,memory-backend=mach-virt.ram",
                 "virt,gic-version=max",
