@@ -66,7 +66,8 @@ invocation.
 The self-update check ([ltvm_pkg/update_check.py](ltvm_pkg/update_check.py))
 runs before every command but `install`, `uninstall` and `completion`.
 In auto mode an interactive run pulls, reinstalls and exits without
-running the command, so `--no-update` or `LTVM_NO_UPDATE=1` skips the
+running the command (it goes on when there was nothing to pull), so
+`--no-update` or `LTVM_NO_UPDATE=1` skips the
 check for one run (`_update_check_disabled` in `ltvm`).  A checkout
 other than the installed one gets only the daily notice, since installing
 from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked

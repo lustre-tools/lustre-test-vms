@@ -293,8 +293,15 @@ class TestRunInstall:
         assert not ok
 
     def test_apply_update_uses_it(self, tmp_path: Path) -> None:
+        from tests.test_update_check import _run_that_pulls
+
+        (tmp_path / ".git").mkdir()
+        fake = str(tmp_path / "ltvm_pkg" / "update_check.py")
         with (
-            patch.object(update_check.subprocess, "run"),
+            patch.object(update_check, "__file__", fake),
+            patch.object(
+                update_check.subprocess, "run", side_effect=_run_that_pulls()
+            ),
             patch.object(update_check, "run_install", return_value=True) as ri,
         ):
             assert update_check._apply_update()

@@ -511,6 +511,41 @@ def _current_version(refresh: bool = False) -> str:
     return _compute_version(refresh=refresh)
 
 
+def _bake_build_info(repo: Path) -> None:
+    """Write *repo*'s HEAD into _build_info.py after a pull.
+
+    The new version then takes effect immediately, even if the
+    post-commit hook isn't installed.
+    """
+    import ltvm_pkg.cli as _cli
+
+    try:
+        from ltvm_pkg import version_info
+
+        new_hash = _cli._git(
+            repo, "rev-parse", "--short", "HEAD"
+        ).stdout.strip()
+        if new_hash:
+            desc = _cli._git(
+                repo, *version_info.describe_args(), check=False
+            ).stdout
+            build_info = repo / "ltvm_pkg" / "_build_info.py"
+            build_info.write_text(
+                version_info.build_info_text(
+                    "ltvm update",
+                    new_hash,
+                    version_info.version_from(new_hash, desc or ""),
+                )
+            )
+            owner = _repo_owner(repo)
+            if owner is not None:
+                os.chown(build_info, owner[0], owner[1])
+    except (subprocess.SubprocessError, OSError):
+        # Non-fatal: version reporting will fall back to the runtime
+        # git rev-parse path.
+        pass
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Pull the latest ltvm from the upstream git remote.
 
@@ -593,34 +628,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             "Resolve manually with git.",
         )
 
-    # Refresh _build_info.py so the new version takes effect
-    # immediately, even if the post-commit hook isn't installed.
-    try:
-        from ltvm_pkg import version_info
-
-        new_hash = _cli._git(
-            repo, "rev-parse", "--short", "HEAD"
-        ).stdout.strip()
-        if new_hash:
-            desc = _cli._git(
-                repo, *version_info.describe_args(), check=False
-            ).stdout
-            build_info = repo / "ltvm_pkg" / "_build_info.py"
-            build_info.write_text(
-                version_info.build_info_text(
-                    "ltvm update",
-                    new_hash,
-                    version_info.version_from(new_hash, desc or ""),
-                )
-            )
-            owner = _repo_owner(repo)
-            if owner is not None:
-                os.chown(build_info, owner[0], owner[1])
-    except (subprocess.CalledProcessError, OSError):
-        # Non-fatal: version reporting will fall back to the runtime
-        # git rev-parse path.
-        pass
-
+    _bake_build_info(repo)
     new_version = _cli._current_version(refresh=True)
 
     result = {
