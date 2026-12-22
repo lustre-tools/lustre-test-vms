@@ -1088,7 +1088,11 @@ def _stage_config_inputs(target_config: TargetConfig, staging: Path) -> None:
     (staging / "config.overlay").write_text(
         _build_config_overlay(target_config)
     )
-    for name in ("cross-compile-env.sh", "kernel-config-overlay.sh"):
+    for name in (
+        "cross-compile-env.sh",
+        "kernel-config-overlay.sh",
+        "kernel-build-common.sh",
+    ):
         shutil.copy2(TARGETS_DIR / "common" / name, staging / name)
 
 

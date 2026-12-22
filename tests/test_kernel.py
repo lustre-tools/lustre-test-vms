@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import kernel_build, target_config
 from ltvm_pkg.kernel_build import (
     SrpmNotFoundError,
     _build_config_fragment,
@@ -21,6 +24,7 @@ from ltvm_pkg.kernel_build import (
     _run_kernel_podman,
     _shell_var,
     _srpm_fallback_urls,
+    _stage_config_inputs,
     apply_srpm_override,
     diagnose_srpm_not_found,
     download_srpm,
@@ -29,6 +33,7 @@ from ltvm_pkg.kernel_build import (
     parse_lustre_target,
     resolve_lustre_files,
 )
+from ltvm_pkg.target_config import TargetConfig
 from tests.conftest import (
     _ROCKY9_YAML,
     _make_config,
@@ -861,6 +866,52 @@ class TestOverlayHelper:
         self._run(tmp_path, "overlay_apply; overlay_report")
         assert (tmp_path / ".config").read_text() == "CONFIG_DRM=y\n"
         assert (tmp_path / "config-overlay-missed").read_text() == ""
+
+
+class TestInnerScriptHelpers:
+    """The files each kernel family's inner script sources: a build needs
+    them all staged, and an edit to any must make the kernel stale."""
+
+    FAMILIES = [
+        ("rocky9", kernel_build.INNER_SCRIPT),
+        ("opensuse156", kernel_build.INNER_SCRIPT_SUSE),
+        ("ubuntu2404", kernel_build.INNER_SCRIPT_DEB),
+        ("mainline", kernel_build.INNER_SCRIPT_UPSTREAM),
+    ]
+
+    @staticmethod
+    def _sourced(script: Path) -> list[str]:
+        names = re.findall(
+            r"^source /input/staging/(\S+)$", script.read_text(), re.M
+        )
+        assert "kernel-build-common.sh" in names
+        return names
+
+    @pytest.mark.parametrize("target,script", FAMILIES)
+    def test_staged(self, target: str, script: Path, tmp_path: Path) -> None:
+        _stage_config_inputs(TargetConfig(target), tmp_path)
+        for name in self._sourced(script):
+            real = target_config.TARGETS_DIR / "common" / name
+            assert (tmp_path / name).read_bytes() == real.read_bytes()
+
+    @pytest.mark.parametrize("target,script", FAMILIES)
+    def test_in_the_input_hash(
+        self,
+        target: str,
+        script: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tc = TargetConfig(target)
+        assert script.name in tc.input_components("kernel")
+        common = tmp_path / "common"
+        shutil.copytree(target_config.TARGETS_DIR / "common", common)
+        monkeypatch.setattr(target_config, "TARGETS_DIR", tmp_path)
+        for name in self._sourced(script):
+            before = tc.input_hash("kernel")
+            with (common / name).open("a") as f:
+                f.write("# edited\n")
+            assert tc.input_hash("kernel") != before, name
 
 
 # ------------------------------------------------------------------

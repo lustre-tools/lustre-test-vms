@@ -427,9 +427,11 @@ Two layers of config go on top of the base config:
   it to the kernel's own config.
 
 The four inner scripts share the overlay logic through
-`targets/common/kernel-config-overlay.sh`, staged beside them with
-`cross-compile-env.sh`.  The overlay, its helper and the whiteouts are
-all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
+`targets/common/kernel-config-overlay.sh`, and the build steps that are
+the same for every family (forcing the fragment, the make runs, filling
+`/output`) through `targets/common/kernel-build-common.sh`, both staged
+beside them with `cross-compile-env.sh`.  The overlay, these helpers and
+the whiteouts are all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
 with a Rocky-vault fallback for older minors.
 
 The container's tar and `rsync -a` run as container root and keep a
