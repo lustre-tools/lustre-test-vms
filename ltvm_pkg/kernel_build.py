@@ -1578,6 +1578,32 @@ def suse_source_urls(base: str, tag: str, arch: str) -> tuple[str, str]:
     )
 
 
+def _move_usr_lib_modules(kernel_out: Path) -> None:
+    """Put a modules_install tree at modules/lib/modules, where ltvm reads it.
+
+    Kernels from 6.11 install modules under the kmod's
+    ``module_directory`` when pkg-config names one, and a build
+    container with a merged /usr (Leap 16: /usr/lib/modules) moves them
+    to modules/usr/lib/modules.  Done here rather than in the inner
+    script, whose bytes are in every SUSE kernel's input hash.  An image
+    copies the tree to /lib/modules, which on such a distro is the same
+    directory.
+    """
+    usr = kernel_out / "modules" / "usr" / "lib" / "modules"
+    if not usr.is_dir():
+        return
+    lib = kernel_out / "modules" / "lib" / "modules"
+    if lib.exists():
+        shutil.rmtree(lib)
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    usr.rename(lib)
+    for d in (usr.parent, usr.parent.parent):
+        try:
+            d.rmdir()
+        except OSError:
+            break
+
+
 def _build_kernel_suse(
     target_config: TargetConfig,
     lustre_tree: str | Path,
@@ -1702,6 +1728,7 @@ def _build_kernel_suse(
             _run_kernel_podman(
                 container_cmd, kernel_out, jobs=jobs, what=full_name
             )
+    _move_usr_lib_modules(kernel_out)
 
     return _finalize_kernel_build(
         target_config,

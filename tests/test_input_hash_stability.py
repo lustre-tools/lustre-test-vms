@@ -62,6 +62,9 @@ GOLDEN = [
     ("opensuse156", "container", None, None, "139c2d5c7c1ab41d"),
     ("opensuse156", "kernel", None, None, "0eae0abe8aeec999"),
     ("opensuse156", "image", None, None, "a0ba01fef89c161b"),
+    ("opensuse160", "container", None, None, "daa532a99c56ce01"),
+    ("opensuse160", "kernel", None, None, "54b34617df9f0c3a"),
+    ("opensuse160", "image", None, None, "019f93ffbfef6bca"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
     ("rocky9", "container", None, "mofed-24", "043403c837b1857e"),
