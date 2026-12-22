@@ -769,7 +769,10 @@ memory:
 
 On a `--shmrdma` VM an extra NIC joins LNet only when its spec names
 a net (`--nic shmnet:net=tcp1`); otherwise LNet would send its traffic
-over o2ib anyway.  ltvm builds and starts the daemon (`ltvm vm shmrdmad
+over o2ib anyway.  `ltvm suite queue` takes both through
+`--cluster-create-opt=--shmrdma` or `--cluster-create-opt=--nic=shmnet`
+and forks such clusters as it does others, each with a daemon of its
+own.  ltvm builds and starts the daemon (`ltvm vm shmrdmad
 status`); never stop it while VMs use it, since their devices die until
 they restart.  On a multi-NUMA host, placing the VMs that talk to each
 other on one node (`--host-node N`, and the daemon with `[shmrdma]

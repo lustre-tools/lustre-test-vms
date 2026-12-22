@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import fcntl
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,11 +15,26 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from .vm_state import SOCKETS
+from . import shmrdma
+from .vm_state import SOCKETS, nic_ip6
 
 _MAX_FRAME = 1 << 17
 _MAX_BACKLOG = 1 << 20
 _LINGER = 0.5
+# Extra NICs share a subnet of their own, one address per node and NIC.
+_NIC_NET = "10.79.0"
+_NODE_NICS = 8
+
+
+def nic_addresses(ip: str, nics: int) -> tuple[list[str], list[str]]:
+    """The IPv4 and IPv6 addresses of the extra NICs of the node at *ip*.
+    Every cluster uses the same ones, each on its own daemon's switch."""
+    node = int(ip.rsplit(".", 1)[1]) - 100
+    first = 1 + node * _NODE_NICS
+    if nics > _NODE_NICS or first + nics > 255:
+        raise ValueError(f"no addresses for {nics} extra NICs of {ip}")
+    v4 = [f"{_NIC_NET}.{first + i}" for i in range(nics)]
+    return v4, [nic_ip6(address) for address in v4]
 
 
 def _connect(path: Path) -> socket.socket | None:
@@ -63,25 +79,32 @@ def _wait_ended(directory: Path) -> None:
 
 
 @contextlib.contextmanager
-def rejoin(path: Path) -> Iterator[Path]:
+def rejoin(path: Path, *, shared: bool = False) -> Iterator[Path]:
     """The network at *path*, made again if it ended with its last node."""
     held = _connect(path)
     if held is not None:
         # The connection keeps the helper until the node has its own.
         with held:
+            if shared:
+                shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
             yield path
         return
     _wait_ended(path.parent)
     path.unlink(missing_ok=True)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with _serve(path):
+        if shared:
+            shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
         yield path
 
 
 @contextlib.contextmanager
-def network() -> Iterator[Path]:
+def network(*, shared: bool = False) -> Iterator[Path]:
+    """A new network, with a shmrdmad of its own for *shared* RAM guests."""
     path = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS)) / "s"
     with _serve(path):
+        if shared:
+            shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
         yield path
 
 
@@ -179,4 +202,5 @@ if __name__ == "__main__":
         asyncio.run(serve(sock, int(sys.argv[2])))
     finally:
         sock.unlink(missing_ok=True)
-        sock.parent.rmdir()
+        shmrdma.stop_dir(sock.parent, os.geteuid())
+        shutil.rmtree(sock.parent)

@@ -2544,6 +2544,18 @@ cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
 own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
 that a fork's timing breaks, with why.
 
+A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+forks with shared RAM, which shmrdmad needs. Each fork network starts
+its own daemon in its `.fn-*` directory (`shmrdma.fork_daemon`), since
+all forks of a template have the same addresses, and stops it when the
+network ends. QEMU starts paused on an empty memfd, and the template's
+RAM is copied into it after memory admission, before the device state
+loads. Such a node counts at its whole `mem`, not the measured PSS. In
+the guest the private segment is eth1 and extra NICs start at eth2
+(`VMInfo.first_extra_nic`). NICs off the daemon's switch, or with a
+subnet, node or socket of their own, still use ordinary VMs, and so do
+single VMs.
+
 Jobs of every suite share a template when their shape, mount environment
 and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the
 template's mount is auster's own, made before any suite runs, and the

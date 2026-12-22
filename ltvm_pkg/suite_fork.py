@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import mmap
 import re
@@ -12,6 +13,7 @@ from typing import Any
 
 from . import (
     disk_floor,
+    shmrdma,
     staging_sources,
     suite_run,
     suite_shape,
@@ -19,6 +21,7 @@ from . import (
 )
 from .cli.util import arch_for
 from .lustre_build import staging_path
+from .nic_spec import NicSpec
 from .vm_state import (
     DEFAULT_TARGET,
     DISK_SIZE_BYTES,
@@ -53,6 +56,32 @@ _LOCAL_CREATE_OPTS = {
     "--page-reporting",
     "--no-ksm",
 }
+
+
+def split_switch_opts(opts: list[str]) -> tuple[list[str], list[str]]:
+    """The create options that put a VM on ltvm's own shmrdmad, which a
+    cluster fork gets one of, and the rest."""
+    switch: list[str] = []
+    rest: list[str] = []
+    left = iter(opts)
+    for opt in left:
+        name, given, value = opt.partition("=")
+        if name == "--nic":
+            words = [opt] if given else [opt, *itertools.islice(left, 1)]
+            try:
+                nic = NicSpec.parse(value if given else words[-1])
+            except ValueError:
+                rest += words
+                continue
+            own = nic.on_switch and not (
+                nic.socket or nic.subnet or nic.subnet6 or nic.node is not None
+            )
+            (switch if own else rest).extend(words)
+        elif opt in ("--shmrdma", "--shmrdma=auto"):
+            switch.append(opt)
+        else:
+            rest.append(opt)
+    return switch, rest
 
 
 def host_problem() -> str | None:
@@ -136,6 +165,10 @@ def host_problem() -> str | None:
     return None
 
 
+def shared_ram(create: list[str]) -> bool:
+    return bool(split_switch_opts(create)[0])
+
+
 def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
     env, _ = suite_run.split_selection(
         suite_shape.env(spec) + list(job.get("env") or [])
@@ -165,9 +198,8 @@ def job_problem(
         or suite_shape.nic_args(spec)
     ):
         return "extra network or storage devices"
-    for opt in (
-        cfg.get("cluster_create_opts" if cluster else "create_opts") or []
-    ):
+    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    for opt in split_switch_opts(opts)[1] if cluster else opts:
         if opt not in _LOCAL_CREATE_OPTS:
             return f"create option {opt}"
     if cfg.get("cluster_deploy_opts" if cluster else "deploy_opts"):
@@ -326,6 +358,8 @@ def inputs(
         "kernel": vm_fork.file_id(arts.kernel),
         "qemu": vm_fork.file_id(Path(qemu_binary_for_arch(arts.arch))),
         "machine": qemu_machine_for_arch(arts.arch),
+        # Its saved device state is part of the template.
+        "shmrdmad": shmrdma.daemon_digest() if shared_ram(create) else "",
         "backend": "ldiskfs",
         # A base is saved before the mount, which each fork makes.
         "mount": None if base else mount_env(spec, job),

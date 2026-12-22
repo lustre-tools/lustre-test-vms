@@ -688,11 +688,24 @@ def _vm_uid(vm: VMInfo) -> int | None:
 def daemon_for(vm: VMInfo, create: bool = False) -> Daemon:
     """The daemon *vm*'s ``auto`` sockets name: its owner's, whoever runs
     ltvm.  A VM root owns (a classic ``sudo ltvm cluster create``) uses
-    the invoking user's."""
+    the invoking user's.  A cluster fork has one of its own, since every
+    fork of a template has the same addresses."""
+    if vm.fork_network:
+        return fork_daemon(Path(vm.fork_network))
     uid = _vm_uid(vm)
     if uid is None or uid in (0, _owner()[1]):
         return daemon(create)
     return Daemon(_passwd(uid).pw_name, uid, run_dir(uid, create))
+
+
+def fork_daemon(network: Path) -> Daemon:
+    """The daemon of the fork network at *network*, which fork_net starts
+    and which ends with it."""
+    try:
+        uid = os.stat(network.parent).st_uid
+    except FileNotFoundError:
+        uid = os.geteuid()
+    return Daemon(_passwd(uid).pw_name, uid, network.parent)
 
 
 def _cache_dir(uid: int | None = None) -> Path:
@@ -1213,6 +1226,10 @@ def start_for(vm: VMInfo) -> None:
     if not _needs_own(vm):
         return
     try:
+        if vm.fork_network:
+            # Its network starts it, under the launch lock.
+            build_daemon()
+            return
         ensure_daemon(daemon_for(vm, create=True))
     except (RuntimeError, OSError, KeyError) as e:
         die(f"{vm.name}: {e}")

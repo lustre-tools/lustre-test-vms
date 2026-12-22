@@ -106,6 +106,11 @@ ltvm vm link co1-d eth2 up
   included).  A
   sender that looks idle in a profile while its peer's `rx_hold_ns`
   climbs is waiting for the peer to post RX buffers.
+- **Forked clusters.** `ltvm suite queue` forks clusters that use the
+  daemon (README.md, "Forked suite workers"). Each fork has its own
+  daemon, in its network's `/opt/qemu-vms/sockets/.fn-*/` directory.
+  `ltvm vm link` works on a fork's nodes; `ltvm vm shmrdmad status`
+  shows only the daemon of the ordinary VMs.
 - **It is never restarted behind a VM's back.** QEMU's vhost-user
   devices do not reconnect, so a daemon restart breaks every attached
   guest's device until that VM restarts. `ltvm vm shmrdmad stop`

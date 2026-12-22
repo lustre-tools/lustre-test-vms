@@ -21,6 +21,7 @@ from typing import Any
 
 from . import (
     bridge_addresses,
+    fork_net,
     guest_reclaim,
     host_dump,
     kernel_store,
@@ -1158,6 +1159,10 @@ def _allocate_and_persist_vm(
             ip = fork_ip
             nic_ips: list[str] = []
             nic_ip6s: list[str] = []
+            if extra_nic_types:
+                nic_ips, nic_ip6s = fork_net.nic_addresses(
+                    fork_ip, len(extra_nic_types)
+                )
         else:
             ips, nic_ip6s = stack.enter_context(
                 _create_addresses(

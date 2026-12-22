@@ -49,7 +49,7 @@ from . import (
     vm_state,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
-from .nic_cmdline import network_names, prefixes
+from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
 from .vm_state import (
@@ -2141,11 +2141,13 @@ def launch_together(
     wait_seconds: int = 0,
     incoming: bool = False,
     waits: dict[str, float] | None = None,
+    ram: dict[str, Path] | None = None,
 ) -> None:
     """launch_qemu for all of *vms* or, while the host has no room for
     all of them, none: clusters that each held some of their nodes would
     wait on each other for the rest.  Adds the seconds spent waiting to
-    *waits*, by reason."""
+    *waits*, by reason.  *ram* names, by VM, the file that is the RAM of a
+    fork with shared RAM."""
     vms = [vm for vm in vms if _launchable(vm, incoming)]
     if not vms:
         return
@@ -2194,11 +2196,17 @@ def launch_together(
                         held_for = None
                     for v in vms:
                         with (
-                            fork_net.rejoin(Path(v.fork_network))
+                            fork_net.rejoin(
+                                Path(v.fork_network), shared=v.shared_ram
+                            )
                             if v.fork_network and v.fork_mb and not incoming
                             else contextlib.nullcontext()
                         ):
-                            _start_qemu(v, incoming=incoming)
+                            _start_qemu(
+                                v,
+                                incoming=incoming,
+                                ram=(ram or {}).get(v.name),
+                            )
                     return
             if reason != held_for:
                 launch_waits.note(vm.name, reason)
@@ -2460,25 +2468,26 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
                 for (_i, nic, _t, _m) in extra_nics
             )
     boot_ip, _, gateway = _boot_address(vm)
-    if vm.fork_network:
-        fc_nics_fragment = " fc_nics=tcp"
-        fc_nic_ips_fragment = f" fc_nic_ips={vm.ip}"
-        fc_nic_prefixes_fragment = " fc_nic_prefixes=24"
     boot_args = (
         f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
         f"root=/dev/vda rootflags=discard rw fc_ip={boot_ip} fc_gw={gateway} "
         f"fc_name={vm.fork_hostname or vm.name}"
-        f"{fc_nics_fragment}"
-        f"{fc_nic_ips_fragment}"
-        f"{fc_nic_prefixes_fragment}"
-        f"{fc_nic_ip6s_fragment}"
-        f"{fc_nic_ip6_prefixes_fragment}"
-        f"{fc_nic_numa_fragment}"
-        f"{network_names(vm)}"
-        f"{' fc_shmrdma=1' if vm.shmrdma else ''}"
     )
+    if vm.fork_network:
+        boot_args += fork_nics(vm)
+    else:
+        boot_args += (
+            f"{fc_nics_fragment}"
+            f"{fc_nic_ips_fragment}"
+            f"{fc_nic_prefixes_fragment}"
+            f"{fc_nic_ip6s_fragment}"
+            f"{fc_nic_ip6_prefixes_fragment}"
+            f"{fc_nic_numa_fragment}"
+            f"{network_names(vm)}"
+            f"{' fc_shmrdma=1' if vm.shmrdma else ''}"
+        )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
     boot_args += clock
@@ -2515,7 +2524,9 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
     return boot_args
 
 
-def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
+def _start_qemu(
+    vm: VMInfo, *, incoming: bool = False, ram: Path | None = None
+) -> None:
     """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
     try:
         bridge_addresses.verify_start(vm)
@@ -2682,7 +2693,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     nic_opts = ",romfile=" if vm.machine else ""
 
     bind_node = bound_node(vm, qemu_bin)
-    if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
+    # A fork's RAM is the pc.ram backend below.
+    shared = vm.shared_ram and not vm.fork_ram
+    if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
     if vm.fork_ram:
         machine += ",memory-backend=pc.ram"
@@ -2731,7 +2744,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             vm.mem,
             vm.numa_nodes,
             vm.numa_dist,
-            shared=vm.shared_ram,
+            shared=shared,
             host_node=bind_node,
         ),
         "-kernel",
@@ -2885,7 +2898,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             # QEMU will not create its generic vhost-user-device from
             # the command line, so shmrdma rides on vhost-user-fs: three
             # vqs, and the guest driver claims the "shmrdma" tag.
-            "vhost-user-fs-pci,chardev=shmrdma0,tag=shmrdma,"
+            "vhost-user-fs-pci,chardev=shmrdma0,"
+            # A cluster fork's nodes only reach each other on eth1.
+            f"tag=shmrdma{'@eth1' if vm.fork_network else ''},"
             "num-request-queues=2,queue-size=256" + _rdma_bus("eth0"),
         ]
 
@@ -2898,6 +2913,18 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         if vm.fork_mb and not incoming:
             # Never the template's file, which a boot would write to.
             backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
+            if vm.shared_ram:
+                backend = (
+                    f"{SHARED_RAM_BACKEND},id=pc.ram,size={vm.mem}M,share=on"
+                )
+        elif incoming and vm.shared_ram:
+            # A private mapping of the template's file would hide the
+            # guest's writes from shmrdmad.
+            assert ram is not None
+            backend = (
+                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+                f"mem-path={ram},merge=off,share=on"
+            )
         else:
             merge = "on" if incoming and not vm.no_ksm else "off"
             backend = (
@@ -2937,13 +2964,14 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
-    if vm.fork_ram and incoming and not vm.no_ksm:
+    private = bool(vm.fork_ram) and incoming and not vm.shared_ram
+    if private and not vm.no_ksm:
         qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     env = None
     if vm.fork_ram:
         env = dict(
-            os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if incoming else "0"
+            os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
         )
     try:
         _prepare_log(vm)

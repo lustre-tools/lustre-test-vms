@@ -286,12 +286,17 @@ def test_qmp_golden(
     check_golden(DIR / f"{case.name}.txt", "\n".join(lines) + "\n")
 
 
-FORK_SHAPES = ("single", "cluster")
+# Each fixture's shape and cluster create options.
+FORK_SHAPES = {
+    "single": ("single", []),
+    "cluster": ("cluster", []),
+    "cluster-shmrdma": ("cluster", ["--shmrdma", "--nic=shmnet:net=tcp1"]),
+}
 
 
-@pytest.mark.parametrize("shape", FORK_SHAPES)
+@pytest.mark.parametrize("name", FORK_SHAPES)
 def test_fork_golden(
-    shape: str,
+    name: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -303,7 +308,8 @@ def test_fork_golden(
     from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
     host = make_host(LINUX, tmp_path / "host", monkeypatch)
-    lines = [f"# host: linux, shape: {shape}"]
+    shape, opts = FORK_SHAPES[name]
+    lines = [f"# host: linux, shape: {' '.join([shape, *opts])}"]
 
     def record(what: str) -> None:
         err = capsys.readouterr().err
@@ -313,7 +319,12 @@ def test_fork_golden(
     cache = host.root / "forks"
     partial = cache / ".new"
     ops = suite_queue.Ops(
-        {"target": "rocky9", "owner": "golden"}, host.root / "queue"
+        {
+            "target": "rocky9",
+            "owner": "golden",
+            "cluster_create_opts": opts,
+        },
+        host.root / "queue",
     )
     nodes = ops.nodes("tpl", shape)
     clustered = ops.is_cluster(shape)
@@ -346,7 +357,7 @@ def test_fork_golden(
 
     template.launch("wrk", "golden", 0)
     record("launch a worker")
-    check_golden(DIR / f"fork-{shape}.txt", "\n".join(lines) + "\n")
+    check_golden(DIR / f"fork-{name}.txt", "\n".join(lines) + "\n")
 
 
 def test_every_golden_has_a_case() -> None:

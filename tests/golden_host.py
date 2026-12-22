@@ -897,12 +897,22 @@ def _fake_forks(host: Host) -> None:
     mp.setattr(mem_packing, "pss_mb", _returns(1000))
 
     @contextlib.contextmanager
-    def network() -> Iterator[Path]:
+    def network(*, shared: bool = False) -> Iterator[Path]:
         host.note("fork network up")
         yield host.sockets / ".fn-golden" / "s"
         host.note("fork network released by the launcher")
 
     mp.setattr(fork_net, "network", network)
+
+    @contextlib.contextmanager
+    def shared_ram(vm: Any) -> Iterator[Path]:
+        # The simulated save writes no RAM file to copy.
+        Path(vm.fork_ram).touch()
+        path = host.root / "memfd" / vm.name
+        path.parent.mkdir(exist_ok=True)
+        yield path
+
+    mp.setattr(vm_fork, "_shared_ram", shared_ram)
 
 
 def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # noqa: C901, PLR0915

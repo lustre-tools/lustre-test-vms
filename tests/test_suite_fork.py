@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -19,7 +20,10 @@ from ltvm_pkg import (
     fork_cache,
     fork_net,
     mem_packing,
+    nic_cmdline,
     qemu_run,
+    shmlink,
+    shmrdma,
     suite_fork,
     suite_queue,
     suite_run,
@@ -29,6 +33,7 @@ from ltvm_pkg import (
     vm_fork,
     vm_state,
 )
+from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.host_marks import x86_host  # noqa: F401
@@ -882,6 +887,119 @@ def test_a_segment_found_ending_stays_for_the_node_that_starts(
             node.connect(str(lan))
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("cc"),
+    reason="builds shmrdmad for forks, which are Linux only",
+)
+def test_a_shared_segment_has_a_daemon_that_ends_with_it(
+    socket_dir, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    with (
+        fork_net.network(shared=True) as first,
+        fork_net.network(shared=True) as second,
+    ):
+        daemons = [shmrdma.fork_daemon(path) for path in (first, second)]
+        pids = [d.pid() for d in daemons]
+        assert all(pids)
+        assert pids[0] != pids[1]
+        node = VMInfo("t-c1", "", fork_network=str(first), shmrdma="auto")
+        assert shmrdma.daemon_for(node).pid() == pids[0]
+        # A node that starts later uses the daemon the others have.
+        with fork_net.rejoin(first, shared=True):
+            assert daemons[0].pid() == pids[0]
+    for _ in range(100):
+        if not first.parent.exists() and not second.parent.exists():
+            break
+        time.sleep(0.05)
+    assert not first.parent.exists()
+    assert not any(d.pid() for d in daemons)
+
+
+def test_nodes_of_a_fork_have_different_extra_addresses():
+    seen = [
+        address
+        for node in range(100, 112)
+        for address in fork_net.nic_addresses(f"10.77.0.{node}", 8)[0]
+    ]
+    assert len(set(seen)) == 96
+    with pytest.raises(ValueError, match="no addresses"):
+        fork_net.nic_addresses("10.77.0.100", 9)
+
+
+@pytest.mark.parametrize(
+    ("opts", "why"),
+    [
+        (["--shmrdma"], None),
+        (["--shmrdma=auto", "--no-pin"], None),
+        (["--nic", "shmnet"], None),
+        (["--nic=shmrdma:net=o2ib0", "--nic=shmrdma:net=o2ib0"], None),
+        (["--shmrdma=/run/own.sock"], "--shmrdma=/run/own.sock"),
+        (["--nic", "tcp"], "--nic"),
+        (["--nic=shmnet:socket=/run/own.sock"], "--nic=shmnet:socket"),
+        (["--nic=shmnet:subnet=192.0.2.0/24"], "--nic=shmnet:subnet"),
+    ],
+)
+@pytest.mark.usefixtures("x86_host")
+def test_clusters_on_the_shared_memory_switch_can_fork(opts, why):
+    spec = suite_shape.parse("cluster:clients=1", {})
+    job = {"suite": "sanity"}
+    problem = suite_fork.job_problem({"cluster_create_opts": opts}, spec, job)
+    assert problem is None if why is None else why in problem
+    # One VM has nobody to reach over it.
+    single = suite_shape.parse("single", {})
+    assert suite_fork.job_problem({"create_opts": opts}, single, job)
+
+
+def test_a_loaded_template_has_its_nics(tmp_path):
+    source = VMInfo("t-c1", "10.77.0.101", nics=[NicSpec.parse("shmnet")])
+    (tmp_path / vm_fork.MANIFEST).write_text(
+        json.dumps(
+            {
+                "sources": [asdict(source)],
+                "budgets": [1536],
+                "seconds": 1,
+                "key": {},
+                "cluster": None,
+            }
+        )
+    )
+    assert vm_fork.Template.load(tmp_path).sources == [source]
+
+
+def test_the_guest_finds_each_nic_where_the_fork_has_it():
+    vm = VMInfo(
+        "vf1-c1",
+        "10.77.0.101",
+        fork_network="/n/s",
+        fork_hostname="t1-c1",
+        nics=[NicSpec.parse("shmrdma:net=o2ib1"), NicSpec.parse("shmnet")],
+    )
+    vm.nic_ips, vm.nic_ip6s = fork_net.nic_addresses(vm.ip, 2)
+    template = replace(vm, name="t1-c1", fork_hostname="")
+    assert [(i, mac) for i, _n, _t, mac in vm.extra_nics()] == [
+        (i, mac) for i, _n, _t, mac in template.extra_nics()
+    ]
+    assert [i for i, *_ in vm.extra_nics()] == [2, 3]
+    assert shmlink.link_of(vm, "eth2").ip == vm.nic_ips[0]
+
+    def lnet(node):
+        return subprocess.run(
+            ["bash", "targets/common/setup-lnet-config.sh", "--stdin"],
+            input=nic_cmdline.fork_nics(node),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    assert 'networks="o2ib1(eth2),tcp0(eth3)"' in lnet(vm)
+    assert 'networks="o2ib0(eth1),o2ib1(eth2)"' in lnet(
+        replace(vm, shmrdma="auto")
+    )
+    assert 'networks="tcp0(eth1)"' in lnet(replace(vm, nics=[]))
+
+
 def test_a_new_segment_waits_for_the_old_one_to_clean_up(
     socket_dir, monkeypatch
 ):
@@ -1200,7 +1318,9 @@ def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
         (tmp_path / source.name / vm_fork.ROOT).touch()
     monkeypatch.setattr(vm_fork, "_ip_alloc_lock", contextlib.nullcontext)
     monkeypatch.setattr(
-        vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
+        vm_fork.fork_net,
+        "network",
+        lambda **kw: contextlib.nullcontext(tmp_path),
     )
     monkeypatch.setattr(vm_fork, "_parallel", lambda vms, work: None)
     monkeypatch.setattr(qemu_run, "launch_together", lambda vms, **kw: None)
@@ -1255,7 +1375,7 @@ def test_a_cluster_fork_starts_its_nodes_together(tmp_path, monkeypatch):
     template = _launchable(tmp_path, monkeypatch, sources, cluster)
     started = []
 
-    def launch_together(vms, *, wait_seconds, incoming, waits):
+    def launch_together(vms, *, wait_seconds, incoming, waits, ram):
         started.append([vm.name for vm in vms])
         assert (wait_seconds, incoming) == (7, True)
         waits["launch_lock"] = 3.0
@@ -1362,7 +1482,9 @@ def test_only_a_failover_template_replaces_hostname(
     q.fork_cache.root.mkdir(parents=True)
     hidden = []
     monkeypatch.setattr(
-        vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
+        vm_fork.fork_net,
+        "network",
+        lambda **kw: contextlib.nullcontext(tmp_path),
     )
     monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
     monkeypatch.setattr(q.ops, "create", lambda *a: True)
