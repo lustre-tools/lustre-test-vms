@@ -176,6 +176,14 @@ def host(
             packing,
             ksm,
             reclaim,
+            limits=tuple(
+                replace(
+                    x,
+                    room_mb=x.room_mb
+                    + sum(g.held for g in mine if x.holds(g.cgroup)),
+                )
+                for x in live.limits
+            ),
         )
         for label, share in mem_pool.observed_shares(guests).items():
             pool.shares[label] = max(share, pool.shares.get(label, 0.0))

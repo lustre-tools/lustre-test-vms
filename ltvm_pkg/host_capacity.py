@@ -25,6 +25,7 @@ mem_pool.plan) and reports, under stable JSON keys (version 1):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -92,6 +93,7 @@ def admit_counts(
                 packing,
                 room.ksm,
                 reclaim,
+                limits=room.limits,
             )
             return r.fits
 
@@ -123,8 +125,8 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     queues = queue_share.running()
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = qemu_run.LiveMemory(
-            live.available_mb, qemu_run.REFUSING_PRESSURE, psi
+        live = dataclasses.replace(
+            live, pressure=qemu_run.REFUSING_PRESSURE, psi=psi
         )
     guests, tenants, ksm = qemu_run.pooled_inputs(packing)
     total = qemu_run._read_meminfo_mb("MemTotal")
@@ -136,6 +138,7 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         [],
         packing,
         ksm,
+        limits=live.limits,
     )
     cap, room_cpus = qemu_run.fill_queues(pool, queues, packing, busy)
     cpus = mem_packing.host_cpus()
