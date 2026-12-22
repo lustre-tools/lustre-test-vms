@@ -217,14 +217,7 @@ class TestQemuAssetVerification:
             self._fetch(tmp_path, monkeypatch, pins, b"anything")
         assert self.programs == []
 
-    @pytest.mark.xfail(
-        qemu_config.QEMU_VERSION == "11.2.0-1",
-        reason="QEMU 11.2.0-1 is not published, so it has no digests",
-        raises=KeyError,
-        strict=True,
-    )
     def test_the_current_version_is_pinned(self) -> None:
-        """Strict: adding the digests fails this until the mark goes."""
         qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
 
     @pytest.mark.parametrize("version", qemu_config.QEMU_LINUX_SHA256)

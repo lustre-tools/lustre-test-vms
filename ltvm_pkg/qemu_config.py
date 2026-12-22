@@ -65,6 +65,56 @@ QEMU_LINUX_SHA256 = {
             "f0a791148357bd3a2bbaa869053467a182a1afd444002fafccf9957b35c7e525"
         ),
     },
+    "11.2.0-1": {
+        "qemu-11.2.0-1-debian12-aarch64.tar.gz": (
+            "a631e4c46e05c943454982d311cae401f4378abfd81afe60c427a71087e5f571"
+        ),
+        "qemu-11.2.0-1-debian12-x86_64.tar.gz": (
+            "6be62bf1379d6ad107ba035442a3bd3e4740c8aeed7c2767291db4aa12053f35"
+        ),
+        "qemu-11.2.0-1-debian13-aarch64.tar.gz": (
+            "003544b3339e82625903d95e05bc566bf9741a6c3de2c064e2f820549d3f50fa"
+        ),
+        "qemu-11.2.0-1-debian13-x86_64.tar.gz": (
+            "58d836e25fc51e6e557edcf9c032cd1a3bd92af788eddb553134246abfd1bb60"
+        ),
+        "qemu-11.2.0-1-el10-aarch64.tar.gz": (
+            "0ed23bff7fb9d172e19f08f23e5be877bbbca45fd69ab1bc38ed735a861001e5"
+        ),
+        "qemu-11.2.0-1-el10-x86_64.tar.gz": (
+            "a99f862afa6c3c26cf84dc037871bf4e99949bde25da81448d81f2664c281a00"
+        ),
+        "qemu-11.2.0-1-el8-aarch64.tar.gz": (
+            "44ee9ab6bf3f9233ed9695406f6c881fc4bcfa621f7179d7f4dc7b649edc3096"
+        ),
+        "qemu-11.2.0-1-el8-x86_64.tar.gz": (
+            "66e65b56f153393dbae64fb88fe4bc05d8585b41be17becb0290bcabfb85ae04"
+        ),
+        "qemu-11.2.0-1-el9-aarch64.tar.gz": (
+            "79e08335e3931e31e756f99b10d2829cab787818714ffecea4f43d70ecdc3269"
+        ),
+        "qemu-11.2.0-1-el9-x86_64.tar.gz": (
+            "7cea89c640a35d5d810c7ac4b57a6d2c0a7fb9dea10d58ac4bd5fff80e31fe9b"
+        ),
+        "qemu-11.2.0-1-ubuntu2204-aarch64.tar.gz": (
+            "07366c59e9d6a47da3eb4ea81fc9415a8d319052c89e0fd10aa0fc63438e417d"
+        ),
+        "qemu-11.2.0-1-ubuntu2204-x86_64.tar.gz": (
+            "32fb4574321122e5878090f58bbf5547dcb8cc479eb4f13220991a3bdedad028"
+        ),
+        "qemu-11.2.0-1-ubuntu2404-aarch64.tar.gz": (
+            "f5ec44961f3757e2ed0dc7a51c7cec06876b0abef21ecd04d243035c2be0ffce"
+        ),
+        "qemu-11.2.0-1-ubuntu2404-x86_64.tar.gz": (
+            "e4e18a25450617ca60f0a879c3c69b12445fe317761cf78b7e9feb2249be6349"
+        ),
+        "qemu-11.2.0-1-ubuntu2604-aarch64.tar.gz": (
+            "dd0b1876e57c72256046d44cab83df4684d7b2c84bfb365176a89d9fed0c131f"
+        ),
+        "qemu-11.2.0-1-ubuntu2604-x86_64.tar.gz": (
+            "23a790360579e687050205764d6689ee210e341ede394457c633082bd49523a6"
+        ),
+    },
 }
 DEFAULT_QEMU_PREFIX = Path("/opt/qemu")
 QEMU_PREFIX = Path(os.environ.get("LTVM_QEMU_PREFIX", DEFAULT_QEMU_PREFIX))
