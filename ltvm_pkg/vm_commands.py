@@ -2275,9 +2275,9 @@ def _wait_for_disk(
     filesystem its disks go on would keep less than the disk floor
     (disk_floor) once it and every machine admitted on the host have
     grown: its root overlay, and half of its data disks (*data_disks*,
-    else --mdt-disks plus --ost-disks).  Admitted, the VM's room stays
-    reserved while it runs (disk_reserve).  The seconds spent
-    waiting."""
+    else --mdt-disks plus --ost-disks), or all of them preallocated.
+    Admitted, the VM's room stays reserved while it runs (disk_reserve).
+    The seconds spent waiting."""
     from . import disk_floor
 
     try:
@@ -2291,7 +2291,9 @@ def _wait_for_disk(
             getattr(args, "ost_disks", 0) or 0
         )
     nvme = sum(getattr(args, "nvme_sizes", None) or [])
-    data = int((data_disks * disk_size + nvme) * disk_floor.DATA_FILL)
+    data = data_disks * disk_size + nvme
+    if not getattr(args, "disk_prealloc", None):
+        data = int(data * disk_floor.DATA_FILL)
     data_dir = Path(getattr(args, "disk_dir", "") or disk_floor.overlays_dir())
     return wait_for_disk_room(
         args.name,

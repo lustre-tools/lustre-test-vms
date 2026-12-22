@@ -1102,6 +1102,8 @@ def _require_cluster_disk(
     disk_dir: str | None,
     floor_arg: str | None,
     wait_seconds: int,
+    *,
+    preallocate: bool = False,
 ) -> None:
     """Admit the cluster's disk growth as one unit (disk_reserve), or
     wait up to *wait_seconds* for it: each node's create then finds its
@@ -1130,7 +1132,7 @@ def _require_cluster_disk(
             floor,
             data_dir,
             len(nodes) * disk_floor.ROOT_GROWTH,
-            int(data * disk_floor.DATA_FILL),
+            data if preallocate else int(data * disk_floor.DATA_FILL),
             nodes=nodes,
             name=cluster_name,
         ),
@@ -1280,7 +1282,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             orphaned = False
         if orphaned is False:
             die(f"cluster '{cluster_name}' already exists")
-        if orphaned:
+        if orphaned and not getattr(args, "dry_run", False):
             record.unlink(missing_ok=True)
             print(
                 f"removed stale cluster record {cluster_name}: "
@@ -1525,6 +1527,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         args.disk_dir,
         disk_opts["disk_floor"],
         wait_seconds,
+        preallocate=bool(args.disk_prealloc),
     )
 
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)

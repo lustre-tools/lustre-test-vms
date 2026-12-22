@@ -708,10 +708,12 @@ class TestOrphanClusterRecord:
         assert other.path.exists()
 
     @staticmethod
-    def _create(name: str, sockets: Path) -> None:
+    def _create(name: str, sockets: Path, dry_run: bool = False) -> None:
         # The same node twice dies right after the existing-record check.
         args = argparse.Namespace(
-            name=name, nodes=["client:co9-x", "client:co9-x"]
+            name=name,
+            nodes=["client:co9-x", "client:co9-x"],
+            dry_run=dry_run,
         )
         with (
             patch("ltvm_pkg.vm_cluster.SOCKETS", sockets),
@@ -728,6 +730,14 @@ class TestOrphanClusterRecord:
         captured = capsys.readouterr()
         assert "removed stale cluster record co9" in captured.out
         assert "listed more than once" in captured.err
+
+    def test_a_dry_run_keeps_an_orphan_record(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._record("co9", ["co9-gone"])
+        self._create("co9", cluster.path.parent, dry_run=True)
+        assert cluster.path.exists()
+        assert "removed" not in capsys.readouterr().out
 
     def test_create_refuses_a_live_cluster(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]

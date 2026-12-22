@@ -413,6 +413,37 @@ class TestWatcher:
         assert [p for p in root.iterdir() if p.is_dir()] == []
         assert "system_reset" in qemu.commands
 
+    def test_connects_again_when_the_first_connection_closes(
+        self, sockets: Path
+    ) -> None:
+        path = host_dump.watch_socket("co1-single")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(2)
+
+            def serve() -> None:
+                server.accept()[0].close()
+                conn, _ = server.accept()
+                with conn:
+                    conn.sendall(b'{"QMP": {}}\n')
+                    conn.recv(4096)
+                    conn.sendall(b'{"return": {}}\n')
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            qmp = host_dump._connect(path, wait=10)
+            t.join(10)
+        assert qmp is not None
+        qmp.close()
+
+    def test_a_late_greeting_is_not_a_connection(self, sockets: Path) -> None:
+        path = host_dump.watch_socket("co1-single")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(1)
+            with pytest.raises(host_dump.QmpClosed, match="greeting"):
+                host_dump.Qmp(path, timeout=0.1)
+
     def test_no_qemu_no_watch(self, sockets: Path) -> None:
         vm = _vm()
         vm.save()

@@ -1003,6 +1003,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
         print()
 
     if not all_candidates:
+        for p, msg in apply_errors:
+            print(f"  {p}: {msg}", file=sys.stderr)
         if not podman_dead and not volumes.prune:
             print(
                 "Nothing else to prune." if fetch_kept else "Nothing to prune."

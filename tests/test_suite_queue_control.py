@@ -699,6 +699,43 @@ class TestCreateFloor:
         self._free(monkeypatch, {"/": 21 * G})
         assert vm_commands._wait_for_disk(_create_args(), 2 * G, None, 0) == 0
 
+    def test_preallocated_disks_count_in_full(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import vm_commands
+
+        # 3G root, and all of 3 x 2G rather than half.
+        args = _create_args(disk_prealloc="falloc")
+        self._free(monkeypatch, {"/": 21 * G})
+        with pytest.raises(SystemExit):
+            vm_commands._wait_for_disk(args, 2 * G, None, 0)
+        assert "the new one's 9.0G" in capsys.readouterr().err
+        self._free(monkeypatch, {"/": 24 * G})
+        assert vm_commands._wait_for_disk(args, 2 * G, None, 0) == 0
+
+    @pytest.mark.parametrize(("preallocate", "need"), [(False, 7), (True, 8)])
+    def test_a_clusters_preallocated_disks_count_in_full(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        preallocate: bool,
+        need: int,
+    ) -> None:
+        from ltvm_pkg import vm_cluster
+
+        nodes = [
+            vm_cluster.parse_node_spec("mgs+mds:cl-mds:1"),
+            vm_cluster.parse_node_spec("oss:cl-oss:1"),
+        ]
+        self._free(monkeypatch, {"/": 15 * G})
+        with pytest.raises(SystemExit):
+            vm_cluster._require_cluster_disk(
+                "cl", nodes, {}, "1G", None, "15G", 0, preallocate=preallocate
+            )
+        assert f"the new one's {need}.0G" in capsys.readouterr().err
+
     def test_a_failover_partner_has_no_data_disks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
