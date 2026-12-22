@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import (
+    deploy,
     disk_floor,
     disk_reserve,
     disk_usage,
@@ -500,11 +501,11 @@ class Ops:
     def deploy(
         self, name: str, shape: str = "single", fork_stamp: Path | None = None
     ) -> bool:
-        env = {vm_fork.DEPLOY_STAMP: str(fork_stamp)} if fork_stamp else None
+        env = {deploy.STRIP_MODULES: "1"}
+        if fork_stamp:
+            env[vm_fork.DEPLOY_STAMP] = str(fork_stamp)
         return all(
             self._ltvm(name, argv, 3600, env)
-            if env
-            else self._ltvm(name, argv, 3600)
             for argv in self.deploy_argvs(name, shape)
         )
 

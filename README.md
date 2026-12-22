@@ -1061,6 +1061,12 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
 ltvm suite queue --status     # every queue running on this host
 ```
 
+A queue strips the debug info from the modules it deploys to its own
+machines, forked or not. Tests that reload Lustre would otherwise keep
+about 300 MB of module files in each guest's page cache. The staging and
+the build tree keep theirs, which is what crash analysis reads.
+`ltvm deploy-lustre` by itself does not strip.
+
 ### Chasing a flaky subtest: suite flake
 
 `ltvm suite flake SUITE SUBTEST --lustre-tree DIR --workers N` runs a

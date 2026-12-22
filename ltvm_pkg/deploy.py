@@ -580,6 +580,8 @@ def _deploy_to_vm(
 
     if not userspace_only:
         remove_unstaged_modules(vm, staging)
+        if os.environ.get(STRIP_MODULES):
+            strip_modules(vm, [s for s in (staging, zfs_staging) if s])
     remove_unstaged_test_files(vm, staging)
 
     if installs:
@@ -779,6 +781,37 @@ def unstaged_modules_script(staging: Path, root: str = "") -> str:
             'echo "removed $f"; rm -f "$f"; done'
         )
     return "\n".join(parts) + "\n"
+
+
+# Set by a suite queue for its own machines' deploys.
+STRIP_MODULES = "LTVM_DEPLOY_STRIP_MODULES"
+
+
+def strip_modules(vm: VMInfo, stagings: list[Path]) -> None:
+    """Take the debug info out of the modules the VM was given.
+
+    It is most of a module's size, and each load reads the whole file, so
+    a guest that reloads Lustre keeps hundreds of MB of it in its page
+    cache.  A crash is analysed with the build tree's modules.  A guest
+    that cannot strip keeps them as they are.
+    """
+    files = sorted(
+        "/" + str(ko.relative_to(staging))
+        for staging in stagings
+        for ko in (staging / "lib" / "modules").rglob("*.ko")
+    )
+    if not files:
+        return
+    names = " ".join(map(shlex.quote, files))
+    r = run_ssh(
+        vm.ssh_host, f"strip --strip-debug {names}", timeout=step_timeout()
+    )
+    if r.returncode != 0:
+        print(
+            f"warning: {vm.name}: could not strip the modules' debug info "
+            f"(rc={r.returncode}): {(r.stderr or '').strip()[:200]}",
+            file=sys.stderr,
+        )
 
 
 def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:

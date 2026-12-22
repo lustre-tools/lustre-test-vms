@@ -3446,3 +3446,36 @@ class TestCheckBtfBase:
     def test_no_btf_or_no_build_id(self, tmp_path: Path) -> None:
         self._check(tmp_path, "", "bb" * 20)
         self._check(tmp_path, "12:34", "bb" * 20)
+
+
+class TestStripModules:
+    def test_strips_what_was_staged(self, tmp_path: Path) -> None:
+        extra = tmp_path / "lib" / "modules" / "5.14" / "extra"
+        extra.mkdir(parents=True)
+        for name in ("lnet.ko", "a b.ko", "Module.symvers"):
+            (extra / name).touch()
+        vm = MagicMock(ssh_host="10.0.0.1")
+        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
+            deploy.strip_modules(vm, [tmp_path])
+        assert ssh.call_args.args[1] == (
+            "strip --strip-debug '/lib/modules/5.14/extra/a b.ko' "
+            "/lib/modules/5.14/extra/lnet.ko"
+        )
+
+    def test_nothing_staged_runs_nothing(self, tmp_path: Path) -> None:
+        with patch("ltvm_pkg.deploy.run_ssh") as ssh:
+            deploy.strip_modules(MagicMock(), [tmp_path])
+        ssh.assert_not_called()
+
+    def test_a_guest_without_strip_keeps_them(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ko = tmp_path / "lib" / "modules" / "k" / "lnet.ko"
+        ko.parent.mkdir(parents=True)
+        ko.touch()
+        vm = MagicMock(ssh_host="10.0.0.1")
+        vm.name = "co1-single"
+        failed = MagicMock(returncode=127, stdout="", stderr="no strip")
+        with patch("ltvm_pkg.deploy.run_ssh", return_value=failed):
+            deploy.strip_modules(vm, [tmp_path])
+        assert "co1-single: could not strip" in capsys.readouterr().err
