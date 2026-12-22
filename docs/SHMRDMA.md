@@ -360,8 +360,9 @@ resident memory. Windows keeps the section's commit reservation until
 all handles and views close.
 
 The daemon keeps the live RDMA queue, registration and switch state.
-Restart the attached VMs if it exits unexpectedly. Memory snapshots
-have the same restriction as the native daemon.
+Restart the attached VMs if it exits unexpectedly. Unlike the native
+daemon, it cannot save its devices, so memory snapshots of VMs attached
+to it are refused.
 
 The named pipe grants access to the Windows user who ran the daemon.
 The default name includes the ltvm user and bundle, so distinct WSL
@@ -609,7 +610,8 @@ bash /usr/local/share/shmrdma-provider/build-provider.sh /usr/local/share/shmrdm
 
 ### Limits
 
-- One host; no live migration.
+- One host; no live migration.  Memory snapshots work
+  (docs/CLUSTER_SNAPSHOTS.md, "shmrdma and shmnet").
 - The daemon can read and write all guest memory of the VMs attached
   to it. That is acceptable only because every VM is the user's own.
 - The VMs on one daemon trust each other as hosts on one Ethernet

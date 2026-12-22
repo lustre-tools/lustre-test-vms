@@ -33,6 +33,7 @@ from ltvm_pkg import (
     page_reporting,
     qemu_run,
     qmp,
+    suite_shape,
     vcpu_pin,
     vm_commands,
     whpx,
@@ -1372,6 +1373,24 @@ class TestBackendChoice:
         monkeypatch.setenv("LTVM_BACKEND", site)
         assert whpx_create.backend_of_opts(opts) == backend
 
+    @pytest.mark.parametrize(
+        ("opts", "why"),
+        [
+            (["--shmrdma"], "shmrdma devices or NICs"),
+            (["--nic=shmrdma"], "shmrdma devices or NICs"),
+            (["--nic", "shmnet:net=tcp0"], "shmnet NICs"),
+            (["--p2pmem=64M"], None),
+            (["--ost-pi=type1"], "NVMe PI disks"),
+        ],
+    )
+    def test_queue_snapshots_refuse_what_the_windows_daemon_cannot_save(
+        self, store: Path, opts: list[str], why: str | None
+    ) -> None:
+        spec = {"kind": "single", "mdts": 1, "osts": 2}
+        cfg = {"create_opts": ["--backend=whpx", *opts]}
+        got = suite_shape.snapshot_shape_refusal(cfg, spec)
+        assert got is None if why is None else why in str(got)
+
     def test_site_default_and_its_override(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1686,6 +1705,19 @@ class TestFeatureGates:
         )
         assert any("Windows shared section" in reason for reason in reasons)
         assert any("ivshmem on shared memory" in reason for reason in reasons)
+
+    def test_shm_refusal_does_not_ask_the_native_daemon(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def native(vm: VMInfo) -> list[str]:
+            pytest.fail("asked as for a native guest")
+
+        monkeypatch.setattr(mem_snapshot, "host_problems", _returns([]))
+        monkeypatch.setattr(mem_snapshot, "run_state", _returns("running"))
+        monkeypatch.setattr(mem_snapshot, "_shmrdmad_problems", native)
+        monkeypatch.setattr(qemu_run, "is_running", _returns(True))
+        (why,) = mem_snapshot.refusals([_vm(shmrdma="auto")], single=False)
+        assert "Windows shared section" in why
 
     def test_snapshot_of_nvme_disks_needs_a_new_enough_qemu(
         self, store: Path, monkeypatch: pytest.MonkeyPatch

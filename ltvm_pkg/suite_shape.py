@@ -315,8 +315,6 @@ def keeps_mounted(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
 # What --snapshots cannot save (mem_snapshot.unsupported), as `ltvm
 # create` options a queue passes through --create-opt.
 _SNAPSHOT_OPTS = {
-    "shmrdma": "shmrdma devices or NICs",
-    "shmnet": "shmnet NICs",
     "passthrough": "passthrough NICs",
     "--p2pmem": "--p2pmem",
     "--ost-pi": "NVMe PI disks",
@@ -340,10 +338,10 @@ def snapshot_shape_refusal(
         else cfg.get("create_opts")
     ) or []
     for opt in opts:
-        for word, what in _SNAPSHOT_OPTS.items():
-            if word in str(opt) and not (
-                word == "--p2pmem" and whpx_create.backend_of_opts(opts)
-            ):
+        for word, what in whpx_create.snapshot_opts(
+            opts, _SNAPSHOT_OPTS
+        ).items():
+            if word in str(opt):
                 return what
     return None
 

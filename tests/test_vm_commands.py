@@ -19,6 +19,7 @@ import pytest
 from ltvm_pkg import qmp, vm_cluster, vm_commands
 from ltvm_pkg.deploy import premount_cleanup_script
 from ltvm_pkg.nic_spec import NicSpec
+from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import (
     DISK_SIZE_BYTES,
     ROOT_SIZE_BYTES,
@@ -1762,6 +1763,28 @@ class TestSeedKdumpBoot:
         subprocess.run(["sh", "-c", script], env=env, check=True)
         assert conf.read_text() == "[Journal]\nMaxLevelConsole=notice\n"
         assert log.read_text() == "--no-block restart systemd-journald\n"
+
+    @pytest.mark.parametrize("before", [None, "", "10.0.0.9 mine\n"])
+    def test_missing_etc_hosts_is_written(
+        self, tmp_path: Path, before: str | None
+    ) -> None:
+        """An image without /etc/hosts gets the one new images ship; a
+        file with anything in it is left alone."""
+        with patch(
+            "ltvm_pkg.vm_commands.run_ssh",
+            side_effect=self._ssh_results(present=True),
+        ) as mock_ssh:
+            vm_commands._seed_kdump_boot(self._vm(tmp_path))
+        script = vm_commands.GUEST_HOSTS_DEFAULT_SCRIPT
+        assert script in mock_ssh.call_args_list[0].args[1]
+        hosts = tmp_path / "hosts"
+        if before is not None:
+            hosts.write_text(before)
+        subprocess.run(
+            ["sh", "-c", script.replace("/etc/hosts", str(hosts))], check=True
+        )
+        stock = (TARGETS_DIR / "common" / "hosts").read_text()
+        assert hosts.read_text() == (before or stock)
 
     def test_fast_path_debian_uses_kdump_config(self, tmp_path: Path) -> None:
         vm = self._vm(tmp_path, os_id="ubuntu24")

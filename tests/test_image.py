@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import ltvm_pkg.image_build as ib
-from ltvm_pkg.target_config import TARGETS_DIR
+from ltvm_pkg.target_config import TARGETS_DIR, TargetConfig
 from tests.host_marks import x86_host  # noqa: F401
 
 
@@ -1313,6 +1313,29 @@ class TestLustreBakedImageStaleness:
         tc = self._built_image(tmp_path, {"input_components": dict(components)})
 
         assert image.image_status(tc)["input_components"] == components
+
+
+class TestEtcHosts:
+    """Every image has an /etc/hosts naming localhost."""
+
+    @pytest.mark.parametrize(
+        "target",
+        sorted(p.parent.name for p in TARGETS_DIR.glob("*/image.Dockerfile")),
+    )
+    def test_copied_where_the_base_image_has_none(self, target: str) -> None:
+        """Debian and Ubuntu base images ship none, or an empty one; the
+        file Rocky and openSUSE ship is not replaced."""
+        text = (TARGETS_DIR / target / "image.Dockerfile").read_text()
+        copied = "\nCOPY common/hosts /etc/hosts\n" in text
+        assert copied == (TargetConfig(target).os_family == "debian")
+
+    def test_names_localhost(self) -> None:
+        entries = [
+            line.split()
+            for line in (TARGETS_DIR / "common/hosts").read_text().splitlines()
+        ]
+        assert ["127.0.0.1", "localhost"] in entries
+        assert ["::1", "localhost", "ip6-localhost", "ip6-loopback"] in entries
 
 
 class TestCrossPatchDockerfile:

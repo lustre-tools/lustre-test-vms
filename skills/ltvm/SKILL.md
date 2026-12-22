@@ -590,8 +590,8 @@ ltvm vm restore co1-single base --memory
   recorded (`MACHINE=` in its .info).  Redeploying is fine: restore puts the old deploy back.
 - Guest wall clocks resume from the snapshot's moment, so they lag the
   host by the snapshot's age.  Do not step them: Lustre would evict.
-- Refused: shmrdma or shmnet devices, `--p2pmem`, passthrough NICs,
-  `--ost-pi`, `--nvme` disks on QEMU before 11.1, macOS.  Failover pairs, SoftRoCE and extra TCP NICs,
+- Refused: `--p2pmem`, passthrough NICs,
+  `--ost-pi`, `--nvme` disks on QEMU before 11.1, macOS.  Failover pairs, shmrdma, shmnet, SoftRoCE and extra TCP NICs,
   `--disk-prealloc` and aarch64 guests are verified.
 - A failed restore leaves the nodes stopped: restore again.
 - `cluster destroy` and `destroy` delete the snapshots.  Details:

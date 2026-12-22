@@ -16,3 +16,10 @@ makedumpfile
 python3
 python3-PyYAML
 python3-pip
+
+# setcap/getcap (sanity-sec test_51); RHEL's libcap carries them
+libcap-progs
+
+# NFS server for parallel-scale-nfsv3/nfsv4, which export the Lustre
+# client mount; nfs-utils maps to nfs-client alone on SUSE
+nfs-kernel-server

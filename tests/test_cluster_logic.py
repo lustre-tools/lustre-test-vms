@@ -13,6 +13,7 @@ import pytest
 
 from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
+from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 from tests.host_marks import needs_gnu_sed
 from tests.test_failover_pair import vm_dirs  # noqa: F401
@@ -1009,6 +1010,19 @@ class TestGuestHostsBlock:
         lines = hosts.read_text().splitlines()
         assert lines[0] == "127.0.0.1 localhost"
         assert lines[1].startswith(vm_cluster.GUEST_HOSTS_BEGIN)
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_a_node_without_hosts_gets_localhost_too(
+        self, tmp_path: Path, empty: bool
+    ) -> None:
+        """debian13 images had no /etc/hosts; sed -i failed the deploy."""
+        hosts = tmp_path / "hosts"
+        if empty:
+            hosts.touch()
+        block = vm_cluster.cluster_hosts_block("co2", self.MEMBERS)
+        self._write(hosts, block)
+        stock = (TARGETS_DIR / "common" / "hosts").read_text()
+        assert hosts.read_text() == stock + block
 
 
 class TestClusterJsonOutput:

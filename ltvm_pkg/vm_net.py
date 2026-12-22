@@ -45,6 +45,16 @@ _HOSTS_LOCK_PATH = VM_DIR / ".hosts.lock"
 # this package import HOSTS_FILE rather than hard-coding the literal.
 HOSTS_FILE = Path("/etc/hosts")
 
+# Shell for a guest whose image has no /etc/hosts, or an empty one:
+# write targets/common/hosts there.
+GUEST_HOSTS_DEFAULT_SCRIPT = (
+    "[ -s /etc/hosts ] || printf '%s\\n' "
+    "'127.0.0.1\tlocalhost' "
+    "'::1\tlocalhost ip6-localhost ip6-loopback' "
+    "'ff02::1\tip6-allnodes' "
+    "'ff02::2\tip6-allrouters' > /etc/hosts"
+)
+
 # Shared SSH client options for all sshpass-driven ssh/scp calls.
 # Kept here so call sites can't diverge (one was omitting
 # UserKnownHostsFile=/dev/null, silently polluting known_hosts on

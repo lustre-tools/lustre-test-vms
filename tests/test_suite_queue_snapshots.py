@@ -357,7 +357,7 @@ class TestPlanAndRoom:
         )
         assert sq.snapshot_shape_refusal({**cfg, "keep_mounted": False}, single)
         for opt, what in (
-            ("--nic=shmnet:net=tcp0", "shmnet"),
+            ("--nic=passthrough:0000:01:00.0", "passthrough"),
             ("--ost-pi=type1", "NVMe PI"),
             ("--p2pmem", "p2pmem"),
         ):

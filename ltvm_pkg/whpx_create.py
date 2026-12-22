@@ -51,6 +51,21 @@ def fork_problem(opts: Iterable[str]) -> str | None:
     return "the WHPX backend" if backend_of_opts(opts) else None
 
 
+def snapshot_opts(
+    opts: Iterable[str], native: dict[str, str]
+) -> dict[str, str]:
+    """The create options a queue's snapshots cannot save, with what each
+    one adds: *native*, or its WHPX counterpart when *opts* choose WHPX."""
+    if not backend_of_opts(opts):
+        return native
+    out = {word: what for word, what in native.items() if word != "--p2pmem"}
+    return {
+        "shmrdma": "shmrdma devices or NICs on the WHPX backend",
+        "shmnet": "shmnet NICs on the WHPX backend",
+        **out,
+    }
+
+
 def _option(opts: Iterable[str], name: str) -> str | None:
     opts = list(opts)
     value = None

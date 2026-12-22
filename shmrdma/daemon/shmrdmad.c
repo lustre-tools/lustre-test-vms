@@ -85,7 +85,8 @@ enum {
 	VU_SET_VRING_CALL = 13, VU_SET_VRING_ERR = 14,
 	VU_GET_PROTOCOL_FEATURES = 15, VU_SET_PROTOCOL_FEATURES = 16,
 	VU_GET_QUEUE_NUM = 17, VU_SET_VRING_ENABLE = 18,
-	VU_RESET_DEVICE = 34,
+	VU_RESET_DEVICE = 34, VU_SET_DEVICE_STATE_FD = 42,
+	VU_CHECK_DEVICE_STATE = 43,
 };
 
 #define VU_VERSION	0x1
@@ -95,6 +96,8 @@ enum {
 #define VU_MAX_REGIONS	8
 
 #define F_VERSION_1		(1ull << 32)
+/* offered because QEMU saves no VM without it; see VU_SET_FEATURES */
+#define F_LOG_ALL		(1ull << 26)
 #define F_PROTOCOL_FEATURES	(1ull << 30)
 #define F_RING_INDIRECT_DESC	(1ull << 28)
 #define F_RING_EVENT_IDX	(1ull << 29)
@@ -102,8 +105,10 @@ enum {
 #define NET_MAX_QP		8	/* virtio-net queue pairs per port */
 #define MAX_VQS			(2 * NET_MAX_QP)
 #define PF_MQ			(1ull << 0)
+#define PF_LOG_SHMFD		(1ull << 1)
 #define PF_REPLY_ACK		(1ull << 3)
 #define PF_RESET_DEVICE		(1ull << 13)
+#define PF_DEVICE_STATE		(1ull << 19)
 
 struct vu_hdr {
 	uint32_t request;
@@ -129,6 +134,11 @@ struct vu_state {
 	uint32_t num;
 };
 
+struct vu_transfer {
+	uint32_t direction;	/* 0 save, 1 load */
+	uint32_t phase;		/* 0 stopped, the only one */
+};
+
 struct vu_addr {
 	uint32_t index;
 	uint32_t flags;
@@ -143,6 +153,7 @@ union vu_payload {
 	struct vu_state state;
 	struct vu_addr addr;
 	struct vu_memtab mem;
+	struct vu_transfer transfer;
 	uint8_t raw[4096];
 };
 
@@ -342,6 +353,11 @@ struct vdev {
 	/* QEMU stopped it (GET_VRING_BASE): nothing touches its memory
 	 * until its rings come back as they were */
 	bool stopped;
+	/* state.c: a transfer under way, and a loaded state whose guest's
+	 * memory QEMU has not sent yet */
+	struct state_xfer *xfer;
+	uint8_t *loaded;
+	size_t loaded_len;
 	uint64_t features;
 	uint64_t pfeatures;
 	int nmap;
@@ -2345,6 +2361,8 @@ static void dev_reset_state(struct vdev *d)
 	d->eq_prod = 0;
 	d->irq_pending = false;
 	d->stopped = false;
+	free(d->loaded);
+	d->loaded = NULL;
 	for (int i = 0; i < MAX_VQS; i++)
 		d->vq[i].mark = false;
 	__atomic_add_fetch(&g_gen, 1, __ATOMIC_SEQ_CST);
@@ -2795,6 +2813,8 @@ static int start_workers(void)
 
 #ifndef _WIN32
 
+#include "state.c"
+
 /* ---------------------------------------------------------------- */
 /* vhost-user message handling                                      */
 
@@ -2849,6 +2869,7 @@ static void vq_reset(struct vdev *d, int idx)
 static void dev_destroy(struct vdev *d)
 {
 	LOG("dev%d: disconnected", d->id);
+	xfer_finish(d, false);
 	wlock();
 	d->dead = true;
 	dev_reset_state(d);
@@ -2928,7 +2949,7 @@ static void dev_resume(struct vdev *d)
 	bool resumed = false;
 
 	wlock();
-	if (d->stopped) {
+	if (d->stopped && !d->loaded) {
 		resumed = true;
 		for (int i = 0; i < MAX_VQS; i++)
 			if (d->vq[i].mark && !vq_ready(&d->vq[i]))
@@ -2956,6 +2977,7 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 {
 	struct mapping nm[VU_MAX_REGIONS];
 	bool same;
+	int rc = 0;
 
 	if (mt->nregions > VU_MAX_REGIONS || (int)mt->nregions != nfds) {
 		LOG("dev%d: bad mem table (%u regions, %d fds)", d->id,
@@ -2981,7 +3003,12 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 	if (same) {
 		for (int i = 0; i < nfds; i++)
 			close(fds[i]);
-		return 0;
+		if (d->loaded) {
+			wlock();
+			rc = state_map(d);
+			wunlock();
+		}
+		return rc;
 	}
 	memset(nm, 0, sizeof(nm));
 	for (uint32_t i = 0; i < mt->nregions; i++) {
@@ -3040,8 +3067,10 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 	for (int i = 0; i < MAX_VQS; i++)
 		if (d->vq[i].desc_ua)
 			vq_map(d, &d->vq[i]);
+	if (d->loaded)
+		rc = state_map(d);
 	wunlock();
-	return 0;
+	return rc;
 }
 
 /* a vring that cannot be mapped whole is left with no pointers at all */
@@ -3119,21 +3148,29 @@ static int handle_msg(struct vdev *d)
 	switch (h.request) {
 	case VU_GET_FEATURES: {
 		uint64_t f = d->kind == KIND_NET ? NET_FEATURES :
-			     F_VERSION_1 | F_PROTOCOL_FEATURES;
+			     F_VERSION_1 | F_PROTOCOL_FEATURES | F_LOG_ALL;
 
 		rc = vu_reply(d, h.request, &f, 8);
 		need_ack = false;
 		break;
 	}
 	case VU_SET_FEATURES:
+		/* Nothing here logs the pages it writes, so a running VM
+		 * cannot be migrated; a stopped one has none to log. */
+		if (pl->u64 & F_LOG_ALL) {
+			LOG("dev%d: live migration refused", d->id);
+			ack = 1;
+			break;
+		}
 		d->features = pl->u64;
 		for (int i = 0; i < MAX_VQS; i++)
 			d->vq[i].event_idx = d->features & F_RING_EVENT_IDX;
 		break;
 	case VU_GET_PROTOCOL_FEATURES: {
 		/* RESET_DEVICE tells a guest's reset from a VM stop */
-		uint64_t f = PF_MQ | PF_REPLY_ACK |
-			     (d->kind == KIND_RDMA ? PF_RESET_DEVICE : 0);
+		uint64_t f = PF_MQ | PF_REPLY_ACK | PF_LOG_SHMFD |
+			     (d->kind == KIND_RDMA ?
+			      PF_RESET_DEVICE | PF_DEVICE_STATE : 0);
 
 		rc = vu_reply(d, h.request, &f, 8);
 		need_ack = false;
@@ -3353,8 +3390,34 @@ static int handle_msg(struct vdev *d)
 			wake_workers_for(d);
 		break;
 	case VU_SET_LOG_BASE:
+		if (d->pfeatures & PF_LOG_SHMFD) {
+			rc = vu_reply(d, h.request, &ack, 8);
+			need_ack = false;
+		}
+		break;
 	case VU_SET_LOG_FD:
 		break;
+	case VU_SET_DEVICE_STATE_FD: {
+		/* "no fd": the one QEMU sent is used; the low byte is an error */
+		uint64_t r = VU_VRING_NOFD | 1;
+
+		if (d->kind == KIND_RDMA && nfds == 1 && !pl->transfer.phase &&
+		    pl->transfer.direction <= 1) {
+			if (!xfer_start(d, pl->transfer.direction, fds[0]))
+				r = VU_VRING_NOFD;
+			fds[0] = -1;
+		}
+		rc = vu_reply(d, h.request, &r, 8);
+		need_ack = false;
+		break;
+	}
+	case VU_CHECK_DEVICE_STATE: {
+		uint64_t r = !!xfer_finish(d, true);
+
+		rc = vu_reply(d, h.request, &r, 8);
+		need_ack = false;
+		break;
+	}
 	default:
 		LOG("dev%d: unhandled vhost-user request %u", d->id, h.request);
 		if (h.flags & VU_FLAG_NEED_REPLY)
@@ -3502,7 +3565,7 @@ static void dump_stats(void)
 		for (int i = 0; i < SHMRDMA_MAX_QP; i++) {
 			struct qp *qp = d->qps[i];
 
-			if (!qp)
+			if (!qp || !qp->rec)
 				continue;
 			gid_str(qp->dgid, gs, sizeof(gs));
 			LOG("  qp%u type %u state %u -> %s/%u sq %u/%u rq %u/%u "

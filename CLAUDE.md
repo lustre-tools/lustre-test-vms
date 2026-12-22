@@ -3681,6 +3681,14 @@ Non-RHEL targets add `package-map.txt` to translate names.
 
 Format: one package per line, `#` comments, blanks OK.
 
+### /etc/hosts
+
+The Debian and Ubuntu base images have no `/etc/hosts`, or an empty
+one, so their `image.Dockerfile` COPYs `targets/common/hosts` over it.
+Rocky and openSUSE bases ship a real one, which is kept.  The first ssh
+of `vm create`/`vm start`, and a cluster deploy, write the same lines
+into a guest whose file is missing or empty (images built before this).
+
 ## Adding a New Target OS
 
 1. Add a `targets.yaml` entry (required keys above).
