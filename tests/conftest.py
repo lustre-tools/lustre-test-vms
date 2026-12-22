@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -857,6 +858,12 @@ def _no_real_github(event: str, args: tuple) -> None:
         tool = Path(words[0]).name
         if tool != "gh" and not (
             tool == "curl" and any("github" in w for w in words)
+        ):
+            return
+        # A stand-in a test wrote under its own temporary directory.
+        found = shutil.which(words[0])
+        if found and Path(found).resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
         ):
             return
     elif event == "urllib.Request" and "github" in args[0]:

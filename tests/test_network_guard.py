@@ -42,3 +42,10 @@ def test_urllib() -> None:
 
 def test_other_commands_run() -> None:
     subprocess.run([sys.executable, "-c", ""], check=True)
+
+
+def test_a_stand_in_gh_a_test_wrote_runs(tmp_path: Path) -> None:
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nexit 0\n")
+    gh.chmod(0o755)
+    subprocess.run(["gh", "release", "list"], check=True)
