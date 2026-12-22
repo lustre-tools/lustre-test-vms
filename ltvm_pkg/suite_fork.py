@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    disk_floor,
     staging_sources,
     suite_run,
     suite_shape,
@@ -20,6 +21,7 @@ from .cli.util import arch_for
 from .lustre_build import staging_path
 from .vm_state import (
     DEFAULT_TARGET,
+    DISK_SIZE_BYTES,
     OSArtifacts,
     qemu_binary_for_arch,
     qemu_machine_for_arch,
@@ -33,6 +35,8 @@ _ORDINARY_TESTS = {
     # which is enough to do so on nearly every run.
     ("replay-vbr", "5c"): "replay-vbr 5c races with the statfs cache",
 }
+# A mounted template that serves more jobs than this is worth its build.
+BASE_MAX_JOBS = 3
 _REMOTE_ENV = re.compile(
     r"^(?:R?CLIENTS?|(?:MDS|OSS|MGS|OST)(?:[0-9]+)?(?:_HOST|_NID)?|"
     r"NETTYPE|LNET_NETWORKS|PDSH|PDSH_RCMD_TYPE)=",
@@ -243,6 +247,51 @@ def group(spec: dict[str, Any], job: dict[str, Any]) -> str:
     return json.dumps([machine, mount_env(spec, job)], sort_keys=True)
 
 
+def layout(spec: dict[str, Any]) -> vm_fork.Layout:
+    """The disks a fork of a base template uses for *spec*."""
+    disk = spec.get("disk")
+    return vm_fork.Layout(
+        *suite_shape.single_disks(spec),
+        disk_floor.parse_size(disk) if disk else DISK_SIZE_BYTES,
+    )
+
+
+def base_group(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """The jobs whose shapes can start from one base template: unmounted,
+    with the disks of every shape.  None when *spec* cannot."""
+    if spec["kind"] != suite_shape.SINGLE:
+        return None
+    # Time warp's guest options are part of its own templates.
+    if cfg.get("timewarp") or cfg.get("timewarp_shapes"):
+        return None
+    base = suite_shape.base_spec(spec)
+    want = layout(spec)
+    have = layout({**base, "disk": cfg.get("disk_size")})
+    # A guest takes a disk that grew, not one that shrank.
+    if (
+        want.mdts + want.osts > have.mdts + have.osts
+        or want.disk_size < have.disk_size
+    ):
+        return None
+    return json.dumps(["base", base], sort_keys=True)
+
+
+def use_bases(jobs: list[tuple[dict[str, Any], str | None]]) -> None:
+    """Move the forked *jobs*, each with its base_group, to the base
+    template where their own mounted ones would each serve few jobs."""
+    nodes: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for job, base in jobs:
+        if base:
+            groups = nodes.setdefault(base, {})
+            groups.setdefault(job["fork_group"], []).append(job)
+    for base, groups in nodes.items():
+        small = [g for g in groups.values() if len(g) <= BASE_MAX_JOBS]
+        if len(small) > 1:
+            for job in (job for group in small for job in group):
+                job["fork_group"] = base
+                job["fork_base"] = True
+
+
 def inputs(
     cfg: dict[str, Any],
     spec: dict[str, Any],
@@ -256,6 +305,7 @@ def inputs(
     suites and their subtest filter read SLOW.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
+    base = bool(job.get("fork_base"))
     target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None
@@ -279,7 +329,8 @@ def inputs(
         "qemu": vm_fork.file_id(Path(qemu_binary_for_arch(arts.arch))),
         "machine": qemu_machine_for_arch(arts.arch),
         "backend": "ldiskfs",
-        "mount": mount_env(spec, job),
-        "short_timeouts": bool(cfg.get("short_timeouts")),
+        # A base is saved before the mount, which each fork makes.
+        "mount": None if base else mount_env(spec, job),
+        "short_timeouts": not base and bool(cfg.get("short_timeouts")),
         "staging": staging,
     }

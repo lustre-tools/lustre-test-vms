@@ -366,6 +366,19 @@ DROP_CACHE_HOOK = r"""(
 """
 
 
+def trim_root(vm: VMInfo) -> None:
+    """What DROP_CACHE_HOOK does to a guest before it is saved, for one
+    that has not mounted Lustre."""
+    r = _ssh(
+        vm.name,
+        "fstrim / && touch /run/ltvm-root-trimmed; "
+        "sync -f / && echo 1 > /proc/sys/vm/drop_caches",
+        timeout=60,
+    )
+    if r.returncode:
+        raise RuntimeError(f"could not trim {vm.name}: {r.stderr.strip()}")
+
+
 def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
     from .vm_commands import _os_family_for_vm
 
