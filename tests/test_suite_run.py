@@ -1192,6 +1192,33 @@ class TestCmdRun:
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
 
+    @pytest.mark.parametrize(
+        ("rc", "status", "said"),
+        [
+            (
+                255,
+                suite_run.EXIT_UNREACHABLE,
+                "co2-c1 is unreachable: No route",
+            ),
+            (1, suite_run.EXIT_ERROR, "has no cluster block"),
+        ],
+    )
+    def test_an_unreachable_node_is_not_one_without_a_cluster_block(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        rc: int,
+        status: int,
+        said: str,
+    ) -> None:
+        target = suite_run.SuiteTarget("co2", "cluster", "co2-c1", ["co2-c1"])
+        r = subprocess.CompletedProcess([], rc, "", "No route to host\n")
+        monkeypatch.setattr(suite_run, "_ssh", lambda *a, **kw: r)
+        with pytest.raises(SystemExit) as exc:
+            suite_run._ensure_layout(target, SimpleNamespace(), "rhel", "/l")  # type: ignore[arg-type]
+        assert exc.value.code == status
+        assert said in capsys.readouterr().err
+
     def test_cluster_trim_keeps_rpc_config_available_on_each_node(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
