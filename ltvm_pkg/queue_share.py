@@ -273,9 +273,8 @@ def configured_dir() -> Path:
     env = os.environ.get(REGISTRY_ENV, "").strip()
     if env:
         return Path(env)
-    parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read(site_config.path())
+        parser = site_config.load(interpolation=False)
         raw = parser.get("memory", "queue_registry", fallback="").strip()
     except configparser.Error:
         raw = ""

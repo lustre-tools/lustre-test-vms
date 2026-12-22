@@ -312,11 +312,10 @@ def ksmtuned_active() -> bool:
 
 def left_alone() -> bool:
     """Whether /etc/ltvm.conf says ``[host] ksm = leave``."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.get("host", "ksm", fallback="").strip() == "leave"
-    except (configparser.Error, UnicodeDecodeError):
+    except configparser.Error:
         return False
 
 
