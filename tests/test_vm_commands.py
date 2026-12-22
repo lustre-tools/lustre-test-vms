@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -1225,6 +1226,92 @@ class TestCmdLlmount:
         with pytest.raises(SystemExit) as exc:
             vm_commands.cmd_llmount(args)
         assert exc.value.code == 2  # EXIT_NOT_FOUND
+
+    @pytest.mark.parametrize("cleanup", [False, True])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        cleanup: bool,
+    ) -> None:
+        """--json was ignored: the script's output was all of stdout."""
+        _seed_vm_files(tmp_vmdir, "live")
+        args = argparse.Namespace(vm="live", cleanup=cleanup, json=True)
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+        def ssh(*a: Any, stream: Any, **kw: Any) -> MagicMock:
+            print("script output", file=stream)
+            return MagicMock(returncode=3)
+
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch("ltvm_pkg.vm_commands.run_ssh", ssh),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 3
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        action = "unmount" if cleanup else "mount"
+        assert json.loads(out) == {"vm": "live", "action": action, "rc": 3}
+        assert "script output" in err
+
+    def test_json_error_goes_to_stderr(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = argparse.Namespace(vm="ghost", json=True)
+        with pytest.raises(SystemExit) as exc:
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "VM 'ghost' not found"}
+
+    def test_json_error_for_a_vm_another_session_claimed(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        args = argparse.Namespace(vm="live", json=True)
+        held = vm_commands.vm_claim.ClaimHeld("live is claimed")
+        with (
+            patch("ltvm_pkg.vm_claim.check", side_effect=held),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "live is claimed"}
+
+    def test_json_error_for_a_failed_pi_check(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        vm = vm_commands.VMInfo.load("live")
+        vm.ost_pi = "512"
+        args = argparse.Namespace(vm="live", json=True)
+        with (
+            patch.object(vm_commands.VMInfo, "load", return_value=vm),
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch(
+                "ltvm_pkg.vm_commands.run_ssh",
+                return_value=MagicMock(returncode=0),
+            ),
+            patch(
+                "ltvm_pkg.nvme_pi.verify_mount",
+                side_effect=RuntimeError("no PI"),
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "no PI"}
 
     def test_not_running_dies(self, tmp_vmdir: Path) -> None:
         _seed_vm_files(tmp_vmdir, "stopped")
