@@ -154,8 +154,26 @@ def test_json_mode_notifies_but_never_prompts(
     mock_apply.assert_not_called()
     captured = capsys.readouterr()
     assert "update available" in captured.err
-    assert "sudo ltvm update" in captured.err
     assert captured.out == ""
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_the_notice_names_ltvm_in_full(
+    _config_dir: Path, installed: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """sudo's path may lack /usr/local/bin, and no ltvm may be there."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version as hsv
+
+    if installed:
+        hsv.LAUNCHER.symlink_to(hsv.this_script())
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=False),
+    ):
+        uc.maybe_check_for_updates()
+    ltvm = hsv.LAUNCHER if installed else hsv.this_script()
+    assert f"Run: sudo {ltvm} update\n" in capsys.readouterr().err
 
 
 def test_non_tty_checks_and_notifies(
@@ -369,7 +387,7 @@ def test_another_checkout_is_told_but_never_updated(
     err = capsys.readouterr().err
     assert err.count("update available") == 1
     # Its own advice, not the installed copy's.
-    assert "sudo ltvm update" not in err
+    assert "ltvm update" not in err
 
 
 def _git(repo: Path, *args: str) -> str:
