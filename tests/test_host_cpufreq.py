@@ -118,3 +118,12 @@ def test_a_failed_sudo_write_is_reported(sysfs: Path) -> None:
         ok, why = host_cpufreq.apply()
     assert not ok
     assert str(host_cpufreq.TMPFILES) in why and "sudo install" in why
+
+
+def test_a_non_utf8_site_config_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "ltvm.conf"
+    conf.write_bytes(b"[host]\n# caf\xe9\n")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+    assert host_cpufreq.left_alone() is False

@@ -207,7 +207,7 @@ def settings() -> Settings:
     site = site_config.path()
     try:
         parser.read(site)
-    except configparser.Error as e:
+    except (configparser.Error, UnicodeDecodeError) as e:
         _warn(f"ignoring [build] in {site}: {e}")
         parser = configparser.ConfigParser(interpolation=None)
 

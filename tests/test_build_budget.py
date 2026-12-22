@@ -218,6 +218,16 @@ class TestSettings:
         err = capsys.readouterr().err
         assert "max_jobs" in err and "reserve" in err
 
+    def test_a_non_utf8_byte_warns_and_defaults(
+        self, monkeypatch, tmp_path: Path, capsys
+    ) -> None:
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 8)
+        monkeypatch.setattr(bb, "_warned", set())
+        self._conf(tmp_path, "", monkeypatch)
+        (tmp_path / "ltvm.conf").write_bytes(b"[build]\n# caf\xe9\n")
+        assert bb.settings().max_jobs == 8
+        assert "ignoring [build]" in capsys.readouterr().err
+
     def test_env_moves_the_slots(self, monkeypatch, tmp_path: Path) -> None:
         self._conf(tmp_path, "[build]\nslots = /srv/x\n", monkeypatch)
         monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "mine"))

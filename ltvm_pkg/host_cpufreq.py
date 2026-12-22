@@ -67,7 +67,7 @@ def left_alone() -> bool:
     try:
         parser.read(site_config.path())
         return parser.get("host", "cpufreq", fallback="").strip() == "leave"
-    except configparser.Error:
+    except (configparser.Error, UnicodeDecodeError):
         return False
 
 
