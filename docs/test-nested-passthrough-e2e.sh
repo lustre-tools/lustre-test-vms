@@ -204,7 +204,7 @@ mkdir -p /root/.ssh
 # Start dnsmasq bound to fcbr0 so reload_dns() has something to SIGHUP.
 # No DHCP range needed -- inner VMs use static IPs via fc_ip cmdline.
 # bind-dynamic = bind to fcbr0 even if it changes; pid-file must be at
-# /run/dnsmasq.pid because ltvm looks there first.
+# /run/ltvm-dnsmasq.pid because ltvm looks there.
 pkill -x dnsmasq 2>/dev/null || true
 # Some default /etc/dnsmasq.conf ships with bind-interfaces which
 # conflicts with bind-dynamic.  Comment it out first (same fix ltvm's
@@ -216,12 +216,12 @@ cat > /etc/dnsmasq.d/ltvm-nested.conf <<'EOF'
 interface=fcbr0
 bind-dynamic
 no-resolv
-pid-file=/run/dnsmasq.pid
+pid-file=/run/ltvm-dnsmasq.pid
 EOF
 # Start dnsmasq by hand.
-dnsmasq -x /run/dnsmasq.pid
+dnsmasq -x /run/ltvm-dnsmasq.pid
 sleep 1
-test -s /run/dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
+test -s /run/ltvm-dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
 "
 
 echo "[6/7] inside outer VM: spawn VFs, identify VF0, drive ltvm create"
@@ -278,6 +278,7 @@ export PYTHONPATH=/ltvm
 export LTVM_VM_DIR=/opt/qemu-vms
 export LTVM_SUBNET=$INNER_SUBNET
 export LTVM_SSH_TIMEOUT=$INNER_SSH_TIMEOUT
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 cd /ltvm
 # The ltvm script self-bootstraps into .venv if present; we deleted .venv
 # above by excluding it, so it runs directly under the system python.
@@ -323,6 +324,7 @@ fi
 # --- A3: ltvm list shows inner-pt running --------------------------
 list_out=$($SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 python3.11 /ltvm/ltvm list --json 2>/dev/null" || true)
 echo "$list_out" > "$WORK/inner-ltvm-list.json"
 if echo "$list_out" | grep -q "\"$INNER_NAME\""; then
@@ -373,6 +375,7 @@ fi
 echo "  destroying inner VM"
 $SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 python3.11 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
     || fail "ltvm destroy $INNER_NAME failed (see $WORK/inner-destroy.log)"
 
