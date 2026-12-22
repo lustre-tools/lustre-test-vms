@@ -14,8 +14,8 @@ hand on one Windows 11 machine.  Report problems to Patrick.
 On the machine it was developed on (i7-14700KF, rocky9 guests, 2 vCPUs
 and 2 GB each), sanity tests 1 to 33 across a two node cluster took
 559 s on whpx and 1312 s on nested KVM, and creating 20,000 files took
-12 s and 31 s.  The measurements are in
-`plans/ltvm-whpx/README.md` of the design docs repository.
+12 s and 31 s.  [Performance against nested KVM](#performance-against-nested-kvm)
+has the rest, including where whpx is slower.
 
 ## Setting it up
 
@@ -483,6 +483,60 @@ An ordinary QMP pause suspends the guest's Hyper-V clock and timers.
 The Linux timewarp module uses the Hyper-V reference TSC page and per-CPU
 synthetic timers on Rocky 8.10, Rocky 9, Rocky 10, Debian 13, mainline 7.0
 and Ubuntu 26.04 server.
+
+## Performance against nested KVM
+
+A whpx guest is about twice as fast as a nested KVM guest on work made
+of many small operations, which is most of a Lustre test run.  It is
+no faster on large sequential I/O, and slower to boot, to snapshot and
+to restore.
+
+All of this was measured on one machine: i7-14700KF (8 fast cores, 12
+slow), 32 GB, Windows 11, WSL2.  Guests were rocky9 with 2 vCPUs and
+2 GB, running Lustre master.  The whpx guests were pinned to the fast
+cores, as ltvm does by default.
+
+Two node cluster, one server and one client, measured from the client
+(2026-12-19):
+
+| Test | Nested KVM | whpx |
+|---|---|---|
+| sanity 1 to 33 | 1312 s | 559 s |
+| Create 20,000 files | 31 s | 12 s |
+| Unlink 20,000 files | 9.4 s | 7.2 s |
+| 20,000 direct writes of 4k | 27 s | 15 s |
+| 20,000 direct reads of 4k | 9.9 s | 5.6 s |
+| Write 300 MB, 1M direct | 0.83 s | 0.79 s |
+| Read 300 MB, 1M direct | 0.49 s | 0.59 s |
+
+That table used a direct link between the two QEMUs.  Through ltvm's
+switch, which is what the backend ships, the small operations were
+within noise of it and the 300 MB write took 1.0 to 1.6 s.
+
+A single guest running sanity 1 to 50 took 616 s on whpx and 1245 s on
+nested KVM, with the same 268 passes and no failures on both.  Eight
+whpx guests at once, each running sanity 1 to 33, finished in 339 to
+379 s each, against about 310 s for one alone.
+
+A thread woken by a timer starts sooner on whpx: the median wake was
+20 us against 51 us on nested KVM, and no wake in 36,000 took over
+1 ms, where 49 did on nested KVM.
+
+Where whpx is slower:
+
+| | Nested KVM | whpx |
+|---|---|---|
+| Boot to ssh | 5 s | 13 s |
+| Memory snapshot, guest paused | 0.2 s | 1.0 s |
+| Memory snapshot, restore | 1.5 s | 4.4 s |
+| Ping after an idle pause | 0.2 ms | 0.8 ms |
+
+The snapshot rows are a 2 GB guest on 2026-12-22.  Boot and ping were
+measured on 2026-12-19 and not again since.
+
+Memory is the other cost.  Windows has no page sharing between guests
+that QEMU can use, so whpx guests do not get what KSM saves on Linux;
+see [Memory](#memory).
 
 ## Current limits
 
