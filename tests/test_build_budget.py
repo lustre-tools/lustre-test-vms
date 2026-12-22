@@ -484,6 +484,24 @@ class TestOomRetry:
         self._slot(1).run(["podman", "run", "img"], run)
         assert len(seen) == 1
 
+    @pytest.mark.parametrize(
+        ("kind", "option"),
+        [
+            ("lustre", "--jobs"),
+            ("zfs", "--jobs"),
+            ("kernel", "LTVM_KERNEL_JOBS"),
+            ("mofed", None),
+        ],
+    )
+    def test_advice_names_what_the_build_has(
+        self, kind: str, option: str | None
+    ) -> None:
+        """`ltvm build kernel` and `build mofed-kmods` have no --jobs."""
+        text = bb.Slot(kind, 8, 5120, True).out_of_memory()
+        assert "job_mb" in text and "max_jobs_per_build" in text
+        found = [o for o in ("--jobs", "LTVM_KERNEL_JOBS") if o in text]
+        assert found == ([option] if option else [])
+
     def test_lustre_build_retries(self, tmp_path: Path) -> None:
         from ltvm_pkg import lustre_build as lb
 
