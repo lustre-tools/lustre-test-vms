@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import json
 import os
 import platform
@@ -855,6 +856,38 @@ def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
         b.sendall(packet)
         assert a.makefile("rb").read(len(packet)) == packet
     assert gone()
+
+
+def test_a_segment_found_ending_stays_for_the_node_that_starts(
+    socket_dir, monkeypatch
+):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    with fork_net.network() as lan:
+        pass
+    # Its launcher just let go, so it still answers but is about to end.
+    with fork_net.rejoin(lan):
+        time.sleep(2 * fork_net._LINGER)
+        with socket.socket(socket.AF_UNIX) as node:
+            node.connect(str(lan))
+
+
+def test_a_new_segment_waits_for_the_old_one_to_clean_up(
+    socket_dir, monkeypatch
+):
+    lan = socket_dir / ".fn-old" / "s"
+    lan.parent.mkdir()
+    old = os.open(lan.parent, os.O_RDONLY)
+    fcntl.flock(old, fcntl.LOCK_EX)
+
+    def clean_up():
+        lan.parent.rmdir()
+        os.close(old)
+
+    timer = threading.Timer(0.5, clean_up)
+    timer.start()
+    with fork_net.rejoin(lan), socket.socket(socket.AF_UNIX) as node:
+        assert not timer.is_alive()
+        node.connect(str(lan))
 
 
 @pytest.mark.parametrize(
