@@ -307,7 +307,8 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     )
 
 
-def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path):
+def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     scripts = tmp_path / "lustre" / "tests"
     scripts.mkdir(parents=True)
     (scripts / "sanity.sh").write_text("test_1() {\n\ttrue\n}\n")
