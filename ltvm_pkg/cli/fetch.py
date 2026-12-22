@@ -894,12 +894,19 @@ def _missing_fetched_files(
     fetch can take them and leave the tag."""
     from ltvm_pkg.image_store import current_image
     from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.release_package import _variant_paths
+    from ltvm_pkg.release_package import REPLACED, _variant_paths
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     root = ARTIFACTS_DIR / target / arch
-    archive = _variant_paths(root, "", variant)["container_dir"] / "image.tar"
-    missing = [] if archive.is_file() else [str(archive.relative_to(root))]
+    container = _variant_paths(root, "", variant)["container_dir"]
+    missing = []
+    if not (container / "image.tar").is_file():
+        missing.append(str((container / "image.tar").relative_to(root)))
+    # An install that died in the container; without its trace no
+    # meta.json is no reason to fetch, which might not bring one.
+    meta_file = container / "meta.json"
+    if not meta_file.exists() and (container / f"meta.json{REPLACED}").exists():
+        missing.append(str(meta_file.relative_to(root)))
     images: list[str] = []
     for meta_file in root.glob("kernels/*/meta.json"):
         meta = load_meta_safe(meta_file)
