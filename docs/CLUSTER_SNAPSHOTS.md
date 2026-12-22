@@ -181,8 +181,11 @@ Refused, each naming the node and the feature:
 
 - shmrdma devices and shmnet or shmrdma NICs: vhost-user devices whose
   state is in shmrdmad, outside QEMU, with RAM shared with the daemon.
-- `--p2pmem` (ivshmem on shared memory), passthrough NICs (vfio) and
-  local NVMe disks (QEMU's NVMe device cannot migrate).
+- `--p2pmem` (ivshmem on shared memory) and passthrough NICs (vfio).
+- `--ost-pi`: QEMU saves an NVMe disk only when it has no separate
+  namespace device, which protection information needs.
+- Local NVMe disks (`--nvme`) on QEMU before 11.1, the first that can
+  save its NVMe device.
 - macOS hosts, and hosts that run VMs as root (the classic layout
   without `sudo ltvm install`, or ltvm run under sudo).  There QEMU
   writes its RAM file 0600 as root and the overlays directory is
@@ -234,17 +237,31 @@ when any of them differs, naming the field: vCPUs, memory, NUMA, NICs,
 MAC and IP, disk counts and sizes, disk cache and prealloc, kernel and
 image identity, creation time (a VM destroyed and made again), and the
 rest.  It also refuses when the cluster's node list changed, the
-nodes' data disk paths changed, the QEMU build changed (ltvm's machine
-type is unversioned, so another QEMU may not load the state), a RAM
+nodes' data disk paths changed, the QEMU build changed in a way that
+may not load the state (below), a RAM
 file's or disk copy's size is not what was written, a disk copy is
-missing, an overlay lacks its internal snapshot, or the base image or
+missing, QEMU binds the RAM to a host node (`--host-node`) on only one
+of the two builds, an overlay lacks its internal snapshot, or the base image or
 kernel fails the check a start makes.  Two host settings that change
 the QEMU command line without being in `.info` are recorded and
 compared as well: the machine type and the free page reporting
 balloon (a migration stream with the balloon does not load into a
-QEMU without it).  A snapshot is refused when a node's running QEMU
-is older than the installed one, which is the one a restore would
-start.
+QEMU without it).
+
+`ltvm create` records the newest machine type of the installed QEMU in
+the VM's `.info` (`MACHINE=pc-q35-11.2`), and every later start uses it.
+QEMU keeps the devices of a versioned type the same in later releases,
+so a snapshot of such a VM restores on the QEMU that took it or any
+newer one; an older one is refused.  Its virtio NICs have no boot ROM
+(`romfile=`), because the ROM's size differs between QEMU builds and
+QEMU refuses to load a state whose ROM size differs.  A VM made before
+ltvm recorded the type keeps its old command line, and its snapshots
+restore only on the QEMU build that took them; one still running an
+older QEMU than the installed one cannot be snapshotted until it is
+stopped and started.  Recreate it to get the versioned type.  If the
+installed QEMU does not have a VM's type (an older QEMU, or one that
+has dropped it), the next start moves the VM to that QEMU's newest type
+and says that its snapshots no longer restore.
 
 These checks are not a full fingerprint of the virtual hardware.  A
 change to how ltvm builds the QEMU command line, between the ltvm that
@@ -322,8 +339,8 @@ wall time compares with a job that formats.
 **Shapes.**  Shapes the snapshot cannot save run as without the flag,
 and the plan says which: failover pairs (a target may be on either
 node of a pair, and these never keep a mount), `--no-keep-mounted`,
-and shmrdma or shmnet NICs, passthrough NICs, `--p2pmem` and local
-NVMe given through `--create-opt` or `--cluster-create-opt`.  Each
+and shmrdma or shmnet NICs, passthrough NICs, `--p2pmem` and
+`--ost-pi` given through `--create-opt` or `--cluster-create-opt`.  Each
 machine also asks `mem_snapshot.unsupported` of its nodes once made,
 and a machine refused there formats, with the reason in the log and
 the summary.

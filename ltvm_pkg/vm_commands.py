@@ -52,6 +52,7 @@ from .qemu_run import (
     is_running,
     kill_qemu,
     launch_qemu,
+    newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
     run,
@@ -1226,6 +1227,7 @@ def _allocate_and_persist_vm(
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
+            machine=newest_machine(os_arts.arch),
             eth0_speed=getattr(args, "eth0_speed", None),
         )
         problem = numa_problem(

@@ -5302,10 +5302,10 @@ class DiskWatch:
             if spec["kind"] == suite_shape.CLUSTER
             else mem_snapshot.VM
         )
-        grow = disk_floor.Growth.of(spec)
-        return mem_snapshot.scope_dir(
-            kind, name
-        ), mb * disk_floor.MIB + grow.data
+        data = disk_floor.Growth.of(spec).data + disk_floor.nvme_bytes(
+            spec, q.cfg
+        )
+        return mem_snapshot.scope_dir(kind, name), mb * disk_floor.MIB + data
 
     def _nodes(self, name: str, shape: str) -> list[str]:
         nodes = getattr(self.q.ops, "nodes", None)

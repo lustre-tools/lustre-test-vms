@@ -2883,7 +2883,7 @@ remade (`keep_for_restore`; not an evicted one), and `fresh` jobs may
 take a restored machine.  A queue resumed on a host `mem_snapshot.host_problems` refuses (one a
 remote `ltvm bisect` wrote) runs without snapshots, with a note.
 Failover shapes, `--no-keep-mounted`, and
-shmrdma, shmnet, passthrough, p2pmem or NVMe create options run as
+shmrdma, shmnet, passthrough, p2pmem or `--ost-pi` create options run as
 without the flag (`snapshot_shape_refusal`; the plan prints
 `snapshots:` lines), as does a machine `mem_snapshot.unsupported`
 refuses.  A failed mount, snapshot, or a restore refused before it
@@ -3243,7 +3243,7 @@ more runs than the host's VMs takes none, since each run then has a
 machine of its own and a snapshot only costs its first job about 20 s.
 Runs that may share a VM (no `--fresh-vm` or `--fail-rate`, `subtests
 --reuse-vm`) take no snapshot.  A shape `snapshot_shape_refusal`
-refuses (failover, NVMe, shmrdma and the rest) or a local host
+refuses (failover, `--ost-pi`, shmrdma and the rest) or a local host
 `mem_snapshot.host_problems` refuses runs as before, with one note in
 bisect.log; a remote host that cannot take snapshots turns them off in
 its queue on `--resume`, with a note in the queue's log, and a machine
