@@ -128,6 +128,22 @@ class TestDeploy:
             vm_cluster._deploy_image_lustre(_deploy_ns(fstype="zfs"))
         assert "ldiskfs" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("size", ["1G", "auto", ""])
+    def test_refuses_an_arc_size(
+        self, capsys: pytest.CaptureFixture[str], size: str
+    ) -> None:
+        """Regression: the size was dropped with no message."""
+        with (
+            patch.object(
+                vm_cluster.ClusterInfo, "load", side_effect=AssertionError
+            ),
+            pytest.raises(SystemExit),
+        ):
+            vm_cluster._deploy_image_lustre(_deploy_ns(zfs_arc_max=size))
+        err = capsys.readouterr().err
+        assert "no ZFS" in err
+        assert "drop --zfs-arc-max" in err
+
     @pytest.mark.parametrize("fork_ram", ["", "/private/ram"])
     def test_configures_without_building(
         self, capsys: pytest.CaptureFixture[str], fork_ram: str
