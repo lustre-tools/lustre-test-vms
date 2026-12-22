@@ -1092,9 +1092,13 @@ def proc_start(pid: int) -> str | None:
     return r.stdout.strip() or None
 
 
+# An ltvm stopping its build container (podman_run) takes up to 41 s.
+KILL_GRACE = 60.0
+
+
 def kill_group(
     pgid: int,
-    grace: float = 30.0,
+    grace: float = KILL_GRACE,
     child: subprocess.Popen[Any] | None = None,
 ) -> None:
     """SIGTERM process group *pgid*, then SIGKILL what is left of it
