@@ -213,10 +213,8 @@ moves every release key, and no input hash.
 Releases published before keys existed are tagged
 `<target>-<arch>-<kver>[-<variant>]`.  Fetch reads both kinds, and
 those old releases are never pruned or replaced: they are what an ltvm
-older than keyed tags fetches.  An ecosystem release's tag is always
-derived from its kernel and key; `--tag` names `--image` releases
-only, and must start with `bootable-` and name no release holding an
-ecosystem manifest.  A tag given by hand could carry a key the
+older than keyed tags fetches.  A release's tag is always derived from
+its kernel and key.  A tag given by hand could carry a key the
 artifacts were not built with, or be an unprefixed one, which older
 ltvm would fetch and could not load the container archive of.
 
@@ -284,8 +282,7 @@ Publish refuses:
 `--dry-run` shows the tag, runs these checks, including that the
 Lustre snapshot, or the `--lustre-tree` staging, is there, and says
 whether the release would be public or a draft, and what a public one would prune,
-without packaging, uploading or deleting anything; with `--image` it
-shows the bootable release's tag.
+without packaging, uploading or deleting anything.
 
 Before publish changes any asset of a release, new or existing, draft
 or public, it rewrites the release's notes without their last line,
@@ -389,9 +386,9 @@ whose version moved (a new minor update of the same declared kernel)
 is the same declared kernel.  Drafts are never pruned, nor are
 old-scheme releases, releases whose notes do not name their contents
 or that hold more than one manifest, or anything outside the target's
-releases (bootable images, QEMU builds).  Each release is listed as
-deleted or kept, with the reason.  A failed upload prunes nothing, and
-a failed delete is a warning.  `--no-prune` skips it.
+releases (QEMU builds).  Each release is listed as deleted or kept,
+with the reason.  A failed upload prunes nothing, and a failed delete
+is a warning.  `--no-prune` skips it.
 
 A checkout further back on the default branch may still publish and
 promote, but does not prune, and says so: its releases are not what

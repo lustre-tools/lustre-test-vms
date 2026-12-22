@@ -1001,8 +1001,6 @@ def cmd_target_export(args: argparse.Namespace) -> int:
     if args.output:
         out = Path(args.output).expanduser().resolve()
     else:
-        # gce assets get their own stem so they don't collide with the
-        # bootable-<kernel>.qcow2 that `target publish --image` looks for.
         stem = "gce" if fmt == "gce" else "bootable"
         out = tc.image_output_dir(kernel) / f"{stem}-{kernel_name}.{ext}"
 

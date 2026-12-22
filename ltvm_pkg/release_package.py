@@ -15,15 +15,6 @@ Assets per (target, arch, kernel, variant):
   image-<target>-<arch>-<kver>[-<variant>].tar.zst  # base.ext4 + meta
   lustre-<target>-<arch>-<kver>[-<variant>].tar.zst # optional (may be absent)
 
-Plus, optionally and via a *separate* command (``ltvm target publish
---image``), a self-contained bootable qcow2:
-
-  bootable-<target>-<arch>-<kver>[-<variant>].qcow2.zst
-
-The bootable asset is not referenced by the manifest: it's a
-self-service artifact for users who just want to boot the thing
-without ltvm's VM runtime.
-
 ``key`` composition -- variant suffix is ``-<variant>`` for non-base,
 empty string for base so pre-variant tags read naturally.  Kernel
 assets deliberately omit the variant suffix because the kernel is
@@ -210,14 +201,6 @@ def _zfs_asset_name(target: str, arch: str, kver: str, zfs_version: str) -> str:
     # one kernel and a fetcher must get the one its Lustre was built
     # against.
     return f"zfs-{target}-{arch}-{kver}-{zfs_version}.tar.zst"
-
-
-def _bootable_asset_name(
-    target: str, arch: str, kver: str, variant: str, ext: str = "qcow2"
-) -> str:
-    return (
-        f"bootable-{target}-{arch}-{kver}{_variant_suffix(variant)}.{ext}.zst"
-    )
 
 
 def _manifest_name(target: str, arch: str, kver: str, variant: str) -> str:
@@ -577,34 +560,6 @@ def _forget_other_kernel_build(
             f"kernel build.",
             file=sys.stderr,
         )
-
-
-def _zstd_file(src: Path, dst: Path) -> None:
-    """Compress a single file (not a directory) to ``dst``.zst.
-    Used for the bootable qcow2 asset where wrapping a qcow2 in a
-    tar would add no structure and just slow things down."""
-    _check_zstd()
-    subprocess.run(
-        [
-            "zstd",
-            f"-{ZSTD_LEVEL}",
-            f"-T{ZSTD_THREADS}",
-            f"--long={ZSTD_LONG}",
-            "-f",
-            "-o",
-            str(dst),
-            str(src),
-        ],
-        check=True,
-    )
-
-
-def _unzstd_file(src: Path, dst: Path) -> None:
-    _check_zstd()
-    subprocess.run(
-        ["zstd", "-d", "-f", "-o", str(dst), str(src)],
-        check=True,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1124,10 +1079,7 @@ def package_target(
       3. Write a JSON manifest tying the assets together with sha256s
          so ``fetch_target`` can verify downloads.
 
-    Returns a dict of ``{kind: path}`` including the manifest.  The
-    ``bootable`` asset is emitted by the separate ``package_bootable``
-    function because it's a standalone artifact, not part of the
-    ecosystem package.
+    Returns a dict of ``{kind: path}`` including the manifest.
     """
     _check_zstd()
     output_dir = Path(output_dir)
@@ -1417,86 +1369,6 @@ def package_target(
     print(f"    Total published size: {total_mb:.0f} MB")
 
     return assets
-
-
-# ---------------------------------------------------------------------------
-# Bootable asset (standalone, not part of the ecosystem manifest)
-# ---------------------------------------------------------------------------
-
-
-def package_bootable(
-    target_name: str,
-    output_dir: str | Path,
-    kernel: str | None = None,
-    dest_dir: str | Path | None = None,
-    arch: str = "x86_64",
-    variant: str = DEFAULT_VARIANT,
-    qcow2_path: str | Path | None = None,
-) -> Path:
-    """Compress a pre-built bootable qcow2 into a publishable asset.
-
-    Caller is responsible for producing the qcow2 via
-    ``ltvm target export`` first; this function only compresses +
-    names the result so it uploads cleanly to a GitHub release.
-
-    The bootable asset is deliberately *not* referenced from
-    manifest-<...>.json.  It is a self-contained boot artifact for
-    end-users who don't want the whole ltvm ecosystem.
-    """
-    _check_zstd()
-    output_dir = Path(output_dir)
-    kernel_name, kernel_dir = _resolve_kernel(
-        output_dir, kernel, _declared_default_kernel(target_name, arch, variant)
-    )
-    paths = _variant_paths(output_dir, kernel_name, variant)
-
-    if qcow2_path is None:
-        qcow2_path = paths["image_dir"] / f"bootable-{kernel_name}.qcow2"
-    qcow2_path = Path(qcow2_path)
-    if not qcow2_path.exists():
-        v_hint = "" if variant == DEFAULT_VARIANT else f" --variant {variant}"
-        raise FileNotFoundError(
-            f"bootable qcow2 not found at {qcow2_path}.\n"
-            f"  Run: ltvm target export {target_name}{v_hint} --format qcow2"
-        )
-
-    kmeta = load_meta_safe(kernel_dir / "meta.json")
-    if kmeta is None:
-        raise RuntimeError(
-            f"kernel meta.json missing at {kernel_dir / 'meta.json'}"
-        )
-    require_kernel_meta(kmeta, kernel_dir / "meta.json")
-    kver = kmeta["kernel_version"]
-
-    ext = qcow2_path.suffix.lstrip(".") or "qcow2"
-
-    if dest_dir is None:
-        dest_dir = (
-            output_dir.parent.parent
-            / "publish"
-            / f"{target_name}-{arch}-{variant}-bootable"
-        )
-    dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    out = dest_dir / _bootable_asset_name(
-        target_name, arch, kver, variant, ext=ext
-    )
-    print(f"  [bootable]  {out.name}")
-    _zstd_file(qcow2_path, out)
-    size_mb = out.stat().st_size / (1024 * 1024)
-    print(
-        f"    Compressed: {size_mb:.0f} MB "
-        f"(from {qcow2_path.stat().st_size / (1024 * 1024):.0f} MB)"
-    )
-    if out.stat().st_size > 2 * 1024 * 1024 * 1024:
-        print(
-            f"  WARNING: {out.name} is larger than GitHub's 2 GiB asset "
-            f"cap; publish will fail.  Consider re-building with a "
-            f"smaller image or splitting.",
-            file=sys.stderr,
-        )
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1968,61 +1840,3 @@ def fetch_target(
     print(f"    Loaded image {ref} as {container_tag}")
 
     return target_dir
-
-
-def fetch_bootable(
-    target_name: str,
-    asset_url: str,
-    output_base: str | Path,
-    arch: str = "x86_64",
-    variant: str = DEFAULT_VARIANT,
-    expected_sha256: str | None = None,
-) -> Path:
-    """Download and decompress a single bootable qcow2 asset.
-
-    Unlike ``fetch_target`` this does NOT load any builder container,
-    touch the kernel/modules tree, or require the rest of the ltvm
-    ecosystem.  It's the "just give me a bootable disk" path.
-    """
-    output_base = Path(output_base)
-    # Land the decompressed qcow2 under the per-kernel image dir so a
-    # subsequent `ltvm create --variant <v>` can find it.  We don't know
-    # the kernel name from the asset alone -- the file name encodes it,
-    # so parse it back out.
-    name = asset_url.rsplit("/", 1)[-1]
-    if not name.endswith(".zst"):
-        raise ValueError(f"bootable URL should end in .zst: {asset_url}")
-    decompressed_name = name[: -len(".zst")]
-    # Parse kver out of the asset name.
-    # bootable-<target>-<arch>-<kver>[-<variant>].<ext>
-    parts = decompressed_name.split("-")
-    if len(parts) < 4 or parts[0] != "bootable":
-        raise ValueError(
-            f"cannot parse bootable asset name: {decompressed_name!r}"
-        )
-
-    # We don't need the kver to DECOMPRESS -- just save alongside the
-    # target's output dir so users have a predictable path.
-    target_dir = output_base / target_name / arch
-    target_dir.mkdir(parents=True, exist_ok=True)
-    out_dir = target_dir / "bootable"
-    out_dir.mkdir(exist_ok=True)
-    dst = out_dir / decompressed_name
-
-    print(f"  Fetching bootable asset from {asset_url}...")
-    with tempfile.NamedTemporaryFile(suffix=".zst", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
-        _download(asset_url, tmp_path)
-        if expected_sha256 is not None:
-            _expect_sha256(tmp_path, expected_sha256)
-        _unzstd_file(tmp_path, dst)
-    finally:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-
-    size_mb = dst.stat().st_size / (1024 * 1024)
-    print(f"    Decompressed: {dst} ({size_mb:.0f} MB)")
-    return dst

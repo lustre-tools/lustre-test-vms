@@ -169,7 +169,7 @@ def published_builds(
     groups: dict[tuple[str, str], list[tuple[dict[str, Any], str]]] = {}
     for rel in selectable(releases):
         # The notes, or else the manifest, name the target, arch and
-        # kernel; the tag is whatever publish was given (`--tag`).
+        # kernel; the tag may be any: older publishes took a `--tag`.
         tag = rel.get("tag_name", "")
         named = Publisher.of(rel).identity()
         # One manifest per release, as fetch requires: notes name one
