@@ -109,6 +109,8 @@ if [[ $name != - ]]; then
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
+# A power cut must not lose the key the host is about to pin.
+sync -f /etc
 start_ssh
 printf 'HOSTKEY ' >&3
 cat /etc/ssh/ssh_host_ed25519_key.pub >&3

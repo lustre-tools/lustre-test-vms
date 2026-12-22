@@ -19,10 +19,38 @@ _MAX_FRAME = 1 << 17
 _MAX_BACKLOG = 1 << 20
 
 
+def _answers(path: Path) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.1)
+            probe.connect(str(path))
+        return True
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        return False
+
+
+@contextlib.contextmanager
+def rejoin(path: Path) -> Iterator[Path]:
+    """The network at *path*, made again if it ended with its last node."""
+    if _answers(path):
+        yield path
+        return
+    path.unlink(missing_ok=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with _serve(path):
+        yield path
+
+
 @contextlib.contextmanager
 def network() -> Iterator[Path]:
-    directory = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS))
-    path = directory / "s"
+    path = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS)) / "s"
+    with _serve(path):
+        yield path
+
+
+@contextlib.contextmanager
+def _serve(path: Path) -> Iterator[None]:
+    directory = path.parent
     read_fd, lease = os.pipe()
     try:
         process = subprocess.Popen(
@@ -43,20 +71,15 @@ def network() -> Iterator[Path]:
     try:
         deadline = time.monotonic() + 5
         while True:
-            try:
-                with socket.socket(socket.AF_UNIX) as probe:
-                    probe.settimeout(0.1)
-                    probe.connect(str(path))
+            if _answers(path):
                 break
-            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
-                pass
             if process.poll() is not None or time.monotonic() >= deadline:
                 if process.poll() is not None:
                     path.unlink(missing_ok=True)
                     directory.rmdir()
                 raise RuntimeError("could not start the fork network")
             time.sleep(0.05)
-        yield path
+        yield
     finally:
         # The helper stays while either the launcher or at least one QEMU
         # has a connection, including when the queue stops for --resume.

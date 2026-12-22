@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -28,6 +29,7 @@ from typing import Any, NoReturn
 
 from . import (
     bridge_addresses,
+    fork_net,
     guest_reclaim,
     host_dump,
     host_ksm,
@@ -1917,8 +1919,6 @@ def launch_qemu(
     starts it paused, waiting for a memory snapshot to be loaded
     (mem_snapshot).
     """
-    if vm.fork_mb and not incoming:
-        die(f"{vm.name}: a fork worker can only start from its template")
     if is_running(vm):
         print(f"VM '{vm.name}' is already running", file=sys.stderr)
         return
@@ -1940,6 +1940,11 @@ def launch_qemu(
             ensure_socket_vmnet_running()
         except RuntimeError as e:
             die(str(e))
+
+    if vm.fork_mb and not incoming:
+        # Nothing of the template's RAM is left to share.
+        vm.fork_mb = vm.mem
+        vm._update_fields({"FORK_MB": str(vm.fork_mb)})
 
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
@@ -1973,7 +1978,12 @@ def launch_qemu(
                     if held_for:
                         launch_waits.note(vm.name, None)
                         held_for = None
-                    _start_qemu(vm, incoming=incoming)
+                    with (
+                        fork_net.rejoin(Path(vm.fork_network))
+                        if vm.fork_network and vm.fork_mb and not incoming
+                        else contextlib.nullcontext()
+                    ):
+                        _start_qemu(vm, incoming=incoming)
                     return
             if reason != held_for:
                 launch_waits.note(vm.name, reason)
@@ -2679,11 +2689,17 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     qemu_args += page_reporting.qemu_args(vm)
     if vm.fork_ram:
         vm.identity_path.unlink(missing_ok=True)
-        backend = (
-            f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-            f"mem-path={vm.fork_ram.replace(',', ',,')},merge=off,"
-        )
-        backend += "share=off,readonly=on,rom=off" if incoming else "share=on"
+        if vm.fork_mb and not incoming:
+            # Never the template's file, which a boot would write to.
+            backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
+        else:
+            backend = (
+                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+                f"mem-path={vm.fork_ram.replace(',', ',,')},merge=off,"
+            )
+            backend += (
+                "share=off,readonly=on,rom=off" if incoming else "share=on"
+            )
         qemu_args += [
             "-object",
             backend,

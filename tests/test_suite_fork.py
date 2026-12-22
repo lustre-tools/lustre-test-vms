@@ -841,6 +841,36 @@ def test_private_cluster_segments_forward_only_to_their_members(
     assert not second.exists()
 
 
+def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    packet = (64).to_bytes(4, "big") + bytes(range(64))
+
+    def gone():
+        for _ in range(100):
+            if not lan.exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    with fork_net.network() as lan:
+        pass
+    assert gone()
+    with (
+        socket.socket(socket.AF_UNIX) as a,
+        socket.socket(socket.AF_UNIX) as b,
+    ):
+        with fork_net.rejoin(lan) as path:
+            assert path == lan
+            a.connect(str(lan))
+        # The next node to start joins the first.
+        with fork_net.rejoin(lan):
+            b.connect(str(lan))
+        a.settimeout(2)
+        b.sendall(packet)
+        assert a.makefile("rb").read(len(packet)) == packet
+    assert gone()
+
+
 @pytest.mark.parametrize("failure", ["quiesce", "save", "cancel", "publish"])
 def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
     partial, final = tmp_path / "partial", tmp_path / "ready"
