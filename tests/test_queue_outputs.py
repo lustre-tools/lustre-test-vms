@@ -13,9 +13,12 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    guest_reclaim,
     host_capacity,
     mem_packing,
     mem_pool,
+    mem_watch,
+    qemu_run,
     queue_share,
     suite_shape,
 )
@@ -409,6 +412,36 @@ class TestCapacity:
             0.85 * 32 - (8 - 2 * 0.72), 1
         )
         host_capacity.print_report(r)
+
+    @pytest.mark.parametrize("reclaim", [True, False])
+    def test_report_counts_a_new_guest_as_admission_does(
+        self, reclaim: bool
+    ) -> None:
+        live = qemu_run.LiveMemory(40000)
+        with (
+            patch.object(mem_packing, "settings", return_value=P),
+            patch.object(qemu_run, "live_memory", return_value=live),
+            patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
+            patch.object(mem_packing, "cpu_busy", return_value=None),
+            patch.object(mem_packing, "host_cpus", return_value=1000),
+            patch.object(
+                qemu_run, "pooled_inputs", return_value=([], [], True)
+            ),
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
+            patch.object(qemu_run, "_running_vms", return_value=[]),
+            patch.object(mem_pool, "ksm_counters", return_value={"run": 1}),
+            patch.object(mem_watch, "evictable", return_value=True),
+            patch.object(guest_reclaim, "expected", return_value=reclaim),
+        ):
+            n = host_capacity.report(mem=2048)["admit_now"]["queue_single"]
+
+            def admits(count: int) -> bool:
+                pool, _ = qemu_run.pooled_room(
+                    [2048] * count, False, "", P, live, reclaim=reclaim
+                )
+                return pool.fits
+
+            assert admits(n) and not admits(n + 1)
 
     def test_not_pooled(self) -> None:
         with patch.object(mem_packing, "settings", return_value=None):
