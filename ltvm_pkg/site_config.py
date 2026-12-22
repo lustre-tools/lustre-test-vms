@@ -32,3 +32,14 @@ def load(
     except UnicodeDecodeError as e:
         raise configparser.Error(str(e)) from e
     return parser
+
+
+def leave_reason(key: str) -> str | None:
+    """Why ltvm must not change the host's *key*, or None if it may: the
+    file says ``[host] key = leave``, or does not parse and may say so."""
+    try:
+        if load().get("host", key, fallback="").strip() != "leave":
+            return None
+    except configparser.Error as e:
+        return f"{path()} does not parse: {' '.join(str(e).split())}"
+    return f"[host] {key} = leave"

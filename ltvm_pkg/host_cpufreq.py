@@ -18,7 +18,6 @@ the normal setting) are left alone: they were not measured.
 
 from __future__ import annotations
 
-import configparser
 import os
 import subprocess
 from collections import Counter
@@ -62,13 +61,11 @@ def slow_cpus() -> dict[Path, tuple[str, str]]:
 
 
 def wanted() -> bool:
-    """Whether install should set the governor here.
+    """Whether the governor here is not as install would set it.
 
     After an uninstall the CPUs stay at performance until a reboot, with
     nothing to set it at the next boot.
     """
-    if left_alone():
-        return False
     if slow_cpus():
         return True
     if TMPFILES.exists():
@@ -80,13 +77,9 @@ def wanted() -> bool:
     )
 
 
-def left_alone() -> bool:
-    """Whether /etc/ltvm.conf says ``[host] cpufreq = leave``."""
-    try:
-        parser = site_config.load()
-        return parser.get("host", "cpufreq", fallback="").strip() == "leave"
-    except configparser.Error:
-        return False
+def left_alone() -> str | None:
+    """Why /etc/ltvm.conf keeps ltvm from changing the governor, or None."""
+    return site_config.leave_reason("cpufreq")
 
 
 def _set(files: list[Path]) -> bool:
@@ -134,8 +127,8 @@ def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
         f"cpufreq governor {what}: vCPUs run at a low clock between "
         f"bursts (docs/VM_EXIT_OVERHEAD.md)"
     )
-    if left_alone():
-        return [], [f"note: {line}; left as is ([host] cpufreq = leave)"], 0
+    if why := left_alone():
+        return [], [f"note: {line}; left as is ({why})"], 0
     if not fix:
         return [f"{line}; --fix sets {WANT}"], [], 0
     ok, done = apply()

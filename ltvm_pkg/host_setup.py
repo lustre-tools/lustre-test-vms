@@ -4091,7 +4091,9 @@ def run_setup(
 
     from ltvm_pkg import host_cpufreq, site_config
 
-    if host_cpufreq.wanted():
+    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
+        log.info("cpufreq governor: left as is (%s)", why)
+    elif host_cpufreq.wanted():
         ok, done = host_cpufreq.apply()
         if ok:
             log.info(
@@ -4104,7 +4106,9 @@ def run_setup(
 
     from ltvm_pkg import host_ksm
 
-    if host_ksm.wanted():
+    if host_ksm.wanted() and (why := host_ksm.left_alone()):
+        log.info("KSM: left as is (%s)", why)
+    elif host_ksm.wanted():
         ok, done = host_ksm.apply()
         if ok:
             log.info(
