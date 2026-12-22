@@ -26,6 +26,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -3355,3 +3356,50 @@ class TestClusterSshTimeoutDefault:
         monkeypatch.setenv("LTVM_SSH_TIMEOUT", "77")
         r = _RUN_PREFIXED([sys.executable, "-c", code], "n", timeout=60)
         assert r.stdout.split()[-1] == "77"
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_llmount_json_is_all_of_stdout(
+    cleanup: bool,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--json was ignored: the script's output was all of stdout."""
+    from ltvm_pkg.cli import cluster
+
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+    args = argparse.Namespace(
+        name="co1", cleanup=cleanup, server_only=False, timeout=9, json=True
+    )
+
+    def mount(ns: argparse.Namespace) -> None:
+        print("Running the script...", flush=True)
+        subprocess.run(["echo", "script output"], check=True)
+
+    with patch("ltvm_pkg.vm_cluster.cmd_cluster_llmount", mount):
+        assert cluster.cmd_cluster_llmount(args) == 0
+    sys.stdout.flush()
+    out, err = capfd.readouterr()
+    action = "unmount" if cleanup else "mount"
+    assert json.loads(out) == {"cluster": "co1", "action": action, "rc": 0}
+    assert "script output" in err
+
+
+def test_llmount_json_error_is_all_there_is(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ltvm_pkg.cli import cluster
+    from ltvm_pkg.qemu_run import die
+
+    args = argparse.Namespace(
+        name="co1", cleanup=False, server_only=False, timeout=9, json=True
+    )
+    with patch(
+        "ltvm_pkg.vm_cluster.cmd_cluster_llmount",
+        lambda ns: die("llmount.sh failed (rc=2)"),
+    ):
+        assert cluster.cmd_cluster_llmount(args) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err) == {"error": "llmount.sh failed (rc=2)"}
