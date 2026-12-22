@@ -184,12 +184,29 @@ measurements above used it).  Connections to anything outside the
 snapshot, such as an ssh session from the host, do not survive a
 restore.
 
+### shmrdma and shmnet
+
+A device of `--shmrdma`, `--nic shmrdma` or `--nic shmnet` lives in
+shmrdmad, not in QEMU, so QEMU asks the daemon for its state while it
+saves the node, and gives it back on the restore.  The state is what is
+not in guest memory: the QPs and their connections, the CQs, the MRs
+and the daemon's positions in each ring.  A shmnet NIC has only its ring
+positions, which QEMU holds.  RDMA connections between the nodes of one
+snapshot go on where they were, with no reconnect.
+
+A loaded device waits, stopped, until its VM resumes.  Peers that resume
+first hold their sends to it, as they do for a VM that is paused.  A
+restore refuses a snapshot whose daemon wrote another state format.
+Live migration to another host stays refused by the daemon: it does not
+log the pages it writes.
+
 ### Refused, and verified
 
 Refused, each naming the node and the feature:
 
-- shmrdma devices and shmnet or shmrdma NICs: vhost-user devices whose
-  state is in shmrdmad, outside QEMU, with RAM shared with the daemon.
+- shmrdma and shmnet devices on a shmrdmad that an older ltvm started,
+  which cannot save them, and any link with a fault on it (`ltvm vm
+  link`): the fault is the daemon's and would not be rewound.
 - `--p2pmem` (ivshmem on shared memory) and passthrough NICs (vfio).
 - `--ost-pi`: QEMU saves an NVMe disk only when it has no separate
   namespace device, which protection information needs.
@@ -350,8 +367,7 @@ wall time compares with a job that formats.
 **Shapes.**  Shapes the snapshot cannot save run as without the flag,
 and the plan says which: failover pairs (a target may be on either
 node of a pair, and these never keep a mount), `--no-keep-mounted`,
-and shmrdma or shmnet NICs, passthrough NICs, `--p2pmem` and
-`--ost-pi` given through `--create-opt` or `--cluster-create-opt`.  Each
+and passthrough NICs, `--p2pmem` and `--ost-pi` given through `--create-opt` or `--cluster-create-opt`.  Each
 machine also asks `mem_snapshot.unsupported` of its nodes once made,
 and a machine refused there formats, with the reason in the log and
 the summary.

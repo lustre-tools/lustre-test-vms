@@ -315,8 +315,6 @@ def keeps_mounted(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
 # What --snapshots cannot save (mem_snapshot.unsupported), as `ltvm
 # create` options a queue passes through --create-opt.
 _SNAPSHOT_OPTS = {
-    "shmrdma": "shmrdma devices or NICs",
-    "shmnet": "shmnet NICs",
     "passthrough": "passthrough NICs",
     "--p2pmem": "--p2pmem",
     "--ost-pi": "NVMe PI disks",

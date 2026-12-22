@@ -148,6 +148,12 @@ def mapped_ram_supported(vm: VMInfo, *, qmp: Qmp = default_qmp) -> bool:
     return any(cap["capability"] == "mapped-ram" for cap in capabilities)
 
 
+def migration_blockers(vm: VMInfo, *, qmp: Qmp = default_qmp) -> list[str]:
+    """Why QEMU would refuse to save *vm*, in its own words."""
+    migration = qmp(vm, "query-migrate", None, _QMP_TIMEOUT)
+    return list(dict.fromkeys(migration.get("blocked-reasons") or []))
+
+
 def _configure_migration(
     vm: VMInfo, mapped_ram: bool, qmp: Qmp, *, saving: bool
 ) -> None:

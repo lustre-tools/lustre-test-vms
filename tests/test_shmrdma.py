@@ -3339,6 +3339,249 @@ def real_daemon(tmp_path: Path) -> Iterator[Path]:
     proc.wait(5)
 
 
+_STATE_HARNESS = r"""
+#define main shmrdmad_main
+#include "shmrdmad.c"
+#undef main
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d\n", __LINE__); \
+	fails++; } } while (0)
+
+#define MEM	(1 << 20)
+#define GPA	0x40000000ull
+static uint8_t mem[2][MEM] __attribute__((aligned(4096)));
+
+static struct vdev *mkdev(int id, uint8_t *m, uint64_t uaddr)
+{
+	struct vdev *d = calloc(1, sizeof(*d));
+
+	d->id = id;
+	d->kind = KIND_RDMA;
+	for (int i = 0; i < MAX_VQS; i++)
+		d->vq[i].kickfd = d->vq[i].callfd = -1;
+	plat_spin_init(&d->log_lock);
+	plat_spin_init(&d->evq_lock);
+	d->next = g_devs;
+	g_devs = d;
+	d->nmap = 1;
+	d->map[0].gpa = GPA;
+	d->map[0].size = MEM;
+	d->map[0].uaddr = uaddr;
+	d->map[0].hva = m;
+	return d;
+}
+
+static struct ring mkring(uint8_t *m, uint32_t entries, uint32_t esz, int pg)
+{
+	struct ring r = { .entries = entries, .esz = esz };
+
+	r.npages = (entries * esz + 4095) / 4096;
+	r.pages = calloc(r.npages, sizeof(*r.pages));
+	/* not in order, as a guest's pages are not */
+	for (uint32_t i = 0; i < r.npages; i++)
+		r.pages[i] = m + 4096ul * (pg + r.npages - 1 - i);
+	return r;
+}
+
+/* a stopped device with every kind of object */
+static struct vdev *mkfull(uint8_t *m)
+{
+	struct vdev *d = mkdev(1, m, 0x7000000);
+	struct cq *cq = calloc(1, sizeof(*cq));
+	struct qp *qp = calloc(1, sizeof(*qp));
+	struct mr *mr = calloc(1, sizeof(*mr));
+
+	d->shared = (void *)m;
+	d->eq = (void *)(m + 4096);
+	d->eq_entries = 64;
+	d->eq_prod = 77;
+	d->quiet_errs = d->irq_pending = true;
+	d->gid_valid[2] = true;
+	memset(d->gids[2], 0xab, 16);
+	plat_spin_init(&cq->lock);
+	cq->dev = d;
+	cq->cqn = 3;
+	cq->rec = (void *)(m + 8192);
+	cq->ring = mkring(m, 512, sizeof(struct shmrdma_cqe), 8);
+	cq->prod = 0xfffffff0u;
+	d->cqs[3] = cq;
+	plat_spin_init(&qp->rq_lock);
+	qp->dev = d;
+	qp->qpn = 5;
+	qp->type = SHMRDMA_QPT_RC;
+	qp->state = QPS_RTS;
+	qp->scq = qp->rcq = cq;
+	qp->rec = (void *)(m + 12288);
+	qp->sq = mkring(m, 64, 256, 32);
+	qp->rq = mkring(m, 128, 64, 48);
+	qp->sq_cons = 9;
+	qp->rq_cons = 11;
+	qp->dqpn = 6;
+	qp->timeout_known = true;
+	qp->timeout = 14;
+	qp->retry_cnt = 7;
+	qp->user = true;
+	memset(qp->dgid, 0xcd, 16);
+	d->qps[5] = qp;
+	d->ring_pages = cq->ring.npages + qp->sq.npages + qp->rq.npages;
+	d->mrs = calloc(SHMRDMA_MAX_MR, sizeof(*d->mrs));
+	mr->key = 4 << 8 | 0x5a;
+	mr->iova = 0x123000;
+	mr->length = 3 * 4096;
+	mr->page_shift = 12;
+	mr->npages = 3;
+	mr->cap = 8;
+	mr->valid = true;
+	mr->pages = calloc(8, 8);
+	for (int i = 0; i < 3; i++)
+		mr->pages[i] = GPA + 4096ull * (60 + i);
+	d->mr_pages = 8;
+	d->mrs[4] = mr;
+	d->vq[0] = (struct vq){ .num = 64, .last_avail = 21,
+		.desc_ua = 0x7000000 + 0x90000, .avail_ua = 0x7000000 + 0x91000,
+		.used_ua = 0x7000000 + 0x92000, .kickfd = -1, .callfd = -1 };
+	d->initialized = true;
+	dev_stop(d, &d->vq[0]);
+	return d;
+}
+
+static uint8_t *copy(const struct st_buf *b, size_t len)
+{
+	uint8_t *p = malloc(len ? len : 1);
+
+	memcpy(p, b->p, len);
+	return p;
+}
+
+int main(void)
+{
+	struct st_buf b = {0}, b2 = {0}, b3 = {0};
+	struct vdev *a, *n;
+
+	g_nworkers = 1;
+	g_workers = calloc(1, sizeof(*g_workers));
+	pthread_mutex_init(&g_workers[0].mtx, NULL);
+	a = mkfull(mem[0]);
+	a->stopped = false;
+	CHECK(state_save(a, &b));	/* never of a running device */
+	free(b.p);
+	b = (struct st_buf){0};
+	a->stopped = true;
+	CHECK(!state_save(a, &b));
+
+	/* the same GID cannot be on two devices */
+	n = mkdev(2, mem[1], 0x9000000);
+	n->nmap = 0;
+	CHECK(state_load(n, copy(&b, b.len), b.len));
+	CHECK(!n->initialized && !n->qps[5] && !n->mr_pages);
+	a->dead = true;
+
+	CHECK(!state_load(n, copy(&b, b.len), b.len));
+	CHECK(n->initialized && n->stopped && n->qps[5] && !n->qps[5]->rec);
+	CHECK(dev_has_gid(n, a->gids[2]));
+	dev_resume(n);			/* no memory yet */
+	CHECK(n->stopped);
+	CHECK(!state_save(n, &b2));	/* saved again before it ran */
+	CHECK(b2.len == b.len && !memcmp(b.p, b2.p, b.len));
+
+	n->nmap = 1;
+	CHECK(!state_map(n));
+	CHECK(!n->loaded && n->stopped);
+	CHECK((uint8_t *)n->shared == mem[1]);
+	CHECK((uint8_t *)n->qps[5]->rec == mem[1] + 12288);
+	CHECK(n->qps[5]->sq.pages[0] == mem[1] + 4096 * 35);
+	CHECK(n->cqs[3]->ring.esz == sizeof(struct shmrdma_cqe));
+	CHECK(n->cqs[3]->prod == 0xfffffff0u && n->eq_prod == 77);
+	CHECK(n->mrs[4]->pages[2] == GPA + 4096ull * 62);
+	CHECK(n->ring_pages == a->ring_pages && n->mr_pages == 8);
+	CHECK(n->vq[0].mark && n->vq[0].mark_desc == 0x9000000 + 0x90000);
+	CHECK(n->qps[5]->w == &g_workers[0] && g_workers[0].nqps == 1);
+	CHECK(!state_save(n, &b3));
+	CHECK(b3.len == b.len && !memcmp(b.p, b3.p, b.len));
+
+	/* its rings come back as they were: kept; otherwise dropped */
+	struct vq q = n->vq[0];
+
+	q.num = q.mark_num;
+	q.last_avail = q.mark_base;
+	q.desc_ua = q.mark_desc;
+	q.avail_ua = q.mark_avail;
+	q.used_ua = q.mark_used;
+	dev_restart(n, &q);
+	CHECK(n->initialized);
+	q.last_avail++;
+	dev_restart(n, &q);
+	CHECK(!n->initialized && !g_workers[0].nqps && !n->ring_pages);
+
+	/* a guest smaller than the saved one */
+	CHECK(!state_load(n, copy(&b, b.len), b.len));
+	n->map[0].size = 16384;
+	CHECK(state_map(n));
+	CHECK(!n->initialized && !n->loaded && !g_workers[0].nqps);
+	n->map[0].size = MEM;
+
+	/* damage never crashes the daemon, which serves other VMs */
+	for (size_t len = 0; len < b.len; len += 1 + len / 64)
+		CHECK(state_load(n, copy(&b, len), len));
+	srand(1);
+	for (int it = 0; it < 1500; it++) {
+		uint8_t *p = copy(&b, b.len);
+
+		for (int k = rand() % 4; k >= 0; k--)
+			p[rand() % b.len] = rand();
+		if (!state_load(n, p, b.len) && n->loaded)
+			state_map(n);
+		dev_reset_state(n);
+		CHECK(!g_workers[0].nqps && !n->ring_pages && !n->nold);
+	}
+
+	/* a device whose driver never came up has nothing to save */
+	struct st_buf e = {0};
+
+	CHECK(!state_save(n, &e));
+	CHECK(!state_load(n, copy(&e, e.len), e.len));
+	CHECK(!n->initialized && !n->stopped);
+	printf("fails=%d\n", fails);
+	return fails != 0;
+}
+"""
+
+
+def test_device_state_round_trip(tmp_path: Path) -> None:
+    """What a memory snapshot keeps of an RDMA device, in C."""
+    cc = _cc()
+    if cc is None:
+        pytest.skip("no C compiler")
+    src = tmp_path / "state.c"
+    src.write_text(_STATE_HARNESS)
+    exe = tmp_path / "state"
+    cmd = [
+        cc,
+        "-O1",
+        "-g",
+        "-pthread",
+        "-Wno-unused-function",
+        "-I",
+        str(shmrdma.SRC_DIR / "daemon"),
+        "-o",
+        str(exe),
+        str(src),
+    ]
+    san = [*cmd, "-fsanitize=address,undefined", "-fno-sanitize-recover"]
+    r = subprocess.run(san, capture_output=True, text=True)
+    if r.returncode:  # no sanitizer runtime here
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run(
+        [str(exe)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"},
+    )
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+
+
 def test_daemon_link_rules(real_daemon: Path) -> None:
     from ltvm_pkg import shmlink
 

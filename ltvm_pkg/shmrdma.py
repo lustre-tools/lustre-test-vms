@@ -62,6 +62,9 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "shmrdma"
 _LINUX = sys.platform.startswith("linux")
 SHARED_RAM_BACKEND = "memory-backend-memfd" if _LINUX else "memory-backend-shm"
 
+# The layout of the device state shmrdmad saves for a memory snapshot
+# (ST_FORMAT in state.c).
+STATE_FORMAT = 1
 _DAEMON_FILES = (
     "daemon/shmrdmad.c",
     "daemon/plat.h",
@@ -69,6 +72,7 @@ _DAEMON_FILES = (
     "daemon/plat_macos.h",
     "daemon/shmnet.c",
     "daemon/fault.c",
+    "daemon/state.c",
     "include/shmrdma_abi.h",
 )
 KMOD_FILES = (
