@@ -1368,12 +1368,13 @@ Three ways to turn it off, in precedence order:
 
 | | scope |
 |---|---|
-| `LTVM_TELEMETRY=0` in the environment | one command or one CI job |
+| `LTVM_TELEMETRY=0` (or `off`, `no`, `false`) in the environment | one command or one CI job |
 | `/etc/ltvm.conf` with `[telemetry]` / `enabled = false` | every user on the host |
 | `ltvm telemetry off` | you |
 
 The site-wide file can only ever disable, and a user cannot override
-it -- an opt-out someone could silently undo would not be one.
+it -- an opt-out someone could silently undo would not be one. If the
+file cannot be read or parsed, telemetry is off.
 
 The first check-in goes out on the first run, alongside the notice.
 
