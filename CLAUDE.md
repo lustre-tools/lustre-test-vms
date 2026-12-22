@@ -292,6 +292,13 @@ kernel and any variant-pinned kernel.  Preserved even with
 Distinct from `ltvm target clean`, which wipes a single
 target's whole arch dir in one shot.
 
+It also offers what a killed `target fetch` had unpacked
+(`.ltvm-fetch-*`, several GB), but only while it can hold
+that target's fetch lock (`artifacts/.fetch-<target>-<arch>.lock`),
+so a running fetch keeps its own; it lists those it leaves and why.
+An image an older ltvm was unpacking (`artifacts/.ltvm-fetch-image-*`)
+has no lock: a full scan offers it a day after its last write.
+
 A scan of every target also offers the dead ltvm podman
 images (`podman_gc.dead_tags`): an image build's `-final`
 stage, and tags no target, arch or variant in targets.yaml
