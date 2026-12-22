@@ -43,8 +43,8 @@ from typing import Any
 
 import pytest
 
-# The conftest stubs create's machine type; bound here, before any test.
-from ltvm_pkg.qemu_run import newest_machine
+# The conftest stubs both; bound here, before any test.
+from ltvm_pkg.qemu_run import machine_types, newest_machine
 from tests.conftest import _returns, fake_ext4
 
 REPO = Path(__file__).resolve().parent.parent
@@ -909,6 +909,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     """Build the simulated host under *root* and point ltvm at it."""
     _import_everything()
     from ltvm_pkg import (
+        bridge_addresses,
         cluster_failover,
         host_dump,
         host_setup,
@@ -956,6 +957,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(vm_net, "_IP_LOCK_PATH", host.vm_dir / ".ip-alloc.lock")
     mp.setattr(vm_net, "_HOSTS_LOCK_PATH", host.vm_dir / ".hosts.lock")
     mp.setattr(rootless, "HOSTS_DIR", host.vm_dir / "hosts.d")
+    # A VM outside the host's default directory gets a MAC made from its path.
+    mp.setattr(bridge_addresses, "HOST_STATE", host.vm_dir)
     mp.setattr(vm_claim, "VM_DIR", host.vm_dir)
     mp.setenv("LTVM_SNAPSHOT_DIR", str(root / "snapshots"))
 
@@ -984,6 +987,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     )
     mp.setattr(vm_state, "_nested_kvm_on_apple", _returns(kind.nested_apple))
     _everywhere(mp, "newest_machine", newest_machine)
+    mp.setattr(qemu_run, "machine_types", machine_types.__wrapped__)
     mp.setattr(qemu_run, "hvf_el2_supported", _returns(kind.hvf_el2))
     mp.setattr(qemu_run, "qemu_supports_hvf_vgic", _returns(True))
     mp.setattr(
@@ -1070,6 +1074,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     clock = _Proxy(
         time,
         time=_returns(CLOCK),
+        time_ns=_returns(CLOCK * 10**9),
         monotonic=lambda: elapsed[0],
         sleep=sleep,
     )
