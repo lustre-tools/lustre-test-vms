@@ -2666,21 +2666,41 @@ def cmd_destroy(args: argparse.Namespace) -> None:
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
+    from .cli.util import _stdout_to_stderr
+
     # cli.py parser positional is 'vm'; older call sites used 'name'
     name = getattr(args, "vm", None) or args.name
+    use_json = bool(getattr(args, "json", False))
+    with _stdout_to_stderr(use_json):
+        rc = _llmount(args, name, use_json)
+    if use_json:
+        action = "unmount" if getattr(args, "cleanup", False) else "mount"
+        print(json.dumps({"vm": name, "action": action, "rc": rc}))
+    sys.exit(rc)
+
+
+def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
+    from .cli.util import _claim_error, _emit_error
+
     timeout = getattr(args, "timeout", 300)
     cleanup = getattr(args, "cleanup", False)
 
     try:
         vm = VMInfo.load(name)
     except VMNotFound:
-        print(f"error: VM '{name}' not found", file=sys.stderr)
-        sys.exit(EXIT_NOT_FOUND)
-    vm_claim.require(name, "unmount" if cleanup else "mount")
+        sys.exit(
+            _emit_error(f"VM '{name}' not found", use_json, code=EXIT_NOT_FOUND)
+        )
+    err = _claim_error([name], "unmount" if cleanup else "mount", use_json)
+    if err is not None:
+        sys.exit(err)
 
     if not is_running(vm):
-        print(f"error: VM '{name}' not running", file=sys.stderr)
-        sys.exit(EXIT_UNREACHABLE)
+        sys.exit(
+            _emit_error(
+                f"VM '{name}' not running", use_json, code=EXIT_UNREACHABLE
+            )
+        )
 
     # Debian targets put Lustre under /usr/lib, RHEL under /usr/lib64.
     # Resolve from the VM's recorded os_id; fall back to rhel with a
@@ -2709,8 +2729,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
             if uses_own_lnet(vm):
                 configure_single_lnet(vm.ssh_host, os_family=os_family)
         except (RuntimeError, subprocess.TimeoutExpired) as e:
-            print(f"error: {e}", file=sys.stderr)
-            sys.exit(EXIT_ERROR)
+            sys.exit(_emit_error(str(e), use_json))
         # The cleanup deploy-lustre --mount runs: llmount.sh alone cannot
         # reformat disks a mounted Lustre's dm-flakey maps still hold.
         command = (
@@ -2721,20 +2740,23 @@ def cmd_llmount(args: argparse.Namespace) -> None:
     try:
         r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=sys.stdout)
     except subprocess.TimeoutExpired:
-        print(f"error: timeout after {timeout}s", file=sys.stderr)
-        sys.exit(EXIT_TIMEOUT)
+        sys.exit(
+            _emit_error(
+                f"timeout after {timeout}s", use_json, code=EXIT_TIMEOUT
+            )
+        )
     if not cleanup and r.returncode == 0 and vm.ost_pi:
         from . import nvme_pi
 
         try:
             print(nvme_pi.verify_mount(vm.ssh_host, libdir))
         except (RuntimeError, subprocess.TimeoutExpired) as e:
-            die(str(e))
+            sys.exit(_emit_error(str(e), use_json))
     if not cleanup and r.returncode == 0:
         from .deploy import drop_page_cache
 
         drop_page_cache({name: vm.ssh_host})
-    sys.exit(r.returncode)
+    return r.returncode
 
 
 # ── info + observability ─────────────────────────────────
