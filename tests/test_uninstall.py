@@ -9,6 +9,7 @@ tmp_path, and a bare ``subprocess.run`` from the module fails the test.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -864,6 +865,96 @@ def test_images_removed_without_force(
         ["podman", "rmi", "ltvm-build-a"],
         ["podman", "volume", "rm", "ltvm-kernel-x"],
     ]
+
+
+def test_images_stay_while_a_podman_build_runs(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ltvm_pkg import podman_store
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(
+        host_uninstall.subprocess, "run", lambda cmd, **kw: ran.append(cmd)
+    )
+    s = Survey(macos=False, podman_tags=["ltvm-build-a"])
+    with (
+        podman_store.building(),
+        pytest.raises(RuntimeError, match="is building"),
+    ):
+        host_uninstall._remove_podman_images(s, Choices(podman_images=True))
+    assert ran == []
+
+
+OLD_IMAGE = "ab" * 32
+
+
+def _uninstall_with_one_left(
+    monkeypatch: pytest.MonkeyPatch, choices: Choices, refuse: bool = False
+) -> tuple[Survey, list[tuple[str, ...]], str]:
+    """Survey and run the two podman and state steps on a host whose only
+    image of ltvm's is one that a rebuild left behind."""
+    from ltvm_pkg import build_volumes, podman_gc, podman_store
+
+    ran: list[tuple[str, ...]] = []
+
+    def podman(*args: str) -> str | None:
+        ran.append(args)
+        if args[:2] == ("image", "inspect"):
+            return json.dumps([{"Id": OLD_IMAGE, "RepoTags": [], "Size": 7}])
+        if args[0] == "rmi" and refuse:
+            return None
+        return "[]" if args[0] == "images" else ""
+
+    monkeypatch.setattr(podman_gc, "_podman", podman)
+    monkeypatch.setattr(build_volumes, "list_volumes", lambda: [])
+    monkeypatch.setattr(host_uninstall.shutil, "which", lambda _c: "/podman")
+    podman_store.update_pending(add=[OLD_IMAGE])
+    s = Survey(macos=False)
+    host_uninstall._survey_podman(s)
+    did = dict(host_uninstall.steps(s, choices))
+    said = ""
+    try:
+        did["podman images"]()
+    except RuntimeError as e:
+        said = str(e)
+    did["config and state"]()
+    return s, ran, said
+
+
+def test_an_image_left_by_a_rebuild_is_asked_about_and_goes(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Choices(podman_images=True)
+    s, ran, said = _uninstall_with_one_left(monkeypatch, c)
+    assert [q for q, _ in host_uninstall.questions(s)] == ["podman_images"]
+    assert ("rmi", OLD_IMAGE) in ran
+    assert said == ""
+    assert not host_uninstall.state_dir().exists()
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_the_list_stays_with_the_images(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch, refuse: bool
+) -> None:
+    from ltvm_pkg import podman_store
+
+    c = Choices(podman_images=refuse)
+    s, ran, said = _uninstall_with_one_left(monkeypatch, c, refuse)
+    assert (("rmi", OLD_IMAGE) in ran) is refuse
+    assert (OLD_IMAGE[:12] in said) is refuse
+    assert podman_store.update_pending() == [OLD_IMAGE]
+    names = [k.name for k in host_uninstall.kept(s, c)]
+    assert names == ([] if refuse else ["podman images"])
+
+
+def test_the_list_goes_with_the_podman_machine(host: FakeSudo) -> None:
+    from ltvm_pkg import podman_store
+
+    podman_store.update_pending(add=[OLD_IMAGE])
+    s = Survey(macos=True, podman_machine="pm")
+    steps = dict(host_uninstall.steps(s, Choices(podman_machine=True)))
+    steps["config and state"]()
+    assert not host_uninstall.state_dir().exists()
 
 
 def test_user_state_keeps_suite_results(host: FakeSudo) -> None:

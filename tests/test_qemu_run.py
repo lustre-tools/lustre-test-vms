@@ -7,6 +7,7 @@ import itertools
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -550,6 +551,10 @@ class TestLaunchQemuCommand:
         # Its budget is measured, so it is never stretched by overcommit.
         assert vm.unmerged_ram
 
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason="prctl is Linux only",
+    )
     def test_merge_all_runs_the_command(self) -> None:
         done = subprocess.run(
             [*host_ksm.MERGE_ALL, "echo", "a b", "c"],

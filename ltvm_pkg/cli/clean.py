@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import build_volumes, podman_gc
+from ltvm_pkg import build_volumes, podman_gc, podman_store
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -932,12 +932,18 @@ def cmd_prune(args: argparse.Namespace) -> int:
     removed_volumes: list[str] = []
     if apply:
         for t, _why in podman_dead:
-            if podman_gc.remove_tag(t.tag):
-                removed_podman.append(t.tag)
-            else:
-                apply_errors.append(
-                    (Path(t.tag), "podman rmi refused (a container uses it?)")
-                )
+            with podman_store.removing() as why_not:
+                if why_not:
+                    apply_errors.append((Path(t.label), why_not))
+                elif podman_gc.remove_tag(t.tag):
+                    removed_podman.append(t.tag)
+                else:
+                    apply_errors.append(
+                        (
+                            Path(t.label),
+                            "podman rmi refused (a container uses it?)",
+                        )
+                    )
         for v in volumes.prune:
             if build_volumes.remove_volume(v["name"]):
                 removed_volumes.append(v["name"])
@@ -1002,7 +1008,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     if podman_dead:
         print("Dead ltvm podman images (sizes include layers they share):")
         for t, why in podman_dead:
-            print(f"  {t.tag:<44} {_format_bytes(t.size):>10}  {why}")
+            print(f"  {t.label:<44} {_format_bytes(t.size):>10}  {why}")
         print()
 
     _print_volumes(volumes)

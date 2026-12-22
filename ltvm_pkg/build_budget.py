@@ -80,6 +80,9 @@ PAHOLE_MB = 6144
 BASE_MB = {"lustre": 1024, "zfs": 1024, "kernel": PAHOLE_MB}
 # The smallest share a build starts with while other builds run.
 MIN_JOBS = 4
+# A kernel build's charge at MIN_JOBS, which is also what macOS uses: the
+# memory `ltvm install` gives the podman machine.
+KERNEL_BUILD_MB = BASE_MB["kernel"] + MIN_JOBS * JOB_MB
 # Kept free for the rest of the host: 10% of MemTotal, 1 to 4 GiB.
 RESERVE_PERCENT = 10
 RESERVE_FLOOR_MB = 1024
@@ -692,6 +695,28 @@ def _free_mb(s: Settings, others: list[Holder]) -> int | None:
             return None
     held = sum(h.mem_mb for h in others if not h.waiting)
     return avail - s.reserve_mb - held
+
+
+class MachineTooSmall(RuntimeError):
+    """The macOS podman machine cannot hold a kernel build."""
+
+
+def check_kernel_machine() -> None:
+    """Say so before a kernel build that the macOS podman machine is too
+    small for.  Raises MachineTooSmall when pahole alone would not fit,
+    unless ``[build] memory_limit = off``.  Does nothing on Linux."""
+    from . import host_setup
+
+    small = host_setup.small_podman_machine()
+    if small is None:
+        return
+    if small.memory < PAHOLE_MB and settings().memory_limit:
+        raise MachineTooSmall(
+            f"{small.problem()}\n{small.advice()}\n"
+            f"To build in it as it is, set [build] memory_limit = off in "
+            f"{site_config.path()}."
+        )
+    _warn(f"{small.problem()}, so it may run out\n{small.advice()}")
 
 
 _limits: list[bool] = []
