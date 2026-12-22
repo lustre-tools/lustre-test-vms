@@ -50,7 +50,12 @@ def prepare(vm: VMInfo) -> Launch:
         raise whpx.WhpxError(problem)
     if vm.shared_ram:
         qemu_run._shmrdma_preflight(vm)
-    boot_args = qemu_run._boot_args(vm, "", guest_reclaim.kernel_args(vm))
+    boot_args = qemu_run._boot_args(
+        vm,
+        clock="",
+        memory=guest_reclaim.kernel_args(vm)
+        + " sysctl.net.ipv4.conf.all.arp_notify=1",
+    )
     if not vm.kernel:
         raise whpx.WhpxError(
             f"VM '{vm.name}' has no kernel path set. Recreate with --target"

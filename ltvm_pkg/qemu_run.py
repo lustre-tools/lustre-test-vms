@@ -2542,8 +2542,6 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
     boot_args += memory
-    if vm.backend:
-        boot_args += " sysctl.net.ipv4.conf.all.arp_notify=1"
     # QEMU places the P2P BAR at the top of the 64-bit window, above the
     # direct map KASLR sizes from RAM, and the P2PDMA core then refuses it.
     if vm.p2pmem:
