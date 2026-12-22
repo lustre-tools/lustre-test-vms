@@ -311,7 +311,7 @@ def _site_settings() -> dict[str, str]:
         if not parser.has_section("telemetry"):
             return {}
         return dict(parser["telemetry"])
-    except (configparser.Error, OSError) as e:
+    except (configparser.Error, ValueError, OSError) as e:
         log.debug("ignoring unreadable %s: %s", site, e)
         return {}
 

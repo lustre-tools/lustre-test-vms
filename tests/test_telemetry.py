@@ -1006,3 +1006,11 @@ def test_site_state_dir_needs_the_site_id(_home: Path) -> None:
     t.record(_Args("cmd_list"), 0)
     assert not (_home / "shared").exists()
     assert t._counters_file().is_relative_to(_home / "state")
+
+
+def test_a_non_utf8_site_config_does_not_raise(_home: Path) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._site_config().write_bytes(b"# caf\xe9\n")
+    assert t.status()["enabled"] is False
+    assert t.preview()["install_id"]
