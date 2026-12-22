@@ -400,6 +400,24 @@ class TestDoctorClean:
         assert rc == 0
         assert "no issues found" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("fix", [False, True])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+        fix: bool,
+    ) -> None:
+        """--json printed the same plain text as without it."""
+        (tmp_vmdir / "sockets" / "gone.pid").write_text("1\n")
+        args = _make_args(fix=fix)
+        args.json = True
+        rc = vm_commands.cmd_doctor(args)
+        got = json.loads(capsys.readouterr().out)
+        assert rc == (0 if fix else 1)
+        assert (got["issues"], got["fix"], got["fix_failures"]) == (1, fix, 0)
+        assert "orphan pid: gone.pid" in got["report"]
+
 
 # ── stale PID ─────────────────────────────────────────────
 

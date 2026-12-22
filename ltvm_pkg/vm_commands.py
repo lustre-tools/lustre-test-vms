@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import itertools
 import json
 import os
@@ -15,7 +16,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -4967,7 +4968,11 @@ def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
+    """Run every check, printing what each finds.
+
+    Returns (issues found, repairs that failed).
+    """
     issues = 0
     # Counts repairs that were attempted and did not work, so --fix
     # can't claim "found and fixed" for something still broken.
@@ -5415,7 +5420,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     found, failed = _check_host_setup_version(args.fix)
     issues += found
     fix_failures += failed
+    return issues, fix_failures
 
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        from .cli.util import _stdout_to_stderr
+
+        # What a repair runs (install, a build) prints to fd 1.
+        report = io.StringIO()
+        with _stdout_to_stderr(True), redirect_stdout(report):
+            issues, fix_failures = _doctor_checks(args)
+        print(
+            json.dumps(
+                {
+                    "issues": issues,
+                    "fix": bool(args.fix),
+                    "fix_failures": fix_failures,
+                    "report": report.getvalue().splitlines(),
+                },
+                indent=2,
+            )
+        )
+        unfixed = fix_failures if args.fix else issues
+        return EXIT_ERROR if unfixed else EXIT_OK
+
+    issues, fix_failures = _doctor_checks(args)
     if issues == 0:
         print("no issues found")
         return EXIT_OK
@@ -5432,7 +5462,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # non-zero exit so they can gate on it.
     from .update_check import _is_interactive
 
-    if not args.json and _is_interactive():
+    if _is_interactive():
         try:
             resp = input("Fix them now? [y/N] ").strip().lower()
         except EOFError:
