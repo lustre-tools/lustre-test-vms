@@ -31,17 +31,15 @@ import contextlib
 import json
 import os
 import re
-import select
 import shutil
-import socket
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from . import site_config, vm_state
+from .qmp import Qmp, QmpClosed
 from .vm_state import VMInfo
 
 DEFAULT_KDUMP = False
@@ -252,98 +250,6 @@ def watcher_pid(name: str) -> int | None:
         if b"ltvm_pkg.host_dump" in cmdline and name.encode() in cmdline:
             return pid
     return None
-
-
-# -- QMP ----------------------------------------------------------------
-
-
-class QmpClosed(RuntimeError):
-    pass
-
-
-class Qmp:
-    """One QMP connection that keeps the events it reads."""
-
-    def __init__(self, path: Path, timeout: float = 10) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
-        self.sock.connect(str(path))
-        self.buf = bytearray()
-        self.events: list[dict[str, Any]] = []
-        try:
-            greeting = self._read_frame(timeout)
-            if greeting is None or "QMP" not in greeting:
-                raise QmpClosed("QMP greeting missing")
-            self.execute("qmp_capabilities", timeout=timeout)
-        except BaseException:
-            self.sock.close()
-            raise
-
-    def close(self) -> None:
-        self.sock.close()
-
-    def _read_frame(self, timeout: float | None) -> dict[str, Any] | None:
-        """The next frame, or None when none came within *timeout*."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while b"\n" not in self.buf:
-            wait = None
-            if deadline is not None:
-                wait = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([self.sock], [], [], wait)
-            if not ready:
-                return None
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise QmpClosed("QMP socket closed")
-            self.buf.extend(chunk)
-        line, _, rest = bytes(self.buf).partition(b"\n")
-        self.buf = bytearray(rest)
-        return json.loads(line)  # type: ignore[no-any-return]
-
-    def execute(
-        self,
-        command: str,
-        arguments: dict[str, Any] | None = None,
-        fds: list[int] | None = None,
-        timeout: float = 60,
-    ) -> Any:
-        request: dict[str, Any] = {"execute": command}
-        if arguments:
-            request["arguments"] = arguments
-        data = json.dumps(request).encode() + b"\n"
-        if fds:
-            socket.send_fds(self.sock, [data], fds)
-        else:
-            self.sock.sendall(data)
-        deadline = time.monotonic() + timeout
-        while True:
-            frame = self._read_frame(max(0.0, deadline - time.monotonic()))
-            if frame is None:
-                raise TimeoutError(f"QMP {command} did not answer")
-            if "event" in frame:
-                self.events.append(frame)
-                continue
-            if "error" in frame:
-                raise RuntimeError(
-                    f"QMP {command}: "
-                    f"{frame['error'].get('desc', frame['error'])}"
-                )
-            return frame.get("return")
-
-    def wait_events(self, timeout: float) -> list[dict[str, Any]]:
-        """The events that arrived, waiting up to *timeout* for one."""
-        if not self.events:
-            frame = self._read_frame(timeout)
-            if frame is not None and "event" in frame:
-                self.events.append(frame)
-            while True:
-                frame = self._read_frame(0)
-                if frame is None:
-                    break
-                if "event" in frame:
-                    self.events.append(frame)
-        out, self.events = self.events, []
-        return out
 
 
 # -- writing a dump -----------------------------------------------------

@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster, vm_commands
+from ltvm_pkg import qmp, vm_cluster, vm_commands
 from ltvm_pkg.deploy import premount_cleanup_script
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import (
@@ -2599,7 +2599,7 @@ class TestQmpNmi:
         """QEMU busy loading a snapshot can run a request another client
         gave up on after this connection opened: its reply comes here,
         and its qmp_capabilities leaves this one negotiated already."""
-        monkeypatch.setattr(vm_commands, "_QMP_IDS", itertools.count(7))
+        monkeypatch.setattr(qmp, "_IDS", itertools.count(7))
         monkeypatch.setattr(vm_commands.os, "getpid", lambda: 1)
         frames = [
             b'{"QMP": {"version": "8"}}\n',

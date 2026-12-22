@@ -70,36 +70,33 @@ def qemu_binary_for_arch(
     return str(candidate)
 
 
-def qemu_machine_for_arch(arch: str = "x86_64") -> str:
-    """Return the -machine argument for a given arch.
+def accel_for(arch: str) -> str:
+    """The accelerator QEMU runs an *arch* guest with: kvm, hvf or tcg.
 
-    Uses the host's native accelerator only when the host arch matches
-    the guest (accelerators can't run a different ISA): KVM on Linux,
-    HVF on macOS.  Cross-arch VMs fall back to TCG emulation.
+    The host's native one only when the host arch matches the guest
+    (accelerators can't run a different ISA): KVM on Linux, HVF on
+    macOS.  Cross-arch VMs fall back to TCG emulation.
 
     LTVM_FORCE_TCG=1 forces software emulation regardless of arch.
     Needed for guest kernels whose translation granule the host
     hypervisor cannot provide (Apple Silicon HVF has no 64 KiB granule,
     so a CONFIG_ARM64_64K_PAGES guest dies in early MMU setup with no
-    console output at all).  It is not arch-specific: launch_qemu reads
-    the same variable to pick a concrete -cpu, and "-cpu host" is
-    invalid under TCG on x86_64 just as it is on aarch64.
+    console output at all).
     """
     import platform
 
-    host_arch = platform.machine()
-    # Normalise: aarch64 == arm64, x86_64 == amd64
-    host_is_x86 = host_arch in ("x86_64", "amd64")
-    host_is_arm64 = host_arch in ("aarch64", "arm64")
-    native_accel = "hvf" if platform.system() == "Darwin" else "kvm"
-    force_tcg = os.environ.get("LTVM_FORCE_TCG") == "1"
+    names = {"x86_64": ("x86_64", "amd64"), "aarch64": ("aarch64", "arm64")}
+    if os.environ.get("LTVM_FORCE_TCG") == "1":
+        return "tcg"
+    if platform.machine() not in names.get(arch, ()):
+        return "tcg"
+    return "hvf" if platform.system() == "Darwin" else "kvm"
 
+
+def qemu_machine_for_arch(arch: str = "x86_64") -> str:
+    """Return the -machine argument for a given arch."""
+    accel = accel_for(arch)
     if arch == "x86_64":
-        accel = (
-            "accel=tcg"
-            if force_tcg or not host_is_x86
-            else f"accel={native_accel}"
-        )
         # q35 matches the aarch64 'virt' path: PCIe root complex, full
         # device set, virtio-*-pci drivers.  Benchmarked against microvm
         # at ~+300 ms create-to-ssh (within create-path noise) with no
@@ -110,25 +107,16 @@ def qemu_machine_for_arch(arch: str = "x86_64") -> str:
         #   * QEMU version floor drops (microvm needs 4.0+; q35 is older)
         # Kernel cmdline and root=/dev/vda are unchanged; virtio-blk-pci
         # still presents as /dev/vda to the guest.
-        return f"q35,{accel}"
+        return f"q35,accel={accel}"
     if arch == "aarch64":
-        accel = (
-            "accel=tcg"
-            if force_tcg or not host_is_arm64
-            else f"accel={native_accel}"
-        )
         # its=off under nested KVM on Apple Silicon (see
         # _nested_kvm_on_apple): MSIs routed through the emulated ITS
         # lose wakeups there, and the guest sits in cpu_do_idle forever
         # a few seconds after init.  Without an ITS, virtio-pci falls
         # back to wired INTx interrupts, which are delivered reliably.
-        its = (
-            ",its=off"
-            if accel == "accel=kvm" and _nested_kvm_on_apple()
-            else ""
-        )
-        return f"virt,{accel},gic-version=max{its}"
-    return "virt,accel=tcg"
+        its = ",its=off" if accel == "kvm" and _nested_kvm_on_apple() else ""
+        return f"virt,accel={accel},gic-version=max{its}"
+    return f"virt,accel={accel}"
 
 
 def _nested_kvm_on_apple(cpuinfo: Path = Path("/proc/cpuinfo")) -> bool:
