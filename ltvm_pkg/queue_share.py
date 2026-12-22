@@ -411,11 +411,16 @@ class Held:
         with _seq_lock:
             _seq[0] += 1
             n = _seq[0]
-        self.path = directory / (
+        name = (
             f"{prefix}{_user()}-{os.getpid()}-{threading.get_ident()}-{n}.json"
         )
-        self.fd = _open_shared(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+        self.path = directory / name
+        # _live() removes an entry it finds unlocked, so the file gets its
+        # entry name only once it is locked.
+        new = directory / f".{name}"
+        self.fd = _open_shared(new, os.O_RDWR | os.O_CREAT | os.O_EXCL)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
+        new.rename(self.path)
         self.write(data)
 
     def write(self, data: dict[str, Any]) -> None:

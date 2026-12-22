@@ -38,12 +38,15 @@ RUNAS_UIDS = (500, 501)
 def _ssh(
     ip: str, command: str, *, stdin: str | bytes | None = None, timeout: int
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        sshpass_ssh_argv(ip, command),
-        input=stdin,
-        capture_output=True,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            sshpass_ssh_argv(ip, command),
+            input=stdin,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        die(f"{ip}: a krb5 setup step did not finish within {timeout} s")
 
 
 def _run_script(
@@ -92,6 +95,10 @@ def uid_owners(
 ) -> dict[int, str]:
     """The user each of ``uids`` belongs to on ``node``."""
     r = _ssh(ip, "getent passwd " + " ".join(map(str, uids)), timeout=timeout)
+    # getent exits 2 when it found only some of the uids.
+    if r.returncode not in (0, 2):
+        out = (r.stdout + r.stderr).decode(errors="replace").strip()
+        die(f"{node.name}: cannot look up users (rc={r.returncode}):\n{out}")
     owners: dict[int, str] = {}
     for line in r.stdout.decode(errors="replace").splitlines():
         f = line.split(":")

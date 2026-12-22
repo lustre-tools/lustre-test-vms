@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +26,9 @@ from typing import Any
 
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
+    EXIT_NOT_FOUND,
     EXIT_OK,
+    _emit_error,
     _error,
     _load_target,
     _load_target_args,
@@ -57,6 +60,32 @@ def _cli_attr(name: str) -> Any:
 # ------------------------------------------------------------------
 
 
+def _gh_curl(url: str, token: str = "") -> subprocess.CompletedProcess[str]:
+    # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
+    # The token goes in on stdin: argv is readable by every user.
+    auth = ["-H", "@-"] if token else []
+    return subprocess.run(
+        ["curl", "-fsSL", "--max-time", "30", "-D", "-", *auth, url],
+        input=f"Authorization: Bearer {token}\n" if token else None,
+        capture_output=True,
+        text=True,
+        timeout=35,
+    )
+
+
+def _rate_limited(r: subprocess.CompletedProcess[str]) -> bool:
+    return (
+        r.returncode != 0
+        and re.search(r"^HTTP/\S+ (403|429)", r.stdout, re.M) is not None
+        and re.search(
+            r"^(x-ratelimit-remaining: *0$|retry-after:)",
+            r.stdout,
+            re.M | re.I,
+        )
+        is not None
+    )
+
+
 def _gh_api(endpoint: str) -> dict | list:
     """Call GitHub API and return parsed JSON.
 
@@ -66,6 +95,9 @@ def _gh_api(endpoint: str) -> dict | list:
     Without this, anything past the first 30 releases vanished from
     `ltvm target fetch --list` and produced "no release found" for older
     targets.
+
+    Calls are anonymous until GitHub's rate limit refuses one; from
+    there on they carry the token in GH_TOKEN or GITHUB_TOKEN, if set.
     """
     import ltvm_pkg.cli as _cli
 
@@ -75,19 +107,32 @@ def _gh_api(endpoint: str) -> dict | list:
     )
     aggregated: list = []
     first_result: dict | list | None = None
+    token = (
+        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    ).strip()
+    limited = False
 
     while url:
-        # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
         try:
-            r = subprocess.run(
-                ["curl", "-fsSL", "--max-time", "30", "-D", "-", url],
-                capture_output=True,
-                text=True,
-                timeout=35,
-            )
+            r = _gh_curl(url, token if limited else "")
+            if not limited and _rate_limited(r):
+                limited = True
+                if token:
+                    r = _gh_curl(url, token)
         except subprocess.TimeoutExpired as e:
             raise RuntimeError(
                 f"GitHub API timed out after {e.timeout}s: {url}"
+            )
+        if r.returncode != 0 and limited:
+            raise RuntimeError(
+                f"GitHub API rate limit reached: {url}\n"
+                + (
+                    f"  and the call with the token in GH_TOKEN or "
+                    f"GITHUB_TOKEN failed: {r.stderr.strip()}"
+                    if token
+                    else "  Set GH_TOKEN to a GitHub token, or try again "
+                    "within the hour."
+                )
             )
         if r.returncode != 0:
             raise RuntimeError(
@@ -708,7 +753,7 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
     config or image fix), so the tag alone cannot tell the local copy
     from the release.  GitHub moves an asset's ``updated_at`` when it is
     uploaded again; the tag file's mtime is when it was fetched.  Any
-    failure reads as "not republished", the tag-only answer.
+    failure warns and reads as "not republished", the tag-only answer.
     """
     from datetime import datetime, timezone
 
@@ -720,7 +765,12 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
             for a in rel.get("assets", [])
             if a.get("updated_at")
         ]
-    except Exception:
+    except Exception as e:
+        print(
+            f"warning: could not check whether {release_tag} was "
+            f"republished since it was fetched: {e}",
+            file=sys.stderr,
+        )
         return ""
     newest = max(uploads, default=None)
     if newest is None or newest <= fetched:
@@ -829,9 +879,74 @@ def _replace_scope(
             # for a base fetch, which is what re-extracts it.
             if variant == DEFAULT_VARIANT:
                 victims.append(kdir)
+            else:
+                victims.append(kdir / "lustre-artifacts" / variant)
             img = root / "images" / kdir.name
             victims.append(img if variant == DEFAULT_VARIANT else img / variant)
     return victims
+
+
+def _missing_fetched_files(
+    target: str, arch: str, kver: str, variant: str
+) -> list[str]:
+    """Which of the kernel, image and container a release tag file
+    stands for are not on disk: --replace, ``ltvm clean`` or a failed
+    fetch can take them and leave the tag."""
+    from ltvm_pkg.image_store import current_image
+    from ltvm_pkg.paths import load_meta_safe
+    from ltvm_pkg.release_package import _variant_paths
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    root = ARTIFACTS_DIR / target / arch
+    archive = _variant_paths(root, "", variant)["container_dir"] / "image.tar"
+    missing = [] if archive.is_file() else [str(archive.relative_to(root))]
+    images: list[str] = []
+    for meta_file in root.glob("kernels/*/meta.json"):
+        meta = load_meta_safe(meta_file)
+        if meta is None or meta.get("kernel_version") != kver:
+            continue
+        image_dir = _variant_paths(root, meta_file.parent.name, variant)[
+            "image_dir"
+        ]
+        if current_image(image_dir) is not None:
+            return missing
+        images.append(f"an image in {image_dir.relative_to(root)}")
+    return missing + (images or [f"kernel {kver}"])
+
+
+def _incomplete_copy_error(
+    target: str,
+    arch: str,
+    kver: str,
+    variant: str,
+    *,
+    existing_tag: str,
+    remote: str,
+    missing: list[str],
+    use_json: bool,
+) -> int:
+    from ltvm_pkg.target_config import ARTIFACTS_DIR, DEFAULT_VARIANT
+
+    root = ARTIFACTS_DIR / target / arch
+    doomed = [
+        str(p.relative_to(root))
+        for p in _replace_scope(target, arch, kver, variant)
+        if p.exists()
+    ]
+    hint = "pass --replace to refetch it"
+    if doomed:
+        hint += f"; that removes, under {root}: {', '.join(doomed)}"
+        if variant == DEFAULT_VARIANT:
+            hint += (
+                " (with any local ZFS and MOFED builds in the kernel "
+                "directory, and every variant's container)"
+            )
+    return _error(
+        f"the local copy of {existing_tag} is incomplete (missing: "
+        f"{', '.join(missing)}) and does not match {remote}",
+        use_json,
+        hint=hint,
+    )
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -1105,6 +1220,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         if release_tag and existing_tag == release_tag
         else ""
     )
+    missing = (
+        _missing_fetched_files(target, arch, fetch_kver, variant)
+        if existing_tag
+        else []
+    )
+    if missing and existing_tag == release_tag and not republished:
+        existing_tag = ""
     if dry_run:
         # Early return so --dry-run ALWAYS reports the resolved URL,
         # even in the no-op "already up to date" and divergent-tag
@@ -1124,6 +1246,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if republished and not replace:
+        if missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=f"the release, republished {republished}",
+                missing=missing,
+                use_json=use_json,
+            )
         return _error(
             f"{release_tag} was republished ({republished}) after the "
             f"local copy was fetched ({_tag_file_date(tag_file)})",
@@ -1174,6 +1307,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 release_tag,
             )
             replace = True
+        if not replace and missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=release_tag,
+                missing=missing,
+                use_json=use_json,
+            )
         if not replace:
             remote_date = _lookup_release_date(release_tag)
             local_date = _tag_file_date(tag_file)
@@ -1205,6 +1349,18 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     # of the idempotency branches, precisely so --dry-run always
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
+
+    # Before anything is removed or extracted: a fetch that fails must
+    # not leave a tag behind.  A base --replace removes the kernel's
+    # variants too, so their tags go with it.
+    stale_tags = [tag_file]
+    if replace and variant == "base" and tag_file.parent.is_dir():
+        same_kernel = tag_file.name.removeprefix(variant)
+        stale_tags += [
+            f for f in tag_file.parent.iterdir() if f.name.endswith(same_kernel)
+        ]
+    for f in stale_tags:
+        f.unlink(missing_ok=True)
 
     # --replace: clear this kernel's artifacts so a partial or
     # mismatched prior fetch doesn't leave stale files behind the new
@@ -2881,13 +3037,27 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     if not tag:
         kernel_signature: str | None = None
-        if kernel:
+        # Unlike fetch, no falling back to another kernel's release when
+        # the default kernel has none: this deletes what it finds.
+        if kernel or not image_mode:
+            declared_targets = _cli_attr("list_targets")()
+            if target not in declared_targets:
+                return _emit_error(
+                    f"{target} is not in targets.yaml, so its release "
+                    f"cannot be looked up",
+                    use_json,
+                    hint="name the release with --tag; targets: "
+                    + ", ".join(declared_targets),
+                    code=EXIT_NOT_FOUND,
+                )
             tc, err = _load_target(target, use_json, arch=arch)
             if err is not None:
                 return err
             assert tc is not None
             declared = tc.declared_kernels()
-            if kernel not in declared:
+            if not kernel:
+                kernel = tc.default_kernel
+            elif kernel not in declared:
                 return _error(
                     f"--kernel {kernel!r} not in targets.yaml "
                     f"kernels.available for {target}",
@@ -2895,6 +3065,13 @@ def cmd_delete(args: argparse.Namespace) -> int:
                     hint=f"Available: {', '.join(declared)}",
                 )
             kernel_signature = _kernel_release_signature(kernel)
+            if kernel_signature is None:
+                return _error(
+                    f"cannot tell which release of {target} is kernel "
+                    f"{kernel!r}: release names do not show it",
+                    use_json,
+                    hint="name the release with --tag",
+                )
         mode = "bootable" if image_mode else "ecosystem"
         try:
             url = _cli_attr("_find_release_url")(

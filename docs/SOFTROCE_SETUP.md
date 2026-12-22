@@ -29,7 +29,8 @@ RXE runs RDMA verbs over the regular Ethernet NIC.
 
 `--nic softroce` adds an extra NIC (eth1) and brings `rdma_rxe` up on
 it at boot, via `targets/common/setup-nic-softroce.sh`.  That is the
-supported path and it does steps 3 and 4 below for you:
+supported path and it does step 3 below for you, and turns the
+NIC's offloads off:
 
 ```bash
 ltvm create <hh><N>-rdma-a --vcpus 2 --mem 2048 --target rocky9 \
@@ -51,7 +52,7 @@ No MDT/OST disks needed unless you also intend to run Lustre on them.
 Confirm L2 connectivity with a ping between the two VMs' eth1
 addresses before going further.
 
-The manual procedure in steps 3-4 remains documented below for VMs
+The manual procedure in step 3 remains documented below for VMs
 created without `--nic softroce`, and for anyone who wants to see what
 the boot-time script does.
 

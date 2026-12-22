@@ -21,9 +21,11 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -699,6 +701,16 @@ def _needs_reconfigure(
     ):
         print("  Kernel config changed, reconfiguring")
         return True
+    # Nor does the config show an edited kernel patch, which can change
+    # the exports the probes look for.
+    symvers = _hash_file(Path(build_tree) / "Module.symvers")
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if symvers and (
+        not stamp_symvers.exists()
+        or stamp_symvers.read_text().strip() != symvers
+    ):
+        print("  Kernel ABI changed, reconfiguring")
+        return True
     if stamp_server.exists():
         prev_server = stamp_server.read_text().strip()
         if prev_server != str(enable_server):
@@ -728,8 +740,13 @@ def cross_sysroot_dir(container_tag: str, host_machine: str) -> Path:
     root = cache_dir() / "cross-sysroot"
     path = root / f"{container_tag}-{image_id[:12] or 'unknown'}-{host_machine}"
     if root.is_dir():
-        for old in root.glob(f"{container_tag}-*-{host_machine}"):
-            if old != path and old.is_dir():
+        # Exactly an image id: other containers' tags start with this one.
+        mine = re.compile(
+            f"{re.escape(container_tag)}-([0-9a-f]{{12}}|unknown)-"
+            f"{re.escape(host_machine)}"
+        )
+        for old in root.iterdir():
+            if old != path and mine.fullmatch(old.name) and old.is_dir():
                 rmtree(old)
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -1009,6 +1026,48 @@ def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
                 return
     except OSError:
         pass
+
+
+def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
+    """A source file modified after *since_ns*, if any.  Only files git
+    tracks count: the build writes many others in the tree."""
+    from .staging_sources import tracked_files
+
+    for rel in sorted(tracked_files(lustre_tree) or ()):
+        try:
+            st = (lustre_tree / rel).lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and st.st_mtime_ns > since_ns:
+            return rel
+    return None
+
+
+@contextlib.contextmanager
+def _edits_outdate_output(lustre_tree: Path, since_ns: int) -> Iterator[None]:
+    """Keep make from passing over a source saved during the build.
+
+    An object whose compiler had read the old text can still be written
+    after the save, so it looks up to date.  When a source was edited,
+    the ignored files written since are dated back to *since_ns*, before
+    the edit.  The sources' own times are left alone.
+    """
+    from .staging_sources import _git_ls
+
+    try:
+        yield
+    finally:
+        if _source_edited_since(lustre_tree, since_ns):
+            ignored = ("--others", "--ignored", "--exclude-standard")
+            for rel in _git_ls(lustre_tree, *ignored) or ():
+                path = lustre_tree / rel
+                with contextlib.suppress(OSError):
+                    if path.lstat().st_mtime_ns > since_ns:
+                        os.utime(
+                            path,
+                            ns=(since_ns, since_ns),
+                            follow_symlinks=False,
+                        )
 
 
 def _hit_clock_skew(lustre_tree: Path, since: float) -> bool:
@@ -1383,6 +1442,7 @@ def _build_in_container(
         if warning := stale_tags_warning(lustre_tree, version):
             print(warning)
     kconfig_used = _hash_file(build_tree / ".config")
+    symvers_hash = _hash_file(build_tree / "Module.symvers")
     vmlinux = _vmlinux_for_btf(build_tree)
     vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
     stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{_stamp_suffix(target, arch)}"
@@ -1504,11 +1564,13 @@ def _build_in_container(
             # time.  For cross-arch we have to repeat that build into the
             # cross sysroot so configure's `pkg-config ext2fs >= 1.47.3-wc2`
             # check finds the .pc file under {sysroot}/usr/lib64/pkgconfig.
-            # Skip if already present (incremental Lustre rebuilds).
+            # Skip in a finished sysroot (incremental Lustre rebuilds); an
+            # ext2fs.pc an interrupted fill left must not pass for one.
             # e2fsprogs's autotools default puts .pc under lib/pkgconfig
             # (not lib64) regardless of host arch.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
             f"2>&1 | tail -5; "
@@ -1597,7 +1659,7 @@ def _build_in_container(
             f"libselinux1-dev:{xinfo.deb_arch} zlib1g-dev:{xinfo.deb_arch} "
             f"libnl-3-dev:{xinfo.deb_arch} libnl-genl-3-dev:{xinfo.deb_arch} "
             f"libaio-dev:{xinfo.deb_arch} libkeyutils-dev:{xinfo.deb_arch} "
-            f"2>&1 | tail -5 && "
+            f"2>&1 | tail -5 && " + sysroot_lock +
             # The WhamCloud e2fsprogs again, as for RHEL.  Debian's
             # cross gcc needs no --sysroot, so the .pc files are pointed
             # at {sysroot} instead of setting PKG_CONFIG_SYSROOT_DIR,
@@ -1606,17 +1668,21 @@ def _build_in_container(
             # gives it, and the lib*.so links, which e2fsprogs makes
             # absolute, must point inside {sysroot} rather than at the
             # host's own libraries.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            # One an interrupted fill left must not pass for this build's.
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"bash /ltvm-common/build-e2fsprogs.sh 2>&1 | tail -5 && "
+            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
             f"sed -i -E 's#^(prefix|exec_prefix|libdir|includedir)=/usr#"
             f"\\1={sysroot}/usr#' {sysroot}/usr/lib/pkgconfig/*.pc && "
             f"for l in {sysroot}/usr/lib/lib*.so; do "
-            f't=$(readlink "$l") && case "$t" in '
+            f't=$(readlink "$l") || continue; case "$t" in '
+            f"{sysroot}/*) ;; "
             f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
-            f"done; "
-            f"fi; "
+            f"done && touch {sysroot}/{SYSROOT_READY}; "
+            f"fi; exec 9>&-; "
             f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
             f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
             f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
@@ -1724,6 +1790,8 @@ def _build_in_container(
     if not need_reconf and not force:
         # configure is skipped, so it will not bring the version along
         need_reconf = refresh_configured_version(lustre_tree, version)
+    # After the refresh, which touches sources itself.
+    sources_read = time.time_ns()
     if need_reconf:
         # Drop the stamp before any run that will reconfigure: if the
         # build dies between configure and the success-path stamp
@@ -1878,7 +1946,11 @@ fi""")
     if compile_only:
         script_parts.append(f"echo {compiled_token} > {COMPILED_MARKER}")
     else:
-        script_parts.append("rm -rf /staging/*")
+        # The glob misses the dotfiles that call this staging good.
+        script_parts.append(
+            "rm -rf /staging/.ltvm-staging-stamp "
+            "/staging/.ltvm-staging-meta.json /staging/*"
+        )
         script_parts.append(
             f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
             f"{libtool_silent}{noise_filter}"
@@ -2037,9 +2109,12 @@ fi""")
     # to host root in rootful podman.  We chown the whole tree back to
     # SUDO_USER after the build so the user can git pull, edit, and
     # rerun the build without sudo if they want.
-    with build_budget.slot(
-        "lustre", what=str(lustre_tree), want=jobs
-    ) as build_slot:
+    with (
+        _edits_outdate_output(lustre_tree, sources_read),
+        build_budget.slot(
+            "lustre", what=str(lustre_tree), want=jobs
+        ) as build_slot,
+    ):
         print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
         build_start = time.time()
         skew_retried = False
@@ -2130,10 +2205,14 @@ fi""")
     suffix = _stamp_suffix(target, arch)
     (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
     stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
-    if kconfig_used != _hash_file(build_tree / ".config") or (
-        vmlinux_used and vmlinux_used != vmlinux_id(build_tree)
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if (
+        kconfig_used != _hash_file(build_tree / ".config")
+        or symvers_hash != _hash_file(build_tree / "Module.symvers")
+        or (vmlinux_used and vmlinux_used != vmlinux_id(build_tree))
     ):
         stamp_kconfig.unlink(missing_ok=True)
+        stamp_symvers.unlink(missing_ok=True)
         stamp_vmlinux.unlink(missing_ok=True)
         if not compile_only:
             # it was installed over: nothing may ship or take it as fresh
@@ -2148,6 +2227,10 @@ fi""")
         stamp_kconfig.write_text(kconfig_used + "\n")
     else:
         stamp_kconfig.unlink(missing_ok=True)
+    if symvers_hash:
+        stamp_symvers.write_text(symvers_hash + "\n")
+    else:
+        stamp_symvers.unlink(missing_ok=True)
     if vmlinux_used:
         stamp_vmlinux.write_text(vmlinux_used + "\n")
     else:
@@ -2179,7 +2262,15 @@ fi""")
     # in-place rewrite of an existing .ko file under
     # lib/modules/.../extra/ (which doesn't update the staging dir's
     # own mtime) still gets a fresh "newer than this" comparison.
-    (host_staging / ".ltvm-staging-stamp").write_text(kver + "\n")
+    # A source saved while the build ran may have missed its compile, so
+    # the stamp must then be older than it.
+    stamp = host_staging / ".ltvm-staging-stamp"
+    stamp.write_text(kver + "\n")
+    if edited := _source_edited_since(lustre_tree, sources_read):
+        print(
+            f"  {edited} was saved during the build; the next deploy rebuilds"
+        )
+        os.utime(stamp, ns=(sources_read, sources_read))
     # Per-kernel meta so build-image --with-lustre can invalidate its
     # cache when a rebuilt Lustre lands new modules.  Two separate
     # signals, because they answer different questions:
@@ -2188,7 +2279,6 @@ fi""")
     #   lustre_modules_sha256 -- the *Lustre* modules just staged.
     #     Changes when Lustre source is rebuilt against an unchanged
     #     kernel, which the symvers hash cannot see.
-    symvers_hash = _hash_file(build_tree / "Module.symvers")
     lustre_hash = _hash_staged_modules(host_staging)
     meta_text = json.dumps(
         {

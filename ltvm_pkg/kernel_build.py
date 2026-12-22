@@ -14,12 +14,15 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, kernel_store
 from .cross_compile import host_podman_platform
+from .lustre_build import elf_build_id
 from .lustre_tree import kp_configs, kp_patches, kp_series, kp_targets
 from .paths import load_meta_safe
 from .podman_gc import Superseded
@@ -31,7 +34,7 @@ from .podman_run import (
 from .target_config import TARGETS_DIR
 
 
-def archive_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> str | None:
+def archive_outgoing_vmlinux(kernel_out: Path) -> str | None:
     """Preserve the vmlinux a rebuild is about to overwrite.
 
     Kernel artifact directories are keyed on kernel VERSION, which is
@@ -43,8 +46,7 @@ def archive_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> str | None:
     changes on every rebuild even when the version string does not.
 
     Keep the outgoing one as vmlinux-<build id> so those dumps stay
-    analysable, pruning to the newest `keep` archives so this cannot
-    grow without bound (a vmlinux is a few hundred MB).
+    analysable.
 
     Returns the archived build ID, or None if there was nothing to
     keep.
@@ -63,7 +65,10 @@ def archive_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> str | None:
     else:
         current.rename(archived)
         log.info("kept previous vmlinux as %s", archived.name)
+    return build_id
 
+
+def _prune_archived_vmlinux(kernel_out: Path, keep: int) -> None:
     # prune oldest archives beyond `keep`
     olds = sorted(
         kernel_out.glob("vmlinux-*"),
@@ -76,29 +81,32 @@ def archive_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> str | None:
             log.info("pruned old vmlinux %s", stale.name)
         except OSError:
             pass
-    return build_id
 
 
-def elf_build_id(path: Path) -> str | None:
-    """GNU build ID of an ELF file, or None if it cannot be read.
+@contextmanager
+def keeping_outgoing_vmlinux(kernel_out: Path, keep: int = 1) -> Iterator[None]:
+    """Around a build that writes ``kernel_out/vmlinux``.
 
-    Used to tell two builds of the same kernel VERSION apart: a
-    rebuild keeps the version string and changes the build ID, and
-    drgn matches a vmcore to a vmlinux on the build ID alone.
+    On success the outgoing vmlinux is kept beside the new one, unless
+    they are the same, and only the newest `keep` archives stay so this
+    cannot grow without bound (a vmlinux is a few hundred MB).  On
+    failure it is vmlinux again, and no archive is pruned.
     """
+    build_id = archive_outgoing_vmlinux(kernel_out)
     try:
-        out = subprocess.run(
-            ["readelf", "-n", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        ).stdout
-    except Exception:
-        return None
-    for line in out.splitlines():
-        if "Build ID" in line:
-            return line.split(":")[-1].strip() or None
-    return None
+        yield
+    except BaseException:
+        if build_id:
+            try:
+                os.replace(
+                    kernel_out / f"vmlinux-{build_id}", kernel_out / "vmlinux"
+                )
+            except OSError as exc:
+                log.warning("could not put vmlinux back: %s", exc)
+        raise
+    if build_id and elf_build_id(kernel_out / "vmlinux") == build_id:
+        (kernel_out / f"vmlinux-{build_id}").unlink(missing_ok=True)
+    _prune_archived_vmlinux(kernel_out, keep)
 
 
 if TYPE_CHECKING:
@@ -557,6 +565,8 @@ def download_srpm(srpm_name: str, cache_dir: str | Path, base_url: str) -> Path:
         else:
             assert last_err is not None
             raise last_err
+        # mkstemp gives 0600; the cache is shared between users
+        os.chmod(tmp, 0o644)
         tmp.rename(cached)
     except BaseException:
         try:
@@ -879,6 +889,7 @@ def _ensure_container_image(
     checkout of a user, so inspecting it afterwards can name another's.
     Each build writes it, so the last one, the image returned, wins.
     """
+    target_config.note_build_inputs("container")
     iid_args = ["--iidfile", str(iidfile)] if iidfile is not None else []
     from .target_config import DEFAULT_VARIANT, build_container_tag
 
@@ -1134,6 +1145,7 @@ def _finalize_kernel_build(
     full_name: str,
     lustre_target: str,
     patches_applied: int,
+    ib_opt_out: bool,
     extra_meta: dict[str, Any],
     extra_hash: bytes = b"",
 ) -> dict[str, object]:
@@ -1162,7 +1174,7 @@ def _finalize_kernel_build(
     if not krelease:
         raise RuntimeError(f"Build failed: {kr_file} is empty")
 
-    kernel_build_id = elf_build_id(vmlinux)
+    kernel_build_id = elf_build_id(vmlinux) or None
     vmlinux_size = vmlinux.stat().st_size
     vmlinuz_size = vmlinuz.stat().st_size
     log.info("vmlinux: %.1f MB", vmlinux_size / 1e6)
@@ -1202,7 +1214,7 @@ def _finalize_kernel_build(
         # matches the vmcore it is about to be paired with.
         "kernel_build_id": kernel_build_id,
         "config_overlay_missed": overlay_missed,
-        "infiniband_opt_out": infiniband_opt_out(target_config),
+        "infiniband_opt_out": ib_opt_out,
         "built_at": datetime.now(timezone.utc).isoformat(),
         **extra_meta,
     }
@@ -1266,6 +1278,10 @@ def _build_kernel_upstream(
     cache_dir = target_config.output_dir / "cache"
     tarball = uk.download_tarball(rel, cache_dir)
 
+    target_config.note_build_inputs(
+        "kernel", kernel=spec, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     image_tag = _ensure_kernel_builder(target_config)
 
     kernel_out = target_config.output_dir / "kernels" / full_name
@@ -1309,7 +1325,10 @@ def _build_kernel_upstream(
         )
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
-        with kernel_store.replacing(kernel_out):
+        with (
+            keeping_outgoing_vmlinux(kernel_out),
+            kernel_store.replacing(kernel_out),
+        ):
             _run_kernel_podman(
                 container_cmd, kernel_out, jobs=jobs, what=full_name
             )
@@ -1320,6 +1339,7 @@ def _build_kernel_upstream(
         full_name,
         spec,
         patches_applied=0,
+        ib_opt_out=ib_opt_out,
         extra_meta={
             "upstream_version": rel.version,
             "upstream_source": rel.source,
@@ -1358,6 +1378,8 @@ def _build_kernel_deb(
     full_name = lustre_target
     log.info("Kernel output directory: kernels/%s", full_name)
 
+    target_config.note_build_inputs("kernel", kernel=lustre_target)
+    ib_opt_out = infiniband_opt_out(target_config)
     # Ensure container image
     image_tag = _ensure_kernel_builder(target_config)
 
@@ -1402,7 +1424,10 @@ def _build_kernel_deb(
         log.info("Starting deb kernel build in container (%s)...", deb_source)
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
-        with kernel_store.replacing(kernel_out):
+        with (
+            keeping_outgoing_vmlinux(kernel_out),
+            kernel_store.replacing(kernel_out),
+        ):
             _run_kernel_podman(
                 container_cmd, kernel_out, jobs=jobs, what=full_name
             )
@@ -1417,6 +1442,7 @@ def _build_kernel_deb(
         full_name,
         lustre_target,
         patches_applied=0,
+        ib_opt_out=ib_opt_out,
         extra_meta={"deb_source": deb_source},
     )
 
@@ -1518,6 +1544,8 @@ def _download(url: str, cached: Path) -> Path:
         )
         if tmp.stat().st_size == 0:
             raise RuntimeError(f"downloaded an empty file from {url}")
+        # mkstemp gives 0600; the cache is shared between users
+        os.chmod(tmp, 0o644)
         tmp.rename(cached)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"could not download {url}: {exc}") from exc
@@ -1613,11 +1641,14 @@ def _build_kernel_suse(
         config_url, cache_dir / f"suse-config-{tag}-{target_config.arch}"
     )
 
+    target_config.note_build_inputs(
+        "kernel", kernel=lustre_target, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     image_tag = _ensure_kernel_builder(target_config)
 
     kernel_out = target_config.output_dir / "kernels" / full_name
     kernel_out.mkdir(parents=True, exist_ok=True)
-    archived_build_id = archive_outgoing_vmlinux(kernel_out)
 
     with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
         staging = Path(staging_str)
@@ -1658,16 +1689,13 @@ def _build_kernel_suse(
         log.info("Starting SUSE kernel build in container...")
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
-        with kernel_store.replacing(kernel_out):
+        with (
+            keeping_outgoing_vmlinux(kernel_out),
+            kernel_store.replacing(kernel_out),
+        ):
             _run_kernel_podman(
                 container_cmd, kernel_out, jobs=jobs, what=full_name
             )
-
-    if (
-        archived_build_id
-        and elf_build_id(kernel_out / "vmlinux") == archived_build_id
-    ):
-        (kernel_out / f"vmlinux-{archived_build_id}").unlink(missing_ok=True)
 
     return _finalize_kernel_build(
         target_config,
@@ -1675,6 +1703,7 @@ def _build_kernel_suse(
         full_name,
         lustre_target,
         patches_applied=len(lustre_patches),
+        ib_opt_out=ib_opt_out,
         extra_meta={"suse_tag": tag, "suse_source": tree_url},
         extra_hash=extra_hash,
     )
@@ -1785,15 +1814,16 @@ def _build_kernel_srpm(
             raise diag from None
         raise
 
+    target_config.note_build_inputs(
+        "kernel", kernel=lustre_target, extra_hash=extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
     # Ensure container image
     image_tag = _ensure_kernel_builder(target_config)
 
     # Prepare output directory (use full name)
     kernel_out = target_config.output_dir / "kernels" / full_name
     kernel_out.mkdir(parents=True, exist_ok=True)
-    # The build below replaces vmlinux in place; keep the outgoing one
-    # so vmcores from VMs still running it remain analysable.
-    archived_build_id = archive_outgoing_vmlinux(kernel_out)
 
     # Prepare staging area with patches and config
     with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
@@ -1848,19 +1878,13 @@ def _build_kernel_srpm(
         log.info("Starting kernel build in container...")
         # The inner script's cp would write through to the vmlinuz
         # inode VMs boot; it gets a new file instead (kernel_store).
-        with kernel_store.replacing(kernel_out):
+        with (
+            keeping_outgoing_vmlinux(kernel_out),
+            kernel_store.replacing(kernel_out),
+        ):
             _run_kernel_podman(
                 container_cmd, kernel_out, jobs=jobs, what=full_name
             )
-
-    # A rebuild that reproduced the same binary makes the archive a
-    # duplicate of the new vmlinux; drop it rather than keep a few
-    # hundred MB of the same bytes twice.
-    if (
-        archived_build_id
-        and elf_build_id(kernel_out / "vmlinux") == archived_build_id
-    ):
-        (kernel_out / f"vmlinux-{archived_build_id}").unlink(missing_ok=True)
 
     # extra_hash MUST match what was used in the is_stale check above,
     # otherwise the persisted hash and the next-run input_hash diverge
@@ -1871,6 +1895,7 @@ def _build_kernel_srpm(
         full_name,
         lustre_target,
         patches_applied=len(lustre_patches),
+        ib_opt_out=ib_opt_out,
         extra_meta={
             "srpm": target_info["srpm"],
             "lnxmaj": target_info["lnxmaj"],

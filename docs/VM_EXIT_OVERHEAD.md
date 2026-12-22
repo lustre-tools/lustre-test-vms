@@ -32,7 +32,7 @@ rounds (the default first):
 The desktop agrees (2-vCPU guests): sanity 211 s to 189 s, 4K x1 4,576
 to 7,469 RPC/s.  The cost is idle: 4,000 timer exits and 4,000 halt
 wake-ups a second for a 4-vCPU guest, 0.15 of a host CPU where a
-tickless guest takes 0.01.  `--kernel-args nohz=on` turns it back off.
+tickless guest takes 0.01.
 
 On the host, the cpufreq governor matters as much.  A vCPU thread runs
 in short bursts between halts, on whichever CPU the scheduler picks, so

@@ -188,9 +188,7 @@ nothing elevates, and it is found without running `brew`.
   `image.Dockerfile` + `packages-os.txt`.  Per-target
   `variants/` dirs hold optional overlay Dockerfiles.
 - `ltvm_pkg/` -- Python package; `cli/` subpackage holds
-  per-area dispatch (`build.py`, `clean.py`, `cluster.py`,
-  `deploy.py`, `fetch.py`, `make.py`, `setup.py`,
-  `targets.py`, `telemetry.py`, `vm.py`) plus shared
+  per-area dispatch (one module per command group) plus shared
   `util.py`; rest is implementation.  `ltvm` script at repo
   root is the CLI.
 - `artifacts/<target>/<arch>/{container,kernels/<kver>,images/<kver>[/<variant>]}/`
@@ -198,9 +196,9 @@ nothing elevates, and it is found without running `brew`.
   ZFS, when built, lands at `kernels/<kver>/zfs/<version>/`.
   `LTVM_ARTIFACTS_DIR` or `[storage] hot` moves the whole tree
   (see "Hot and cold storage").
-- `docs/` -- operator notes (getting started, releasing
-  prebuilt QEMU, nested virtualization, SoftRoCE setup,
-  system test plan, VM ownership, IPv6).
+- `docs/` -- operator notes (getting started, releasing,
+  nested virtualization, SoftRoCE, shmrdma, IPv6, VM ownership,
+  cluster snapshots, flake farm, timewarp, VM exit overhead).
 
 ## Quick Start
 
@@ -380,7 +378,8 @@ copy path on one filesystem).
 
 `ltvm build kernel` parses the Lustre tree for the
 target's slice: `lustre/kernel_patches/`
-- `targets/<lustre_target>.target` -- SRPM version
+- `targets/<lustre_target>.target.in` (else the generated `.target`):
+  SRPM version
 - `kernel_configs/kernel-<ver>-<target>-<arch>.config`
 - `series/<target>.series` + `patches/` -- patch series
 
@@ -952,7 +951,7 @@ exception or `ps` listing shows it.
 
 The VM commands answer under `vm` too: `ltvm vm create` is `ltvm
 create`, and likewise for `destroy`, `start`, `stop`, `list`,
-`deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
+`claim`, `release`, `deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
 registered under both groups, so there is nothing to keep in sync.
 
 **Memory snapshots** (`ltvm_pkg/mem_snapshot.py`, QMP half in
@@ -1048,8 +1047,9 @@ disks of its own.
   clean` counts them, and doctor reports a VM whose disks or directory
   are missing and orphans in the directories VMs use, which `--fix`
   leaves alone.  Written as the user when the user can, else through
-  sudo and chowned back, as `overlays/` is.  Snapshots cover only the
-  overlay, so nothing there changes.
+  sudo and chowned back, as `overlays/` is.  A disk snapshot covers only
+  the overlay, so nothing there changes; a memory snapshot copies these
+  disks, and its restore replaces them.
 - `--disk-cache MODE` (`DISK_CACHE`: none, writeback, writethrough,
   directsync, unsafe) sets `cache=MODE` on the root overlay's, each data
   disk's and each NVMe disk's `-drive`.  Unset (an empty `DISK_CACHE`,
@@ -1119,7 +1119,11 @@ as 1.0.  In a container MemTotal is the host's, so the budget is the
 cgroup's `memory.max` when that is smaller (`qemu_run.memory_budget`).
 `ltvm list` reports the same budget (`mem_available_mb`, `mem_free_mb`
 in `--json`), and `cluster create` checks all its nodes against it
-before it makes any (`_require_cluster_memory`).
+before it makes any (`_require_cluster_memory`).  Under pooled and
+measured packing `mem_available_mb` is the `-m` ceiling (the budget
+times `packing_cap`, or times `overcommit` when that is larger) and
+`mem_free_mb` is what the running VMs leave of it.  Neither is the room
+for new guests; under pooled, `ltvm host capacity` reports that.
 
 On macOS the budget also counts the invoking user's applehv podman
 machines at their configured `Resources.Memory`, running or not
@@ -1279,9 +1283,11 @@ MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
 `Queue.gate` holds every create; creates are also spaced
 `packing_stagger` (5 s) apart.  Under hard (or PSI full over
 `packing_psi_hard`) it pauses a build, else the queue job with the
-least work; a further pause needs another FALL_MB fall.  Under kill,
-or a pause held `packing_pause` (60 s) while still hard, it kills the
-paused candidate with the least work.  Jobs at `no_evict`, ending
+least work; a further pause needs another FALL_MB fall.  Under kill
+it kills the paused candidate with the least work, or the running one
+with the least when none is paused.  It also kills a candidate paused
+`packing_pause` (60 s) while still hard, or `STUCK_PAUSES` (3) times
+that while the host stays under the resume line.  Jobs at `no_evict`, ending
 (collecting) or with a verdict are not candidates.  QMP stop pauses the
 guest clock too, so a resumed suite sees no lost time; the follow loop
 adds paused time to the deadline and does not count a paused guest as
@@ -1569,9 +1575,9 @@ missing.  ksmtuned finds guests with `pgrep -f '^qemu-system.*-enable-kvm'`,
 so under KVM ltvm execs QEMU with its bare name as argv[0] and passes
 `-enable-kvm` (`qemu_run.ksmtuned_visible`); before that ksmtuned saw no
 ltvm guests and kept KSM off (Sookie, 2026-12-14).  With 30+ 3 GB rocky9 guests on Sookie, KSM left about 40 GB
-free.  The memory check still counts each guest at its `-m`, so when
-`[memory] overcommit` is unset a refusal says whether KSM is on and
-suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
+free.  The reserved count counts each guest at its `-m`, so under
+`[memory] packing = reserved` with `overcommit` unset, a refusal says
+whether KSM is on and suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
 at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
 
 **vCPU pinning:** `--pin` (`create`, `cluster create`; `vm set --pin
@@ -1731,7 +1737,7 @@ shmnet: the daemon does not offer `VIRTIO_NET_F_SPEED_DUPLEX`, so its
 NICs report Unknown and socklnd uses one connection per peer unless
 `conns_per_peer` is set by hand.
 
-**NIC NUMA node:** `--nic tcp:node=N` (also softroce; not passthrough,
+**NIC NUMA node:** `--nic tcp:node=N` (also softroce, shmnet and shmrdma; not passthrough,
 whose device need not be ethN) gives the NIC's PCI device guest NUMA
 node N.  `nic_spec.numa_problem` refuses a node outside `--numa-nodes`
 at create, cluster create and `vm set` (a smaller `--numa-nodes`).  The
@@ -1832,8 +1838,15 @@ Everything the user then touches is theirs: `.info` and `.log` 0644,
 unavailable.  Once sudo has refused, later elevations in the same
 process use `sudo -n`.
 
-`build *`, `target *`, `deploy-lustre`, `llmount`, `list`, `vm *` and
-the remaining `cluster` actions need nothing.
+`build *`, `target *` except `export`, `deploy-lustre`, `llmount`,
+`list`, and the `vm` and `cluster` actions that do not start, stop or
+signal a QEMU need nothing, with two exceptions.  `vm set` writes the
+VM's `.info` through sudo, and `cluster deploy` writes the `.cluster`
+file through sudo when the deploy settings recorded there change.
+`target export` needs sudo for losetup and mount on
+any host.  `cluster start` and `cluster stop` elevate as `start` and
+`stop` do, and so does `vm snapshot` of a running VM.  Memory snapshots
+are refused on a classic host.
 
 Verified 2026-09-11 by running the whole lifecycle as a non-root user.
 
@@ -2015,7 +2028,7 @@ sudo ltvm cluster create co2 mgs+mds:co2-mds:1 oss:co2-oss:3
 sudo ltvm cluster create co3 mgs+mds+oss:co3-srv:2:4 client:co3-c1
 ltvm cluster deploy co2 --mount
 ltvm cluster exec co2 oss 'lctl dl'    # runs on EVERY oss node
-ltvm cluster exec co2 co2-oss2 'lctl dl'   # or one node by name
+ltvm cluster exec co2 co2-oss 'lctl dl'   # or one node by name
 ltvm cluster ssh co2 mds               # interactive; one node
 ltvm cluster status co2
 ltvm cluster list
@@ -2240,7 +2253,8 @@ first, `auster -k -v -r -H`, launched under `setsid nohup keyctl session
 `ClusterInfo.local_node()` (first client, else the MGS -- where
 `cluster llmount` runs too).  `status` is "running" while run.sh's pid
 is alive, "done" once it wrote `done`, "died" otherwise; a node whose
-uptime is shorter than the run's age crashed under it.  `collect`
+boot_id is not the one recorded at the run's start crashed under it,
+unless `ltvm-power` rebooted it.  `collect`
 rsyncs the run dir back without `*.debug_log.*` and parses results.yml
 line by line (a killed suite leaves invalid YAML).  `--debug-logs` (on
 `collect` and on `run --wait`) copies the debug logs too; without it
@@ -2459,10 +2473,10 @@ estimates that are 0.2x to 0.9x off locally.
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
     --lustre-tree ~/lustre-release --max-vms 6 --prefix sk2q \
     --chunk-minutes 40 [--zfs] [--dry-run]
-ltvm suite queue sanity --subtests sanity=0a..48e   # a range of run order
-ltvm suite queue --subtests-key single      # bundled cluster-subsets.json
-ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2
-ltvm suite queue --review --subtests-key split --timewarp --dry-run
+ltvm suite queue sanity --subtests sanity=0a..48e ...   # a range of run order
+ltvm suite queue --subtests-key single ...  # bundled cluster-subsets.json
+ltvm suite queue --subtests-key split --max-vms 6 --max-clusters 2 ...
+ltvm suite queue --review --subtests-key split --timewarp --dry-run ...
 ltvm suite queue --resume ./ltvm-suite/queue-<date>-<time>
 ```
 
@@ -2520,10 +2534,17 @@ goes stale: a guard in the subtest's function that skips on MDSCOUNT
 its file's.  The message is not read: sanity 310a and 310b say "needs
 >= 4 MDTs" but check for 2.  A count over 4 (sanity-ltsh 8b's 1000)
 is a subtest meant to skip and stays put, and an entry in
-SUBTEST_NEEDS wins over the scripts (recovery-small 145 needs mds2 and
-mds3 on separate hosts, so it goes to `MDS2`).  The `mdt4` preset is
-the same VM, so `replay-single@mdt4` runs a whole suite there and
-shares its timings.  With `--image-lustre` the scripts are the
+SUBTEST_NEEDS wins over a shell guard (recovery-small 145 needs mds2 and
+mds3 on separate hosts, so it goes to `MDS2`).  An `.ltsh` header
+wins over SUBTEST_NEEDS for each field it states
+(`ltvm_pkg/suite_needs.py`): mdtcount, ostcount, mdsnodes, ossnodes,
+clientcount, remote_client, memory, nics, devices, mgs and the target
+sizes under `requires:` all place the subtest.  A header whose `fstype`
+leaves out the queue's backend places nothing: the subtest stays put
+and the framework reports the skip.  The `mdt4` preset
+is the same VM, so `replay-single@mdt4` runs a whole suite there and
+shares its timings; with `--subtests-key split`, cluster-subsets.json
+redefines `mdt4` with a separate MGT (`single:mgs=1,mdts=4`).  With `--image-lustre` the scripts are the
 image's.  The 4-MDT VM keeps the single VM's memory: at 1792 MiB on
 ldiskfs (rocky9, 2026-12-20) replay-single's 16 subtests that need it
 all passed with at least 690 MiB available, where the 2-MDT VM kept
@@ -2536,8 +2557,9 @@ sanity 300m and 300ui want one MDT) or a cluster SPEC.  `remote` is a
 combined server and one client (sanity 27T, 78, 100: a client apart
 from the servers; with `disk>=5G` for sanity 300k, whose client
 fail_loc must not reach the MDS), and `MDS2` two MDS hosts (sanity
-24H, 48f: MDT1 on another host).  A cluster need takes the settings it does not name,
-MDTs and OSTs per host among them, from the single VM.  After subtest
+24H, 48f: MDT1 on another host).  A cluster need takes the vCPUs,
+MDTs and OSTs per host, NICs, target and disk size it does not name
+from the single VM; memory stays the cluster default.  After subtest
 selection the planner copies the job's single shape with the need
 applied (`fit_need`), reusing a shape of the same settings when the
 queue has one, so `osts>=8` lands on sanity-ec's `single-osts8` and
@@ -2737,10 +2759,11 @@ line and killed it.
 
 **A patch's run: `--review`.**  It adds the suites Autotest's review
 testing runs on a patch for the backend (`suite_plan.review_suites`,
-the `review` lists in full-suites.json): the full groups' suites less
-the optional review-dne-part-9 group (performance-sanity,
-sanity-benchmark, parallel-scale and its NFS variants, racer,
-obdfilter-survey), which runs on about 12% of review builds.  Use it to
+the `review` lists in full-suites.json): on ldiskfs the full groups'
+suites plus sanity-selinux, less sanity-lsnapshot and the performance
+and scale suites (performance-sanity, sanity-benchmark, parallel-scale
+and its NFS variants, obdfilter-survey).  Those suites are in the optional
+review-dne-part-9 group, which runs on about 12% of review builds.  Use it to
 test one patch as Autotest does; `--full` is the batch run.
 
 **A full run: `--full`.**  It adds every suite Autotest's full groups
@@ -2751,9 +2774,9 @@ shape, is not added twice, while one given only with its own
 environment (`sanity-sec:SHARED_KEY=true`) still gets its plain run.
 The list is `ltvm_pkg/suite-data/full-suites.json`
 (`suite_plan.full_suites`), seeded offline from a session export like
-the CI timings: ltvm does not ask CI at run time.  It is the only way
-the queue reaches suites nobody names, such as sanity-lsnapshot, which
-is ZFS only (it skips itself on ldiskfs, counted as done), runs on the
+the CI timings: ltvm does not ask CI at run time.  It reaches
+suites nobody names, such as sanity-lsnapshot (which `--review --zfs`
+adds too).  That suite is ZFS only (it skips itself on ldiskfs, counted as done), runs on the
 default single VM, and skips its test 4 there and on any cluster with
 the MGS on the MDT, as Autotest does.  Test 4 needs a separate MGT
 (`single:mgs=1`), where it fails today (LU-17209).
@@ -2875,7 +2898,8 @@ setting (`config.shapes`, kept in queue.json so `--resume` makes the
 same machines), and the shape's `kind`, single or cluster.  `single` is
 the `--vcpus`/`--mem`/`--mdt-disks` VM; `cluster` is the October
 burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
-client:<c>-c2` at 4 vCPU (`--vcpus`), 2048 MB and 3G disks a node.  `--shape
+client:<c>-c2` at 4 vCPU (`--vcpus`), 1536 MB (512 more with `[crash]
+kdump = on`) and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
 `cluster:mds=2,mdt_placement=consecutive`,
@@ -3166,8 +3190,11 @@ ltvm bisect status|resume|stop DIR
 and the first bad, cutting them into equal parts; commits still short of
 a verdict first).  `Bisect.assign` spreads them over the hosts by `vms=`,
 all of one commit's runs on one host so it is built once, and a commit
-built before stays where it was built.  Per host (`host_round`, a
-thread): the commits reach the host's repository (`Git.ensure`), each is
+built before stays where it was built.  A host where no run of its last
+round finished on a VM (`lost_hosts`: no verdict in `VERDICTS`, so a
+commit that does not mount does not count against it) gets no more
+commits until a `resume`, unless that would leave no host.  Per host
+(`host_round`, a thread): the commits reach the host's repository (`Git.ensure`), each is
 checked out in a worktree (`worktree_for`: the one already holding it,
 else the free one holding the nearest commit, so later rounds build
 incrementally; `wt-bisect-<id>-<n>` beside the checkout here,
@@ -3235,10 +3262,15 @@ cannot be polled 10 times running, or its queue copied back in 3 tries,
 `QueueLost` leaves the round open and the runner exits 1, to be resumed
 when the host answers; the round is not judged on what is missing.  A
 host that fails before its queue starts (the transfer, a worktree)
-charges each of its commits one infra run.
+charges each of its commits one infra run.  One whose queue runs but
+cannot launch VMs charges every run, so with more runs a commit than
+`--infra-retries` its commits are `unclear` after that one round.
 
 **Outcomes** (`judge_attempt`, on the `--judge` subtests, default
-`--only`'s; a bare number stands for each of its lettered subtests;
+`--only`'s; a bare number stands for each of its lettered subtests, and
+a span, 60-70, for each subtest in it, as ONLY takes them (`matches`);
+a span holding a subtest that skips still makes the run a `skip` when
+none failed, so name the subtest that matters with `--judge`;
 only the job's own suite's results count, `suite_blocks`, and
 `--suite sanity.sh` is taken as `sanity`, the name results carry):
 `fail` (one has status FAIL in this attempt's results, however the run
@@ -3282,7 +3314,8 @@ passes, or either cannot be tested, whatever the other has shown yet.
 `--no-check-ends` skips that.  The result (`result`): `found` (exit 0),
 `ambiguous` (exit 4: untestable commits between the last good and the
 first bad, listed with why), `inconsistent` (exit 4: a commit judged
-good above the first bad one, so not one regression, or a failure rarer
+good above the first bad one, with `--fail-rate` only after it was run
+to `final_needed` passes too, so not one regression, or a failure rarer
 than `--fail-rate`, or with `--fail-rate 1` a commit that both passed
 and failed; no confidence is claimed, and none is printed while such a
 conflict stands), `stopped` (exit 3).
@@ -3297,7 +3330,8 @@ Given one regression and a test that never fails on a good commit, the
 answer is wrong only when the last good commit is itself bad.  Which
 commit ends as the last good one depends on the outcomes, so the bound
 is taken over every commit that could (K, all but the bad endpoint):
-before the search ends `confirm` runs that commit until
+before the search ends `confirm` runs that commit, and any judged good
+above the first bad one, until
 K (1 - P)^n <= 1 - C (`final_needed`, computed in logs by
 `passes_for` so a tiny 1 - C does not round away).  The first n runs of any one bad
 commit all pass with chance (1 - P)^n however the search came to run
@@ -3463,8 +3497,8 @@ Per-target keys:
 | container_image | rockylinux:9 | Build-container base |
 | lustre.mode | server_ldiskfs | Compat gate mode |
 | zfs.version | 2.4.4 | ZFS release `--zfs` builds (does not enable it) |
-| kernels.default | 5.14-rhel9.7 | Default kernel |
-| kernels.available | [5.14-rhel9.7, ...] | Buildable kernels |
+| kernels.default | 5.14-rhel9.9 | Default kernel |
+| kernels.available | [5.14-rhel9.9, ...] | Buildable kernels |
 | kernels.config | {CONFIG_XEN_PVH: y} | Per-target config overrides (null whites out a shared entry) |
 | kernels.arch_config | {aarch64: {CONFIG_NFP: n}} | Overrides for one arch's kernel, on top of kernels.config; moves only that arch's kernel hash |
 | variants | {mofed-24: {...}} | Optional add-on variants |
@@ -3502,7 +3536,7 @@ macOS the directories must be ones the podman machine mounts (under
 
 Shared in `targets/common/`:
 `packages-base.txt` (every image),
-`packages-server.txt` (when server-mode),
+`packages-server.txt` (every image, client-mode targets included),
 `packages-test.txt`, `packages-debug.txt`,
 `packages-dev.txt` (build container only).
 Per-target `packages-os.txt` adds OS-specific packages.
@@ -3610,7 +3644,7 @@ of the developer's real state: XDG config and state, `LTVM_TELEMETRY=0`,
 and `LTVM_COMPLETION_ROOT`.  Add to it rather than patching per test
 whenever a new code path writes outside the repo.
 
-That isolation runs for every one of about 4700 tests, so keep it cheap.
+That isolation runs for every one of more than 7000 tests, so keep it cheap.
 It replaces functions with plain stubs (`_returns`) rather than
 MagicMocks, which cost more to make than most tests take to run, and
 takes its scratch directories with `_scratch`, not
@@ -3619,7 +3653,7 @@ before to pick a number, and five calls per test made setup quadratic:
 most of the suite's time.
 
 `make test` and `make test-fast` run the suite in parallel
-(pytest-xdist, up to sixteen workers: about 20 s, against a minute
+(pytest-xdist, up to eight workers: about 20 s, against a minute
 serially), and so does CI.  Each worker collects the whole suite
 itself, so a collection hook runs once per worker on every item, the
 e2e skip hook included: keep such hooks cheap.  A plain `uv run pytest` stays serial.  Tests
@@ -3724,7 +3758,7 @@ instead of dumping config.log.  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
 **Host build budget** ([ltvm_pkg/build_budget.py](ltvm_pkg/build_budget.py)):
-every Lustre, ZFS and kernel build container takes a slot before it
+every Lustre, ZFS, MOFED and kernel build container takes a slot before it
 starts, shared by every ltvm process and every user on the host.  A
 build used to size itself from the whole host (one job per CPU, capped
 by MemAvailable at 512 MB a job), so fifty builds started together each
@@ -4021,8 +4055,9 @@ to 160 s:
 - **The kernel build-tree**, copied in once per kernel artifact with
   `tar | podman volume import` (92 s for 1.8 GB, against 254 s for a cp
   across virtiofs).  The name hashes the artifact's path, meta.json,
-  kernel.release and Module.symvers, so a changed kernel never reads an
-  old copy.  A marker written after the copy is what makes a volume
+  kernel.release, .config, Module.symvers (its size and mtime) and
+  whether vmlinux is linked in, so a changed kernel never reads an old
+  copy.  A marker written after the copy is what makes a volume
   usable, so an interrupted copy is redone, not used.
 - **ccache**, as `ltvm-build-ccache-<tag>` -- deliberately not the
   `ltvm-ccache-*` name of the volumes 0e4c1c9 moved away from, whose
@@ -4057,8 +4092,8 @@ at the price of keeping a copy in sync with the user's edits.
 `LTVM_MACOS_BUILD_VOLUMES=0` turns the volumes off.
 `tests/conftest.py` tells build_volumes it is not on a Mac for the whole
 suite -- otherwise a test that mocks only the build's own `podman run`,
-or runs clean or doctor, would create and list real volumes on a Mac.  `LTVM_PODMAN_AUTOSTOP=0` keeps the podman machine up after a
-build; its stop and restart are ~12 s of every incremental build.
+or runs clean or doctor, would create and list real volumes on a Mac.  `LTVM_PODMAN_AUTOSTOP=0` keeps the podman machine up for
+good; otherwise the first build after an idle stop pays ~12 s to start it.
 
 The stop is not immediate: a successful build starts a detached waiter,
 `python -m ltvm_pkg.podman_idle` (`host_setup.schedule_idle_stop`),
@@ -4230,5 +4265,11 @@ gh issue list / view <n> / create --title ... --body ...
   o2iblnd over SoftRoCE.
 - [docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) -- what a
   guest costs the host in KVM exits and polling, and what changes it.
+- [docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md): memory
+  snapshots of VMs and clusters.
+- [docs/FLAKE_FARM.md](docs/FLAKE_FARM.md): `ltvm suite flake`.
+- [docs/SHMRDMA.md](docs/SHMRDMA.md): RDMA between guests over
+  shared memory.
+- [docs/TIMEWARP.md](docs/TIMEWARP.md): skipping guest idle time.
 - [docs/VM_OWNERSHIP.md](docs/VM_OWNERSHIP.md) -- the
   advisory `owner_id` a VM records, and who sets it.

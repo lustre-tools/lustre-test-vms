@@ -839,6 +839,11 @@ class TargetConfig:
             self._data["arch"] = arch
 
         self.output_dir = ARTIFACTS_DIR / name / str(self._data["arch"])
+        # What note_build_inputs took, by its arguments, for write_meta.
+        self._noted_inputs: dict[
+            tuple[str, str | None, bytes, str],
+            tuple[_HashParts, dict[str, Any]],
+        ] = {}
 
         # Gate on the same 'working' fallback the status property uses
         # (previously the gate said 'working' while the property said
@@ -1725,6 +1730,38 @@ class TargetConfig:
             return image is not None and ext4_whole(image)
         return True
 
+    def _read_build_inputs(
+        self, artifact: str, kernel: str | None, extra: bytes, variant: str
+    ) -> tuple[_HashParts, dict[str, Any]]:
+        """An artifact's hashed inputs, and the build container's, as
+        they are on disk now."""
+        parts = self._hash_parts(artifact, kernel, extra, variant)
+        if artifact not in GENERATION_ARTIFACTS:
+            return parts, {}
+        # A kernel is built in the base variant's container whatever
+        # variant asked for it (kernel_build._ensure_kernel_builder).
+        return parts, self._built_in_container(
+            DEFAULT_VARIANT if artifact == "kernel" else variant
+        )
+
+    def note_build_inputs(
+        self,
+        artifact: str,
+        kernel: str | None = None,
+        extra_hash: bytes = b"",
+    ) -> None:
+        """Take the inputs write_meta will record, as a build starts.
+
+        One edited while the build runs is not in what it builds, so
+        hashing them at the end would record the edit as built.  Called
+        before the build reads any of them, with the ``kernel`` and
+        ``extra_hash`` is_stale() gets.
+        """
+        v = self.variant_name
+        self._noted_inputs[(artifact, kernel, extra_hash, v)] = (
+            self._read_build_inputs(artifact, kernel, extra_hash, v)
+        )
+
     def write_meta(
         self,
         artifact: str,
@@ -1766,38 +1803,27 @@ class TargetConfig:
             out_dir = self.output_dir / artifact
         out_dir.mkdir(parents=True, exist_ok=True)
         hash_kernel_arg = hash_kernel if hash_kernel is not None else kernel
+        key = (artifact, hash_kernel_arg, extra_hash, v)
+        if key in self._noted_inputs:
+            parts, built_in = self._noted_inputs.pop(key)
+        else:
+            parts, built_in = self._read_build_inputs(*key)
         meta = {
             "target": self.name,
-            "input_hash": self.input_hash(
-                artifact,
-                kernel=hash_kernel_arg,
-                extra=extra_hash,
-                variant=v,
-            ),
+            "input_hash": parts.digest(),
             # The per-input digests behind that hash, so `build status
             # --why` can name which one moved rather than reporting only
-            # that the total did.  Computed from the same arguments,
+            # that the total did.  Computed from the same inputs,
             # necessarily: a breakdown over different inputs than the
             # hash would explain the wrong thing.
-            "input_components": self.input_components(
-                artifact,
-                kernel=hash_kernel_arg,
-                extra=extra_hash,
-                variant=v,
-            ),
+            "input_components": parts.components(),
             **extra,
         }
         if v != DEFAULT_VARIANT:
             meta["variant"] = v
         if artifact in GENERATION_ARTIFACTS:
             meta["build_generation"] = build_generation()
-            # A kernel is built in the base variant's container whatever
-            # variant asked for it (kernel_build._ensure_kernel_builder).
-            meta.update(
-                self._built_in_container(
-                    DEFAULT_VARIANT if artifact == "kernel" else v
-                )
-            )
+            meta.update(built_in)
         # Atomic write via tempfile + rename so a concurrent reader
         # (load_meta_safe) can't see a half-written JSON blob -- which
         # would fail to parse, return None, and trigger a spurious
