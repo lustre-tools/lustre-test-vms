@@ -789,6 +789,11 @@ class VMInfo:
     nvme_sizes: list[int] = field(default_factory=list)  # bytes, in drive order
     ost_pi: str = ""
 
+    # QEMU's versioned machine type, set at create (qemu_run.machine_for).
+    # Empty for a VM made before ltvm recorded it: it keeps the command
+    # line it was made with, which its memory snapshots depend on.
+    machine: str = ""
+
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
     eth0_speed: int | None = None
@@ -979,6 +984,7 @@ class VMInfo:
             f"DISK_PREALLOC={self.disk_prealloc}\n"
             f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
             f"OST_PI={self.ost_pi}\n"
+            f"MACHINE={self.machine}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
         )
         _atomic_write(self.info_path, text)
@@ -1218,6 +1224,7 @@ class VMInfo:
                 if size
             ],
             ost_pi=vals.get("OST_PI", ""),
+            machine=vals.get("MACHINE", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
         )
 

@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1141,16 +1144,45 @@ class TestComputeImageSizeFromTar:
 
 
 class TestBuildImageNotRootGated:
-    def test_cli_cmd_build_image_has_no_require_root_call(self) -> None:
-        """build-image and build-all must not be gated by _require_root."""
-        import inspect
-
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["build", "image", "rocky9", "--no-lustre"],
+            ["build", "image", "rocky9", "--base-only"],
+            ["build", "all", "rocky9", "--yes"],
+        ],
+        ids=["image", "image-base", "all"],
+    )
+    def test_a_plain_user_can_build(
+        self,
+        argv: list[str],
+        tmp_targets: Path,
+        lustre_tree: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """build image and build all must not be gated on root."""
         from ltvm_pkg import cli
+        from tests.test_build_commands import _make_tc, _run_main
 
-        src_image = inspect.getsource(cli.cmd_build_image)
-        src_all = inspect.getsource(cli.cmd_build_all)
-        assert "_require_root" not in src_image
-        assert "_require_root" not in src_all
+        # the suite itself may run as root
+        monkeypatch.setattr(os, "getuid", lambda: 1000)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        if "all" in argv:
+            argv = [*argv, "--lustre-tree", str(lustre_tree)]
+        with (
+            patch.object(
+                cli, "TargetConfig", return_value=_make_tc(tmp_targets)
+            ),
+            patch.object(cli, "_gate_lustre_validation"),
+            patch.object(cli, "_do_build_container"),
+            patch.object(cli, "build_kernel", return_value={}),
+            patch.object(cli, "build_lustre", return_value={}),
+            patch.object(cli, "snapshot_lustre"),
+            patch.object(cli, "build_image", return_value="i") as image,
+            patch.object(cli, "build_image_base", return_value="b") as base,
+        ):
+            assert _run_main(argv) == cli.EXIT_OK
+        assert image.call_count + base.call_count == 1
 
 
 class TestLustreBakedImageStaleness:
@@ -1487,6 +1519,147 @@ class TestBuildImageCleansUp:
         superseded.note.assert_called_once_with("ltvm-image-rocky9")
         superseded.drop.assert_called_once_with()
         prune.assert_called_once_with(out_dir)
+
+
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize(
+    "edited", ["rocky9/image.Dockerfile", "common/packages-base.txt"]
+)
+def test_input_edited_during_the_build_is_not_recorded(
+    tmp_targets: Path, monkeypatch: pytest.MonkeyPatch, edited: str
+) -> None:
+    """meta.json records the inputs podman was given, so the edit still
+    makes the image stale."""
+    import ltvm_pkg.image_build as image
+    import ltvm_pkg.target_config as cfg
+    from tests.conftest import _make_config, _make_kernel_outputs
+
+    monkeypatch.setattr(cfg, "TARGETS_DIR", tmp_targets / "targets")
+    tc = _make_config(tmp_targets)
+    kdir = _make_kernel_outputs(tc)
+    (kdir / "modules" / "lib" / "modules" / "5.14.0-foo").mkdir()
+    path = tmp_targets / "targets" / edited
+    assert path.is_file()
+    want = tc.input_hash("image")
+
+    def run(cmd: list[str], **_kw: object) -> MagicMock:
+        if cmd[:2] == ["podman", "build"]:
+            path.write_text("FROM edited\n")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    def export(tag: str, d: Path) -> Path:
+        f = d / "base-20260101T000000-abcdef.ext4"
+        f.write_bytes(b"img")
+        return f
+
+    with (
+        patch.object(image, "_check_mke2fs"),
+        patch.object(image, "_run", side_effect=run),
+        patch.object(image, "_export_to_ext4", side_effect=export),
+        patch.object(image, "_get_package_manifest", return_value=[]),
+        patch.object(image, "remove_tag"),
+        patch.object(image, "prune_superseded", return_value=0),
+    ):
+        image.build_image(tc, force=True)
+
+    meta = json.loads((tc.image_output_dir(None) / "meta.json").read_text())
+    assert meta["input_hash"] == want
+    assert tc.input_hash("image") != want
+
+
+class TestMofedKmodsRebuiltDuringTheImageBuild:
+    """A forced MOFED build of the same kernel wipes the RPMs while the
+    image's package layers build."""
+
+    def _image(
+        self, tmp_targets: Path, other: Callable[[Path], None]
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Build an image; *other* runs once the RPMs were found fresh.
+        Returns the RPMs given to podman, and the image's meta.json."""
+        import ltvm_pkg.image_build as image
+        import ltvm_pkg.mofed_kmod_build as mk
+        from tests.test_mofed_kmod_staleness import (
+            _mofed_tc,
+            _seed_kernel,
+            _seed_kmods,
+        )
+
+        tc = _mofed_tc(tmp_targets)
+        kdir = _seed_kernel(tc, None, "kernelhash1")
+        kver = "5.14.0-611.47.1.el9_7_lustre"
+        (kdir / "modules" / "lib" / "modules" / kver).mkdir(parents=True)
+        want = mk._input_hash(kver, mk._mofed_version(tc), "kernelhash1")
+        out = _seed_kmods(tc, None, want)
+        given: list[str] = []
+
+        def layers(*_a: object) -> str:
+            other(out)
+            return "tag"
+
+        def run(cmd: list[str], **_kw: object) -> MagicMock:
+            given.extend(
+                p.name for p in (Path(cmd[-1]) / "mofed-kmods").iterdir()
+            )
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        def export(tag: str, d: Path) -> Path:
+            f = d / "base-20260101T000000-abcdef.ext4"
+            f.write_bytes(b"img")
+            return f
+
+        with (
+            patch.object(image, "_check_mke2fs"),
+            patch.object(image, "_build_base_layers", side_effect=layers),
+            patch.object(image, "_run", side_effect=run),
+            patch.object(image, "_export_to_ext4", side_effect=export),
+            patch.object(image, "_get_package_manifest", return_value=[]),
+            patch.object(image, "remove_tag"),
+            patch.object(image, "prune_superseded", return_value=0),
+        ):
+            image.build_image(tc)
+        meta = json.loads((tc.image_output_dir(None) / "meta.json").read_text())
+        return given, meta
+
+    def test_waits_for_the_other_build(self, tmp_targets: Path) -> None:
+        import ltvm_pkg.mofed_kmod_build as mk
+
+        threads: list[threading.Thread] = []
+
+        def other(out: Path) -> None:
+            wiped = threading.Event()
+
+            def rebuild() -> None:
+                with mk.kmod_dir_lock(out):
+                    meta = (out / "meta.json").read_text()
+                    (out / "meta.json").unlink()
+                    (out / "kmod-mlnx-ofa.rpm").unlink()
+                    wiped.set()
+                    time.sleep(0.5)
+                    for name in ("kmod-a.rpm", "kmod-b.rpm"):
+                        (out / name).write_bytes(b"rpm")
+                    (out / "meta.json").write_text(meta)
+
+            threads.append(threading.Thread(target=rebuild))
+            threads[0].start()
+            assert wiped.wait(10)
+
+        given, meta = self._image(tmp_targets, other)
+        threads[0].join(10)
+        assert sorted(given) == ["kmod-a.rpm", "kmod-b.rpm"]
+        assert meta["mofed_kmods"] == ["kmod-a.rpm", "kmod-b.rpm"]
+
+    @pytest.mark.parametrize("left", [[], ["kmod-first-of-two.rpm"]])
+    def test_other_build_failed(
+        self, tmp_targets: Path, left: list[str]
+    ) -> None:
+        def other(out: Path) -> None:
+            (out / "meta.json").unlink()
+            (out / "kmod-mlnx-ofa.rpm").unlink()
+            for name in left:
+                (out / name).write_bytes(b"rpm")
+
+        with pytest.raises(RuntimeError, match="MOFED kmods"):
+            self._image(tmp_targets, other)
 
 
 class TestSkippedTestPackagesAreBuilt:

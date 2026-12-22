@@ -1,9 +1,15 @@
+import contextlib
 import json
 import os
+import platform
+import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -15,12 +21,27 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    vm_claim,
     vm_commands,
     vm_fork,
     vm_state,
 )
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.host_marks import x86_host  # noqa: F401
+
+_probe_host = suite_fork.host_problem
+
+
+@pytest.fixture
+def portable_copy(monkeypatch):
+    """Copy disks without GNU cp's options, which only Linux hosts have."""
+    if sys.platform != "linux":
+        monkeypatch.setattr(
+            vm_fork,
+            "_copy_disk",
+            lambda source, dest, reflink: shutil.copyfile(source, dest),
+        )
 
 
 def test_mount_check_retries_before_ssh_login(monkeypatch):
@@ -78,7 +99,7 @@ def test_host_probes_features(
         )
 
     monkeypatch.setattr(suite_fork.subprocess, "run", probe)
-    found = suite_fork.host_problem()
+    found = _probe_host()
     if problem is None:
         assert found is None
     else:
@@ -86,6 +107,48 @@ def test_host_probes_features(
     assert len(calls) == int(patched and machine.endswith("kvm"))
 
 
+@pytest.mark.parametrize(
+    ("system", "machine", "target"),
+    [
+        ("Darwin", "arm64", None),
+        ("Darwin", "arm64", "rocky9"),
+        ("Darwin", "x86_64", "rocky9"),
+        ("Linux", "aarch64", None),
+        ("Linux", "aarch64", "rocky9"),
+    ],
+)
+def test_macos_and_arm64_queues_use_ordinary_vms(
+    tmp_path, monkeypatch, system, machine, target
+):
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text("test_1() { true; }\n")
+    monkeypatch.setattr(platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.delenv("LTVM_FORCE_TCG", raising=False)
+    monkeypatch.setattr(
+        suite_fork.subprocess, "run", lambda *a, **kw: pytest.fail("ran QEMU")
+    )
+    cfg = {"fork": True, "lustre_tree": str(tmp_path), "target": target}
+    jobs = [{"id": "1", "suite": "sanity", "tests": ["1"], "state": "pending"}]
+    note = suite_queue.plan_forks(jobs, cfg, check=_probe_host)
+    assert note is not None
+    assert note.startswith("Using ordinary VMs for this queue")
+    assert "accelerator" in note
+    assert "fork_group" not in jobs[0]
+
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": jobs, "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    assert q.fork_plan() == []
+    assert q.pending_for("vf1", ordinary=True)
+    assert not q.fork_cache.root.exists()
+
+
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize(
     ("flags", "host_problem", "enabled", "eligible", "notes"),
     [
@@ -180,6 +243,7 @@ def test_resume_keeps_the_saved_fork_setting(
     assert len(calls) == checks
 
 
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize(
     "helper",
     [
@@ -202,6 +266,7 @@ def test_reboot_in_a_selected_test_uses_the_ordinary_path(tmp_path, helper):
     assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
 
 
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize(
     "assignment", ["FAILURE_MODE=HARD", "local FAILURE_MODE='HARD'"]
 )
@@ -222,6 +287,7 @@ def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
     )
 
 
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("env", ["mds_HOST=external", "OST1_HOST=external"])
 def test_shared_network_environment_is_ineligible(env):
     job = {"suite": "sanity", "tests": ["1"], "env": [env]}
@@ -280,10 +346,17 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(
         suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
     )
+    monkeypatch.setattr(
+        "ltvm_pkg.cli.deploy.staging_is_fresh", lambda *a, **kw: True
+    )
+    monkeypatch.setattr(
+        suite_fork.staging_sources, "needs_refresh", lambda *a: False
+    )
     spec, job = {"kind": "single"}, {"suite": "sanity"}
     real = suite_fork.inputs({"lustre_tree": str(tree)}, spec, job, [], [])
     linked = suite_fork.inputs({"lustre_tree": str(symlink)}, spec, job, [], [])
     assert linked["staging"] == real["staging"]
+    assert not suite_fork.stale(real)
 
 
 @pytest.mark.parametrize(
@@ -308,7 +381,7 @@ def test_template_plan_includes_the_only_job(
         borrowed.append(group)
         return warm
 
-    monkeypatch.setattr(q, "_template_inputs", lambda job: {})
+    monkeypatch.setattr(q, "_template_inputs", lambda job, checked=None: {})
     monkeypatch.setattr(q, "borrow_template", borrow)
     monkeypatch.setattr(q.fork_cache, "expire", lambda: None)
     assert len(q.fork_plan()) == builds
@@ -360,6 +433,7 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     assert sorted(launches) == ["replay", "sanity"]
 
 
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize(
     "mode", ["fork", "ordinary", "build-fails", "clone-fails"]
 )
@@ -402,7 +476,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     )
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    monkeypatch.setattr(q, "_template_inputs", lambda j: key)
+    monkeypatch.setattr(q, "_template_inputs", lambda j, checked=None: key)
 
     def build(name, entry, _key):
         assert q.allocations[name][0] is entry
@@ -566,7 +640,7 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     build.write_bytes(b"old")
     key = {name: vm_fork.file_id(build) for name in ("kernel", "image", "qemu")}
     key["staging"] = None
-    key["version"] = vm_fork.TEMPLATE_VERSION
+    key["host"] = vm_fork.host_inputs()
     digest = vm_fork.template_id(key)
     cache = fork_cache.Cache(tmp_path / "cache")
     directory = cache.root / digest
@@ -618,6 +692,7 @@ def test_cache_uses_direct_link_when_the_original_can_be_linked(tmp_path):
     assert not (template.parent / "bases").exists()
 
 
+@pytest.mark.usefixtures("portable_copy")
 def test_cache_copies_a_base_once_when_the_original_cannot_be_linked(
     tmp_path, monkeypatch
 ):
@@ -730,11 +805,18 @@ def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
     assert built == ["vf1"]
 
 
+@pytest.fixture
+def socket_dir():
+    """A directory short enough for a Unix socket path: pytest's own is
+    too long on macOS, where the limit is 104 bytes."""
+    with tempfile.TemporaryDirectory(prefix="ltvm-", dir="/tmp") as d:
+        yield Path(d)
+
+
 def test_private_cluster_segments_forward_only_to_their_members(
-    tmp_path, monkeypatch
+    socket_dir, monkeypatch
 ):
-    # Keep the Unix socket under Linux's path length limit.
-    monkeypatch.setattr(fork_net, "SOCKETS", tmp_path.parent)
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
     packet = (64).to_bytes(4, "big") + bytes(range(64))
     with fork_net.network() as first, fork_net.network() as second:
         with (
@@ -832,6 +914,7 @@ def test_fork_rejects_nvme_before_saving_or_launching(tmp_path, layout):
         vm_fork.Template(tmp_path, [vm], [512], 0, {}).launch("vf2", "owner", 1)
 
 
+@pytest.mark.usefixtures("portable_copy")
 def test_freeze_copies_disks_without_requiring_same_filesystem(
     tmp_path, monkeypatch
 ):
@@ -938,6 +1021,71 @@ def test_single_worker_keeps_the_inherited_nid(tmp_path, monkeypatch):
     assert worker.ip == source.ip
     assert worker.mac != source.mac
     assert worker.name == "vf1"
+
+
+def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
+    """A template whose launch() stops short of QEMU."""
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
+    monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path / "overlays")
+    for name in ("sockets", "overlays"):
+        (tmp_path / name).mkdir()
+    for source in sources:
+        (tmp_path / source.name).mkdir()
+        (tmp_path / source.name / vm_fork.ROOT).touch()
+    monkeypatch.setattr(vm_fork, "_ip_alloc_lock", contextlib.nullcontext)
+    monkeypatch.setattr(
+        vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
+    )
+    monkeypatch.setattr(vm_fork, "_parallel", lambda vms, work: None)
+    monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "resume_all", lambda vms: 0)
+    return vm_fork.Template(
+        tmp_path, sources, [512] * len(sources), 2, key or {}, cluster
+    )
+
+
+def test_a_fork_is_claimed_for_its_queue(tmp_path, monkeypatch):
+    source = VMInfo("vf1-source", "10.77.0.15")
+    key = {
+        "deploy": [["deploy-lustre", "vf1-source", "--lustre-tree", "/src/t"]],
+        "staging": ["/src/t/.ltvm-staging/rocky9", "id"],
+    }
+    template = _launchable(tmp_path, monkeypatch, [source], key=key)
+    template.launch("vf1", "suite-queue:/q", 1)
+
+    claim = vm_claim.all_claims()["vf1"]
+    assert (claim.owner, claim.tree) == ("suite-queue:/q", "/src/t")
+    monkeypatch.setenv("LTVM_OWNER_ID", "claude:other")
+    with pytest.raises(vm_claim.ClaimHeld, match="suite-queue:/q"):
+        vm_claim.check("vf1", "deploy to")
+
+
+def test_every_node_of_a_cluster_fork_is_claimed(tmp_path, monkeypatch):
+    sources = [
+        VMInfo("t1-srv", "10.77.0.100"),
+        VMInfo("t1-c1", "10.77.0.101"),
+    ]
+    cluster = ClusterInfo(
+        "t1", nodes=[{"name": s.name, "roles": ["client"]} for s in sources]
+    )
+    template = _launchable(tmp_path, monkeypatch, sources, cluster)
+    template.launch("vf1", "suite-queue:/q", 1)
+
+    owners = {n: c.owner for n, c in vm_claim.all_claims().items()}
+    assert owners == {
+        "vf1-srv": "suite-queue:/q",
+        "vf1-c1": "suite-queue:/q",
+    }
+
+
+def test_a_fork_does_not_take_a_name_another_session_claimed(
+    tmp_path, monkeypatch
+):
+    source = VMInfo("vf1-source", "10.77.0.15")
+    template = _launchable(tmp_path, monkeypatch, [source])
+    vm_claim.claim("vf1", owner="claude:other")
+    with pytest.raises(vm_claim.ClaimHeld, match="claude:other"):
+        template.launch("vf1", "suite-queue:/q", 1)
+    assert not list((tmp_path / "sockets").iterdir())
 
 
 def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):

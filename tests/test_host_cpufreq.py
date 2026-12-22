@@ -109,3 +109,21 @@ def test_set_as_root_writes_the_files(
     assert host_cpufreq._set(files)
     assert files[0].read_text() == "performance\n"
     assert host_cpufreq.slow_cpus() == {}
+
+
+def test_a_failed_sudo_write_is_reported(sysfs: Path) -> None:
+    """priv raises RuntimeError when the command it runs under sudo fails."""
+    err = RuntimeError("Command failed (rc=1): sudo install")
+    with patch.object(host_cpufreq, "atomic_write", side_effect=err):
+        ok, why = host_cpufreq.apply()
+    assert not ok
+    assert str(host_cpufreq.TMPFILES) in why and "sudo install" in why
+
+
+def test_a_non_utf8_site_config_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "ltvm.conf"
+    conf.write_bytes(b"[host]\n# caf\xe9\n")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+    assert host_cpufreq.left_alone() is False

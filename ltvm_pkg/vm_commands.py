@@ -39,6 +39,7 @@ from .deploy import (
     uses_own_lnet,
 )
 from .host_setup import is_macos
+from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
 from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError, parse_speed
 from .nic_spec import numa_problem as nic_numa_problem
@@ -51,6 +52,7 @@ from .qemu_run import (
     is_running,
     kill_qemu,
     launch_qemu,
+    newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
     run,
@@ -1225,6 +1227,7 @@ def _allocate_and_persist_vm(
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
+            machine=newest_machine(os_arts.arch),
             eth0_speed=getattr(args, "eth0_speed", None),
         )
         problem = numa_problem(
@@ -3564,31 +3567,14 @@ def _booted_with_nmi_panic(vm: VMInfo) -> bool:
     return any(want in a for a in argv)
 
 
-def _elf_build_id(path: Path) -> str | None:
-    """GNU build ID of an ELF file, or None if unreadable."""
-    try:
-        out = subprocess.run(
-            ["readelf", "-n", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        ).stdout
-    except Exception:
-        return None
-    for line in out.splitlines():
-        if "Build ID" in line:
-            return line.split(":")[-1].strip() or None
-    return None
-
-
 def _vm_kernel_build_id(vm: VMInfo) -> str | None:
     """GNU build ID of the kernel running in `vm`.
 
     /sys/kernel/notes carries the same ELF notes the vmlinux does, so
-    the ID parsed here can be compared directly against readelf's
-    output for a candidate vmlinux.  The notes are fetched as hex and
-    parsed here rather than by a script on the VM, which keeps the
-    quoting simple and works on any image with od(1).
+    the ID parsed here can be compared directly against elf_build_id()
+    of a candidate vmlinux.  The notes are fetched as hex and parsed
+    here rather than by a script on the VM, which keeps the quoting
+    simple and works on any image with od(1).
     """
     try:
         r = run_ssh(
@@ -3818,10 +3804,7 @@ def _triage_vmcore(
             return current
         if running_build_id:
             archived = kernel.with_name(f"vmlinux-{running_build_id}")
-            if (
-                archived.is_file()
-                and _elf_build_id(archived) == running_build_id
-            ):
+            if elf_build_id(archived) == running_build_id:
                 return archived
         return None
 
@@ -3848,30 +3831,46 @@ def _triage_vmcore(
         print(f"vmcore dir: {local_dir}")
         return EXIT_NOT_FOUND
 
-    vmlinux_build_id = _elf_build_id(vmlinux)
-    if (
-        running_build_id
-        and vmlinux_build_id
-        and running_build_id != vmlinux_build_id
-    ):
+    vmlinux_build_id = elf_build_id(vmlinux)
+    if running_build_id and running_build_id != vmlinux_build_id:
         # A rebuild of the same kernel version replaces vmlinux in
         # place but archives the outgoing one as vmlinux-<build id>
         # (kernel_build.archive_outgoing_vmlinux); prefer that when it
         # is the build this vmcore came from.
         archived = vmlinux.parent / f"vmlinux-{running_build_id}"
-        if archived.is_file() and _elf_build_id(archived) == running_build_id:
+        if elf_build_id(archived) == running_build_id:
+            why = (
+                "is from a later build"
+                if vmlinux_build_id
+                else "has no readable build ID"
+            )
             print(
-                f"note: {vmlinux.name} is from a later build; using "
+                f"note: {vmlinux.name} {why}; using "
                 f"{archived.name}, which matches this vmcore"
             )
             vmlinux = archived
             vmlinux_build_id = running_build_id
-        else:
+
+    if not running_build_id or not vmlinux_build_id:
+        match = "unknown"
+        problem = "could not be verified against this vmcore"
+    elif running_build_id != vmlinux_build_id:
+        match = "NO"
+        problem = "does not match this vmcore"
+    else:
+        match = "yes"
+        problem = ""
+    if problem:
+        print(
+            f"warning: using {vmlinux}, which {problem}\n"
+            f"  vmcore kernel build ID:  {running_build_id or 'unknown'}\n"
+            f"  vmlinux  build ID:       {vmlinux_build_id or 'unknown'}\n"
+            "  Symbols from another build give wrong triage results.\n"
+            "  Fetch matching kernel symbols for symbol-aware triage.",
+            file=sys.stderr,
+        )
+        if (local_dir / "vmcore-dmesg.txt").exists():
             print(
-                f"warning: {vmlinux} does not match this vmcore\n"
-                f"  vmcore kernel build ID:  {running_build_id}\n"
-                f"  vmlinux  build ID:       {vmlinux_build_id}\n"
-                "  Fetch matching kernel symbols for symbol-aware triage.\n"
                 "  The crash directory also contains vmcore-dmesg.txt.",
                 file=sys.stderr,
             )
@@ -3882,7 +3881,7 @@ def _triage_vmcore(
             f"vmcore_kernel_build_id={running_build_id or 'unknown'}\n"
             f"vmlinux={vmlinux}\n"
             f"vmlinux_build_id={vmlinux_build_id or 'unknown'}\n"
-            f"match={'yes' if running_build_id == vmlinux_build_id else 'NO'}\n"
+            f"match={match}\n"
         )
     except OSError:
         pass
@@ -4894,10 +4893,14 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
         f"nested virtualization needs QEMU 11.1 or newer at {binary}; "
         "run `ltvm install --qemu` to install ltvm's macOS bundle from GitHub"
     )
+    from .host_setup import install_qemu_macos_vhost, qemu_macos_users_own
+
+    own = qemu_macos_users_own()
+    if own is not None:
+        print(f"  {own} is not one ltvm installed, so doctor leaves it")
+        return 1, int(fix)
     if not fix:
         return 1, 0
-
-    from .host_setup import install_qemu_macos_vhost
 
     try:
         install_qemu_macos_vhost()
@@ -4907,6 +4910,38 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
         print(f"  FAILED to update macOS QEMU: {exc}")
         return 1, 1
     print("  fixed: installed QEMU with nesting support")
+    return 1, 0
+
+
+def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
+    """Report a Mac whose aarch64 QEMU this ltvm has a newer one for."""
+    from . import host_setup
+
+    own = host_setup.qemu_macos_users_own()
+    if own is not None and "LTVM_QEMU_PREFIX" not in os.environ:
+        print(
+            f"note: {own} is not one ltvm installed, so doctor leaves it "
+            f"(`ltvm install --qemu` replaces it with ltvm's "
+            f"{host_setup.QEMU_MACOS_VERSION})"
+        )
+        return 0, 0
+    current = host_setup.qemu_macos_outdated()
+    if current is None:
+        return 0, 0
+    print(
+        f"QEMU for aarch64 guests is {current}; this ltvm installs "
+        f"{host_setup.QEMU_MACOS_VERSION}: run `ltvm install --qemu`"
+    )
+    if not fix:
+        return 1, 0
+    try:
+        host_setup.install_qemu_macos_vhost()
+        if host_setup.qemu_macos_outdated() is not None:
+            raise RuntimeError("the old one is still linked")
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"  FAILED to update macOS QEMU: {exc}")
+        return 1, 1
+    print(f"  fixed: installed ltvm's QEMU {host_setup.QEMU_MACOS_VERSION}")
     return 1, 0
 
 
@@ -5204,6 +5239,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if is_macos():
         print("note: `ltvm target export` needs a Linux host; not checked")
         found, failed = _check_macos_nesting_qemu(args.fix)
+        if not found:
+            # Not both: the fix is the same.
+            found, failed = _check_macos_qemu_release(args.fix)
         issues += found
         fix_failures += failed
     else:

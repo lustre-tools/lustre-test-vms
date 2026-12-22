@@ -30,6 +30,7 @@ from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
     LINUX_CURRENT,
+    QEMU_LINUX_SHA256,
     QEMU_MACOS_VERSION,
     QEMU_PACKAGE,
     QEMU_PREFIX,
@@ -829,7 +830,11 @@ def _qemu_installed_version(
     try:
         r = _run_quiet([str(qemu), "--version"], check=False)
         m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        return m.group(1) if m else "unknown"
+        if m is None:
+            return "unknown"
+        base = m.group(1)
+        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
+        return f"{base}-{revision.group(1)}" if revision else base
     except OSError:
         return None
 
@@ -883,9 +888,12 @@ def linux_qemu_update() -> str | None:
     version = _qemu_installed_version(arch, binary=binary)
     if version is None or version == "unknown":
         return None
-    if tuple(map(int, version.split("."))) < tuple(
-        map(int, QEMU_VERSION.split("."))
-    ):
+
+    def key(value: str) -> tuple[int, ...]:
+        source, _, revision = value.partition("-")
+        return (*map(int, source.split(".")), int(revision or "0"))
+
+    if key(version) < key(QEMU_VERSION):
         return version
     return None
 
@@ -932,6 +940,19 @@ def _validate_linux_qemu(prefix: Path) -> None:
 
 
 def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
+    pins = QEMU_LINUX_SHA256.get(QEMU_VERSION)
+    if pins is None:
+        raise RuntimeError(
+            f"ltvm's Linux QEMU {QEMU_VERSION} is not published yet: "
+            "ltvm_pkg/qemu_config.py has no pinned SHA-256 for any of its "
+            f"archives. Nothing was installed into {QEMU_PREFIX}."
+        )
+    expected = pins.get(asset)
+    if expected is None:
+        raise RuntimeError(
+            f"No pinned SHA-256 for {asset} in ltvm_pkg/qemu_config.py; "
+            f"refusing to install it into {QEMU_PREFIX}."
+        )
     url = (
         f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
         f"{_QEMU_RELEASE_TAG}/{asset}"
@@ -940,7 +961,7 @@ def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="qemu-fetch.") as temporary:
         archive = Path(temporary) / asset
         _run(["curl", "-fsSL", url, "-o", str(archive)])
-        _verify_qemu_asset(url, archive, asset)
+        _verify_qemu_asset(archive, asset, expected)
         _run(
             [
                 "tar",
@@ -1192,8 +1213,13 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
     `ltvm install`, so laptops that never do pay nothing.
     """
     desired = _render_socket_vmnet_plist()
+    socket_dir = socket_vmnet_socket_path().parent
+    dir_missing = not socket_dir.is_dir()
     needs_write = True
-    if SOCKET_VMNET_PLIST_PATH.exists() and not force:
+    # Without its directory the job is loaded again too.  `brew upgrade`
+    # moves the keg and leaves the plist as it was; a daemon still
+    # running then has its socket in the old keg, where no VM looks.
+    if SOCKET_VMNET_PLIST_PATH.exists() and not dir_missing and not force:
         try:
             if SOCKET_VMNET_PLIST_PATH.read_text() == desired:
                 needs_write = False
@@ -1207,11 +1233,18 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
         # but the daemon binds its Unix socket there -- without this
         # mkdir the plist boots, fails ENOENT on bind(), and respawns
         # forever ("ERROR| socket_bindlisten: No such file or directory").
-        _sudo_run(["mkdir", "-p", str(socket_vmnet_socket_path().parent)])
+        _sudo_run(["mkdir", "-p", str(socket_dir)])
         _sudo_install_text(
             desired, SOCKET_VMNET_PLIST_PATH, "0644", *_ROOT_WHEEL
         )
         log.info("Installed %s", SOCKET_VMNET_PLIST_PATH)
+        if dir_missing and _socket_vmnet_daemon_loaded():
+            log.warning(
+                "%s was missing, so %s is loaded again; running VMs may "
+                "lose their network until they are restarted",
+                socket_dir,
+                SOCKET_VMNET_PLIST_LABEL,
+            )
         _launchd_replace(SOCKET_VMNET_PLIST_LABEL, SOCKET_VMNET_PLIST_PATH)
         log.info("Loaded %s", SOCKET_VMNET_PLIST_LABEL)
     elif not _socket_vmnet_daemon_loaded():
@@ -2006,6 +2039,74 @@ def qemu_macos_installed() -> bool:
         return False
 
 
+def _qemu_macos_release(binary: Path) -> str | None:
+    """The release of ltvm's macOS QEMU that *binary* resolves into, or
+    None for another QEMU or a file that is gone."""
+    try:
+        rel = binary.resolve(strict=True).relative_to(QEMU_PREFIX.resolve())
+    except (OSError, ValueError):
+        return None
+    top = rel.parts[0] if rel.parts else ""
+    return top.removeprefix("macos-") if top.startswith("macos-") else None
+
+
+def _release_key(release: str) -> tuple[int, ...]:
+    """A macOS QEMU release, "11.1.3-2", as numbers to compare."""
+    return tuple(int(n) for n in re.findall(r"\d+", release))
+
+
+def _is_homebrew_qemu(binary: Path) -> bool:
+    return "/Cellar/qemu/" in str(binary.resolve())
+
+
+def qemu_macos_outdated() -> str | None:
+    """What an Apple Silicon Mac runs aarch64 guests on, when this
+    release of ltvm's QEMU should replace it: an older release, or
+    Homebrew's QEMU, unless that is in a prefix the user chose."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    release = _qemu_macos_release(binary)
+    if release:
+        # A newer one is another checkout's.
+        older = _release_key(release) < _release_key(QEMU_MACOS_VERSION)
+        return f"ltvm's {release}" if older else None
+    if "LTVM_QEMU_PREFIX" in os.environ or not binary.exists():
+        return None
+    return str(binary.resolve()) if _is_homebrew_qemu(binary) else None
+
+
+def qemu_macos_users_own() -> Path | None:
+    """The aarch64 QEMU in QEMU_PREFIX on an Apple Silicon Mac, when it
+    is neither ltvm's nor Homebrew's: one the user put there."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    if (
+        not binary.exists()
+        or _qemu_macos_release(binary)
+        or _is_homebrew_qemu(binary)
+    ):
+        return None
+    return binary
+
+
+def _qemu_macos_problem(binary: Path) -> str | None:
+    """Why *binary* is not a working QEMU of ltvm's, or None if it is."""
+    try:
+        r = _run_quiet(
+            [str(binary), "-M", "none", "-device", "help"], check=False
+        )
+    except OSError as e:
+        return str(e)
+    if '"vhost-user-fs-pci"' in r.stdout:
+        return None
+    return (
+        f"{binary} does not run, or lacks vhost-user-fs-pci: "
+        f"{(r.stderr or r.stdout).strip()[:300]}"
+    )
+
+
 def install_qemu_macos_vhost(force: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
 
@@ -2021,14 +2122,15 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
             "Homebrew's (no --shmrdma or --nic shmnet on this Mac)"
         )
         return
-    if qemu_macos_installed() and not force:
+    dest = qemu_macos_dir()
+    target = dest / "bin" / "qemu-system-aarch64"
+    works = target.is_file() and _qemu_macos_problem(target) is None
+    if qemu_macos_installed() and works and not force:
         log.info(
             "ltvm's QEMU %s for macOS already installed", QEMU_MACOS_VERSION
         )
         return
-    dest = qemu_macos_dir()
-    target = dest / "bin" / "qemu-system-aarch64"
-    if force or not target.is_file():
+    if force or not works:
         url = (
             f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
             f"{_QEMU_MACOS_TAG}/{_QEMU_MACOS_ASSET}"
@@ -2038,6 +2140,10 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
         # Hashed and extracted from a copy in QEMU_PREFIX, which the
         # user's other processes cannot change once root owns it.
         staged = QEMU_PREFIX / f".{_QEMU_MACOS_ASSET}.{os.getpid()}"
+        # Unpacked and tried here, and only then moved into place: dest
+        # may be the QEMU in use.
+        fresh = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.new"
+        previous = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.old"
         try:
             local = tmpdir / _QEMU_MACOS_ASSET
             r = _run(
@@ -2061,21 +2167,23 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
                     f"  actual   {actual}\n"
                     f"Refusing to extract it into {QEMU_PREFIX}."
                 )
-            _prefix_run(["rm", "-rf", str(dest)])
-            _prefix_run(["mkdir", "-p", str(dest)])
+            _prefix_run(["mkdir", "-p", str(fresh)])
             _prefix_run(
-                ["tar", "xf", str(staged), "-C", str(dest), "--no-same-owner"]
+                ["tar", "xf", str(staged), "-C", str(fresh), "--no-same-owner"]
             )
+            problem = _qemu_macos_problem(fresh / target.relative_to(dest))
+            if problem:
+                raise RuntimeError(problem)
+            if dest.exists():
+                _prefix_run(["mv", str(dest), str(previous)])
+            _prefix_run(["mv", str(fresh), str(dest)])
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            if staged.exists():
-                _prefix_run(["rm", "-f", str(staged)])
-    r = _run_quiet([str(target), "-M", "none", "-device", "help"], check=False)
-    if '"vhost-user-fs-pci"' not in r.stdout:
-        raise RuntimeError(
-            f"{target} does not run, or lacks vhost-user-fs-pci: "
-            f"{(r.stderr or r.stdout).strip()[:300]}"
-        )
+            if previous.exists() and not dest.exists():
+                _prefix_run(["mv", str(previous), str(dest)])
+            for left in (staged, fresh, previous):
+                if left.exists():
+                    _prefix_run(["rm", "-rf", str(left)])
     _prefix_run(["mkdir", "-p", str(QEMU_PREFIX / "bin")])
     _prefix_run(
         [
@@ -2137,8 +2245,10 @@ def _install_brew_qemu_macos() -> None:
 
     for tool in ("qemu-system-x86_64", "qemu-system-aarch64", "qemu-img"):
         src = brew_prefix / "bin" / tool
-        if src.exists():
-            link = QEMU_PREFIX / "bin" / tool
+        link = QEMU_PREFIX / "bin" / tool
+        # ltvm's own QEMU stays until install_qemu_macos_vhost has its
+        # replacement, whose download may fail.
+        if src.exists() and not _qemu_macos_release(link):
             _sudo_run(["rm", "-f", str(link)], quiet=True)
             _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
 
@@ -2959,6 +3069,9 @@ def _setup_shared_vm_dirs() -> None:
         d = _admin_link_target(d)
         os.chown(d, 0, gid, follow_symlinks=False)
         d.chmod(rootless.SHARED_DIR_MODE)
+    bridge_addresses.install_registry(
+        _admin_link_target(bridge_addresses.HOST_STATE), gid
+    )
 
     name = os.environ.get("SUDO_USER")
     if not name or name == "root":
@@ -3594,21 +3707,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
-    """Require the published digest before extracting a Linux release."""
-    sha_url = url + ".sha256"
-    sha_file = local.with_suffix(local.suffix + ".sha256")
-    r = _run(
-        ["curl", "-fsSL", sha_url, "-o", str(sha_file)],
-        check=False,
-        quiet=True,
-    )
-    if r.returncode != 0 or not sha_file.is_file():
-        raise RuntimeError(f"Missing published SHA-256 for {asset}")
-    fields = sha_file.read_text().split()
-    if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
-        raise RuntimeError(f"Invalid published SHA-256 for {asset}")
-    expected = fields[0].lower()
+def _verify_qemu_asset(local: Path, asset: str, expected: str) -> None:
+    """Require the pinned digest before extracting a Linux release."""
     actual = _sha256_file(local)
     if actual != expected:
         raise RuntimeError(
@@ -3619,7 +3719,7 @@ def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
             f"retry the download; if it persists, the published asset "
             f"may have been corrupted or replaced."
         )
-    log.info("Verified %s against published sha256", asset)
+    log.info("Verified %s against its pinned sha256", asset)
 
 
 def _current_secure_path() -> list[str]:
@@ -3643,6 +3743,38 @@ def _current_secure_path() -> list[str]:
     return ["/sbin", "/bin", "/usr/sbin", "/usr/bin"]
 
 
+def _write_sudoers_fragment(path: Path, lines: list[str]) -> bool:
+    """Replace ``path`` with ``lines`` if visudo accepts them.
+
+    A parse error in /etc/sudoers.d disables sudo altogether.
+    """
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text("\n".join(lines) + "\n")
+        tmp.chmod(0o440)
+        check = subprocess.run(
+            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
+        )
+        if check.returncode != 0:
+            log.warning(
+                "refusing to install %s: visudo rejected it: %s",
+                path,
+                (check.stderr or check.stdout or "").strip(),
+            )
+            return False
+        tmp.replace(path)
+        path.chmod(0o440)
+    except OSError as e:
+        log.warning("could not install sudoers fragment %s: %s", path, e)
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
 def _install_sudoers_fragment(path: Path) -> None:
     """Make `sudo ltvm` work without clobbering the distro's secure_path.
 
@@ -3659,48 +3791,26 @@ def _install_sudoers_fragment(path: Path) -> None:
 
     Derive the value from the secure_path in force, add only what is
     missing, and skip the directive entirely when nothing is missing.
-    Validate with visudo before installing: a parse error in
-    /etc/sudoers.d disables sudo altogether.
     """
-    wanted = ["/usr/local/sbin", "/usr/local/bin"]
-    current = _current_secure_path()
-    missing = [d for d in wanted if d not in current]
-
     # The session identity VM claims use (ltvm_pkg.vm_claim) must survive
     # `sudo ltvm ...`, or a session's own claim would refuse it.
     lines = [
         'Defaults env_keep += "LTVM_OWNER_ID LTVM_OWNER_PID'
         ' CLAUDE_CODE_SESSION_ID CLAUDE_PID"'
     ]
+    # Must precede the query: a secure_path line left by an earlier
+    # install would otherwise be read back as the host's own.
+    if not _write_sudoers_fragment(path, lines):
+        return
+
+    wanted = ["/usr/local/sbin", "/usr/local/bin"]
+    current = _current_secure_path()
+    missing = [d for d in wanted if d not in current]
     if missing:
         merged = ":".join(current + missing)
         lines.insert(0, f'Defaults secure_path="{merged}"')
-    body = "\n".join(lines) + "\n"
-
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        tmp.write_text(body)
-        tmp.chmod(0o440)
-        check = subprocess.run(
-            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
-        )
-        if check.returncode != 0:
-            log.warning(
-                "refusing to install %s: visudo rejected it: %s",
-                path,
-                (check.stderr or check.stdout or "").strip(),
-            )
+        if not _write_sudoers_fragment(path, lines):
             return
-        tmp.replace(path)
-        path.chmod(0o440)
-    except OSError as e:
-        log.warning("could not install sudoers fragment %s: %s", path, e)
-        return
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     if missing:
         log.info(
@@ -3813,6 +3923,8 @@ def _run_setup_macos(
         else:
             log.info("ltvm launcher already current at %s", link)
 
+    _install_completion()
+
     if all_steps:
         _record_host_setup()
         log.info("")
@@ -3826,6 +3938,47 @@ def _run_setup_macos(
         log.info("")
         log.info("Next:")
         log.info("  ltvm target fetch rocky9")
+
+
+def _install_completion() -> None:
+    """Install tab completion for every shell this host has.
+
+    The shellcode is baked into the system completion directory rather
+    than loaded via `register-python-argcomplete` at shell startup:
+    that script lives in the venv's bin/, which `sudo ltvm install`
+    does not have on PATH, and baking it keeps completion working if
+    the venv is later rebuilt or moved.
+
+    Never fatal.  Tab completion is a convenience, and an install
+    that otherwise succeeded should not report failure because a
+    completion directory was read-only.
+    """
+    from ltvm_pkg import shell_completion
+
+    advice = shell_completion.argcomplete_missing()
+    if advice:
+        # One line of advice beats one raw ImportError per shell.
+        log.warning(
+            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
+            advice,
+        )
+    else:
+        for result in shell_completion.install():
+            if result.status in ("installed", "unchanged"):
+                log.info("Tab completion (%s): %s", result.shell, result.path)
+            elif result.status == "failed":
+                log.warning(
+                    "Tab completion (%s) failed at %s: %s",
+                    result.shell,
+                    result.path,
+                    result.detail,
+                )
+            else:
+                log.debug(
+                    "Tab completion (%s) skipped: %s",
+                    result.shell,
+                    result.detail,
+                )
 
 
 def _record_host_setup() -> None:
@@ -3916,42 +4069,7 @@ def run_setup(
         if sudoers_d.is_dir():
             _install_sudoers_fragment(sudoers_d / "ltvm")
 
-    # Install tab completion for every shell this host has.  The
-    # shellcode is baked into the system completion directory rather
-    # than loaded via `register-python-argcomplete` at shell startup:
-    # that script lives in the venv's bin/, which `sudo ltvm install`
-    # does not have on PATH, and baking it keeps completion working if
-    # the venv is later rebuilt or moved.
-    #
-    # Never fatal.  Tab completion is a convenience, and an install
-    # that otherwise succeeded should not report failure because a
-    # completion directory was read-only.
-    from ltvm_pkg import shell_completion
-
-    advice = shell_completion.argcomplete_missing()
-    if advice:
-        # One line of advice beats one raw ImportError per shell.
-        log.warning(
-            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
-            advice,
-        )
-    else:
-        for result in shell_completion.install():
-            if result.status in ("installed", "unchanged"):
-                log.info("Tab completion (%s): %s", result.shell, result.path)
-            elif result.status == "failed":
-                log.warning(
-                    "Tab completion (%s) failed at %s: %s",
-                    result.shell,
-                    result.path,
-                    result.detail,
-                )
-            else:
-                log.debug(
-                    "Tab completion (%s) skipped: %s",
-                    result.shell,
-                    result.detail,
-                )
+    _install_completion()
 
     from ltvm_pkg import host_cpufreq, site_config
 

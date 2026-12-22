@@ -67,7 +67,7 @@ def left_alone() -> bool:
     try:
         parser.read(site_config.path())
         return parser.get("host", "cpufreq", fallback="").strip() == "leave"
-    except configparser.Error:
+    except (configparser.Error, UnicodeDecodeError):
         return False
 
 
@@ -98,7 +98,7 @@ def apply() -> tuple[bool, str]:
         return False, f"could not write {WANT} to {len(files)} CPU(s)"
     try:
         atomic_write(TMPFILES, TMPFILES_TEXT)
-    except (OSError, subprocess.CalledProcessError) as e:
+    except (OSError, RuntimeError) as e:
         return False, f"could not write {TMPFILES}: {e}"
     return True, f"{WANT} on {len(files)} CPU(s), and at boot ({TMPFILES})"
 

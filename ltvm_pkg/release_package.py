@@ -32,6 +32,7 @@ shared across a target's variants (see lustre_test_vms_v2-9vi).
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import json
@@ -423,6 +424,159 @@ def _install_fetched_images(staging: Path, output_base: Path) -> None:
         if len(names) > 1 or "shmrdma_kmod_images" in meta:
             meta["shmrdma_kmod_images"] = names
             meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+
+# What says that the artifact around it is there, and the name it is
+# kept under while an install replaces that artifact.
+_MARKERS = ("meta.json", ".ltvm-snapshot.json")
+REPLACED = ".replaced"
+
+
+# The directories below <target>/<arch> that assets go to.
+_TOPS = ("container", "images", "kernels")
+
+
+def staging_prefix(target: str, arch: str) -> str:
+    """How the names of a fetch's temporary directories start."""
+    return f".ltvm-fetch-{target}-{arch}."
+
+
+def remove_stale_staging(target: str, arch: str, arch_dir: Path) -> None:
+    """Remove what killed fetches of this target and arch left behind.
+    Only for a caller that holds the lock against running ones."""
+    for d in (arch_dir, *(arch_dir / t for t in _TOPS)):
+        for left in d.glob(f"{staging_prefix(target, arch)}*"):
+            shutil.rmtree(left, ignore_errors=True)
+
+
+def _staging_parent(arch_dir: Path, kind: str) -> Path:
+    """Where to unpack an asset: *arch_dir*, unless the directory it goes
+    to is on another file system."""
+    top = arch_dir / {"container": "container", "image": "images"}.get(
+        kind, "kernels"
+    )
+    if top.is_dir() and top.stat().st_dev != arch_dir.stat().st_dev:
+        return top
+    return arch_dir
+
+
+def _install_unpacked(staging: Path, output_base: Path) -> None:
+    """Rename an unpacked asset's files from *staging* into place, over
+    those already there; files the asset does not carry stay.
+
+    The markers go aside first and come back last, so an install that
+    dies partway reads as missing, not as whole.
+    """
+    # The asset names no directory above its artifact, so a link there
+    # is followed; below, one is replaced (_move).
+    src, dst = staging, output_base
+    while True:
+        entries = sorted(src.iterdir())
+        if len(entries) != 1 or not _real_dir(entries[0]):
+            break
+        src, dst = entries[0], dst / entries[0].name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not _real_dir(dst) and _move_dir(src, dst):
+        return
+
+    markers = [e.name for e in entries if e.name in _MARKERS]
+    aside = []
+    moved: list[Path] = []
+    try:
+        for name in markers:
+            if (dst / name).exists():
+                os.replace(dst / name, dst / (name + REPLACED))
+                aside.append(name)
+        for entry in entries:
+            if entry.name not in markers:
+                _move(entry, dst / entry.name, moved)
+        for name in markers:
+            _move(src / name, dst / name, moved)
+    except BaseException:
+        if not moved:
+            for name in aside:
+                os.replace(dst / (name + REPLACED), dst / name)
+        raise
+    for name in markers:
+        (dst / (name + REPLACED)).unlink(missing_ok=True)
+
+
+def _real_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _move_dir(src: Path, to: Path) -> bool:
+    """Rename a directory to *to*, which is not one, in one step.  On
+    another file system, make an empty *to* and return False."""
+    if os.path.lexists(to):
+        to.unlink()
+    try:
+        os.replace(src, to)
+        return True
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    to.mkdir()
+    shutil.copymode(src, to)
+    return False
+
+
+def _move(src: Path, to: Path, moved: list[Path]) -> None:
+    """Move *src* to *to*, merging directories, and add to *moved* what
+    was put in place."""
+    if _real_dir(src):
+        if _real_dir(to) or not _move_dir(src, to):
+            for entry in sorted(src.iterdir()):
+                _move(entry, to / entry.name, moved)
+            return
+    else:
+        try:
+            os.replace(src, to)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            tmp = to.with_name(f"{to.name}.ltvm-fetch")
+            tmp.unlink(missing_ok=True)
+            shutil.copy2(src, tmp, follow_symlinks=False)
+            os.replace(tmp, to)
+    moved.append(to)
+
+
+def _forget_other_kernel_build(
+    arch_dir: Path, kdir: Path, incoming: Path
+) -> None:
+    """Drop the release tags that vouch for the kernel in *kdir* when
+    the one about to replace it is another build of the same version.
+
+    Every variant of a kernel shares *kdir*, but each has an image with
+    the modules of the build it was released with.
+    """
+    from .cli.util import release_tag_dir, release_tag_file
+
+    new = load_meta_safe(incoming / "meta.json")
+    # After an install that died: that one compared itself with the same.
+    old = load_meta_safe(kdir / "meta.json") or load_meta_safe(
+        kdir / f"meta.json{REPLACED}"
+    )
+    if new is None or old is None or new == old:
+        return
+    kver = str(new.get("kernel_version", ""))
+    suffix = release_tag_file(arch_dir, kver, "").name
+    dropped = []
+    for tag in sorted(release_tag_dir(arch_dir).glob("*")):
+        if tag.name.endswith(suffix):
+            tag.unlink(missing_ok=True)
+            dropped.append(tag.name.removesuffix(suffix))
+    if dropped:
+        print(
+            f"warning: this release brings its own build of kernel {kver}, "
+            f"and these variants fetched before were made for another: "
+            f"{', '.join(dropped)}.  New VMs of theirs may fail to load "
+            f"modules.  Fetching one again brings its kernel back, for every "
+            f"variant: they work side by side only when published from one "
+            f"kernel build.",
+            file=sys.stderr,
+        )
 
 
 def _zstd_file(src: Path, dst: Path) -> None:
@@ -1125,6 +1279,8 @@ def package_target(
             # vmlinuz, as it always has, and fetch versions it.
             "--exclude",
             f"{kernel_rel}/vmlinuz-*",
+            "--exclude",
+            f"{kernel_rel}/vmlinux-*",
             "-cf",
             str(kern_asset),
             "-C",
@@ -1751,30 +1907,37 @@ def fetch_target(
                 progress.set_phase("verifying")
                 _expect_sha256(tarball, sha, expected_size=size)
                 progress.set_phase("extracting")
-                if asset["kind"] == "image":
-                    staging = Path(
-                        tempfile.mkdtemp(
-                            prefix=".ltvm-fetch-image-", dir=output_base
-                        )
+                # Unpacked beside its destination, then renamed in: other
+                # kernels and variants use the files it replaces.
+                arch_dir = output_base / target_name / arch
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                staging = Path(
+                    tempfile.mkdtemp(
+                        prefix=staging_prefix(target_name, arch),
+                        dir=_staging_parent(arch_dir, asset["kind"]),
                     )
-                    try:
-                        _untar_zstd(tarball, staging)
+                )
+                try:
+                    _untar_zstd(tarball, staging)
+                    if asset["kind"] == "image":
                         _install_fetched_images(staging, output_base)
-                    finally:
-                        shutil.rmtree(staging, ignore_errors=True)
-                elif asset["kind"] == "kernel":
-                    # tar would write through to the vmlinuz inode VMs
-                    # boot; the fetched one gets a versioned name of its
-                    # own (kernel_store).
-                    kdir = _variant_paths(
-                        output_base / target_name / arch,
-                        manifest["kernel"],
-                        variant,
-                    )["kernel_dir"]
-                    with kernel_store.replacing(kdir):
-                        _untar_zstd(tarball, output_base)
-                else:
-                    _untar_zstd(tarball, output_base)
+                    elif asset["kind"] == "kernel":
+                        # The fetched vmlinuz gets a versioned name of
+                        # its own, beside those VMs boot (kernel_store).
+                        kdir = _variant_paths(
+                            arch_dir, manifest["kernel"], variant
+                        )["kernel_dir"]
+                        _forget_other_kernel_build(
+                            arch_dir,
+                            kdir,
+                            staging / kdir.relative_to(output_base),
+                        )
+                        with kernel_store.replacing(kdir):
+                            _install_unpacked(staging, output_base)
+                    else:
+                        _install_unpacked(staging, output_base)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
                 tarball.unlink()  # free disk eagerly on a multi-GB fetch
                 progress.finish_item()
         finally:

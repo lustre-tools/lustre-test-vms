@@ -49,10 +49,12 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -161,20 +163,84 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# What a person may write for "off", in the environment or by hand in
+# config.json.
+_OFF_WORDS = ("", "0", "no", "n", "false", "off", "disabled", "never")
+
+
+def _says_off(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in _OFF_WORDS
+    return not value
+
+
+def read_shared_config(path: Path) -> dict[str, Any] | None:
+    """What config.json holds: {} if there is none, None if it is there
+    but cannot be read as a JSON object."""
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, NotADirectoryError):
+        # A link to nothing may be to a file system not mounted yet.
+        return None if path.is_symlink() else {}
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_shared_config(path: Path, data: dict[str, Any]) -> None:
+    """Replace config.json in one step, so no reader sees half of it.
+
+    One that cannot be replaced, in a directory that is not writable or
+    itself a mount point, is written in place.  Raises OSError or
+    RuntimeError when it cannot be written.
+    """
+    from .priv import atomic_write, chown_to_invoking_user
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = path.resolve()  # the rename would replace a symlink
+    text = json.dumps(data, indent=2) + "\n"
+    try:
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    # atomic_write would go to sudo for a directory that is not writable.
+    replace = os.access(target.parent, os.W_OK)
+    if replace:
+        try:
+            atomic_write(target, text, mode, noninteractive=True)
+        except OSError as e:
+            # Not on a full disk: writing in place would empty the file.
+            if e.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM):
+                raise
+            replace = False
+    if not replace:
+        with target.open("r+") as fh:
+            fh.write(text)
+            fh.truncate()
+    chown_to_invoking_user(path.parent)
+    chown_to_invoking_user(target)
+
+
 def _load_config() -> dict[str, Any]:
-    """The telemetry block of ltvm's config, with defaults filled in."""
+    """The telemetry block of ltvm's config, with defaults filled in.
+
+    A config that cannot be read may hold an opt-out, so it is one.
+    """
     out: dict[str, Any] = {
         "enabled": True,
         "install_id": None,
         "notice_shown": False,
     }
-    try:
-        data = json.loads(_config_file().read_text())
-    except (OSError, json.JSONDecodeError):
+    data = read_shared_config(_config_file())
+    if data is None:
+        out["enabled"] = False
         return out
-    block = data.get("telemetry") if isinstance(data, dict) else None
+    block = data.get("telemetry")
     if isinstance(block, dict):
         out.update(block)
+        out["enabled"] = not _says_off(out["enabled"])
+    elif block is not None:
+        out["enabled"] = not _says_off(block)
     return out
 
 
@@ -185,22 +251,12 @@ def _save_config(block: dict[str, Any]) -> None:
     shared with update_check, and clobbering someone's `mode` to record
     an install ID would be a memorable bug.
     """
-    data: dict[str, Any] = {}
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        loaded = json.loads(_config_file().read_text())
-        if isinstance(loaded, dict):
-            data = loaded
+    data = read_shared_config(_config_file()) or {}
     data["telemetry"] = block
     try:
-        _config_dir().mkdir(parents=True, exist_ok=True)
-        _config_file().write_text(json.dumps(data, indent=2) + "\n")
-    except OSError as e:
+        write_shared_config(_config_file(), data)
+    except (OSError, RuntimeError) as e:
         log.debug("cannot write %s: %s", _config_file(), e)
-        return
-    from .priv import chown_to_invoking_user
-
-    chown_to_invoking_user(_config_dir())
-    chown_to_invoking_user(_config_file())
 
 
 def _load_state() -> dict[str, Any]:
@@ -262,32 +318,41 @@ def _site_disabled() -> bool:
 
     The site file can only ever disable.  It exists so an admin can
     opt a shared lab out in one place, and an opt-out a user could
-    silently undo would not be one.
+    silently undo would not be one.  A file that cannot be read or
+    parsed may hold an opt-out, so it counts as one.
     """
     site = _site_config()
-    if not site.is_file():
-        return False
     parser = configparser.ConfigParser()
     try:
-        parser.read(site)
-        return not parser.getboolean("telemetry", "enabled", fallback=True)
+        if not stat.S_ISREG(site.stat().st_mode):
+            return False
+        # Not parser.read(), which skips a file it cannot open.
+        parser.read_string(site.read_text())
+        return not all(
+            parser.getboolean(name, "enabled", fallback=True)
+            for name in parser.sections()
+            if name.lower() == "telemetry"
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        # A link to nothing may be to a file system not mounted yet.
+        return site.is_symlink()
     except (configparser.Error, ValueError, OSError) as e:
-        log.debug("ignoring unreadable %s: %s", site, e)
-        return False
+        log.debug("telemetry off: cannot read %s: %s", site, e)
+        return True
 
 
 def _site_settings() -> dict[str, str]:
     """The [telemetry] section of /etc/ltvm.conf, or nothing."""
     site = _site_config()
-    if not site.is_file():
-        return {}
     parser = configparser.ConfigParser()
     try:
+        if not site.is_file():
+            return {}
         parser.read(site)
         if not parser.has_section("telemetry"):
             return {}
         return dict(parser["telemetry"])
-    except (configparser.Error, OSError) as e:
+    except (configparser.Error, ValueError, OSError) as e:
         log.debug("ignoring unreadable %s: %s", site, e)
         return {}
 
@@ -325,9 +390,14 @@ def _site_state_dir() -> Path | None:
     return Path(raw)
 
 
+def _env_disabled() -> bool:
+    value = os.environ.get("LTVM_TELEMETRY", "").strip()
+    return bool(value) and _says_off(value)
+
+
 def is_enabled() -> bool:
     """Whether telemetry may run at all, cheapest check first."""
-    if os.environ.get("LTVM_TELEMETRY", "").strip() in ("0", "no", "false"):
+    if _env_disabled():
         return False
     if _site_disabled():
         return False
@@ -861,7 +931,7 @@ def status() -> dict[str, Any]:
     cfg = _load_config()
     state = _load_state()
     reason = None
-    if os.environ.get("LTVM_TELEMETRY", "").strip() in ("0", "no", "false"):
+    if _env_disabled():
         reason = "LTVM_TELEMETRY in the environment"
     elif _site_disabled():
         reason = f"{_site_config()} (site-wide)"
@@ -878,6 +948,11 @@ def status() -> dict[str, Any]:
         "endpoint": ENDPOINT,
         "interval_days": SEND_INTERVAL.days,
     }
+
+
+def user_enabled() -> bool:
+    """The per-user setting alone, as config.json has it now."""
+    return bool(_load_config()["enabled"])
 
 
 def set_enabled(value: bool) -> None:

@@ -100,7 +100,6 @@ class Deps(Bisect):
             self.cfg["candidates"],
             self.policy(),
             self.tallies(),
-            iterations=int(self.cfg.get("iterations") or 1),
         )
 
     def tallies(self) -> dict[str, Tally]:
@@ -601,7 +600,7 @@ def cmd_bisect_subtests(args: argparse.Namespace) -> int:
         except bisect_hosts.HostError as e:
             die(str(e))
     if args.dry_run:
-        p = Reducer(cands, pol, iterations=cfg["iterations"]).plan()
+        p = Reducer(cands, pol).plan()
         out = {
             "commit": sha,
             "subtest": subtest,

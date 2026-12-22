@@ -74,6 +74,17 @@ def _write_tag(
     return p
 
 
+def _write_fetched_files(target_dir: Path, kver: str) -> None:
+    """The files fetch looks for before it calls a tag up to date."""
+    for d in ("container", f"kernels/{kver}", f"images/{kver}"):
+        (target_dir / d).mkdir(parents=True, exist_ok=True)
+    (target_dir / "container" / "image.tar").write_bytes(b"")
+    (target_dir / "images" / kver / "base.ext4").write_bytes(b"")
+    (target_dir / "kernels" / kver / "meta.json").write_text(
+        json.dumps({"kernel_version": kver})
+    )
+
+
 def _ns(**kwargs: Any) -> argparse.Namespace:
     """Build an argparse.Namespace with sensible cli defaults."""
     defaults: dict[str, Any] = {
@@ -897,8 +908,11 @@ class TestCmdFetch:
         capsys: pytest.CaptureFixture[str],
         tmp_targets: Path,
     ) -> None:
+        import ltvm_pkg.target_config as cfg
+
         with (
             patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
+            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
             patch.object(cli_mod, "_gh_api", return_value=[]),
         ):
             args = _ns(
@@ -975,6 +989,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / ".ltvm-release-tag").write_text("rocky9-x86_64-cached\n")
+        _write_fetched_files(target_dir, "cached")
         url = "https://x/releases/download/rocky9-x86_64-cached/manifest.json"
 
         with (
@@ -1012,6 +1027,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         _write_tag(out, "rocky9", "x86_64", "rocky9-x86_64-same")
+        _write_fetched_files(target_dir, "same")
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
         rel = {"assets": [{"updated_at": "2099-01-01T00:00:00Z"}]}
 
@@ -1067,6 +1083,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / ".ltvm-release-tag").write_text("rocky9-x86_64-same\n")
+        _write_fetched_files(target_dir, "same")
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
 
         with (
@@ -1175,6 +1192,7 @@ class TestCmdFetch:
         tag_file = _tag_path(out, "rocky9", "x86_64", "5.14.0-600.el9_7")
         tag_file.parent.mkdir(parents=True, exist_ok=True)
         tag_file.write_text("rocky9-x86_64-5.14.0-500.el9_5\n")
+        _write_fetched_files(target_dir, "5.14.0-600.el9_7")
         url = (
             "https://x/releases/download/"
             "rocky9-x86_64-5.14.0-600.el9_7/manifest.json"

@@ -16,7 +16,7 @@ ltvm suite queue sanity@ipv6 sanity-lnet@ipv6 \
 ```
 
 The shape is Autotest's layout: two MDS hosts with two MDTs each, an
-OSS with eight OSTs and two clients, 2 vCPU and 2 GB a node.  Each node
+OSS with eight OSTs and two clients, 4 vCPUs and 1536 MB a node.  Each node
 gets one tcp NIC beside eth0, and the cluster is deployed with
 `--ip-family ipv6`.  `ipv6=1` does the same for any cluster shape:
 `--shape v6c3=cluster:clients=3,ipv6=1`.
@@ -80,7 +80,8 @@ Every hextet is `0x1000` or more, so the address always prints at full
 width: 39 characters with no `::`. The resulting 43-character NID tests
 the string sizes that a short address does not reach. Set another
 prefix with `$LTVM_EXTRA_SUBNET6` or `VM_DIR/extra-subnet6`. ltvm
-refuses a prefix that breaks the `0x1000` rule.
+checks only that it is four hextets: one below `0x1000` is accepted and
+gives shorter addresses, which no longer test the full width.
 
 `eth0` has no IPv6 address, on purpose. `test-framework.sh` makes NIDs
 from the output of `hostname -I`. An IPv6 address on `eth0` could then

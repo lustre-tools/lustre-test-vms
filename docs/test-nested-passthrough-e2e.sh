@@ -22,17 +22,22 @@
 # leftover /tmp scratch.  Does NOT modify ltvm_pkg/*.py, touch host
 # VMs, or rebuild images.
 #
+# The outer VM downloads its packages and QEMU.  To run offline, set
+# INNER_RPM_DIR to a directory with the RPMs of sshpass, python3.11,
+# python3.11-pyyaml, dnsmasq and QEMU's libraries (glib2, pixman, libfdt,
+# libcap-ng) and their dependencies, and INNER_QEMU_TARBALL to a packaged
+# Linux QEMU for the outer VM's distro (qemu-<version>-<distro>-x86_64.tar.gz).
+#
 # Exit 0 on full pass; non-zero with "FAIL: <what>" on any assertion.
 set -euo pipefail
 
-REPO="${REPO:-/home/paf/lustre-test-vms-v2}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
-KVER="${KVER:-5.14-rhel9.7-5.14.0-611.13.1.el9_7}"
-OUT="$REPO/artifacts/$TARGET/x86_64"
-VMLINUZ="$OUT/kernels/$KVER/vmlinuz"
-BASE_IMG="$OUT/images/$KVER/base.ext4"
-QEMU_BIN=$(PYTHONPATH="$REPO" python3 -c \
-    'from ltvm_pkg.qemu_config import QEMU_PREFIX, qemu_bin_dir; print(qemu_bin_dir(QEMU_PREFIX))')
+KVER="${KVER:-}"            # default: the target's default kernel
+source "$HERE/test-nested-pci-common.sh"
+nested_artifacts
+QEMU_BIN=$(nested_qemu_bin)
 QEMU="$QEMU_BIN/qemu-system-x86_64"
 
 WORK="${WORK:-/tmp/nested-pt-e2e}"
@@ -149,23 +154,34 @@ echo "  staging repo -> /ltvm (excluding artifacts/, .git)"
     | $SSH "tar -xf - -C /ltvm"
 
 echo "  staging kernel + base image for inner VM"
-# Inner VM still needs the rocky9 artifacts.  Place them under the
+# Inner VM still needs the target's artifacts.  Place them under the
 # exact artifacts/<target>/<arch> layout ltvm expects.
 $SSH "mkdir -p /ltvm/artifacts/$TARGET/x86_64/kernels/$KVER \
                /ltvm/artifacts/$TARGET/x86_64/images/$KVER"
 $SCP "$VMLINUZ"  "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/kernels/$KVER/vmlinuz"
-$SCP "$OUT/kernels/$KVER/meta.json" \
+$SCP "$(dirname "$VMLINUZ")/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/kernels/$KVER/meta.json"
 $SCP "$BASE_IMG" "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/base.ext4"
-$SCP "$OUT/images/$KVER/meta.json" \
+$SCP "$(dirname "$BASE_IMG")/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/meta.json"
 
 echo "  installing QEMU, sshpass, PyYAML and dnsmasq inside outer VM"
 # dnsmasq must be running when inner VM provisioning registers its name.
-$SSH 'dnf install -y --setopt=install_weak_deps=False \
-        sshpass python3.11 python3.11-pyyaml dnsmasq &&
+packages="sshpass python3.11 python3.11-pyyaml dnsmasq"
+if [[ -n "${INNER_RPM_DIR:-}" ]]; then
+    tar -C "$INNER_RPM_DIR" -cf - . \
+        | $SSH 'mkdir -p /tmp/nested-rpms && tar -xf - -C /tmp/nested-rpms'
+    packages="--disablerepo='*' /tmp/nested-rpms/*.rpm"
+fi
+install_qemu='python3.11 -c "from ltvm_pkg.host_setup import HostInfo, install_qemu; install_qemu(HostInfo())"'
+if [[ -n "${INNER_QEMU_TARBALL:-}" ]]; then
+    $SSH 'cat > /tmp/nested-qemu.tar.gz' < "$INNER_QEMU_TARBALL"
+    install_qemu='tar -xzf /tmp/nested-qemu.tar.gz -C /opt/qemu'
+fi
+$SSH "dnf install -y --setopt=install_weak_deps=False \
+        $packages &&
     cd /ltvm &&
-    python3.11 -c "from ltvm_pkg.host_setup import HostInfo, install_qemu; install_qemu(HostInfo())"' \
+    $install_qemu" \
     >"$WORK/outer-dnf.log" 2>&1 \
     || fail "install inside outer VM failed (see $WORK/outer-dnf.log)"
 
@@ -180,7 +196,7 @@ mkdir -p /root/.ssh
 # Start dnsmasq bound to fcbr0 so reload_dns() has something to SIGHUP.
 # No DHCP range needed -- inner VMs use static IPs via fc_ip cmdline.
 # bind-dynamic = bind to fcbr0 even if it changes; pid-file must be at
-# /run/dnsmasq.pid because ltvm looks there first.
+# /run/ltvm-dnsmasq.pid because ltvm looks there.
 pkill -x dnsmasq 2>/dev/null || true
 # Some default /etc/dnsmasq.conf ships with bind-interfaces which
 # conflicts with bind-dynamic.  Comment it out first (same fix ltvm's
@@ -192,12 +208,12 @@ cat > /etc/dnsmasq.d/ltvm-nested.conf <<'EOF'
 interface=fcbr0
 bind-dynamic
 no-resolv
-pid-file=/run/dnsmasq.pid
+pid-file=/run/ltvm-dnsmasq.pid
 EOF
 # Start dnsmasq by hand.
-dnsmasq -x /run/dnsmasq.pid
+dnsmasq -x /run/ltvm-dnsmasq.pid
 sleep 1
-test -s /run/dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
+test -s /run/ltvm-dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
 "
 
 echo "[6/7] inside outer VM: spawn VFs, identify VF0, drive ltvm create"
@@ -254,11 +270,12 @@ export PYTHONPATH=/ltvm
 export LTVM_VM_DIR=/opt/qemu-vms
 export LTVM_SUBNET=$INNER_SUBNET
 export LTVM_SSH_TIMEOUT=$INNER_SSH_TIMEOUT
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 cd /ltvm
 # The ltvm script self-bootstraps into .venv if present; we deleted .venv
 # above by excluding it, so it runs directly under the system python.
 python3.11 /ltvm/ltvm create $INNER_NAME \\
-    --target rocky9 \\
+    --target $TARGET \\
     --kernel $KVER \\
     --ip $INNER_IP \\
     --vcpus 1 --mem 512 \\
@@ -299,6 +316,7 @@ fi
 # --- A3: ltvm list shows inner-pt running --------------------------
 list_out=$($SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 python3.11 /ltvm/ltvm list --json 2>/dev/null" || true)
 echo "$list_out" > "$WORK/inner-ltvm-list.json"
 if echo "$list_out" | grep -q "\"$INNER_NAME\""; then
@@ -349,6 +367,7 @@ fi
 echo "  destroying inner VM"
 $SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 python3.11 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
     || fail "ltvm destroy $INNER_NAME failed (see $WORK/inner-destroy.log)"
 

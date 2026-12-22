@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -16,12 +17,24 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import fork_net, mem_packing, mem_snapshot_qmp, qemu_run, suite_run
+from . import (
+    disk_floor,
+    fork_net,
+    guest_reclaim,
+    host_dump,
+    mem_packing,
+    mem_snapshot_qmp,
+    qemu_run,
+    suite_run,
+    vm_claim,
+    vm_state,
+)
 from .vm_net import _ip_alloc_lock
 from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
 from .vm_state import _atomic_write as atomic_write
@@ -32,7 +45,6 @@ RAM = "guest.ram"
 STATE = "devices.state"
 ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
-TEMPLATE_VERSION = 8
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
 _GUEST = r"""
@@ -104,6 +116,77 @@ printf 'HOSTKEY ' >&3
 cat /etc/ssh/ssh_host_ed25519_key.pub >&3
 printf 'READY\n' >&3
 """.lstrip()
+
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+CPUINFO = Path("/proc/cpuinfo")
+# What `-cpu host` shows a guest. Clock speeds in cpuinfo vary by the read.
+_CPU_FIELDS = {
+    "vendor_id",
+    "cpu family",
+    "model",
+    "model name",
+    "stepping",
+    "microcode",
+    "flags",
+}
+
+
+@functools.cache
+def code_id(checkout: Path) -> str:
+    """Identify the ltvm code and guest files of *checkout*, "" if gone."""
+    package = checkout / "ltvm_pkg"
+    if not package.is_dir():
+        return ""
+    digest = hashlib.sha256()
+    for path in [checkout / "ltvm", *sorted(package.rglob("*"))]:
+        name = path.relative_to(checkout)
+        # A git hook rewrites _build_info.py at every commit.
+        if (
+            "__pycache__" in name.parts
+            or name.name == "_build_info.py"
+            or not path.is_file()
+        ):
+            continue
+        content = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"{name}\0{content}\n".encode())
+    return digest.hexdigest()
+
+
+def _cpu_id() -> dict[str, str]:
+    try:
+        first = CPUINFO.read_text().split("\n\n", 1)[0]
+    except OSError:
+        return {}
+    pairs = (line.partition(":") for line in first.splitlines())
+    fields = {name.strip(): value.strip() for name, _, value in pairs}
+    return {k: v for k, v in fields.items() if k in _CPU_FIELDS}
+
+
+def host_inputs() -> dict[str, Any]:
+    """What a template takes from ltvm and the host, for its key."""
+    host = os.uname()
+    return {
+        "code": [str(CHECKOUT), code_id(CHECKOUT)],
+        "kernel": [host.release, host.version],
+        "cpu": _cpu_id(),
+        # The settings of /etc/ltvm.conf that reach a forked guest.
+        "site": {
+            "kdump": host_dump.site_kdump(),
+            "tick": qemu_run.periodic_tick(),
+            "guest_reclaim": guest_reclaim.site_default(),
+            "disk_cache": vm_state.default_disk_cache(),
+        },
+    }
+
+
+def host_changed(saved: dict[str, Any]) -> bool:
+    """Whether no queue on this host can match *saved* any more.  Another
+    checkout's templates stay while that checkout has the same code."""
+    checkout, code = saved["code"]
+    return code_id(Path(checkout)) != code or any(
+        saved[k] != v for k, v in host_inputs().items() if k != "code"
+    )
 
 
 def file_id(path: Path) -> list[Any]:
@@ -224,12 +307,40 @@ def _disk(index: int) -> str:
     return f"disk{index}.raw"
 
 
+_UNLINKABLE = (errno.EXDEV, errno.EPERM, errno.EACCES)
+
+
+@functools.cache
+def _can_link(image: Path, ident: str, cache: Path) -> bool:
+    probe = cache / f".link-{uuid.uuid4().hex}"
+    try:
+        os.link(image, probe)
+    except OSError as e:
+        if e.errno not in _UNLINKABLE:
+            raise
+        return False
+    probe.unlink()
+    return True
+
+
+def base_copy_bytes(image: Path, cache: Path) -> int:
+    """The disk a new template in *cache* needs for a copy of *image*: 0
+    when it can be linked, or another template already has the copy."""
+    ident = template_id({"image": file_id(image)})
+    if (cache / "bases" / ident).exists():
+        return 0
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return (
+        0 if _can_link(image, ident, cache) else disk_floor.allocated([image])
+    )
+
+
 def _freeze_base(image: str, base: Path) -> None:
     try:
         os.link(image, base)
         return
     except OSError as e:
-        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
+        if e.errno not in _UNLINKABLE:
             raise
     source = Path(image)
     ident = file_id(source)
@@ -454,6 +565,16 @@ class Template:
                         raise FileExistsError(
                             f"VM artifacts already exist for {vm.name}"
                         )
+                # An ordinary worker is claimed by its deploy, which a
+                # fork does not have.
+                argv = [a for cmd in self.key.get("deploy", []) for a in cmd]
+                tree = (
+                    argv[argv.index("--lustre-tree") + 1]
+                    if "--lustre-tree" in argv
+                    else None
+                )
+                for vm in vms:
+                    vm_claim.auto_claim(vm.name, tree, owner=owner)
                 # The usual destroy path finds any partially created disks.
                 if record is not None:
                     record.save()

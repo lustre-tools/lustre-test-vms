@@ -127,15 +127,11 @@ def short(sha: str) -> str:
 
 def matches(name: str, word: str, exact: bool = False) -> bool:
     """Whether result row *name* is subtest *word*: the name itself, or
-    (unless *exact*) a lettered subtest of a bare number, as ONLY
-    selects them."""
+    (unless *exact*) a lettered subtest of a bare number or one within a
+    span (60-70), as ONLY selects them."""
     if exact:
         return name == word
-    return name == word or (
-        word[:1].isdigit()
-        and word == suite_plan.basetest(word)
-        and suite_plan.basetest(name) == word
-    )
+    return bool(suite_plan.framework_only([name], word))
 
 
 def suite_blocks(dest: Path, suite: str | None) -> list[dict[str, Any]]:
@@ -205,9 +201,9 @@ def judge_attempt(
     exact: bool = False,
 ) -> dict[str, Any]:
     """One attempt of a job, judged on the *decisive* subtests (a bare
-    number stands for each of its lettered subtests): its outcome and
-    why.  A pass needs every one of them passed in each of *iterations*
-    and the suite to have ended."""
+    number stands for each of its lettered subtests, a span for each
+    subtest in it): its outcome and why.  A pass needs every one of them
+    passed in each of *iterations* and the suite to have ended."""
     verdict = str(att.get("verdict") or "")
     dest = qdir / str(att.get("dest") or "")
     out: dict[str, Any] = {"verdict": verdict, "dest": str(dest)}
@@ -474,6 +470,11 @@ class Bisect:
         self.stopping = False
         # The notes already logged, so each is said once a runner.
         self.noted: set[str] = set()
+        # Rounds judged before this runner: a resume tries every host
+        # again.
+        self.judged_before = sum(
+            1 for r in state.get("rounds") or [] if r.get("judged")
+        )
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -515,7 +516,6 @@ class Bisect:
         for r in self.state.get("runs") or []:
             out.setdefault(r["commit"], Tally()).add(
                 r["outcome"],
-                1,
                 crash=bool(r.get("crash")),
                 reason=r.get("why"),
             )
@@ -527,7 +527,6 @@ class Bisect:
             self.policy(),
             self.tallies(),
             check_ends=bool(self.cfg.get("check_ends", True)),
-            iterations=int(self.cfg.get("iterations") or 1),
         )
 
     # -- the rounds
@@ -595,16 +594,40 @@ class Bisect:
         )
         return rnd
 
+    def lost_hosts(self) -> set[str]:
+        """The hosts where no run of their last round finished on a VM;
+        none when that is all of them.  A run whose setup failed counts
+        as finished: the commit may not mount."""
+        last: dict[str, tuple[int, bool]] = {}
+        for r in self.state["runs"]:
+            n = r["round"]
+            if n <= self.judged_before:
+                continue
+            seen, ran = last.get(r["host"], (0, False))
+            if n > seen:
+                ran = False
+            ran = ran or r["outcome"] != INFRA or r.get("verdict") in VERDICTS
+            last[r["host"]] = (n, ran)
+        lost = {h for h, (_, ran) in last.items() if not ran}
+        return lost if len(lost) < len(self.hosts) else set()
+
     def assign(self, want: dict[str, int]) -> dict[str, list[str]]:
         """Spread the commits over the hosts by VM slots, keeping a
-        commit on the host that built it before."""
-        load = {h.name: 0.0 for h in self.hosts}
+        commit on the host that built it before, and giving none to a
+        host that loses its runs."""
+        lost = self.lost_hosts()
+        for name in sorted(lost):
+            self.note_once(
+                f"{name}: gets no more commits (no run of its last round "
+                "finished on a VM); a resume tries it again"
+            )
+        load = {h.name: 0.0 for h in self.hosts if h.name not in lost}
         slots = {h.name: h.vms for h in self.hosts}
         out: dict[str, list[str]] = {h.name: [] for h in self.hosts}
         builds = self.state.get("builds") or {}
         for sha, runs in sorted(want.items(), key=lambda kv: -kv[1]):
             prev = (builds.get(sha) or {}).get("host")
-            if prev in out and (builds.get(sha) or {}).get("ok"):
+            if prev in load and (builds.get(sha) or {}).get("ok"):
                 name = prev
             else:
                 name = min(load, key=lambda h: (load[h] + runs) / slots[h])
@@ -869,7 +892,7 @@ class Bisect:
         if not c.get("fresh_vm"):
             return "runs may share a VM"
         why = suite_queue.snapshot_shape_refusal(
-            {"keep_mounted": True, "create_opts": c.get("create_opts")},
+            {"keep_mounted": True},
             c["shape"],
         )
         if why:
@@ -944,7 +967,7 @@ class Bisect:
                 f"{h.name}: no memory snapshots ({no_snap}); each run "
                 "creates, deploys and mounts"
             )
-        cfg = {
+        cfg: dict[str, Any] = {
             # Deploys take each shape's own tree.  An ltvm that does not
             # know that deploys this, which does not exist, and fails.
             "lustre_tree": f"{qdir}/each-shape-has-its-own-tree",
@@ -958,7 +981,7 @@ class Bisect:
             "root_size": None,
             "disk_cache": None,
             "no_ksm": False,
-            "create_opts": list(c.get("create_opts") or []),
+            "create_opts": [],
             # The trees are built with --configure already; deploy given
             # it again would build again, and lose an installed --script.
             "deploy_opts": [],
@@ -1682,7 +1705,6 @@ def cmd_bisect_commits(args: argparse.Namespace) -> int:
             commits,
             Policy.from_dict(cfg["policy"]),
             check_ends=cfg["check_ends"],
-            iterations=cfg["iterations"],
         )
         plan = s.next_round(cfg["ways"])
         out = {

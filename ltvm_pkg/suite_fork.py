@@ -11,11 +11,19 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import suite_changes, suite_plan, suite_run, suite_shape, vm_fork
+from . import (
+    staging_sources,
+    suite_changes,
+    suite_plan,
+    suite_run,
+    suite_shape,
+    vm_fork,
+)
 from .cli.util import arch_for
 from .lustre_build import staging_path
 from .vm_state import (
     DEFAULT_TARGET,
+    OSArtifacts,
     qemu_binary_for_arch,
     qemu_machine_for_arch,
     resolve_os_artifacts,
@@ -225,13 +233,50 @@ def job_problem(
     return _test_problem(tree, job)
 
 
-def inputs(
-    cfg: dict[str, Any],
-    spec: dict[str, Any],
-    job: dict[str, Any],
-    create: list[str],
-    deploy: list[list[str]],
-) -> dict[str, Any]:
+STALE = "the Lustre build is older than its source tree"
+
+
+def stale(key: dict[str, Any]) -> bool:
+    """Whether a deploy would rebuild or refresh the staging of *key*.
+    No template is ever saved under such a key."""
+    return bool(key.get("staging")) and key["staging"][1] is None
+
+
+def _staging(
+    tree: Path, target: str, arts: OSArtifacts, variant: str, zfs: bool
+) -> list[Any]:
+    """The staging a deploy of *tree* would ship and its identity, None
+    when the deploy would build or refresh it first."""
+    from .cli.deploy import staging_is_fresh
+    from .target_config import TargetConfig
+
+    kernel = arts.kernel.parent.name
+    staging = staging_path(
+        tree, target, arch=arts.arch, kernel=kernel, variant=variant
+    )
+    # The identity comes last: a build that ends in between changes it.
+    try:
+        fresh = staging_is_fresh(
+            staging,
+            tree,
+            tc=TargetConfig(target, arch=arts.arch, variant=variant),
+            target=target,
+            kernel=kernel,
+            want_zfs=zfs,
+            zfs_version=None,
+            quiet=True,
+        ) and not staging_sources.needs_refresh(staging, tree)
+        ident = vm_fork.staging_id(staging) if fresh else None
+    except OSError:
+        # A running build replaces the files under the check.
+        ident = None
+    return [str(staging.resolve()), ident]
+
+
+def artifacts(
+    cfg: dict[str, Any], spec: dict[str, Any]
+) -> tuple[str, str, OSArtifacts]:
+    """The target and variant of a shape's guests, and what they boot."""
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
     variant = suite_shape.SELINUX_VARIANT if spec.get("selinux") else "base"
     kernel = (
@@ -240,24 +285,36 @@ def inputs(
         else None
     )
     arts = resolve_os_artifacts(target, kernel=kernel, variant=variant)
+    return target, variant, arts
+
+
+def inputs(
+    cfg: dict[str, Any],
+    spec: dict[str, Any],
+    job: dict[str, Any],
+    create: list[str],
+    deploy: list[list[str]],
+    checked: dict[Any, list[Any]] | None = None,
+) -> dict[str, Any]:
+    """What decides a template's content.  *checked* shares the staging
+    check between the calls of one pass; never keep it longer, or it
+    would hide an edit."""
+    target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
-    staging = (
-        staging_path(
-            tree,
-            target,
-            arch=arts.arch,
-            kernel=arts.kernel.parent.name,
-            variant=variant,
-        )
-        if tree and not cfg.get("image_lustre")
-        else None
-    )
+    staging = None
+    if tree and not cfg.get("image_lustre"):
+        zfs = bool(cfg.get("zfs"))
+        which = (tree, target, str(arts.kernel), variant, zfs)
+        checked = {} if checked is None else checked
+        if which not in checked:
+            checked[which] = _staging(Path(tree), target, arts, variant, zfs)
+        staging = checked[which]
     for flag in ("--wait", "--disk-floor"):
         if flag in create:
             i = create.index(flag)
             create = create[:i] + create[i + 2 :]
     return {
-        "version": vm_fork.TEMPLATE_VERSION,
+        "host": vm_fork.host_inputs(),
         "create": create,
         "deploy": deploy,
         "image": vm_fork.file_id(arts.image),
@@ -269,7 +326,5 @@ def inputs(
         "suite": job["suite"],
         "slow": bool(cfg.get("slow") or spec.get("slow")),
         "short_timeouts": bool(cfg.get("short_timeouts")),
-        "staging": [str(staging.resolve()), vm_fork.staging_id(staging)]
-        if staging
-        else None,
+        "staging": staging,
     }

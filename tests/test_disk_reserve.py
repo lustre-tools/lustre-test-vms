@@ -238,7 +238,7 @@ def test_disk_history_uses_shape_and_suite_quantiles(tmp_path: Path) -> None:
     "cfg, shape_options",
     [
         ({"keep_mounted": False}, {}),
-        ({"create_opts": ["--nvme", "1G"]}, {}),
+        ({"create_opts": ["--p2pmem", "64M"]}, {}),
         ({}, {"ost_pi": "type1"}),
         ({}, {"failover": True}),
     ],
@@ -255,6 +255,12 @@ def test_refused_snapshot_preserves_capacity_and_history_key(
     assert disk_usage.profile(shape, requested) == disk_usage.profile(
         shape, cfg
     )
+
+
+def test_nvme_disks_count_for_every_node() -> None:
+    cfg = {"create_opts": ["--nvme", "1G", "--nvme=2G"]}
+    assert qd.nvme_bytes(suite_shape.single_default({}), cfg) == 3 * G
+    assert qd.nvme_bytes(suite_shape.single_default({}), {}) == 0
 
 
 def test_queue_records_disk_end_and_peak(

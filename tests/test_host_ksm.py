@@ -348,3 +348,21 @@ def test_shortfall_hint(ksm: Path, site: Path) -> None:
     assert len(on) == 1 and "overcommit = 1.2-1.25" in on[0]
     # The admin has already chosen a ratio: nothing to suggest.
     assert host_ksm.shortfall_hint(1.25) == []
+
+
+def test_a_failed_sudo_write_is_reported(advisor: Path, root: None) -> None:
+    """priv raises RuntimeError when the command it runs under sudo fails."""
+    err = RuntimeError("Command failed (rc=1): sudo install")
+    with patch.object(host_ksm, "atomic_write", side_effect=err):
+        ok, why = host_ksm.apply()
+    assert not ok
+    assert str(host_ksm.TMPFILES) in why and "sudo install" in why
+
+
+def test_a_non_utf8_site_config_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "ltvm.conf"
+    conf.write_bytes(b"[host]\n# caf\xe9\n")
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+    assert host_ksm.left_alone() is False
