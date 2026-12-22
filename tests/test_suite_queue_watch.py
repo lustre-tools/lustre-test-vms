@@ -323,6 +323,21 @@ class TestGate:
         assert len(released) == 2
         assert released[1] - released[0] >= 0.199
 
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_a_fork_holds_the_next_machine_for_less(
+        self, tmp_path: Path, scheduled: bool
+    ) -> None:
+        packing = mem_packing.Packing(
+            0.5, 4.0, 5.0, mode="pooled", stagger=100.0
+        )
+        q = _watched(tmp_path, [], WatchOps({}), packing=packing)
+        q.fork_scheduling = scheduled
+        for budgets, gap in ((None, 100.0), ([512], 20.0)):
+            q.next_create = 0.0
+            t = sq.now()
+            q.gate("tt-1", "single", budgets)
+            assert q.next_create - t == pytest.approx(gap, abs=5)
+
     def test_a_build_killed_in_setup_is_not_a_failure(
         self, tmp_path: Path
     ) -> None:
