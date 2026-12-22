@@ -906,33 +906,54 @@ class TestCrashTriageScript:
         assert rc != 0
         assert "failed to trigger crash" in capsys.readouterr().err
 
+    @pytest.mark.parametrize(
+        "wait,host,ends",
+        [(120, False, 125), (None, False, 605), (None, True, 125)],
+    )
     def test_trigger_times_out_if_vm_never_returns(
         self,
         tmp_vmdir: Path,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
+        wait: int | None,
+        host: bool,
+        ends: int,
     ) -> None:
-        """VM never comes back -> EXIT_TIMEOUT."""
+        """VM never comes back -> EXIT_TIMEOUT, 5 s after --wait: it
+        counted probes, each up to 3 s of ssh and 1 s of sleep.  The
+        default leaves a guest that dumps itself the time to."""
         kdir, _ = self._setup_vm(tmp_vmdir, tmp_path)
         outdir = tmp_path / "out"
-        args = _args("triage-vm", outdir=str(outdir), trigger=True, wait=2)
+        args = _args("triage-vm", outdir=str(outdir), trigger=True, wait=wait)
+        clock = {"now": 1000.0}
+
+        def _sleep(seconds: float) -> None:
+            clock["now"] += seconds
 
         def _ssh(ip, cmd, **kw):
             if "sysrq-trigger" in cmd:
                 raise subprocess.TimeoutExpired("ssh", 5)
             if cmd == "true":
                 # Never responsive
+                clock["now"] += 3
                 raise subprocess.TimeoutExpired("ssh", 3)
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", side_effect=_ssh),
-            patch("ltvm_pkg.vm_commands.time.sleep"),
+            patch("ltvm_pkg.vm_commands.time.sleep", _sleep),
+            patch("ltvm_pkg.vm_commands.time.monotonic", lambda: clock["now"]),
+            patch("ltvm_pkg.host_dump.booted_with", return_value=host),
+            patch("ltvm_pkg.host_dump.latest", return_value=tmp_path),
+            patch("ltvm_pkg.vm_commands._wait_crash_kernel"),
         ):
             rc = vm_commands.cmd_crash_collect(args)
         assert rc == EXIT_TIMEOUT
-        assert "did not come back" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert f"did not come back after {ends}s" in err
+        assert "`ltvm vm crash-collect triage-vm`, without --trigger" in err
+        assert ends <= clock["now"] - 1000 < ends + 5
 
     def test_triage_script_failure_warns_but_succeeds(
         self,
