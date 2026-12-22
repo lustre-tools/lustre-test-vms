@@ -123,12 +123,13 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
 def effective_of(vm: VMInfo) -> dict[str, Any]:
     """What the host's settings, not the .info, put on the QEMU command
     line in ways a migration stream depends on."""
-    from . import page_reporting
+    from . import host_dump, page_reporting
     from .qemu_run import bound_node, machine_for
 
     out = {
         "machine": machine_for(vm),
         "page_reporting": page_reporting.wanted(vm),
+        "kdump": host_dump.kdump_wanted(vm),
     }
     if vm.host_node >= 0:
         # QEMU names the RAM differently when it binds it to a node.
@@ -476,14 +477,23 @@ def _qemu_problem(built: str, running: str, vms: list[VMInfo]) -> str | None:
 
 
 def _version_problems(
-    vms: list[VMInfo], builds: dict[str, str] | None = None
+    vms: list[VMInfo],
+    effective: dict[str, dict[str, Any]],
+    builds: dict[str, str] | None = None,
 ) -> list[str]:
     """A node whose own QEMU saves what the installed one cannot load:
     refuse it now rather than at the restore."""
+    from . import host_dump
+
     out = []
     if builds is None:
         builds = _qemu_builds(vms)
     for vm in vms:
+        if host_dump.booted_with(vm) == effective[vm.name]["kdump"]:
+            out.append(
+                f"{vm.name}: crash policy changed since QEMU started; stop "
+                f"and start it first"
+            )
         if vm.machine and not _runs_recorded_machine(vm):
             out.append(
                 f"{vm.name}: its QEMU was not started with machine type "
@@ -596,7 +606,7 @@ def create(
             raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
         effective = {vm.name: effective_of(vm) for vm in vms}
         builds = _qemu_builds(vms)
-        versions = _version_problems(vms, builds)
+        versions = _version_problems(vms, effective, builds)
         if versions:
             raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
         return _create(
@@ -838,8 +848,9 @@ def restore_problems(
             continue
         for change in config_changes(node["config"], vm):
             out.append(f"{vm.name}: {change}")
+        effective = effective_of(vm)
         for key, was in (node.get("effective") or {}).items():
-            here = effective_of(vm).get(key)
+            here = effective.get(key)
             if here != was:
                 out.append(
                     f"{vm.name}: {key} is {here!r} on this host now, "

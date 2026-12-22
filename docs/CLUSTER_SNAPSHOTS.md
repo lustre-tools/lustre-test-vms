@@ -251,11 +251,13 @@ may not load the state (below), a RAM
 file's or disk copy's size is not what was written, a disk copy is
 missing, QEMU binds the RAM to a host node (`--host-node`) on only one
 of the two builds, an overlay lacks its internal snapshot, or the base image or
-kernel fails the check a start makes.  Two host settings that change
+kernel fails the check a start makes.  Three host settings that change
 the QEMU command line without being in `.info` are recorded and
-compared as well: the machine type and the free page reporting
+compared as well: the machine type, the free page reporting
 balloon (a migration stream with the balloon does not load into a
-QEMU without it).
+QEMU without it) and `[crash] kdump`, which decides whether a crash is
+dumped by the guest or from the host.  A VM started under another
+`kdump` setting than the present one is not saved.
 
 `ltvm create` records the newest machine type of the installed QEMU in
 the VM's `.info` (`MACHINE=pc-q35-11.2`), and every later start uses it.
