@@ -34,7 +34,9 @@ LTVM_KERNEL_JOBS) is granted as given and waits until it fits.
 
 The container gets ``--memory`` at its charge, no swap, so a build that
 outgrows it is killed rather than the host; a build killed that way
-(exit 137) is run once more at half the jobs.  JOBS and OMP_NUM_THREADS
+(exit 137) is run once more, at half the jobs and up to twice the
+limit, as far as the host has it free: one process alone (pahole) can
+outgrow a limit that fewer jobs do not change.  JOBS and OMP_NUM_THREADS
 are set in the container: the build scripts read JOBS, and coreutils
 nproc follows OMP_NUM_THREADS, which keeps Lustre configure's parallel
 kernel probes (TEST_JOBS, $(nproc) by default) inside the grant too.
@@ -72,9 +74,10 @@ RUN_CPUS_ENV = "LTVM_BUILD_RUN_CPUS"
 # What one make job may peak at; a Lustre, ZFS or kernel compile job
 # takes a few hundred MB.
 JOB_MB = 512
+PAHOLE_MB = 6144
 # What a build needs beside its jobs: make, configure, the final links,
 # and for a kernel the vmlinux link and its BTF.
-BASE_MB = {"lustre": 1024, "zfs": 1024, "kernel": 3072}
+BASE_MB = {"lustre": 1024, "zfs": 1024, "kernel": PAHOLE_MB}
 # The smallest share a build starts with while other builds run.
 MIN_JOBS = 4
 # Kept free for the rest of the host: 10% of MemTotal, 1 to 4 GiB.
@@ -555,6 +558,9 @@ class Slot:
     mem_mb: int
     memory_limit: bool
     oom_retried: bool = False
+    # Charges this slot with (jobs, MB), or less memory when the host has
+    # less free, and returns the MB charged.
+    recharge: Callable[[int, int], int] | None = None
 
     def command(self, cmd: list[str]) -> list[str]:
         """*cmd*, a ``podman run`` argv, with this slot's job count,
@@ -570,6 +576,11 @@ class Slot:
             if self.memory_limit
             else "memory"
         )
+        unlimited = (
+            ", or set [build] memory_limit = off to build without a limit"
+            if self.memory_limit
+            else ""
+        )
         # `ltvm build kernel` and `build mofed-kmods` have no --jobs.
         jobs = {
             "kernel": ", or set a smaller LTVM_KERNEL_JOBS",
@@ -578,7 +589,7 @@ class Slot:
         return (
             f"the build ran out of {limit} at -j{self.jobs}; raise [build] "
             f"job_mb, or lower max_jobs_per_build, in "
-            f"{site_config.path()}{jobs}"
+            f"{site_config.path()}{jobs}{unlimited}"
         )
 
     def run(
@@ -588,14 +599,16 @@ class Slot:
     ) -> Any:
         """Run *cmd* through *runner* (run_podman_with_cleanup).  The
         first run that runs out of memory is run again at half the
-        jobs, which later runs keep."""
+        jobs, and up to twice the memory limit when it has one; later
+        runs keep both."""
         r = runner(self.command(cmd))
-        lower = self.jobs // 2
-        if (
-            getattr(r, "returncode", 0) != OOM_EXIT
-            or self.oom_retried
-            or lower < 1
-        ):
+        if getattr(r, "returncode", 0) != OOM_EXIT or self.oom_retried:
+            return r
+        lower = max(1, self.jobs // 2)
+        mem_mb = self.mem_mb
+        if self.memory_limit and self.recharge is not None:
+            mem_mb = self.recharge(lower, 2 * self.mem_mb)
+        if lower == self.jobs and mem_mb == self.mem_mb:
             return r
         self.oom_retried = True
         what = (
@@ -605,10 +618,11 @@ class Slot:
         )
         print(
             f"--- The {self.kind} build ran out of {what} at -j{self.jobs} "
-            f"(exit {OOM_EXIT}); retrying once at -j{lower}",
+            f"(exit {OOM_EXIT}); retrying once at -j{lower}"
+            + (f" with {mem_mb} MB" if mem_mb != self.mem_mb else ""),
             flush=True,
         )
-        self.jobs = lower
+        self.jobs, self.mem_mb = lower, mem_mb
         return runner(self.command(cmd))
 
 
@@ -652,6 +666,34 @@ def container_command(
     return [*cmd[:2], *added, *kept]
 
 
+def _podman_host() -> dict[str, Any]:
+    """``podman info``'s host section; empty when it cannot be read."""
+    try:
+        r = subprocess.run(
+            ["podman", "info", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        host = json.loads(r.stdout).get("host") if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        host = None
+    return host if isinstance(host, dict) else {}
+
+
+def _free_mb(s: Settings, others: list[Holder]) -> int | None:
+    """Memory no build has a claim on, less the reserve.  Without a
+    MemAvailable (macOS), out of all the podman machine has."""
+    avail = _meminfo().get("MemAvailable")
+    if avail is None:
+        avail = _clamp(_podman_host().get("memTotal"), 1 << 50) // (1 << 20)
+        if not avail:
+            return None
+    held = sum(h.mem_mb for h in others if not h.waiting)
+    return avail - s.reserve_mb - held
+
+
 _limits: list[bool] = []
 
 
@@ -660,22 +702,7 @@ def podman_limits_memory() -> bool:
     cgroups must be v2 with the memory controller (rootless podman on
     cgroup v1 cannot).  Asked once per process."""
     if not _limits:
-        try:
-            r = subprocess.run(
-                ["podman", "info", "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            host = (
-                json.loads(r.stdout).get("host", {})
-                if r.returncode == 0
-                else {}
-            )
-        except (OSError, subprocess.SubprocessError, ValueError):
-            host = {}
-        ok = "memory" in (host.get("cgroupControllers") or [])
+        ok = "memory" in (_podman_host().get("cgroupControllers") or [])
         if not ok:
             _warn(
                 "build containers run without a memory limit: podman here "
@@ -707,6 +734,16 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
     fd = -1
     t0 = time.monotonic()
     reported = 0.0
+
+    def recharge(jobs: int, mem_mb: int) -> int:
+        nonlocal me
+        with _admission(directory):
+            free = _free_mb(s, live_slots(directory, own=path))
+            mem_mb = max(me.mem_mb, min(mem_mb, free or 0))
+            me = replace(me, jobs=jobs, mem_mb=mem_mb)
+            _write_slot(fd, me)
+        return mem_mb
+
     try:
         with _admission(directory):
             path, fd = _new_slot(directory)
@@ -754,7 +791,7 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
             + ")",
             flush=True,
         )
-        yield Slot(kind, grant.jobs, grant.mem_mb, limit)
+        yield Slot(kind, grant.jobs, grant.mem_mb, limit, recharge=recharge)
     finally:
         if path is not None:
             with contextlib.suppress(OSError):

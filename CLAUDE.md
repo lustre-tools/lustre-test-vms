@@ -3855,8 +3855,8 @@ fair share of `[build] max_jobs` (default the usable CPUs, or in a slot
 that is set, else the usable CPUs) and the jobs free; and memory, where
 MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
 N%) less the charges of the running builds must hold `base +
-jobs * job_mb` (`job_mb` 512; base 1 GiB, 3 GiB for a kernel).  Running
-builds count at their whole charge although part of it is already out
+jobs * job_mb` (`job_mb` 512; base 1 GiB, 6 GiB for a kernel, whose
+pahole alone passed 5 GiB).  Running builds count at their whole charge although part of it is already out
 of MemAvailable, which errs towards fewer builds, never more.  A build
 alone always runs, at -j1 at worst; otherwise one that cannot get
 `min_jobs` waits, printing who holds what every ten minutes.  `--jobs`
@@ -3868,7 +3868,9 @@ memory_limit = off` drops them; so does a podman without the memory
 cgroup controller), and an `--entrypoint` that runs the build under a
 bash that turns a failure after an OOM kill in its own cgroup into exit
 137: the kernel usually kills one cc1 and make then exits 2.
-`Slot.run` runs a 137 once more at half the jobs under the same limit.
+`Slot.run` runs a 137 once more at half the jobs and, under a limit, at
+up to twice that limit, as far as MemAvailable (on macOS the podman
+machine's memory) less the reserve and the other builds' charges has it.
 Not covered: a holder killed with SIGKILL frees its slot while its
 container runs on, and a local user can hold `.admit` or plant slots to
 stall others' builds.

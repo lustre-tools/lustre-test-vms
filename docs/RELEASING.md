@@ -82,8 +82,10 @@ one per user runs at all (see below for why); a second is refused.
 - **x86_64** on a large Linux host.  One with 128 threads in 8 NUMA
   nodes runs four slots, each on two nodes.
 - **aarch64** on an Apple Silicon Mac, one slot.  Give its podman
-  machine 8 GiB of memory: BTF generation for the SLES 6.4 kernels
-  (pahole) needs about 3.5 GiB, and is killed in a 4 GiB machine.
+  machine at least 8 GiB of memory, and more if the Mac has it to
+  spare: BTF generation (pahole) for the SLES 6.4 and Ubuntu 6.8
+  kernels needs more than 5 GiB in one process, and was killed at a
+  5120 MB limit.  A kernel build's limit at -j4 is 8192 MB.
   The run holds the Mac out of idle sleep with `caffeinate` while it
   lasts; a closed lid still sleeps it, so leave the lid open.
 
