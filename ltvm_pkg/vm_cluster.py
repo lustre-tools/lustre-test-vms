@@ -3108,6 +3108,12 @@ def _check_mounted(
                 capture_output=True,
                 timeout=60,
             )
+            if r.returncode != 0:
+                die(
+                    f"cannot read the Lustre mounts on {name} "
+                    f"(rc={r.returncode}): "
+                    f"{(r.stderr or '').strip() or '(no stderr)'}"
+                )
             t, c = (int(x) for x in r.stdout.split())
         except (subprocess.TimeoutExpired, ValueError) as e:
             die(f"cannot read the Lustre mounts on {name}: {e}")
