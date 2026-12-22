@@ -2474,6 +2474,15 @@ setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
 pending jobs.
 
+A template is used only while a deploy would neither rebuild nor
+refresh its staging (`suite_fork._staging`, on deploy's own
+`staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and
+matches no template, and the template builder's deploy brings the staging
+up to date. The check runs once per tree in a planning pass and again
+before each fork. A job whose tree was edited after the plan gets an
+ordinary VM, as does a group whose staging is still stale after one
+template build.
+
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is

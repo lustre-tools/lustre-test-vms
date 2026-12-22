@@ -1,0 +1,260 @@
+"""When a saved fork template may stand in for a create and a deploy."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ltvm_pkg import (
+    fork_cache,
+    staging_sources,
+    suite_fork,
+    suite_queue,
+    vm_fork,
+)
+from ltvm_pkg.vm_state import VMInfo
+from tests.host_marks import x86_host  # noqa: F401
+from tests.test_staging_stamp import _Tree
+
+SCRIPT = "lustre/tests/sanity.sh"
+
+
+class _Fork:
+    """A queue of two forkable jobs over a built tree."""
+
+    def __init__(self, root: Path) -> None:
+        self.tree = _Tree(root)
+        source = self.tree.path / SCRIPT
+        source.parent.mkdir()
+        source.write_text("test_1() { true; }\n")
+        self.git_add()
+        self.tree.build()
+        self.staged = self.tree.staging / "usr/lib64/lustre/tests/sanity.sh"
+        self.staged.parent.mkdir(parents=True)
+        shutil.copy2(source, self.staged)
+        self.refresh()
+
+        self.cfg = {
+            "fork": True,
+            "prefix": "vf",
+            "lustre_tree": str(self.tree.path),
+        }
+        self.jobs = [
+            {
+                "id": group,
+                "suite": "sanity",
+                "state": "pending",
+                "fork_group": group,
+                "attempts": [],
+            }
+            for group in ("one", "two")
+        ]
+        self.queue = suite_queue.Queue(
+            root,
+            {"config": self.cfg, "jobs": self.jobs, "vms": []},
+            suite_queue.Ops(self.cfg, root),
+        )
+        self.queue.fork_cache = fork_cache.Cache(root / "cache")
+
+    def git_add(self) -> None:
+        subprocess.run(["git", "-C", str(self.tree.path), "add", "."])
+
+    def refresh(self) -> None:
+        staging_sources.refresh(self.tree.staging, self.tree.path)
+
+    def key(self) -> dict:
+        return self.queue._template_inputs(self.jobs[0])
+
+    def publish(self) -> Path:
+        key = self.key()
+        path = self.queue.fork_cache.root / vm_fork.template_id(key)
+        path.mkdir(parents=True)
+        (path / vm_fork.MANIFEST).write_text(
+            json.dumps(
+                dict(key=key, cluster=None, sources=[], budgets=[], seconds=1)
+            )
+        )
+        return path
+
+    def missing(self) -> list[str]:
+        self.queue.fork_ready.clear()
+        return [group for group, _, _ in self.queue.fork_plan()]
+
+
+@pytest.fixture
+def fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    x86_host: None,  # noqa: F811
+) -> _Fork:
+    from ltvm_pkg import target_config
+
+    kernel = tmp_path / "5.14-fake" / "vmlinuz"
+    kernel.parent.mkdir()
+    kernel.touch()
+    monkeypatch.setattr(
+        suite_fork,
+        "resolve_os_artifacts",
+        lambda *a, **kw: SimpleNamespace(
+            image=kernel, kernel=kernel, arch="x86_64"
+        ),
+    )
+    monkeypatch.setattr(
+        suite_fork, "qemu_binary_for_arch", lambda arch: str(kernel)
+    )
+    fork = _Fork(tmp_path)
+    monkeypatch.setattr(
+        target_config,
+        "TargetConfig",
+        lambda *a, **kw: SimpleNamespace(
+            arch="x86_64", kernel_output_dir=lambda kernel: fork.tree.kernel
+        ),
+    )
+    return fork
+
+
+def _edit(fork: _Fork, what: str) -> None:
+    tree = fork.tree
+    if what == "stamp":
+        (tree.staging / ".ltvm-staging-stamp").unlink()
+        return
+    if what == "script keeping its time":
+        path = tree.path / SCRIPT
+        st = path.stat()
+        path.write_text("test_1() { fals; }\n")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return
+    path = tree.path / "lnet" / what
+    path.write_text("int v = 2;\n")
+    later = (tree.staging / ".ltvm-staging-stamp").stat().st_mtime + 1
+    os.utime(path, (later, later))
+
+
+EDITS = ["lnet.c", "lnet.h", "script keeping its time", "stamp"]
+
+
+@pytest.mark.parametrize("what", EDITS)
+def test_a_template_of_an_edited_tree_is_a_miss(fork: _Fork, what: str) -> None:
+    fork.publish()
+    assert fork.missing() == []
+    _edit(fork, what)
+    assert fork.missing() == ["one", "two"]
+
+
+def test_one_plan_checks_a_tree_once(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checks = []
+    real = staging_sources.needs_refresh
+
+    def counted(*args: Path) -> bool:
+        checks.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(staging_sources, "needs_refresh", counted)
+    fork.publish()
+    checks.clear()
+    assert fork.missing() == []
+    assert len(checks) == 1
+    assert fork.missing() == []
+    assert len(checks) == 2
+
+
+def test_image_lustre_has_no_staging_to_check(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fork.cfg["image_lustre"] = {"scripts": "", "version": "1"}
+    fork.publish()
+    _edit(fork, "stamp")
+    assert fork.missing() == []
+
+
+def test_a_running_queue_stops_forking_an_edited_tree(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its later jobs then deploy, as they would without forks."""
+    fork.publish()
+    assert fork.missing() == []
+    queue = fork.queue
+    monkeypatch.setattr(queue, "gate", lambda *a: _edit(fork, "lnet.c"))
+    monkeypatch.setattr(queue, "tear_down", lambda *a: True)
+    monkeypatch.setattr(
+        vm_fork.Template, "launch", lambda *a, **kw: pytest.fail("forked")
+    )
+    assert queue.bring_up_fork("vf1", 1, fork.jobs[0]) is False
+    assert suite_fork.STALE in (queue.qdir / "queue.log").read_text()
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_builder_publishes_only_an_up_to_date_staging(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch, settles: bool
+) -> None:
+    old = fork.publish()
+    _edit(fork, "lnet.c")
+    queue, ops = fork.queue, fork.queue.ops
+    frozen = []
+
+    def deploy(vm: str, shape: str, stamp: Path) -> bool:
+        if settles:
+            os.utime(fork.tree.path / "lnet" / "lnet.c")
+            fork.tree.build()
+            fork.refresh()
+        staging = fork.tree.staging
+        stamp.write_text(
+            json.dumps([str(staging), vm_fork.staging_id(staging)])
+        )
+        return True
+
+    def freeze(vms, partial, final, key, *args, **kw):
+        frozen.append(final)
+        return SimpleNamespace(seconds=1, working_mb=1)
+
+    monkeypatch.setattr(ops, "create", lambda *a: True)
+    monkeypatch.setattr(ops, "owned", lambda *a: True)
+    monkeypatch.setattr(ops, "destroy", lambda *a: True)
+    monkeypatch.setattr(ops, "save_console", lambda *a: None)
+    monkeypatch.setattr(ops, "deploy", deploy)
+    monkeypatch.setattr(ops, "_infos", lambda *a: [VMInfo("vf1", "")])
+    monkeypatch.setattr(VMInfo, "load", lambda name: VMInfo(name, ""))
+    monkeypatch.setattr(vm_fork, "seed_source_name", lambda vm: None)
+    monkeypatch.setattr(vm_fork, "freeze", freeze)
+    monkeypatch.setattr(queue, "mount_for_snapshot", lambda *a, **kw: "")
+    if settles:
+        after = queue._build_template("vf1", fork.jobs[0], fork.key())
+        assert after == fork.key()
+        assert frozen == [old.parent / vm_fork.template_id(after)]
+        assert frozen != [old]
+    else:
+        with pytest.raises(RuntimeError, match=suite_fork.STALE):
+            queue._build_template("vf1", fork.jobs[0], fork.key())
+        assert not frozen
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_a_tree_that_never_settles_is_built_once(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch, built: bool
+) -> None:
+    fork.publish()
+    _edit(fork, "lnet.c")
+    queue, builds = fork.queue, []
+
+    def prepare(name: str, job: dict, key: dict) -> bool:
+        builds.append(name)
+        return built
+
+    monkeypatch.setattr(queue, "gate", lambda *a: None)
+    monkeypatch.setattr(queue, "_prepare_fork", prepare)
+    queue.plan_pending_forks()
+    queue.prepare_fork("one", queue.fork_pending.pop("one"))
+    assert len(builds) == 1
+    assert "one" not in queue.fork_pending
+    assert fork.jobs[0]["fork_fallback"]
+    log = (queue.qdir / "queue.log").read_text()
+    assert "using ordinary VMs" in log
+    assert suite_fork.STALE in log

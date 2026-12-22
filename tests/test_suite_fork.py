@@ -330,10 +330,17 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(
         suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
     )
+    monkeypatch.setattr(
+        "ltvm_pkg.cli.deploy.staging_is_fresh", lambda *a, **kw: True
+    )
+    monkeypatch.setattr(
+        suite_fork.staging_sources, "needs_refresh", lambda *a: False
+    )
     spec, job = {"kind": "single"}, {"suite": "sanity"}
     real = suite_fork.inputs({"lustre_tree": str(tree)}, spec, job, [], [])
     linked = suite_fork.inputs({"lustre_tree": str(symlink)}, spec, job, [], [])
     assert linked["staging"] == real["staging"]
+    assert not suite_fork.stale(real)
 
 
 @pytest.mark.parametrize(
@@ -358,7 +365,7 @@ def test_template_plan_includes_the_only_job(
         borrowed.append(group)
         return warm
 
-    monkeypatch.setattr(q, "_template_inputs", lambda job: {})
+    monkeypatch.setattr(q, "_template_inputs", lambda job, checked=None: {})
     monkeypatch.setattr(q, "borrow_template", borrow)
     monkeypatch.setattr(q.fork_cache, "expire", lambda: None)
     assert len(q.fork_plan()) == builds
@@ -453,7 +460,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     )
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    monkeypatch.setattr(q, "_template_inputs", lambda j: key)
+    monkeypatch.setattr(q, "_template_inputs", lambda j, checked=None: key)
 
     def build(name, entry, _key):
         assert q.allocations[name][0] is entry

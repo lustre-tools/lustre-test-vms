@@ -1633,7 +1633,11 @@ class Queue:
         )
         return True
 
-    def _template_inputs(self, job: dict[str, Any]) -> dict[str, Any]:
+    def _template_inputs(
+        self,
+        job: dict[str, Any],
+        checked: dict[Any, list[Any]] | None = None,
+    ) -> dict[str, Any]:
         shape = job_shape(job)
         return suite_fork.inputs(
             self.cfg,
@@ -1641,6 +1645,7 @@ class Queue:
             job,
             self.ops.create_argv("template", shape),
             self.ops.deploy_argvs("template", shape),
+            checked,
         )
 
     def _build_template(
@@ -1703,6 +1708,8 @@ class Queue:
                     raise RuntimeError(
                         "VM compatibility inputs changed during template setup"
                     )
+                if suite_fork.stale(after):
+                    raise RuntimeError(f"after its deploy, {suite_fork.STALE}")
                 if (
                     after["staging"]
                     and json.loads(stamp.read_text()) != after["staging"]
@@ -1790,9 +1797,10 @@ class Queue:
         for job in pending:
             groups.setdefault(job["fork_group"], job)
         missing = []
+        checked: dict[Any, list[Any]] = {}
         for group, job in groups.items():
             try:
-                key = self._template_inputs(job)
+                key = self._template_inputs(job, checked)
                 if not self.borrow_template(group, key):
                     missing.append((group, job, key))
             except (OSError, RuntimeError, ValueError) as e:
@@ -1853,6 +1861,8 @@ class Queue:
             with self.lock:
                 if self.stopping or not self.fork_needed(group):
                     return
+            # The tree may have been edited since the queue planned this.
+            key = self._template_inputs(job)
             if self.borrow_template(group, key):
                 return
             with self.lock:
@@ -1869,8 +1879,11 @@ class Queue:
             if needed:
                 self.log(f"{name}: preparing the fork template for {job['id']}")
                 made = self._prepare_fork(name, job, key)
-            if made:
+            if needed:
                 fresh_key = self._template_inputs(job)
+                if suite_fork.stale(fresh_key):
+                    raise RuntimeError(suite_fork.STALE)
+            if made:
                 if not self.borrow_template(group, fresh_key):
                     final = self.fork_cache.root / vm_fork.template_id(
                         fresh_key
@@ -2020,7 +2033,10 @@ class Queue:
                 self.release_fork(digest)
                 self.not_made(rec)
                 return False
-            if self._template_inputs(job) != template.key:
+            fresh_key = self._template_inputs(job)
+            if suite_fork.stale(fresh_key):
+                raise RuntimeError(suite_fork.STALE)
+            if fresh_key != template.key:
                 raise RuntimeError("template inputs changed during the queue")
             started = time.monotonic()
             workers = template.launch(
@@ -9002,6 +9018,15 @@ def _fork_builder(lease: int) -> int:
         while not cancel.is_set():
             with q.fork_cache.build(digest) as locked:
                 if locked and not cancel.is_set():
+                    if suite_fork.stale(key):
+                        # Another queue may have built it meanwhile.
+                        now_key = q._template_inputs(job)
+                        if (
+                            q.fork_cache.root
+                            / vm_fork.template_id(now_key)
+                            / vm_fork.MANIFEST
+                        ).is_file():
+                            return EXIT_OK
                     if not (
                         q.fork_cache.root / digest / vm_fork.MANIFEST
                     ).is_file():
