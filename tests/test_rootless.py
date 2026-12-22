@@ -940,24 +940,61 @@ class TestInstall:
     ) -> None:
         monkeypatch.setenv("SUDO_USER", "alice")
         vm_dir = tmp_path / "vm"
+        bridge_state = tmp_path / "bridge-state"
         group = MagicMock(gr_gid=os.getgid())
         user = MagicMock(pw_gid=os.getgid())
         with (
             patch.object(host_setup, "VM_DIR", vm_dir),
+            patch("ltvm_pkg.bridge_addresses.HOST_STATE", bridge_state),
             patch.object(host_setup, "_run") as run,
             patch("grp.getgrnam", return_value=group),
             patch("pwd.getpwnam", return_value=user),
             patch.object(host_setup.os, "chown"),
+            patch.object(host_setup.os, "fchown"),
             patch.object(host_setup.os, "getgrouplist", return_value=[]),
         ):
             host_setup._setup_shared_vm_dirs()
-        for d in (vm_dir, vm_dir / "overlays", vm_dir / "sockets"):
+        for d in (
+            bridge_state,
+            vm_dir,
+            vm_dir / "overlays",
+            vm_dir / "sockets",
+        ):
             assert stat.S_IMODE(d.stat().st_mode) == rootless.SHARED_DIR_MODE
         assert (vm_dir / "hosts.d").is_dir()
+        registry = bridge_state / ".fcbr0-addresses"
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o2770
         assert ["groupadd", "-f", "ltvm"] in [c.args[0] for c in run.mock_calls]
         assert ["usermod", "-aG", "ltvm,kvm", "alice"] in [
             c.args[0] for c in run.mock_calls
         ]
+
+    @pytest.mark.parametrize("kind", ["dir", "link", "file"])
+    def test_install_repairs_the_bridge_registry(
+        self, tmp_path: Path, kind: str
+    ) -> None:
+        """Regression: made with the group of a root:root parent, it was
+        refused once install gave the parent to the ltvm group."""
+        from ltvm_pkg import bridge_addresses
+
+        registry = tmp_path / ".fcbr0-addresses"
+        if kind == "dir":
+            registry.mkdir(mode=0o700)
+            (registry / "192.168.100.9").symlink_to("/x.info")
+        elif kind == "link":
+            registry.symlink_to(tmp_path)
+        else:
+            registry.touch()
+        with patch.object(bridge_addresses.os, "fchown") as chown:
+            if kind != "dir":
+                with pytest.raises(RuntimeError, match="not a directory"):
+                    bridge_addresses.install_registry(tmp_path, 1234)
+                chown.assert_not_called()
+                return
+            bridge_addresses.install_registry(tmp_path, 1234)
+        assert chown.call_args.args[1:] == (0, 1234)
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o2770
+        assert (registry / "192.168.100.9").is_symlink()
 
     def test_admin_link_shares_its_target(self, tmp_path: Path) -> None:
         target = tmp_path / "nvme" / "overlays"

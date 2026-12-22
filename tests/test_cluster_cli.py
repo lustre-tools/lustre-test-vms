@@ -36,6 +36,7 @@ from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
+    VMInfo,
     VMNotFound,
 )
 
@@ -1346,9 +1347,7 @@ class TestCmdClusterLlmountBehavior:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(
-                    ip=self._IPS[n], os_id="rocky9", ost_pi=""
-                ),
+                side_effect=lambda n: VMInfo(n, self._IPS[n], os_id="rocky9"),
             ),
             patch.object(vm_cluster, "run") as run,
             patch(
@@ -1614,7 +1613,7 @@ class TestCheckMounted:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(ip=ips[n]),
+                side_effect=lambda n: VMInfo(n, ips[n]),
             ),
             patch.object(vm_cluster, "run", side_effect=fake_run),
         ):
@@ -2403,7 +2402,7 @@ class TestCmdClusterExecBehavior:
 
     def test_target_by_role(self, tmp_sockets: Path) -> None:
         _save_cluster(name="co1")
-        fake_vm = MagicMock(ip="10.0.0.11")
+        fake_vm = VMInfo("co1-oss", "10.0.0.11")
         completed = MagicMock(stdout="ok\n", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
@@ -2435,7 +2434,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed),
         ):
-            mock_vm.load.return_value = MagicMock(ip="1.2.3.4")
+            mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2464,7 +2463,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2491,7 +2490,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2523,7 +2522,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed),
         ):
-            mock_vm.load.return_value = MagicMock(ip="1.2.3.4")
+            mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit) as exc:
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2556,7 +2555,7 @@ class TestCmdClusterSshBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster.os, "execvp") as ev,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             vm_cluster.cmd_cluster_ssh(
                 argparse.Namespace(
                     name="co1",

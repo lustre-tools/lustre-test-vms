@@ -196,11 +196,14 @@ class TestQemuAssetVerification:
         assert "tar" not in self.programs
 
     @pytest.mark.parametrize(
-        "pins",
+        ("pins", "problem"),
         [
-            {},
-            {"1.2.2": {ASSET: "0" * 64}},
-            {"1.2.3": {"qemu-1.2.3-el8-x86_64.tar.gz": "0" * 64}},
+            ({}, "1.2.3 is not published yet"),
+            ({"1.2.2": {ASSET: "0" * 64}}, "1.2.3 is not published yet"),
+            (
+                {"1.2.3": {"qemu-1.2.3-el8-x86_64.tar.gz": "0" * 64}},
+                f"No pinned SHA-256 for {ASSET}",
+            ),
         ],
     )
     def test_unpinned_archive_refused(
@@ -208,13 +211,21 @@ class TestQemuAssetVerification:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         pins: dict[str, dict[str, str]],
+        problem: str,
     ) -> None:
-        with pytest.raises(RuntimeError, match="No pinned SHA-256"):
+        with pytest.raises(RuntimeError, match=problem):
             self._fetch(tmp_path, monkeypatch, pins, b"anything")
         assert self.programs == []
 
-    def test_every_packaged_host_is_pinned(self) -> None:
-        pins = qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
+    def test_the_current_version_is_pinned(self) -> None:
+        qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
+
+    @pytest.mark.parametrize("version", qemu_config.QEMU_LINUX_SHA256)
+    def test_every_packaged_host_is_pinned(
+        self, monkeypatch: pytest.MonkeyPatch, version: str
+    ) -> None:
+        monkeypatch.setattr(qemu_config, "QEMU_VERSION", version)
+        pins = qemu_config.QEMU_LINUX_SHA256[version]
         assert set(pins) == {
             qemu_config.linux_asset(distro, arch)
             for distro in qemu_config.LINUX_BUILD_IMAGES

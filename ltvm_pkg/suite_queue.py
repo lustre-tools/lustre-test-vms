@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -60,23 +61,28 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from . import (
     disk_floor,
     disk_reserve,
     disk_usage,
+    fork_cache,
+    fork_net,
     host_dump,
     launch_waits,
     mem_packing,
     mem_pool,
     mem_watch,
     mount_state,
+    page_reporting,
+    qemu_run,
     queue_share,
     random_order,
     resource_estimate,
     run_record,
     suite_changes,
+    suite_fork,
     suite_needs,
     suite_plan,
     suite_require,
@@ -84,6 +90,7 @@ from . import (
     suite_schedule,
     suite_shape,
     vm_claim,
+    vm_fork,
 )
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
@@ -196,6 +203,7 @@ class Ops:
         # The kind of each machine the queue made, by name, so a name is
         # never looked up as the other kind.
         self.kinds: dict[str, str] = {}
+        self.cancel: threading.Event | None = None
         # Told of each ltvm child as it starts (its process group) and
         # ends (None), so the state can name it for --resume.
         self.on_child: Callable[[str, dict[str, Any] | None], None] | None = (
@@ -247,6 +255,9 @@ class Ops:
         to *out* (a --json result), stderr still to the log."""
         from .vm_cluster import _ltvm
 
+        if self.cancel is not None and self.cancel.is_set():
+            return False
+
         # The queue's own owner, whatever the caller's: it is how a
         # worker tells its VMs from another queue's of the same names.
         env = dict(os.environ, LTVM_NO_UPDATE="1", LTVM_OWNER_ID=self.owner)
@@ -280,7 +291,10 @@ class Ops:
             if self.on_child:
                 self.on_child(name, {"pid": p.pid, "start": proc_start(p.pid)})
             try:
-                rc = p.wait(timeout=timeout)
+                rc = self._wait_child(p, timeout)
+                if rc is None:
+                    _note(f, "(cancelled)\n")
+                    return False
             except subprocess.TimeoutExpired:
                 # The whole group: a cluster create's per-node creates
                 # outlive their parent otherwise.
@@ -298,6 +312,24 @@ class Ops:
                     _note(f, text)
             _note(f, f"(rc={rc})\n")
         return rc == 0
+
+    def _wait_child(
+        self, p: subprocess.Popen[Any], timeout: float
+    ) -> int | None:
+        if self.cancel is None:
+            return p.wait(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while not self.cancel.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(p.args, timeout)
+            try:
+                return p.wait(timeout=min(0.25, left))
+            except subprocess.TimeoutExpired:
+                continue
+        kill_group(p.pid, grace=2)
+        p.wait()
+        return None
 
     def _common_create(self, s: dict[str, Any]) -> list[str]:
         c = self.cfg
@@ -437,16 +469,18 @@ class Ops:
             single.append("--zfs")
         return [single + list(c.get("deploy_opts") or [])]
 
-    def create(self, name: str, shape: str = "single") -> bool:
+    def create(
+        self, name: str, shape: str = "single", fork_source: Path | None = None
+    ) -> bool:
         waits = self.waits_path(name)
         with contextlib.suppress(OSError):
             waits.unlink()
-        return self._ltvm(
-            name,
-            self.create_argv(name, shape),
-            self.create_timeout(shape),
-            {launch_waits.ENV: str(waits)},
-        )
+        argv = self.create_argv(name, shape)
+        env = {launch_waits.ENV: str(waits)}
+        if fork_source is not None:
+            argv += ["--no-ksm", "--page-reporting"]
+            env[vm_fork.SOURCE_NODES] = str(fork_source)
+        return self._ltvm(name, argv, self.create_timeout(shape), env)
 
     def waits_path(self, name: str) -> Path:
         """Where create's launch_qemu records why it held the
@@ -463,9 +497,14 @@ class Ops:
             return 2 * wait + 1800
         return wait + 1800
 
-    def deploy(self, name: str, shape: str = "single") -> bool:
+    def deploy(
+        self, name: str, shape: str = "single", fork_stamp: Path | None = None
+    ) -> bool:
+        env = {vm_fork.DEPLOY_STAMP: str(fork_stamp)} if fork_stamp else None
         return all(
-            self._ltvm(name, argv, 3600)
+            self._ltvm(name, argv, 3600, env)
+            if env
+            else self._ltvm(name, argv, 3600)
             for argv in self.deploy_argvs(name, shape)
         )
 
@@ -572,7 +611,9 @@ class Ops:
             return vcpus, mem, None, n
         return got_v, got_m, min(boots) if boots else None, n
 
-    def share_yield(self, shape: str) -> queue_share.QueueUse | None:
+    def share_yield(
+        self, shape: str, budgets: list[int] | None = None
+    ) -> queue_share.QueueUse | None:
         """The queue this one's next machine of *shape* should wait
         for, to share the host fairly (queue_share), or None."""
         from . import qemu_run
@@ -587,7 +628,7 @@ class Ops:
         nodes = suite_shape.size(spec)[0]
         kind = mem_pool.NODE if self.is_cluster(shape) else mem_pool.SINGLE
         view = qemu_run.share_view(
-            [int(spec["mem"])] * nodes,
+            budgets or [int(spec["mem"])] * nodes,
             kind,
             self.owner,
             busy=mem_packing.cpu_busy(),
@@ -714,7 +755,9 @@ class Ops:
                 return f"{info.name} has {found[0]}"
         return None
 
-    def mount(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+    def mount(
+        self, vm: str, job: dict[str, Any], run_id: str, *, fresh: bool = False
+    ) -> None:
         """Start the run that formats and mounts Lustre as *job* would,
         and stops there (suite_run.run_script's mount_only)."""
         spec = self.spec(job_shape(job))
@@ -731,6 +774,7 @@ class Ops:
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
                 keep_mounted=True,
                 mount_only=True,
+                fresh_mount=fresh,
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -823,6 +867,8 @@ class Ops:
         job: dict[str, Any],
         run_id: str,
         reuse: bool = False,
+        *,
+        fork_mount: str | None = None,
     ) -> None:
         # auster unsets ONLY, EXCEPT, START_AT and STOP_AT from the
         # environment, so they go as its options.
@@ -858,6 +904,7 @@ class Ops:
                 else None,
                 keep_mounted=keeps_mounted(self.cfg, spec),
                 reuse=reuse,
+                fork_mount=fork_mount,
                 random_seed=seed,
                 random_record=order_rec,
                 census=bool(self.cfg.get("wait_census")),
@@ -994,15 +1041,7 @@ class Ops:
                 (dest / "crash-dmesg.txt").write_text(
                     r.stdout or "(no vmcore-dmesg)\n"
                 )
-            ip = VMInfo.load(vm).ip
-            ssh = " ".join(
-                [
-                    *suite_run.sshpass_argv(),
-                    "ssh",
-                    *suite_run.SSH_OPTS,
-                    *suite_run._SSH_EXTRA,
-                ]
-            )
+            ip, ssh = suite_run.rsync_transport(vm)
             subprocess.run(
                 [
                     "rsync",
@@ -1202,7 +1241,8 @@ class Queue:
         # [memory] packing = pooled: the watcher (QueueWatch), and when
         # the next machine may be made (packing_stagger apart).
         self.watch: QueueWatch | None = None
-        self.stagger = threading.Lock()
+        self.stagger = threading.Condition()
+        self.create_order: dict[str, float] = {}
         self.next_create = 0.0
         # The queue's entry in the host's queue registry (queue_share),
         # while the runner runs under pooled packing.
@@ -1217,6 +1257,11 @@ class Queue:
         self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
         self.unavailable: dict[str, tuple[float, str]] = {}
         self.resource_scheduling = "resource_target" in self.cfg
+        self.fork_scheduling = (
+            self.resource_scheduling
+            and bool(self.cfg.get("fork"))
+            and any(self.fork_group(job) for job in self.jobs())
+        )
         self.capacity: suite_schedule.Host | None = None
         self.resource_jobs: dict[
             tuple[str, str, str],
@@ -1229,6 +1274,16 @@ class Queue:
         # and the shapes that run without snapshots after too many.
         self.snap_failures: dict[str, int] = {}
         self.snap_off: dict[str, str] = {}
+        self.fork_cache = fork_cache.Cache()
+        self.templates: dict[str, vm_fork.Template] = {}
+        self.fork_ready: dict[str, str] = {}
+        self.fork_leases: dict[str, IO[str]] = {}
+        self.fork_pending: dict[
+            str, tuple[int, dict[str, Any], dict[str, Any]]
+        ] = {}
+        self.fork_building: set[str] = set()
+        self.fork_sources: set[str] = set()
+        self.fork_changed = threading.Condition(self.lock)
         # Set while the state could not be written (a full filesystem):
         # the next save tries again.
         self.unsaved = False
@@ -1370,7 +1425,7 @@ class Queue:
     # -- jobs
 
     def pending_for(
-        self, vm: str, shape: str = "single"
+        self, vm: str, shape: str = "single", *, ordinary: bool = False
     ) -> list[dict[str, Any]]:
         """The pending jobs of *shape* that *vm* may take: not a fresh
         one (mark_fresh) once it has run a job."""
@@ -1382,6 +1437,7 @@ class Queue:
             for j in self.jobs()
             if j["state"] == "pending"
             and job_shape(j) == shape
+            and not (ordinary and self.fork_group(j))
             and not (
                 ran
                 and j.get("fresh")
@@ -1405,14 +1461,20 @@ class Queue:
         snap: dict[str, Any] | None = rec.get("snapshot")
         return snap
 
-    def take(self, vm: str, shape: str = "single") -> dict[str, Any] | None:
+    def take(
+        self, vm: str, shape: str = "single", *, fork: bool = False
+    ) -> dict[str, Any] | None:
         """Reserve the longest pending job of *shape* for *vm*'s worker,
         or one of the suite *vm* has mounted from its last run when that
         is at least half as long: it saves the cleanup, format and
         mount, and the half keeps the long jobs going first.  A VM that
         has run nothing takes a fresh job first, as only it may."""
         with self.lock:
-            pending = self.pending_for(vm, shape)
+            pending = self.pending_for(vm, shape, ordinary=not fork)
+            if fork:
+                pending = [
+                    j for j in pending if self.fork_group(j) in self.fork_ready
+                ]
             if not pending or self.stopping:
                 return None
             order = suite_plan.deal_order(pending)
@@ -1571,27 +1633,525 @@ class Queue:
         )
         return True
 
+    def _template_inputs(
+        self,
+        job: dict[str, Any],
+        checked: dict[Any, list[Any]] | None = None,
+    ) -> dict[str, Any]:
+        shape = job_shape(job)
+        return suite_fork.inputs(
+            self.cfg,
+            self.ops.spec(shape),
+            job,
+            self.ops.create_argv("template", shape),
+            self.ops.deploy_argvs("template", shape),
+            checked,
+        )
+
+    def template_disk_bytes(self, shape: str) -> int:
+        """The disk saving a template of *shape* takes."""
+        spec = self.ops.spec(shape)
+        copy = 0
+        # With no image to look at, the build fails before it saves one.
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            _, _, arts = suite_fork.artifacts(self.cfg, spec)
+            copy = vm_fork.base_copy_bytes(
+                Path(arts.image), self.fork_cache.root
+            )
+        return template_disk_bytes(spec) + copy
+
+    def _build_template(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        key: dict[str, Any],
+    ) -> dict[str, Any]:
+        shape = job_shape(job)
+        started = time.monotonic()
+        cache = self.fork_cache
+        cache.trim(extra=self.template_disk_bytes(shape))
+        digest = vm_fork.template_id(key)
+        partial = cache.root / f".new-{digest}-{vm}"
+        partial.mkdir(mode=0o700)
+        cluster_job = self.ops.is_cluster(shape)
+        try:
+            with contextlib.ExitStack() as stack:
+                link = (
+                    stack.enter_context(fork_net.network())
+                    if cluster_job
+                    else None
+                )
+                nodes = self.ops.nodes(vm, shape)
+                config = {}
+                for i, name in enumerate(nodes, 100):
+                    (partial / name).mkdir()
+                    config[name] = {
+                        "ram": str(partial / name / vm_fork.RAM),
+                        "ip": f"10.77.0.{i if link else 15}",
+                    }
+                source = partial / "source.json"
+                source.write_text(
+                    json.dumps({"network": str(link or ""), "nodes": config})
+                )
+                self.log(f"{vm}: creating and deploying the fork template")
+                if self.stopping or not self.ops.create(vm, shape, source):
+                    raise RuntimeError("template create failed")
+                source.unlink()
+                if self.ops.owned(vm, shape) is not True:
+                    raise NotOurs(vm)
+                if not cluster_job:
+                    vm_fork.seed_source_name(VMInfo.load(vm))
+                stamp = partial / "deployment.json"
+                if self.stopping or not self.ops.deploy(vm, shape, stamp):
+                    raise RuntimeError("template deploy did not complete")
+                run_id = f"{job['id']}.fork-mount.{time.time_ns()}"
+                base = self.mount_for_snapshot(vm, job, run_id, preparing=True)
+                if base is None:
+                    raise RuntimeError(
+                        f"template mount failed; see mounts/{vm}/{run_id}"
+                    )
+                vms = self.ops._infos(vm, shape)
+                cluster = ClusterInfo.load(vm) if cluster_job else None
+                if len(vms) != len(nodes):
+                    raise RuntimeError("template lost a node")
+                after = self._template_inputs(job)
+                # Deploy can build or refresh the staging tree.
+                if any(after[k] != v for k, v in key.items() if k != "staging"):
+                    raise RuntimeError(
+                        "VM compatibility inputs changed during template setup"
+                    )
+                if suite_fork.stale(after):
+                    raise RuntimeError(f"after its deploy, {suite_fork.STALE}")
+                if (
+                    after["staging"]
+                    and json.loads(stamp.read_text()) != after["staging"]
+                ):
+                    raise RuntimeError(
+                        "Lustre staging changed after template deploy"
+                    )
+                after_id = vm_fork.template_id(after)
+                if after_id != digest and not stack.enter_context(
+                    cache.build(after_id)
+                ):
+                    return after
+                final = cache.root / after_id
+                if final.exists():
+                    return after
+                template = vm_fork.freeze(
+                    vms,
+                    partial,
+                    final,
+                    after,
+                    base,
+                    started,
+                    cluster,
+                    {},
+                    cancelled=lambda: self.stopping,
+                )
+                cache.trim()
+                self.log(
+                    f"{vm}: fork template ready in {_fmt(template.seconds)} "
+                    f"({template.working_mb} MiB for the first launch)"
+                )
+                return after
+        finally:
+            self.ops.cancel = None
+            try:
+                if self.ops.owned(vm, shape):
+                    try:
+                        self.ops.save_console(vm, self.qdir / "mounts" / vm)
+                    finally:
+                        if not self.ops.destroy(vm, shape):
+                            raise RuntimeError(
+                                f"{vm}: could not destroy the template machine"
+                            )
+            finally:
+                if partial.exists():
+                    shutil.rmtree(partial)
+
+    def borrow_template(self, group: str, key: dict[str, Any]) -> bool:
+        digest = vm_fork.template_id(key)
+        with self.lock:
+            if self.stopping:
+                return False
+            if digest not in self.fork_leases:
+                borrowed = self.fork_cache.borrow(digest)
+                if borrowed is None:
+                    return False
+                template, lease = borrowed
+                self.templates[digest] = template
+                lease.close()
+            self.fork_ready[group] = digest
+        return True
+
+    @staticmethod
+    def fork_group(job: dict[str, Any]) -> str:
+        return (
+            "" if job.get("fork_fallback") else str(job.get("fork_group") or "")
+        )
+
+    def fork_plan(
+        self, *, expire: bool = True
+    ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+        pending = [
+            job
+            for job in self.jobs()
+            if job["state"] == "pending" and self.fork_group(job)
+        ]
+        if not self.cfg.get("fork") or not pending:
+            return []
+        if expire:
+            try:
+                self.fork_cache.expire()
+            except OSError as e:
+                self.log(f"fork cache cleanup: {e}")
+        groups: dict[str, dict[str, Any]] = {}
+        for job in pending:
+            groups.setdefault(job["fork_group"], job)
+        missing = []
+        checked: dict[Any, list[Any]] = {}
+        for group, job in groups.items():
+            try:
+                key = self._template_inputs(job, checked)
+                if not self.borrow_template(group, key):
+                    missing.append((group, job, key))
+            except (OSError, RuntimeError, ValueError) as e:
+                if expire:
+                    self.fork_unavailable(
+                        group, f"template inputs unavailable ({e})"
+                    )
+        return missing
+
+    def fork_unavailable(self, group: str, reason: str) -> None:
+        affected = []
+        for job in self.jobs():
+            if job["state"] == "pending" and self.fork_group(job) == group:
+                job.pop("fork_group", None)
+                job["fork_fallback"] = True
+                affected.append(job["id"])
+        if affected:
+            self.log(
+                f"{affected[0]}: using ordinary VMs for this template group ({reason})"
+            )
+            self.save()
+
+    def fork_needed(self, group: str) -> bool:
+        return any(
+            job["state"] == "pending" and self.fork_group(job) == group
+            for job in self.jobs()
+        )
+
+    def source_name(self, index: int) -> str:
+        return f"{self.cfg['prefix']}-t{index}-{uuid.uuid4().hex[:6]}"
+
+    def claim_template(
+        self, kind: str
+    ) -> tuple[str, tuple[int, dict[str, Any], dict[str, Any]]] | None:
+        # The source occupies this worker slot until it is destroyed.
+        for group, task in list(self.fork_pending.items()):
+            if not self.fork_needed(group):
+                self.fork_pending.pop(group)
+                continue
+            if self.kind_of(job_shape(task[1])) == kind:
+                self.fork_building.add(group)
+                return group, self.fork_pending.pop(group)
+        return None
+
+    def prepare_fork(
+        self,
+        group: str,
+        task: tuple[int, dict[str, Any], dict[str, Any]],
+        name: str | None = None,
+    ) -> None:
+        index, job, key = task
+        shape = job_shape(job)
+        name = name or self.source_name(index)
+        rec = None
+        made = False
+        reason = "template preparation did not finish"
+        try:
+            with self.lock:
+                if self.stopping or not self.fork_needed(group):
+                    return
+            # The tree may have been edited since the queue planned this.
+            key = self._template_inputs(job)
+            if self.borrow_template(group, key):
+                return
+            with self.lock:
+                rec = self.vm_record(name, 0, shape)
+                rec["template"] = True
+                digest = vm_fork.template_id(key)
+                rec["template_path"] = str(
+                    self.fork_cache.root / f".new-{digest}-{name}"
+                )
+                self.save()
+            self.gate(name, shape)
+            with self.lock:
+                needed = not self.stopping and self.fork_needed(group)
+            if needed:
+                self.log(f"{name}: preparing the fork template for {job['id']}")
+                made = self._prepare_fork(name, job, key)
+            if needed:
+                fresh_key = self._template_inputs(job)
+                if suite_fork.stale(fresh_key):
+                    raise RuntimeError(suite_fork.STALE)
+            if made:
+                if not self.borrow_template(group, fresh_key):
+                    final = self.fork_cache.root / vm_fork.template_id(
+                        fresh_key
+                    )
+                    if (final / vm_fork.MANIFEST).exists():
+                        raise RuntimeError("prepared template is unavailable")
+                    with self.lock:
+                        self.fork_pending[group] = (index, job, fresh_key)
+        except Retire:
+            with self.lock:
+                self.fork_pending[group] = task
+            raise
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as e:
+            reason = f"template preparation failed ({e})"
+        finally:
+            with self.fork_changed:
+                self.fork_building.discard(group)
+                self.fork_changed.notify_all()
+                if (
+                    not self.stopping
+                    and group not in self.fork_ready
+                    and group not in self.fork_pending
+                ):
+                    self.fork_unavailable(group, reason)
+            if rec is not None:
+                if self.ops.exists(name, shape):
+                    with self.lock:
+                        rec["result"] = (
+                            "template cancelled"
+                            if self.stopping
+                            else "template cleanup pending"
+                        )
+                        self.save()
+                else:
+                    self.not_made(
+                        rec, result="template ready" if made else "not made"
+                    )
+
+    def _prepare_fork(
+        self, name: str, job: dict[str, Any], key: dict[str, Any]
+    ) -> bool:
+        with self.lock:
+            if self.stopping or not self.fork_needed(self.fork_group(job)):
+                return False
+        request = {
+            "name": name,
+            "job": job,
+            "key": key,
+            "config": self.cfg.copy(),
+            "queue": str(self.qdir),
+            "cache": str(self.fork_cache.root),
+        }
+        # It owns its cleanup even after the queue closes the lease and exits.
+        pythonpath = [str(Path(__file__).resolve().parent.parent)]
+        if extra := os.environ.get("PYTHONPATH"):
+            pythonpath.append(extra)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(pythonpath))
+        spec = self.ops.spec(job_shape(job))
+        starting_cluster = spec["kind"] == suite_shape.CLUSTER
+        nodes = suite_shape.size(spec)[0]
+        with contextlib.ExitStack() as starting:
+            if starting_cluster:
+                # Give every node a chance to launch before another cluster
+                # takes the remaining room.
+                starting.enter_context(self.cluster_create)
+            reader, writer = os.pipe()
+            try:
+                with tempfile.TemporaryFile(mode="w+") as data:
+                    json.dump(request, data)
+                    data.seek(0)
+                    proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "ltvm_pkg.suite_queue",
+                            str(reader),
+                        ],
+                        env=env,
+                        stdin=data,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        pass_fds=(reader,),
+                        start_new_session=True,
+                    )
+                while not self.stopping:
+                    with self.lock:
+                        if not self.fork_needed(self.fork_group(job)):
+                            break
+                    try:
+                        return proc.wait(timeout=0.25) == 0
+                    except subprocess.TimeoutExpired:
+                        if starting_cluster:
+                            infos = self.ops._infos(name, job_shape(job))
+                            if len(infos) == nodes and all(
+                                qemu_run.is_running(info) for info in infos
+                            ):
+                                starting.close()
+                                starting_cluster = False
+                return False
+            finally:
+                os.close(writer)
+                os.close(reader)
+
+    def bring_up_fork(
+        self, vm: str, idx: int, job: dict[str, Any]
+    ) -> bool | None:
+        shape = job_shape(job)
+        group = job.get("fork_group")
+        if not isinstance(group, str):
+            return False
+        with self.lock:
+            digest = self.fork_ready.get(group)
+            if digest is None:
+                if group in self.fork_pending or group in self.fork_building:
+                    return None
+                self.log(
+                    f"{vm}: fork template unavailable; requeueing on an ordinary VM"
+                )
+                return False
+            template = self.templates[digest]
+            if digest not in self.fork_leases:
+                borrowed = self.fork_cache.borrow(digest)
+                if borrowed is None:
+                    self.fork_ready.pop(group, None)
+                    self.fork_pending[group] = (
+                        self.jobs().index(job) + 1,
+                        job,
+                        template.key,
+                    )
+                    self.resource_dirty = True
+                    return None
+                self.fork_leases[digest] = borrowed[1]
+            template.references += 1
+            rec = self.vm_record(vm, idx, shape)
+            rec["fork_key"] = digest
+            rec["fork_path"] = str(template.path)
+            self.save()
+        self.ops.kinds[vm] = self.kind_of(shape)
+        try:
+            self.gate(vm, shape, template.budgets)
+            if self.stopping:
+                self.release_fork(digest)
+                self.not_made(rec)
+                return False
+            fresh_key = self._template_inputs(job)
+            if suite_fork.stale(fresh_key):
+                raise RuntimeError(suite_fork.STALE)
+            if fresh_key != template.key:
+                raise RuntimeError("template inputs changed during the queue")
+            started = time.monotonic()
+            workers = template.launch(
+                vm,
+                self.ops.owner,
+                int(self.cfg.get("create_wait", 1800)),
+                start_nodes=self.cluster_create if template.cluster else None,
+            )
+            env = suite_fork.mount_env(self.ops.spec(shape), job)
+            if self.cfg.get("short_timeouts"):
+                env = suite_run.short_timeouts_env(env)
+            mount = self.check_fork_mount(vm, shape, workers, env)
+            with self.lock:
+                if not template.measured:
+                    template.measure_workers(workers)
+                    self.log(
+                        f"{vm}: measured worker memory budgets "
+                        f"{template.budgets} MiB for admission"
+                    )
+        except Retire:
+            self.release_fork(digest)
+            self.not_made(rec)
+            raise
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            SystemExit,
+            subprocess.SubprocessError,
+        ) as e:
+            self.log(
+                f"{vm}: fork setup failed ({e}); requeueing on an ordinary VM"
+            )
+            if not self.tear_down(vm, shape):
+                raise NotOurs(vm) from e
+            return False
+        with self.lock:
+            rec.update(
+                up=now(),
+                booted=min(w.last_boot for w in workers),
+                result="up",
+                vcpus=sum(w.vcpus for w in workers),
+                mem=sum(w.mem for w in workers),
+                nodes=len(workers),
+                fork_startup_s=round(time.monotonic() - started, 3),
+                fork_working_mb=template.working_mb,
+                fork_mount=mount,
+                mounted=run_key(job),
+            )
+            self.save()
+        self.log(f"{vm}: fork ready in {rec['fork_startup_s']:.2f}s")
+        return True
+
+    def check_fork_mount(
+        self, vm: str, shape: str, nodes: list[VMInfo], env: list[str]
+    ) -> str:
+        exec_node = self.ops._t(vm).exec_node
+        clients = {exec_node}
+        if self.ops.is_cluster(shape):
+            clients.update(n.name for n in ClusterInfo.load(vm).client_nodes())
+        return vm_fork.check_mounts(
+            [node for node in nodes if node.name in clients], env
+        )[exec_node]
+
+    def release_fork(self, key: str) -> None:
+        with self.lock:
+            template = self.templates.get(key)
+            if template is not None and template.references:
+                template.references -= 1
+                if not template.references and (
+                    lease := self.fork_leases.pop(key, None)
+                ):
+                    lease.close()
+
+    def close_forks(self) -> None:
+        with self.lock:
+            for lease in self.fork_leases.values():
+                lease.close()
+            self.fork_leases.clear()
+
     def still_wanted(self, vm: str, shape: str) -> None:
         """Raise NoWork when pending jobs of *shape* no longer outnumber
         the other machines being made for them (machines already up took
         them while *vm* waited).  The claim is given back at once, so of
         two creates waiting for one job, one is still made."""
         with self.lock:
-            if self.dynamic() or self.pending_of(shape) >= self.creating.get(
-                shape, 0
-            ):
+            if self.dynamic() or len(
+                self.pending_for(vm, shape, ordinary=True)
+            ) >= self.creating.get(shape, 0):
                 return
             self.creating[shape] -= 1
         self.log(f"{vm}: no job left for it; not made")
         raise NoWork(vm)
 
-    def not_made(self, rec: dict[str, Any]) -> None:
+    def not_made(
+        self, rec: dict[str, Any], *, result: str = "not made"
+    ) -> None:
         """Close the record of a machine whose create was given up
         before it began, and give back the disk room it was let
         through for."""
         with self.lock:
             rec["destroyed"] = now()
-            rec["result"] = "not made"
+            rec["result"] = result
             rec["waiting"] = None
             self.save()
         if self.disk is not None and rec.get("disk_admitted"):
@@ -1625,7 +2185,9 @@ class Queue:
                     self._add_wait(rec, reason, now() - t0)
                 self.save()
 
-    def gate(self, vm: str, shape: str = "single") -> None:
+    def gate(
+        self, vm: str, shape: str = "single", budgets: list[int] | None = None
+    ) -> None:
         """Under pooled packing, hold a machine's create while the
         watcher says the host is short, or while another queue is
         further below its fair share of the host, and start creates
@@ -1643,13 +2205,45 @@ class Queue:
                     if self.over_limit(kind):
                         raise Retire(vm)
                     w.changed.wait(mem_watch.POLL_S)
-        self.share_hold(vm, shape)
+        self.share_hold(vm, shape, budgets)
+        if self.fork_scheduling:
+            self.stagger_scheduled_create(vm, w.packing.stagger)
+            return
         with self.stagger:
             pause = self.next_create - now()
             if pause > 0:
                 with self.held(vm, "stagger"):
                     time.sleep(pause)
             self.next_create = now() + w.packing.stagger
+
+    def stagger_scheduled_create(self, vm: str, interval: float) -> None:
+        with self.lock:
+            allocation = self.allocations.get(vm)
+            order = allocation[1] if allocation is not None else now()
+        with self.stagger:
+            self.create_order[vm] = order
+            try:
+
+                def first() -> bool:
+                    return vm == min(
+                        self.create_order, key=self.create_order.__getitem__
+                    )
+
+                if self.next_create > now() or not first():
+                    with self.held(vm, "stagger"):
+                        while not self.stopping:
+                            if first():
+                                pause = self.next_create - now()
+                                if pause <= 0:
+                                    break
+                                self.stagger.wait(pause)
+                            else:
+                                self.stagger.wait()
+                if not self.stopping:
+                    self.next_create = now() + interval
+            finally:
+                self.create_order.pop(vm)
+                self.stagger.notify_all()
 
     def disk_hold(self, vm: str, shape: str) -> None:
         """Hold a machine's create while a filesystem its disks go on
@@ -1698,7 +2292,9 @@ class Queue:
         )
         return True
 
-    def share_hold(self, vm: str, shape: str) -> None:
+    def share_hold(
+        self, vm: str, shape: str, budgets: list[int] | None = None
+    ) -> None:
         """Hold the create of *vm* while another queue waiting for room
         is further below its share and the room would not take both
         (queue_share), saying meanwhile that this queue waits too.
@@ -1711,7 +2307,11 @@ class Queue:
         hold = contextlib.ExitStack()
         try:
             while not self.stopping:
-                other = self.ops.share_yield(shape)
+                other = (
+                    self.ops.share_yield(shape, budgets)
+                    if budgets
+                    else self.ops.share_yield(shape)
+                )
                 if other is None:
                     break
                 if held is None:
@@ -1728,7 +2328,9 @@ class Queue:
                         int(spec["mem"]), kind, bool(self.cfg.get("no_ksm"))
                     )
                     held = queue_share.wait_marker(
-                        self.ops.owner, nodes * mb, nodes * cpus
+                        self.ops.owner,
+                        sum(budgets) if budgets else nodes * mb,
+                        nodes * cpus,
                     )
                     hold.enter_context(self.held(vm, "share"))
                     self.log(
@@ -1772,6 +2374,8 @@ class Queue:
             self.save()
         if gone and self.watch is not None:
             self.watch.forget(vm)
+        if (gone or owned is False) and rec and rec.get("fork_key"):
+            self.release_fork(rec["fork_key"])
         if gone:
             self.log(f"{vm}: destroyed")
         elif owned is False:
@@ -1873,6 +2477,11 @@ class Queue:
                 att["reuse"] = True
                 if start is None and rec and rec.get("state_base"):
                     att["state_base"] = rec["state_base"]
+            if rec and rec.get("fork_key"):
+                att["start"] = {
+                    "from": "fork",
+                    "seconds": rec["fork_startup_s"],
+                }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
             self.save()
         est = _fmt(job["est"])
@@ -1880,12 +2489,18 @@ class Queue:
             "mounted": ", on the mounted Lustre",
             "restore": ", from its restored snapshot",
             "snapshot": ", on the mount its snapshot holds",
+            "fork": ", from a mounted fork template",
         }.get(att["start"]["from"], "")
         self.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
         if rec is not None and self.disk is not None:
             self.disk.sample_job(rec, att)
         try:
-            self.ops.start(vm, job, run_id, reuse=reuse)
+            if rec is not None and "fork_mount" in rec:
+                self.ops.start(
+                    vm, job, run_id, reuse=reuse, fork_mount=rec["fork_mount"]
+                )
+            else:
+                self.ops.start(vm, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, OSError) as e:
             self.log(f"{vm}: {job['id']} did not start: {e}")
             return self.finish_attempt(vm, job, "launch-failed", None, None)
@@ -2025,14 +2640,22 @@ class Queue:
         return True
 
     def mount_for_snapshot(
-        self, vm: str, job: dict[str, Any], run_id: str
+        self,
+        vm: str,
+        job: dict[str, Any],
+        run_id: str,
+        *,
+        preparing: bool = False,
     ) -> str | None:
         """Run the mount (Ops.mount) and collect it to
         mounts/<vm>/<run_id>.  The settings sample it took, relative to
         the queue directory ("" without one), or None when it failed."""
         dest = self.qdir / "mounts" / vm / run_id
         try:
-            self.ops.mount(vm, job, run_id)
+            if preparing:
+                self.ops.mount(vm, job, run_id, fresh=True)
+            else:
+                self.ops.mount(vm, job, run_id)
         except (Unreachable, RuntimeError, OSError) as e:
             self.log(f"{vm}: the mount did not start: {e}")
             return None
@@ -2041,14 +2664,22 @@ class Queue:
         while not self.stopping and now() < deadline:
             left = max(1, int(deadline - now()))
             try:
-                self.ops.wait(vm, run_id, min(WAIT_WINDOW, left))
+                self.ops.wait(
+                    vm, run_id, min(5 if preparing else WAIT_WINDOW, left)
+                )
                 status = self.ops.status(vm, run_id)
             except Unreachable:
                 status = None
-                self.sleep(RETRY_PAUSE)
+                if preparing and self.ops.cancel is not None:
+                    if self.ops.cancel.wait(RETRY_PAUSE):
+                        return None
+                else:
+                    self.sleep(RETRY_PAUSE)
                 continue
             if status is None or status.state != "running":
                 break
+        if preparing and self.stopping:
+            return None
         ok = status is not None and status.state == "done" and status.rc == 0
         if not self.ops.collect(vm, run_id, dest):
             self.log(f"{vm}: could not collect {run_id}")
@@ -3019,10 +3650,15 @@ class Queue:
                 for j in self.jobs()
                 if j["state"] == "pending"
                 and self.kind_of(job_shape(j)) == kind
+                and (
+                    not self.fork_group(j)
+                    or self.fork_group(j) in self.fork_ready
+                )
             ]
+            counts = Counter(job_shape(j) for j in pending)
             for j in suite_plan.deal_order(pending):
                 shape = job_shape(j)
-                if self.pending_of(shape) > self.creating.get(shape, 0):
+                if counts[shape] > self.creating.get(shape, 0):
                     self.creating[shape] = self.creating.get(shape, 0) + 1
                     return shape
             return None
@@ -3056,8 +3692,10 @@ class Queue:
                 if job is not None:
                     outcome = self.follow(vm, job)
                     job = None
-                    if outcome.rebuild and not self.keep_for_restore(
-                        vm, shape, outcome
+                    rec = self.live_record(vm) or {}
+                    if rec.get("fork_key") or (
+                        outcome.rebuild
+                        and not self.keep_for_restore(vm, shape, outcome)
                     ):
                         if not self.tear_down(vm, shape):
                             return
@@ -3077,7 +3715,7 @@ class Queue:
                         )
                         self.tear_down(vm, shape or None)
                     return
-                if up and not self.pending_for(vm, shape):
+                if up and not self.pending_for(vm, shape, ordinary=True):
                     # Nothing left of this shape that this machine may
                     # run; another of the kind may have jobs, and a
                     # fresh job of this shape gets a new machine.
@@ -3088,23 +3726,64 @@ class Queue:
                     if self.dynamic():
                         if planned is None:
                             break
+                        fork_job = planned if self.fork_group(planned) else None
                     else:
-                        claimed = self.claim_machine(kind)
-                        if claimed is None:
-                            break
+                        with self.fork_changed:
+                            build = self.claim_template(kind)
+                            claimed = (
+                                None if build else self.claim_machine(kind)
+                            )
+                            if not build and claimed is None:
+                                if any(
+                                    j["state"] == "pending"
+                                    and self.kind_of(job_shape(j)) == kind
+                                    and j.get("fork_group")
+                                    in self.fork_building
+                                    for j in self.jobs()
+                                ):
+                                    self.fork_changed.wait(1)
+                                    continue
+                                break
+                            fork_job = (
+                                self.take(vm, claimed, fork=True)
+                                if claimed is not None and self.cfg.get("fork")
+                                else None
+                            )
+                        if build:
+                            self.prepare_fork(*build)
+                            continue
+                        assert claimed is not None
                         shape = claimed
                     t0 = now()
-                    try:
-                        up = self.bring_up(vm, idx, shape)
-                    except NoWork:
-                        # still_wanted gave the claim back.
-                        continue
-                    except BaseException:
+                    if fork_job is not None:
                         if not self.dynamic():
                             self.unclaim(shape)
-                        raise
-                    if not self.dynamic():
-                        self.unclaim(shape)
+                        job = fork_job
+                        restored = self.bring_up_fork(vm, idx, job)
+                        if not restored:
+                            with self.lock:
+                                if not self.stopping:
+                                    if restored is False:
+                                        job.pop("fork_group", None)
+                                        job["fork_fallback"] = True
+                                    self.release(job)
+                            job = None
+                            if self.dynamic():
+                                return
+                            continue
+                        up = True
+                    else:
+                        try:
+                            up = self.bring_up(vm, idx, shape)
+                        except NoWork:
+                            # still_wanted gave the claim back.
+                            continue
+                        except BaseException:
+                            if not self.dynamic():
+                                self.unclaim(shape)
+                            raise
+                        if not self.dynamic():
+                            self.unclaim(shape)
                     if not up and self.watch and self.watch.killed_build(t0):
                         self.log(
                             f"{vm}: the watcher killed a build during its "
@@ -3129,18 +3808,20 @@ class Queue:
                 # goes to the first one ready, not to one still waiting
                 # for memory.
                 if self.dynamic():
-                    job = planned or self.take_ready(vm, shape)
+                    job = job or planned or self.take_ready(vm, shape)
                     planned = None
                     if job is None:
                         break
                 else:
-                    job = self.take(vm, shape)
+                    job = job or self.take(vm, shape)
                     if job is None:
                         continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
-                if outcome.rebuild and not self.keep_for_restore(
-                    vm, shape, outcome
+                rec = self.live_record(vm) or {}
+                if rec.get("fork_key") or (
+                    outcome.rebuild
+                    and not self.keep_for_restore(vm, shape, outcome)
                 ):
                     if not self.tear_down(vm, shape):
                         return
@@ -3148,10 +3829,18 @@ class Queue:
                 else:
                     ended = True
             except NotOurs:
+                if job is not None and job["state"] == "assigned":
+                    if self.fork_group(job):
+                        job.pop("fork_group", None)
+                        job["fork_fallback"] = True
+                    self.release(job)
                 self.log(f"{vm}: the name is someone else's VM; worker stops")
                 return
             except Retire:
-                if self.retire(kind, idx):
+                if job is not None and job["state"] == "assigned":
+                    self.release(job)
+                    job = None
+                if self.dynamic() or self.retire(kind, idx):
                     self.log(
                         f"{vm}: not made: more {kind} machines than the "
                         f"limit of {self.max_of(kind)} now"
@@ -3207,10 +3896,19 @@ class Queue:
             self.save()
 
     def run(self) -> None:
+        self.plan_pending_forks()
         if self.dynamic():
             self.run_scheduled()
             return
         self.run_fixed()
+
+    def plan_pending_forks(self, *, expire: bool = True) -> None:
+        self.fork_pending = {
+            group: (index, job, key)
+            for index, (group, job, key) in enumerate(
+                self.fork_plan(expire=expire), 1
+            )
+        }
 
     def run_fixed(self) -> None:
         """Run the workers until no job is left or none can run: up to
@@ -3351,19 +4049,36 @@ class Queue:
     ) -> tuple[str, str, str]:
         name = vm or job.get("vm")
         rec = self.live_record(name) if name else None
-        if rec is not None:
+        if name in self.fork_sources:
+            mode = disk_usage.TEMPLATE
+        elif rec is not None:
             mode = DiskWatch.job_kind(rec)
         else:
-            group = job.get("fork_group")
-            ready = group is not None and group in getattr(
-                self, "fork_ready", {}
-            )
-            mode = disk_usage.FORK if ready else disk_usage.ORDINARY
+            group = self.fork_group(job)
+            if group in self.fork_pending:
+                mode = disk_usage.TEMPLATE
+            else:
+                mode = (
+                    disk_usage.FORK
+                    if group in self.fork_ready
+                    else disk_usage.ORDINARY
+                )
         return job_shape(job), job["suite"], mode
 
     def refresh_resources(self) -> None:
         assert self.disk is not None
         with self.lock:
+            for name in list(self.fork_sources):
+                rec = self.live_record(name)
+                if (
+                    rec
+                    and rec["result"]
+                    in ("template cancelled", "template cleanup pending")
+                    and not self.ops.exists(name, self.shape_of(name))
+                ):
+                    self.not_made(rec)
+                    self.allocations.pop(name, None)
+                    self.fork_sources.remove(name)
             keys = {self.resource_key(j) for j in self.jobs()}
             caps = machine_caps(self.cfg)
             target = self.cfg["resource_target"]
@@ -3419,30 +4134,59 @@ class Queue:
         vcpus = self.planned_vcpus(shape)
         kind = self.kind_of(shape)
         resource_key = self.resource_key(j, vm or active)
+        rec = self.live_record(active or vm or "")
         machine, forecast = self.resource_jobs.get(resource_key, (None, {}))
         if self.disk is not None:
             if machine is None:
                 _, suite, mode = resource_key
                 machine = self.disk.candidate(shape, suite, kind=mode)
                 forecast = self.disk.forecast(shape, [suite], kind=mode)
-            if active and (running := self.live_record(active)):
-                if self.disk._counted(running):
-                    machine = self.disk._machine(running)
+            if active and rec and self.disk._counted(rec):
+                machine = self.disk._machine(rec)
+            if resource_key[2] == disk_usage.TEMPLATE and machine is not None:
+                machine = replace(machine, snap_dir=machine.root_dir)
+        forked = resource_key[2] == disk_usage.FORK
+        source = resource_key[2] == disk_usage.TEMPLATE
+        pooled_working_set = bool(
+            (forked or source)
+            and self.capacity.pool is not None
+            and resource_estimate.MEMORY in forecast
+        )
+        template = (
+            self.templates.get(self.fork_ready.get(self.fork_group(j), ""))
+            if forked and not pooled_working_set
+            else None
+        )
+        if template is not None:
+            mem = template.working_mb
+        elif forked and rec is not None and not pooled_working_set:
+            mem = int(rec.get("fork_working_mb") or mem)
         demand = self.capacity.demand(
             kind,
             nodes,
-            mem // nodes,
+            math.ceil(mem / nodes),
             vcpus,
-            unmerged(self.cfg, kind),
+            forked or source or unmerged(self.cfg, kind),
             machine,
             forecast,
+            pool_unmerged=pooled_working_set,
         )
+        if active and self.capacity.held:
+            names = (rec or {}).get("resource_nodes") or suite_shape.node_names(
+                active, spec
+            )
+            held = sum(self.capacity.held.get(name, 0) for name in names)
+            demand = replace(demand, mem=max(demand.mem, held))
         mount = suite_plan.MOUNT_JOB_SECONDS
         reuse = mount - float(j.get("setup", mount))
-        rec = self.live_record(vm) if vm else None
-        if rec and rec.get("mounted") == run_key(j):
+        if vm and rec and rec.get("mounted") == run_key(j):
             reuse -= mount - suite_plan.KEPT_MOUNT_JOB_SECONDS
         setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
+        if forked:
+            startup = 8.0 if kind == suite_shape.CLUSTER else 3.0
+            setup += startup + suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
+            if not vm:
+                setup -= suite_schedule.BRING_UP[kind]
         key = (j["suite"], *sorted(j.get("env") or []))
         return suite_schedule.Job(
             j,
@@ -3450,7 +4194,8 @@ class Queue:
             demand,
             setup,
             reuse,
-            key if keeps_mounted(self.cfg, spec) else (),
+            key if not forked and keeps_mounted(self.cfg, spec) else (),
+            reusable=not forked,
         )
 
     def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
@@ -3466,15 +4211,24 @@ class Queue:
             if entry["state"] == "running" and att.get("vm") == name:
                 since = att["started"]
                 j.setup = 0.0
-            left = j.reserve - (t - since)
+            reserve = (
+                suite_schedule.BRING_UP[j.demand.kind]
+                + suite_plan.MOUNT_JOB_SECONDS
+                if name in self.fork_sources
+                else j.reserve
+            )
+            left = reserve - (t - since)
             # An overrun is still holding its entire machine.
             active.append(
                 suite_schedule.Allocation(
-                    j.demand, left if left > 0 else j.reserve
+                    j.demand, left if left > 0 else reserve
                 )
             )
         usable = (
-            {id(j) for j in self.pending_for(vm, self.shape_of(vm))}
+            {
+                id(j)
+                for j in self.pending_for(vm, self.shape_of(vm), ordinary=True)
+            }
             if vm
             else set()
         )
@@ -3483,11 +4237,13 @@ class Queue:
             self.scheduled_job(j, vm if id(j) in usable else None)
             for j in self.jobs()
             if j["state"] == "pending"
+            and self.fork_group(j) not in self.fork_building
             and (
                 id(j) in usable
                 or self.unavailable.get(job_shape(j), (0.0, ""))[0] <= retry_at
             )
             and self.max_of(self.kind_of(job_shape(j))) > 0
+            and not self.over_limit(self.kind_of(job_shape(j)))
         ]
         return suite_schedule.choose(
             pending, active, self.capacity, reusable=usable
@@ -3503,11 +4259,36 @@ class Queue:
         with self.lock:
             selected = self.select_job(vm)
             if selected is None or selected.entry not in self.pending_for(
-                vm, shape
+                vm, shape, ordinary=True
             ):
                 return None
             self.reserve_job(vm, selected.entry)
             return selected.entry
+
+    def schedule_template(self, group: str) -> None:
+        task = self.fork_pending.pop(group)
+        index, job, _ = task
+        name = self.source_name(index)
+        self.fork_building.add(group)
+        self.fork_sources.add(name)
+        self.allocations[name] = (job, now())
+
+        def build() -> None:
+            try:
+                self.prepare_fork(group, task, name)
+            except Retire:
+                pass
+            finally:
+                with self.lock:
+                    if not self.ops.exists(name, job_shape(job)):
+                        self.allocations.pop(name, None)
+                        self.fork_sources.discard(name)
+                    self.resource_dirty = True
+                    self.changed.set()
+
+        thread = threading.Thread(target=build, name=name, daemon=True)
+        self.threads.append(thread)
+        thread.start()
 
     def run_scheduled(self) -> None:
         with self.lock:
@@ -3524,6 +4305,10 @@ class Queue:
                 refresh = now() + 5.0
             with self.lock:
                 while (selected := self.select_job()) is not None:
+                    group = self.fork_group(selected.entry)
+                    if group in self.fork_pending:
+                        self.schedule_template(group)
+                        continue
                     kind = selected.demand.kind
                     for idx in range(1, len(self.jobs()) + 1):
                         vm = self.machine_name(kind, idx)
@@ -3909,6 +4694,12 @@ class QueueWatch:
                 self._resume(name, t)
 
 
+def template_disk_bytes(spec: dict[str, Any]) -> int:
+    nodes, _, memory = suite_shape.size(spec)
+    ram = memory if nodes == 1 else math.ceil(memory * 0.75)
+    return (ram + 576 * nodes) * disk_floor.MIB
+
+
 class DiskWatch:
     """Free disk space for the queue's machines (disk_floor), while the
     runner runs.  Creates ask `admit`, which holds a machine until every
@@ -3958,6 +4749,7 @@ class DiskWatch:
         self.reserve_dir = disk_reserve.reserve_dir()
         self.reservation: disk_reserve.Reservation | None = None
         self.history = disk_usage.History()
+        self.page_reporting = page_reporting.site_default()
         packing = mem_packing.settings()
         self.eviction_limit = (
             packing.evictions if packing else mem_packing.DEFAULT_EVICTIONS
@@ -3999,6 +4791,8 @@ class DiskWatch:
 
     @staticmethod
     def job_kind(rec: dict[str, Any]) -> str:
+        if rec.get("template"):
+            return disk_usage.TEMPLATE
         return (
             disk_usage.FORK
             if disk_reserve.SharedBase.of(rec)
@@ -4012,11 +4806,26 @@ class DiskWatch:
         *,
         kind: str = disk_usage.ORDINARY,
     ) -> dict[str, resource_estimate.Estimate]:
-        return self.history.forecast(
-            self._key(shape),
-            self.suites.get(shape, ()) if suites is None else suites,
-            kind=kind,
+        key = self._key(shape)
+        selected = self.suites.get(shape, ()) if suites is None else suites
+        learned = self.history.forecast(
+            key,
+            selected,
+            kind=disk_usage.ORDINARY if kind == disk_usage.TEMPLATE else kind,
         )
+        spec = self.q.ops.spec(shape)
+        if kind == disk_usage.FORK:
+            learned = {**disk_usage.fork_prior(spec), **learned}
+        elif not learned and self.history.estimate(key, selected) is None:
+            learned = disk_usage.queue_prior(spec, self.q.cfg)
+        if self.page_reporting and (
+            memory := disk_usage.queue_memory(spec, self.q.cfg, kind)
+        ):
+            if kind == disk_usage.TEMPLATE:
+                learned[resource_estimate.MEMORY] = memory
+            else:
+                learned.setdefault(resource_estimate.MEMORY, memory)
+        return learned
 
     def forecast_fields(
         self,
@@ -4062,7 +4871,7 @@ class DiskWatch:
         thresholds = self._thresholds(forecast, limit)
         if thresholds is not None:
             return thresholds, limit
-        if kind == disk_usage.ORDINARY:
+        if kind != disk_usage.FORK:
             legacy = self.history.estimate(
                 self._key(shape),
                 self.suites.get(shape, ()) if suites is None else suites,
@@ -4105,16 +4914,35 @@ class DiskWatch:
         estimate = rec.get("disk_estimate")
         limit = None
         forecast = {}
+        base = disk_reserve.SharedBase.of(rec)
         if estimate:
             growth = disk_floor.Growth(*estimate)
             limit = disk_floor.Growth(*rec["disk_capacity"])
-            if rec.get("disk_overrun"):
+            if rec.get("disk_overrun") and base is None:
                 growth = limit
             else:
                 forecast = rec.get("disk_forecast", {})
         else:
             growth = disk_floor.Growth.of(self.q.ops.spec(shape))
-        snap_dir, snap = self.snapshot_room(name, shape)
+        root_estimate = resource_estimate.Estimate.of(
+            forecast.get(resource_estimate.ROOT)
+        )
+        data_estimate = resource_estimate.Estimate.of(
+            forecast.get(resource_estimate.DATA)
+        )
+        if base is not None and (held := rec.get("disk_held")):
+            if root_estimate is not None and held[0] > growth.root:
+                root_estimate = disk_floor.fork_growth(root_estimate, held[0])
+            if data_estimate is not None and held[1] > growth.data:
+                data_estimate = disk_floor.fork_growth(data_estimate, held[1])
+        snap_dir: Path | None
+        if rec.get("template"):
+            snap_dir = Path(
+                rec.get("template_path") or self.root_dir / ".unused-fork-build"
+            )
+            snap = self.q.template_disk_bytes(shape)
+        else:
+            snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
             name,
             tuple(self._nodes(name, shape)),
@@ -4125,9 +4953,9 @@ class DiskWatch:
             snap_dir,
             snap,
             limit,
-            disk_reserve.SharedBase.of(rec),
-            resource_estimate.Estimate.of(forecast.get(resource_estimate.ROOT)),
-            resource_estimate.Estimate.of(forecast.get(resource_estimate.DATA)),
+            base,
+            root_estimate,
+            data_estimate,
             evicted=bool(rec.get("disk_evicted")),
         )
 
@@ -4168,9 +4996,13 @@ class DiskWatch:
                 and (root > estimate[0] or data > estimate[1])
             ):
                 rec["disk_overrun"] = True
+                reserve = (
+                    "adjusting fork disk growth from measured allocation"
+                    if disk_reserve.SharedBase.of(rec) is not None
+                    else "reserving remaining disk capacity"
+                )
                 q.log(
-                    f"{name}: disk allocation exceeded its estimate, "
-                    "reserving remaining disk capacity"
+                    f"{name}: disk allocation exceeded its estimate, {reserve}"
                 )
         return disk_floor.Growth(root, data)
 
@@ -4384,6 +5216,8 @@ class DiskWatch:
             ]
         running: list[tuple[Path, int, list[Path]]] = []
         freed: list[tuple[Path, list[Path]]] = []
+        if release_ours and (cache := getattr(q, "fork_cache", None)):
+            freed.append((self.root_dir, cache.reclaimable()))
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -4527,6 +5361,8 @@ class DiskWatch:
             "shape": shape,
             **self._forecast_fields(vm, shape, forecast),
         }
+        if kind == disk_usage.TEMPLATE:
+            fields["template"] = True
         if limit is not None:
             fields.update(
                 disk_estimate=[growth.root, growth.data],
@@ -4558,8 +5394,27 @@ class DiskWatch:
         )
         if base is not None:
             fields.update(base.as_dict())
+        if template_path := current.get("template_path"):
+            fields["template_path"] = template_path
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
+            cache = getattr(self.q, "fork_cache", None)
+            while not r.ok and cache is not None:
+                short = max(
+                    (
+                        r.floor
+                        + r.guard
+                        + fs.owed
+                        + r.need[str(fs.path)]
+                        - fs.free
+                        for fs in r.filesystems
+                        if self.root_dir in fs.paths
+                    ),
+                    default=0,
+                )
+                if short <= 0 or not cache.trim(reclaim=short):
+                    break
+                r = self.room(self._machine(fields))
             if r.ok:
                 with self.q.lock:
                     rec = self.q.live_record(vm)
@@ -4614,6 +5469,18 @@ class DiskWatch:
         self._sample_running()
         with disk_reserve.host_lock(self.reserve_dir):
             r = self.room()
+            cache = getattr(q, "fork_cache", None)
+            if cache is not None and self.floor:
+                short = max(
+                    (
+                        self.floor + DISK_GUARD - fs.free
+                        for fs in r.filesystems
+                        if self.root_dir in fs.paths
+                    ),
+                    default=0,
+                )
+                if short > 0 and cache.trim(reclaim=short):
+                    r = self.room()
             evicted = self._protect(r)
             self.publish()
         if evicted:
@@ -5932,6 +6799,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
+        "fork": not getattr(args, "no_fork", False),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
         **(
             {"timewarp_budget": args.timewarp_budget}
@@ -6809,6 +7677,48 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
     ]
 
 
+def plan_forks(
+    jobs: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    check: Callable[[], str | None] | None = None,
+) -> str | None:
+    pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
+    for job in pending:
+        job.pop("fork_group", None)
+        job.pop("fork_reason", None)
+        job.pop("fork_fallback", None)
+    if not cfg.get("fork") or not pending:
+        return None
+    if host := (check or suite_fork.host_problem)():
+        return f"Using ordinary VMs for this queue because {host}."
+
+    specs = cfg.get("shapes") or {}
+    ordinary = []
+    for job in pending:
+        shape = job_shape(job)
+        spec = specs.get(shape) or suite_shape.single_default(cfg)
+        tree = str(spec.get("lustre_tree") or scripts_tree(cfg) or "")
+        reason = snapshot_shape_refusal(cfg, spec) or suite_fork.job_problem(
+            cfg, spec, job, tree
+        )
+        if reason:
+            job["fork_reason"] = reason
+            ordinary.append(reason)
+        else:
+            job["fork_group"] = json.dumps(
+                [spec, job["suite"], suite_fork.mount_env(spec, job)],
+                sort_keys=True,
+            )
+    if ordinary:
+        reasons = ", ".join(sorted(set(ordinary)))
+        return (
+            f"Using ordinary VMs for {len(ordinary)} of {len(pending)} "
+            f"jobs ({reasons})."
+        )
+    return None
+
+
 def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -6818,6 +7728,7 @@ def print_plan(
     projection: dict[str, Any] | None = None,
 ) -> None:
     ops = Ops(cfg, Path("."))
+    show_start = any(job.get("fork_group") for job in jobs)
     for j in suite_plan.deal_order(jobs):
         tests = j["tests"]
         span = (
@@ -6839,9 +7750,14 @@ def print_plan(
                 if ops.timewarp_for(shape)
                 else "  [ordinary time]"
             )
+        startup = ""
+        if show_start:
+            startup = (
+                "  fork when ready" if j.get("fork_group") else "  ordinary"
+            )
         print(
             f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
-            f"{shape}  [{src}]{clock}"
+            f"{shape}  [{src}]{clock}{startup}"
         )
     shapes = cfg.get("shapes") or {}
     by: dict[str, list[dict[str, Any]]] = {}
@@ -7022,12 +7938,32 @@ def cut_for_resources(
                 suite_shape.CLUSTER: max(MIN_CHUNK_SECONDS, cluster),
             }
         )
-    trials = [(projection["finish_s"], 0)]
+    if not target:
+        half = max(MIN_CHUNK_SECONDS, whole / 2)
+        long_kinds = {j.demand.kind for j in work if j.entry["est"] > half}
+        proposals.extend({kind: half} for kind in sorted(long_kinds))
+
+    def cut_risk(candidate: list[dict[str, Any]], finish: float) -> float:
+        longest = max(
+            (
+                float(j["est"])
+                for j in candidate
+                if len(suite_plan.groups(j.get("tests") or [])) > 1
+            ),
+            default=0.0,
+        )
+        return max(0.0, longest - 2 * finish / 3)
+
+    finish = projection["finish_s"]
+    trials = [(finish, cut_risk(jobs, finish), len(jobs), 0)]
     for i, limits in enumerate(proposals[1:], 1):
-        trial = project_queue(q, cut(limits))
-        trials.append((trial["finish_s"], i))
-    best = min(trials)
-    _, i = next((trial for trial in trials if trial[0] <= target), best)
+        candidate = cut(limits)
+        finish = project_queue(q, candidate)["finish_s"]
+        trials.append((finish, cut_risk(candidate, finish), len(candidate), i))
+    best = min(
+        trials, key=(lambda trial: (trial[0], trial[3])) if target else None
+    )
+    _, _, _, i = next((trial for trial in trials if trial[0] <= target), best)
     limits = proposals[i]
     if limits:
         cfg["chunk_by_kind"] = {k: round(v / 60, 1) for k, v in limits.items()}
@@ -7084,6 +8020,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             "snapshots"
         ):
             die("--resume keeps the queue's own --snapshots setting")
+        if getattr(args, "no_fork", False):
+            saved["config"]["fork"] = False
         if getattr(args, "timewarp", False) and not saved["config"].get(
             "timewarp"
         ):
@@ -7130,6 +8068,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                     "and format"
                 )
         prepare_resume(q)
+        if note := plan_forks(saved["jobs"], saved["config"]):
+            q.log(note)
         return _run(q, held)
 
     if not args.lustre_tree and not getattr(args, "image_lustre", False):
@@ -7231,7 +8171,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             ]
             return float(statistics.median(values)) if values else 1.0
 
+        fork_note = None
+        fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
+
         def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
+            nonlocal fork_note
             result = suite_plan.plan(
                 fitted,
                 tree,
@@ -7253,6 +8197,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 ),
             )
             mark_fresh(result, headers)
+            fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
 
         jobs = cut({})
@@ -7262,6 +8207,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         planning = timing
         planning.state["jobs"] = jobs
         planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
+        planning.plan_pending_forks(expire=False)
         planning.refresh_resources()
         jobs = cut_for_resources(cut, jobs, planning)
         for j in jobs if random_seed(cfg) is not None else []:
@@ -7307,10 +8253,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     record = dial.record if dial else None
     cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
     projection = project_queue(planning, jobs)
+    planning.close_forks()
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
     if args.dry_run:
+        if fork_note:
+            print(fork_note, file=sys.stderr)
         if use_json:
             out: dict[str, Any] = {
                 "config": cfg,
@@ -7382,6 +8331,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if not use_json:
         print_plan(jobs, cfg, record, needed, cost, projection)
     q.log(f"queue in {qdir}")
+    if fork_note:
+        q.log(fork_note)
     return _run(q, held)
 
 
@@ -7449,6 +8400,7 @@ def _run_held(q: Queue, held: Any) -> int:
         if q.watch is not None:
             q.watch.stop()
         q.disk.stop()
+        q.close_forks()
         held.close()
     with q.lock:
         q.state["finished"] = now()
@@ -8040,3 +8992,75 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
             for t, v in list(s["median_s"].items())[:10]:
                 print(f"    {t:<12} {_fmt(v):>7}")
     return EXIT_OK
+
+
+def _fork_builder(lease: int) -> int:
+    control = select.poll()
+    control.register(lease)
+    if control.poll(0):
+        os.close(lease)
+        return EXIT_ERROR
+    request = json.load(sys.stdin)
+    qdir = Path(request["queue"])
+    cfg = request["config"]
+    ops = Ops(cfg, qdir)
+    q = Queue(qdir, {"config": cfg, "jobs": [], "vms": []}, ops)
+    q.fork_cache = fork_cache.Cache(Path(request["cache"]))
+    name, job, key = request["name"], request["job"], request["key"]
+    cancel = threading.Event()
+    ops.cancel = cancel
+
+    def watch_lease() -> None:
+        with os.fdopen(lease, "rb") as f:
+            f.read(1)
+        q.stopping = True
+        cancel.set()
+        # Disconnect in-flight guest SSH and migration calls. The
+        # build thread still owns disk and VM cleanup.
+        from .vm_commands import qmp_execute
+
+        for node in ops._infos(name, job_shape(job)):
+            if node.owner_id == ops.owner:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    qmp_execute(node.socket_path, "quit", timeout=1)
+
+    threading.Thread(target=watch_lease, daemon=True).start()
+    try:
+        digest = vm_fork.template_id(key)
+        while not cancel.is_set():
+            with q.fork_cache.build(digest) as locked:
+                if locked and not cancel.is_set():
+                    if suite_fork.stale(key):
+                        # Another queue may have built it meanwhile.
+                        now_key = q._template_inputs(job)
+                        if (
+                            q.fork_cache.root
+                            / vm_fork.template_id(now_key)
+                            / vm_fork.MANIFEST
+                        ).is_file():
+                            return EXIT_OK
+                    if not (
+                        q.fork_cache.root / digest / vm_fork.MANIFEST
+                    ).is_file():
+                        q._build_template(name, job, key)
+                    return EXIT_OK
+            if borrowed := q.fork_cache.borrow(digest):
+                borrowed[1].close()
+                return EXIT_OK
+            cancel.wait(0.25)
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        SystemExit,
+        subprocess.SubprocessError,
+    ) as e:
+        if cancel.is_set() and not ops.exists(name, job_shape(job)):
+            q.log(f"{name}: discarded cancelled fork preparation")
+        else:
+            q.log(f"{name}: template preparation failed ({e})")
+    return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(_fork_builder(int(sys.argv[1])))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from .nic_spec import NicSpec
 
@@ -71,7 +71,12 @@ def network_problem(
     ) or overlap_problem([ipaddress.ip_network(default6), *nets6])
 
 
-def select_address(name: str, network: IPNetwork, used: set[str]) -> str:
+def select_address(
+    name: str,
+    network: IPNetwork,
+    used: set[str],
+    take: Callable[[str], bool] | None = None,
+) -> str:
     """Select one host from the first bounded pool of a configured subnet.
 
     IPv4 excludes network and broadcast; IPv6 excludes subnet-router
@@ -84,7 +89,7 @@ def select_address(name: str, network: IPNetwork, used: set[str]) -> str:
     start = int(hashlib.md5(name.encode()).hexdigest()[:8], 16) % count
     for offset in range(count):
         address = str(network.network_address + 1 + (start + offset) % count)
-        if address not in used:
+        if address not in used and (take is None or take(address)):
             return address
     raise ValueError(
         f"no free IP addresses in the {count}-address pool of {network}"

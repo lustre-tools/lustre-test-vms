@@ -510,6 +510,22 @@ class TestLaunchQemuCommand:
         assert "netdev=net1" in joined
         assert "netdev=net2" in joined
 
+    def test_fork_cluster_advertises_speed_on_its_lnet_nic(self, tmp_vmdir):
+        vm = _make_vm(tmp_vmdir)
+        vm.ip = "10.77.0.100"
+        vm.fork_ram = str(tmp_vmdir / "ram")
+        vm.fork_network = str(tmp_vmdir / "lan")
+        vm.eth0_speed = 25000
+        vm.save()
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        management = next(a for a in h.qemu_args if "netdev=net0," in a)
+        lnet = next(a for a in h.qemu_args if "netdev=forklan," in a)
+        assert "speed=25000,duplex=full" in lnet
+        assert "speed=" not in management
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert "fc_nic_ips=10.77.0.100" in append
+
     def test_extra_nic_taps_created(self, tmp_vmdir: Path) -> None:
         """Pre-launch: each extra NIC gets an ip-tuntap-add + master + up."""
         vm = _make_vm(tmp_vmdir, name="co1-two")

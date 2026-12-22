@@ -959,6 +959,56 @@ with KSM merging, where the CPU rule would allow about 150. Any other
 VM is held only to that vCPU ceiling, so a busy host does not stop a
 person's `ltvm create`, as under the reserved count.
 
+### Forked suite workers
+
+New `ltvm suite queue` runs use mounted templates for eligible single-VM
+and cluster ldiskfs jobs. The queue checks the selected QEMU for KVM,
+private RAM, device migration, private networking, and the private
+page reporting patch. The ltvm Linux QEMU 11.2.0-1 package provides
+these capabilities. Each fork gets private disk overlays, private RAM
+writes, an isolated network and fresh SSH host keys. Memory admission
+uses the template's measured working set for the first launch, then
+uses the measured memory of that worker with room for growth.
+
+A queue uses ordinary VMs on hosts that fail the capability check
+and for jobs that need failover, ZFS, custom devices, reboots or a
+shared network. It explains the fallback once. `--dry-run` shows
+which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
+queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
+queue keeps its saved setting unless given `--no-fork`. Standalone
+`ltvm suite run` continues to run on the VM or cluster you supply.
+
+On a cold queue, eligible jobs wait for their mounted template.
+The queue builds the needed templates in parallel within its VM and
+cluster limits and reserves each source's full RAM, ordinary disks
+and the additional template files. Once the template is ready,
+worker disk forecasts cover its private overlay writes.
+A failed restore returns the job to admission as an ordinary VM.
+The queue cancels preparation when no remaining job needs the template.
+A cluster fork gives all its nodes one private Ethernet segment with
+the template's internal addresses and NIDs. A single fork keeps its
+template address inside its own network and gets a separate loopback
+SSH forwarding port.
+
+Two things differ in a forked guest. It boots without `init_on_free=1`,
+which ordinary VMs get on a host with KSM, because KSM does not merge
+its memory. So a test that reads freed memory may see its old contents
+in a fork and zeroes in an ordinary VM. Its wall clock starts at the
+time its template was saved, which for a cached template can be days
+ago.
+
+Templates are stored in a per-user cache under the VM overlays directory.
+Later queues can reuse a template with matching QEMU, kernel, image,
+Lustre build and mount settings, made by the same ltvm code on the same
+host kernel and CPU with the same `/etc/ltvm.conf` settings for guests.
+A template is not used after its Lustre tree was edited: a new one is
+made, which builds the tree first. A fork-enabled queue prunes templates
+that no longer match once no workers use them.
+The cache limit defaults to a quarter of its filesystem size, up to
+128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
+the limit. The queue evicts the least recently used idle templates to
+make room for new templates or to satisfy disk admission.
+
 ### Several suite queues on one host
 
 Suite queues running on the same host share it by weight. Each running
@@ -1236,6 +1286,13 @@ individual host operations through sudo.  The sticky bit on the VM
 directories stops one member from deleting another's VM files.  A
 passthrough VM still runs QEMU as root, so only trusted users belong in
 the group on a host that uses passthrough.
+
+Linux VMs on `fcbr0` reserve their IPv4 addresses in shared host state
+under `/opt/qemu-vms`, including when their VM directories differ. ltvm
+checks the bridge for address conflicts during creation and before a
+guest starts. A stopped guest keeps its addresses until it is destroyed.
+If you cannot use that state, for example before `ltvm install` has made
+it, ltvm warns once and picks an address that no running guest answers on.
 
 An unprivileged QEMU starts in a systemd user scope of its own,
 `ltvm-<name>-<time>-<random>.scope` in `ltvm-guests.slice`, when the

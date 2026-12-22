@@ -1,0 +1,117 @@
+"""A private Ethernet segment for the QEMU stream backends of one cluster."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+from .vm_state import SOCKETS
+
+_MAX_FRAME = 1 << 17
+_MAX_BACKLOG = 1 << 20
+
+
+@contextlib.contextmanager
+def network() -> Iterator[Path]:
+    directory = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS))
+    path = directory / "s"
+    read_fd, lease = os.pipe()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-m", __name__, str(path), str(read_fd)],
+            cwd=Path(__file__).resolve().parent.parent,
+            start_new_session=True,
+            pass_fds=(read_fd,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except BaseException:
+        os.close(lease)
+        directory.rmdir()
+        raise
+    finally:
+        os.close(read_fd)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.settimeout(0.1)
+                    probe.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                pass
+            if process.poll() is not None or time.monotonic() >= deadline:
+                if process.poll() is not None:
+                    path.unlink(missing_ok=True)
+                    directory.rmdir()
+                raise RuntimeError("could not start the fork network")
+            time.sleep(0.05)
+        yield path
+    finally:
+        # The helper stays while either the launcher or at least one QEMU
+        # has a connection, including when the queue stops for --resume.
+        os.close(lease)
+        process.poll()
+
+
+async def serve(path: Path, lease: int) -> None:
+    peers: set[asyncio.StreamWriter] = set()
+    ended = asyncio.Event()
+    leased = True
+
+    def end_lease() -> None:
+        nonlocal leased
+        loop.remove_reader(lease)
+        os.close(lease)
+        leased = False
+        if not peers:
+            ended.set()
+
+    async def forward(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        peers.add(writer)
+        try:
+            while True:
+                header = await reader.readexactly(4)
+                size = int.from_bytes(header, "big")
+                if not 0 < size <= _MAX_FRAME:
+                    return
+                packet = header + await reader.readexactly(size)
+                for peer in peers:
+                    if peer is not writer and (
+                        peer.transport.get_write_buffer_size() < _MAX_BACKLOG
+                    ):
+                        peer.write(packet)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            peers.discard(writer)
+            writer.close()
+            if not peers and not leased:
+                ended.set()
+
+    loop = asyncio.get_running_loop()
+    server = await asyncio.start_unix_server(forward, path=str(path))
+    loop.add_reader(lease, end_lease)
+    async with server:
+        await ended.wait()
+
+
+if __name__ == "__main__":
+    sock = Path(sys.argv[1])
+    try:
+        asyncio.run(serve(sock, int(sys.argv[2])))
+    finally:
+        sock.unlink(missing_ok=True)
+        sock.parent.rmdir()

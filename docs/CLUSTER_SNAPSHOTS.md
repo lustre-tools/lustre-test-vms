@@ -279,8 +279,11 @@ fields) is written back, since the disks now hold that deploy.
 `ltvm suite queue --snapshots` starts every job of a machine from one
 snapshot of its first mount, instead of cleaning up and formatting
 whenever the machine's last job failed, ran another suite or left a
-setting changed.  It is opt in; without it the queue runs as before,
-which is also the fresh boot path to compare against.
+setting changed.  It is opt in. New queues otherwise try to fork eligible
+jobs from cached mounted templates. An eligible job waits for its
+template when the cache is cold. A queue gives one fallback note
+when QEMU or the jobs cannot fork. Compare with ordinary boots using
+`ltvm suite queue --no-fork`.
 
 On a machine's first job the queue:
 

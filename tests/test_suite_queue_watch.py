@@ -4,6 +4,7 @@ by hand (no thread, no host reads)."""
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -344,6 +345,39 @@ class TestGate:
         # watcher's doing.
         assert jobs[0]["state"] == "done"
         assert len(deploys) == 3
+
+
+def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
+    jobs = [_job("early", ["1"], 120), _job("late", ["1"], 60)]
+    q = _queue(tmp_path, jobs, FakeOps({}), fork=True, resource_target=85)
+    q.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
+    q.next_create = sq.now() + 10
+    waiting = {name: threading.Event() for name in q.allocations}
+    finished = []
+
+    def hold(name: str, reason: str):
+        waiting[name].set()
+        return q_held(name, reason)
+
+    q_held = q.held
+    q.held = hold  # type: ignore[method-assign]
+
+    def start(name: str) -> None:
+        q.stagger_scheduled_create(name, 0.05)
+        finished.append(name)
+
+    late = threading.Thread(target=start, args=("tt-2",), daemon=True)
+    early = threading.Thread(target=start, args=("tt-1",), daemon=True)
+    late.start()
+    assert waiting["tt-2"].wait(2)
+    early.start()
+    assert waiting["tt-1"].wait(2)
+    with q.stagger:
+        q.next_create = 0
+        q.stagger.notify_all()
+    early.join(2)
+    late.join(2)
+    assert finished == ["tt-1", "tt-2"]
 
 
 class TestTick:

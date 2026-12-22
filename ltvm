@@ -4462,6 +4462,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Random order from SEED (implies --random-order)",
     )
     sqp.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Use ordinary VMs for all jobs (the default uses mounted "
+        "templates where supported)",
+    )
+    sqp.add_argument(
+        "--fork",
+        action="store_true",
+        help="Accepted for compatibility. New queues already try to fork.",
+    )
+    sqp.add_argument(
         "--snapshots",
         action="store_true",
         help="Save each machine's first mount as a memory snapshot and "

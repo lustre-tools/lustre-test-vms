@@ -129,11 +129,18 @@ class FakeOps(sq.Ops):
         return 2, 3072, None, 1
 
     def start(
-        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+        self,
+        vm: str,
+        job: dict[str, Any],
+        run_id: str,
+        reuse: bool = False,
+        fork_mount: str | None = None,
     ) -> None:
         self._call(f"start {job['id']}", vm)
         if reuse:
             self._call(f"reuse {job['id']}", vm)
+        if fork_mount is not None:
+            self._call(f"fork {job['id']}", vm)
         self.started.set()
         with self.cond:
             self.n_started += 1
@@ -476,7 +483,52 @@ def test_target_prefers_first_meeting_it_and_untargeted_picks_fastest(
     assert int(chosen[0]["id"]) == selected
 
 
+def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
+    q = _queue(tmp_path, [], FakeOps({}), resource_target=85, chunk_minutes=40)
+    q.capacity = sq.suite_schedule.Host(60000, 90, 256, {}, {})
+    fixed = _job("large-scale", ["1"], 2500)
+    fixed["kind"] = "cluster"
+    coarse = _job("sanity", ["1", "2"], 2000)
+    halves = [_job("sanity.1", ["1"], 1000), _job("sanity.2", ["2"], 1000)]
+
+    def cut(limits):
+        if limits == {"single": 1200.0}:
+            return [fixed, *halves]
+        if len(limits) == 2:
+            return [
+                fixed,
+                *[_job(f"tiny.{i}", [str(i)], 500) for i in range(4)],
+            ]
+        return [fixed, coarse]
+
+    assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
+    assert q.cfg["chunk_by_kind"] == {"single": 20.0}
+
+
 class TestWorkers:
+    def test_fork_demand_uses_pss_forecast_and_respects_live_growth(
+        self, tmp_path
+    ):
+        job = _job("sanity", ["1"], 100)
+        job["fork_group"] = "group"
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
+        q.disk = sq.DiskWatch(q, 0)
+        q.disk.page_reporting = True
+        q.fork_ready["group"] = "digest"
+        packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
+        pool = sq.mem_pool.plan(10000, 2000, [], [], [], packing, True)
+        q.capacity = sq.suite_schedule.Host(
+            8000, 4, 10, {}, {}, packing, pool, held={"tt-q1": 940}
+        )
+
+        demand = q.scheduled_job(job).demand
+        assert demand.mem == 680
+        assert demand.spreads == (260.0,)
+
+        rec = q.vm_record("tt-q1", 1)
+        rec.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
+        assert q.scheduled_job(job, active="tt-q1").demand.mem == 940
+
     def test_resource_forecast_follows_the_ready_fork_kind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1524,14 +1576,22 @@ class TestCommand:
         assert out["schedule"]["timeline"][0]["shapes"] == {"single": 1}
 
     def test_refuses_an_existing_vm_name(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         from tests.test_suite_plan import _script, _tree
 
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
         monkeypatch.setattr(
-            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q2"
+            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q1"
         )
+
+        def unexpected_run(*args):
+            pytest.fail("Queue started despite a conflicting initial VM")
+
+        monkeypatch.setattr(sq, "_run", unexpected_run)
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(
@@ -1550,8 +1610,22 @@ class TestCommand:
                 str(tmp_path / "q"),
             ]
         )
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             sq.cmd_suite_queue(args)
+        assert exc.value.code == 1
+        assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
+        assert not (tmp_path / "q" / sq.STATE).exists()
+
+    @pytest.mark.parametrize(
+        "argv, error",
+        [
+            (["/missing/ltvm", "create", "unused"], "ltvm guest launch"),
+            (["/missing/qemu-system-x86_64", "-nographic"], "QEMU launch"),
+        ],
+    )
+    def test_unit_guest_launch_guard(self, argv: list[str], error: str) -> None:
+        with pytest.raises(AssertionError, match=error):
+            sq.subprocess.run(argv, check=True)
 
     def test_create_argv_passes_the_shape_through(self) -> None:
         ops = sq.Ops(

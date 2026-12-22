@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -187,6 +189,80 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _block_guest_launches(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require unit tests to fake VM launches at the subprocess boundary."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        return
+    monkeypatch.setattr(
+        "ltvm_pkg.suite_fork.host_problem",
+        lambda: "unit tests do not probe QEMU",
+    )
+    popen_init = subprocess.Popen.__init__
+
+    def guarded(popen, args, *pos, **kw):
+        if isinstance(args, str):
+            argv = shlex.split(args) if kw.get("shell") else [args]
+        elif isinstance(args, (bytes, os.PathLike)):
+            argv = [os.fsdecode(args)]
+        else:
+            argv = [os.fsdecode(arg) for arg in args]
+        if kw.get("executable"):
+            argv = [os.fsdecode(kw["executable"]), *argv[1:]]
+        launcher = Path(argv[0]).name if argv else ""
+        wrapped = launcher.startswith("python") or launcher in {
+            "bash",
+            "sh",
+            "sudo",
+            "systemd-run",
+            "numactl",
+            "taskset",
+            "timeout",
+            "env",
+        }
+        for idx, arg in enumerate(argv if wrapped else argv[:1]):
+            tool = Path(arg).name
+            rest = argv[idx + 1 :]
+            if tool == "ltvm" and not {"--help", "--dry-run"}.intersection(
+                rest
+            ):
+                if {"create", "ensure", "start"}.intersection(rest) or {
+                    "suite",
+                    "queue",
+                }.issubset(rest):
+                    raise AssertionError(
+                        "Unit test attempted a real ltvm guest launch"
+                    )
+            if tool.startswith("qemu-system-") and rest not in (
+                ["--version"],
+                ["-version"],
+                ["--help"],
+                ["-help"],
+                ["-machine", "help"],
+                ["-accel", "help"],
+                ["-device", "help"],
+                ["-M", "none", "-device", "help"],
+                ["-M", "none", "-object", "help"],
+                ["-M", "none", "-netdev", "help"],
+            ):
+                raise AssertionError("Unit test attempted a real QEMU launch")
+        return popen_init(popen, args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask() -> object:
+    """Contain the group umask used by artifact-writing commands."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+@pytest.fixture(autouse=True)
 def _no_own_reservation_left() -> Iterator[None]:
     """A create reserves its disk until the process exits: drop that
     after each test, or the next one starts with it."""
@@ -351,6 +427,7 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     """
     with (
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
+        patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
         # `ltvm clean` reads every overlay's backing file
         # (image_store.referenced_images); the host's VMs must not
         # decide what a test may prune.

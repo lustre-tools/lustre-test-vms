@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_net
+from ltvm_pkg import bridge_addresses, vm_net, vm_state
 from ltvm_pkg.vm_state import VMInfo
 
 # ── deterministic name → tap / mac ───────────────────────
@@ -161,6 +163,249 @@ class TestAllocIp:
     alloc_ip yields a list of length ``count`` (default 1); element 0
     is the mgmt IP, remaining elements are for extra --nic NICs.
     """
+
+    def test_detects_only_legacy_qemu_bridge_nics(self, tmp_path: Path) -> None:
+        proc = tmp_path / "21"
+        proc.mkdir()
+        (proc / "cmdline").write_bytes(
+            b"\0".join(
+                [
+                    b"qemu-system-x86_64",
+                    b"-append",
+                    b"fc_ip=192.168.100.77 fc_nics=tcp,tcp fc_nic_ips=172.16.100.7,172.16.100.8",
+                    b"-netdev",
+                    b"bridge,id=net0,br=fcbr0",
+                    b"-netdev",
+                    b"vhost-user,id=net1,chardev=char1",
+                    b"-netdev",
+                    b"tap,id=net2,br=fcbr0",
+                ]
+            )
+        )
+        assert bridge_addresses._booting_addresses(tmp_path) == {
+            "192.168.100.77",
+            "172.16.100.8",
+        }
+
+    def test_ping_fallback_checks_arp_only_peers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: None)
+
+        def probe(argv, **kwargs):
+            if argv[0] == "ping":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            assert argv == [
+                "ip",
+                "-j",
+                "neigh",
+                "show",
+                "to",
+                "192.168.100.77",
+                "dev",
+                "fcbr0",
+            ]
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                '[{"lladdr":"aa:fc:00:00:00:01","state":["REACHABLE"]}]',
+                "",
+            )
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert bridge_addresses._answers("192.168.100.77")
+        # The VM's own entry from before it stopped is not a conflict.
+        vm = VMInfo(name="a", ip="192.168.100.77", mac="AA:FC:00:00:00:01")
+        own = bridge_addresses._own_macs(vm)
+        assert not bridge_addresses._answers(vm.ip, own)
+        assert bridge_addresses._answers(
+            vm.ip, frozenset({"aa:fc:00:00:00:02"})
+        )
+
+    @pytest.mark.parametrize("answered", [True, False])
+    def test_arping_that_cannot_probe_falls_back_to_ping(
+        self, monkeypatch: pytest.MonkeyPatch, answered: bool
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: "arping")
+
+        def probe(argv, **kwargs):
+            if argv[0] == "arping":
+                return subprocess.CompletedProcess(
+                    argv, 2, "", "arping: socket: Operation not permitted"
+                )
+            if argv[0] == "ping":
+                return subprocess.CompletedProcess(argv, int(not answered))
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert bridge_addresses._answers("192.168.100.77") is answered
+
+    def test_a_host_that_cannot_probe_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: None)
+        monkeypatch.setattr(bridge_addresses, "_warned", set())
+
+        def probe(argv, **kwargs):
+            raise FileNotFoundError(argv[0])
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert not bridge_addresses._answers("192.168.100.77")
+        assert not bridge_addresses._answers("192.168.100.78")
+        assert caplog.text.count("Cannot probe") == 1
+
+    def test_shared_bridge_lease_survives_until_destroy(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared = tmp_vmdir / "shared"
+        shared.mkdir()
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", shared)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
+
+        with vm_net.alloc_ip("alice", explicit_ip="192.168.100.77") as ips:
+            alice = VMInfo(name="alice", ip=ips[0])
+            alice.save()
+        info = alice.info_path
+        other = tmp_vmdir / "other-sockets"
+        other.mkdir()
+        monkeypatch.setattr(vm_state, "SOCKETS", other)
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("bob", explicit_ip=alice.ip),
+        ):
+            pytest.fail("separate VM directory took an occupied bridge address")
+
+        info.unlink()
+        bridge_addresses.release(info, [alice.ip])
+        assert not list((shared / ".fcbr0-addresses").iterdir())
+        with vm_net.alloc_ip("bob", explicit_ip=alice.ip) as ips:
+            assert ips == [alice.ip]
+        assert not list((shared / ".fcbr0-addresses").iterdir())
+
+    def test_bridge_skips_an_answering_legacy_address(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with vm_net.alloc_ip("alice") as ips:
+            occupied = ips[0]
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", tmp_vmdir)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda ip, _own: ip == occupied
+        )
+        with vm_net.alloc_ip("alice") as ips:
+            assert ips != [occupied]
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("alice", explicit_ip=occupied),
+        ):
+            pytest.fail(
+                "explicit address was accepted despite a live ARP reply"
+            )
+
+    def test_start_rechecks_legacy_conflicts_and_skips_private_forks(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = VMInfo(name="alice", ip="192.168.100.77")
+        vm.save()
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", tmp_vmdir)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(
+            bridge_addresses, "_booting_addresses", lambda: {vm.ip}
+        )
+        with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
+            bridge_addresses.verify_start(vm)
+        vm.fork_ram = "private"
+        assert not bridge_addresses.vm_ips(vm)
+        bridge_addresses.verify_start(vm)
+
+    @pytest.fixture
+    def bridge_host(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Path:
+        """A host with fcbr0 whose shared state is still missing."""
+        shared = tmp_vmdir / "shared"
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", shared)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
+        monkeypatch.setattr(bridge_addresses, "_warned", set())
+        return shared
+
+    @pytest.mark.parametrize(
+        "problem", ["missing", "unwritable", "wrong group", "world writable"]
+    )
+    def test_an_unusable_registry_does_not_stop_vms(
+        self,
+        bridge_host: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        problem: str,
+    ) -> None:
+        registry = bridge_host / ".fcbr0-addresses"
+        if problem != "missing":
+            registry.mkdir(parents=True)
+            registry.chmod(0o2770)
+        if problem == "unwritable":
+            monkeypatch.setattr(
+                bridge_addresses.os, "access", lambda *a, **kw: False
+            )
+        elif problem == "world writable":
+            registry.chmod(0o2777)
+        elif problem == "wrong group":
+            real = os.fstat
+
+            def fstat(fd: int) -> object:
+                st = real(fd)
+                return SimpleNamespace(st_gid=st.st_gid + 1, st_mode=st.st_mode)
+
+            monkeypatch.setattr(bridge_addresses.os, "fstat", fstat)
+        with vm_net.alloc_ip("alice") as ips:
+            alice = VMInfo(name="alice", ip=ips[0])
+            alice.save()
+        bridge_addresses.verify_start(alice)
+        with vm_net.alloc_ip("bob") as ips:
+            assert ips != [alice.ip]
+        bridge_addresses.release(alice.info_path, [alice.ip])
+        assert caplog.text.count("ltvm install") == 1
+
+    def test_without_a_registry_a_conflict_still_refuses(
+        self, bridge_host: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = VMInfo(name="alice", ip="192.168.100.77")
+        vm.save()
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda ip, _own: ip == vm.ip
+        )
+        with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
+            bridge_addresses.verify_start(vm)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
+        monkeypatch.setattr(
+            bridge_addresses, "_booting_addresses", lambda: {vm.ip}
+        )
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("bob", explicit_ip=vm.ip),
+        ):
+            pytest.fail("took the address of a running VM")
+
+    def test_a_lease_that_cannot_be_written_does_not_stop_a_vm(
+        self,
+        bridge_host: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        bridge_host.mkdir()
+
+        def full(*_: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Path, "symlink_to", full)
+        with vm_net.alloc_ip("alice", explicit_ip="192.168.100.77") as ips:
+            assert ips == ["192.168.100.77"]
+        assert "No space left" in caplog.text
 
     def test_first_vm_gets_an_ip(self, tmp_vmdir: Path) -> None:
         """With no peers, alloc_ip picks a hash-derived IP in the subnet."""
@@ -493,7 +738,9 @@ class TestPasswordNotInArgv:
 
         t = MagicMock(exec_node="co1-c")
         with patch.object(
-            suite_run.VMInfo, "load", return_value=MagicMock(ip="10.0.0.5")
+            suite_run.VMInfo,
+            "load",
+            return_value=suite_run.VMInfo("co1-c", "10.0.0.5"),
         ):
             argv = suite_run.rsync_argv(t, "run1", Path("/tmp/x"))
         assert "sshpass -e ssh" in " ".join(argv)
@@ -683,3 +930,40 @@ class TestRunSsh:
         ):
             r = vm_net.run_ssh("10.0.0.5", "whoami")
         assert r.stdout == "hi\n"
+
+
+def test_fork_deploy_shares_only_its_source_connection(monkeypatch, tmp_path):
+    source = VMInfo("vf1", "10.77.0.15", fork_ram="/ram", ssh_port=1234)
+    other = VMInfo("vf2", "10.77.0.15", fork_ram="/ram2", ssh_port=1235)
+    monkeypatch.setattr(
+        VMInfo, "load", {source.name: source, other.name: other}.__getitem__
+    )
+    monkeypatch.setattr(vm_net.tempfile, "tempdir", str(tmp_path / ("a" * 108)))
+
+    with vm_net.fork_source_ssh(source):
+        opts = vm_net.ssh_endpoint(source.ssh_host)[1]
+        assert "ControlMaster=auto" in opts
+        assert any(o.startswith("ControlPath=/tmp/ltvm-ssh-") for o in opts)
+        assert (
+            "ControlMaster=auto" not in vm_net.ssh_endpoint(other.ssh_host)[1]
+        )
+
+    assert "ControlMaster=auto" not in vm_net.ssh_endpoint(source.ssh_host)[1]
+    source.fork_mb = 512
+    with vm_net.fork_source_ssh(source):
+        assert (
+            "ControlMaster=auto" not in vm_net.ssh_endpoint(source.ssh_host)[1]
+        )
+
+
+def test_initial_fork_ssh_probe_uses_short_timeout(monkeypatch):
+    seen = []
+
+    def ssh(ip, command, *, timeout, retry_connect):
+        seen.append(timeout)
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(vm_net, "run_ssh", ssh)
+    vm_net.wait_for_ssh("ltvm-fork/vf1")
+    vm_net.wait_for_ssh("192.0.2.1")
+    assert seen == [1, 5]

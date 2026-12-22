@@ -2468,6 +2468,24 @@ NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
+A new queue forks eligible jobs from mounted templates. On a cold cache,
+a job waits for its template. Template builders count against the same
+VM and cluster limits as workers. The queue probes QEMU once and reports
+ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
+`--fork` is accepted for compatibility. Resume uses the saved
+setting, so queues written before this default keep their original
+behavior. An explicit `--no-fork` on resume turns off forking for
+pending jobs.
+
+A template is used only while a deploy would neither rebuild nor
+refresh its staging (`suite_fork._staging`, on deploy's own
+`staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and
+matches no template, and the template builder's deploy brings the staging
+up to date. The check runs once per tree in a planning pass and again
+before each fork. A job whose tree was edited after the plan gets an
+ordinary VM, as does a group whose staging is still stale after one
+template build.
+
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
@@ -2593,6 +2611,9 @@ with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 from its lettered subtests (ONLY=56 runs every 56*). With neither
 option given, `cut_for_resources` compares cuts up to the default
 40-minute chunk length and chooses the earliest projected finish.
+It tries cutting singles and clusters independently. For equal
+projected finishes, it reduces splittable jobs that would occupy
+more than two thirds of the queue and then prefers fewer jobs.
 `--target-minutes M` takes the first cut projected to finish within M,
 starting with the coarsest. If none meets M, it takes the fastest.
 Use `--chunk-minutes` separately to fix a nominal chunk length.
@@ -2694,8 +2715,11 @@ the packing mode) until each filesystem its disks go on -- the one
 holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 `--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
 new machine and the queue's running ones have grown to what they are
-expected to hold (`Growth`: 3 GiB of root overlay per node, half the
-size of each data disk), less what their files hold now (st_blocks).
+expected to hold, less what their files hold now (`st_blocks`).
+The queue uses disk history when available and pooled forecasts for
+standard sparse ldiskfs layouts without history. Custom layouts fall
+back to the standalone `Growth` estimate. The disk watcher tries to
+reclaim idle fork templates before evicting a running job near the floor.
 A machine let through is marked `disk_admitted` and counts from then,
 so two creates never take the same room.  Once its gates let it through
 (and again after the cluster create lock), a create checks that it

@@ -1017,6 +1017,7 @@ def test_teardown(
     child.wait.return_value = -signal.SIGTERM
     handlers: dict[int, Any] = {}
     monkeypatch.setattr(guest.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(guest, "reap_orphans", Mock())
     monkeypatch.setattr(
         guest.os, "waitpid", Mock(side_effect=ChildProcessError)
     )

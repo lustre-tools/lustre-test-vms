@@ -32,7 +32,9 @@ from .qemu_config import (
     LINUX_CURRENT,
     QEMU_LINUX_SHA256,
     QEMU_MACOS_VERSION,
+    QEMU_PACKAGE,
     QEMU_PREFIX,
+    QEMU_SOURCE_VERSION,
     QEMU_VERSION,
     linux_asset,
     qemu_bin_dir,
@@ -828,7 +830,11 @@ def _qemu_installed_version(
     try:
         r = _run_quiet([str(qemu), "--version"], check=False)
         m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        return m.group(1) if m else "unknown"
+        if m is None:
+            return "unknown"
+        base = m.group(1)
+        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
+        return f"{base}-{revision.group(1)}" if revision else base
     except OSError:
         return None
 
@@ -882,9 +888,12 @@ def linux_qemu_update() -> str | None:
     version = _qemu_installed_version(arch, binary=binary)
     if version is None or version == "unknown":
         return None
-    if tuple(map(int, version.split("."))) < tuple(
-        map(int, QEMU_VERSION.split("."))
-    ):
+
+    def key(value: str) -> tuple[int, ...]:
+        source, _, revision = value.partition("-")
+        return (*map(int, source.split(".")), int(revision or "0"))
+
+    if key(version) < key(QEMU_VERSION):
         return version
     return None
 
@@ -903,7 +912,8 @@ def _validate_linux_qemu(prefix: Path) -> None:
                     f"Cannot run packaged {tool}: {version.stderr.strip()}"
                 )
             if not re.search(
-                rf"version {re.escape(QEMU_VERSION)}\b", version.stdout
+                rf"version {re.escape(QEMU_SOURCE_VERSION)}\b.*\({re.escape(QEMU_PACKAGE)}\)",
+                version.stdout,
             ):
                 raise RuntimeError(
                     f"Packaged {tool} is not QEMU {QEMU_VERSION}"
@@ -930,7 +940,14 @@ def _validate_linux_qemu(prefix: Path) -> None:
 
 
 def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
-    expected = QEMU_LINUX_SHA256.get(QEMU_VERSION, {}).get(asset)
+    pins = QEMU_LINUX_SHA256.get(QEMU_VERSION)
+    if pins is None:
+        raise RuntimeError(
+            f"ltvm's Linux QEMU {QEMU_VERSION} is not published yet: "
+            "ltvm_pkg/qemu_config.py has no pinned SHA-256 for any of its "
+            f"archives. Nothing was installed into {QEMU_PREFIX}."
+        )
+    expected = pins.get(asset)
     if expected is None:
         raise RuntimeError(
             f"No pinned SHA-256 for {asset} in ltvm_pkg/qemu_config.py; "
@@ -2381,6 +2398,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "libpixman-1-0",
                         "libfdt1",
                         "libcap-ng0",
+                        "libslirp0",
                         no_recommends=True,
                     )
                 else:
@@ -2390,6 +2408,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "pixman",
                         "libfdt",
                         "libcap-ng",
+                        "libslirp",
                         no_recommends=True,
                     )
             _validate_linux_qemu(stage)
@@ -3033,20 +3052,26 @@ def _setup_shared_vm_dirs() -> None:
     import grp
     import pwd
 
-    from ltvm_pkg import rootless
+    from ltvm_pkg import bridge_addresses, rootless
 
     _run(["groupadd", "-f", rootless.GROUP])
     gid = grp.getgrnam(rootless.GROUP).gr_gid
-    for d in (
-        VM_DIR,
-        VM_DIR / "overlays",
-        VM_DIR / "sockets",
-        VM_DIR / "hosts.d",
+    for d in dict.fromkeys(
+        (
+            bridge_addresses.HOST_STATE,
+            VM_DIR,
+            VM_DIR / "overlays",
+            VM_DIR / "sockets",
+            VM_DIR / "hosts.d",
+        )
     ):
         d.mkdir(parents=True, exist_ok=True)
         d = _admin_link_target(d)
         os.chown(d, 0, gid, follow_symlinks=False)
         d.chmod(rootless.SHARED_DIR_MODE)
+    bridge_addresses.install_registry(
+        _admin_link_target(bridge_addresses.HOST_STATE), gid
+    )
 
     name = os.environ.get("SUDO_USER")
     if not name or name == "root":
