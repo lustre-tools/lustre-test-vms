@@ -87,7 +87,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from . import host_dump
+from . import host_dump, whpx_create
 from .nvme_pi import layout_problem
 from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
@@ -323,19 +323,6 @@ _SNAPSHOT_OPTS = {
 }
 
 
-def create_backend(opts: Iterable[str]) -> str:
-    from . import whpx
-
-    opts = list(opts)
-    backend = whpx.BACKEND if whpx.site_default() else ""
-    for i, opt in enumerate(opts):
-        if opt == "--backend" and i + 1 < len(opts):
-            backend = opts[i + 1]
-        elif opt.startswith("--backend="):
-            backend = opt.partition("=")[2]
-    return backend
-
-
 def snapshot_shape_refusal(
     cfg: dict[str, Any], spec: dict[str, Any]
 ) -> str | None:
@@ -355,7 +342,7 @@ def snapshot_shape_refusal(
     for opt in opts:
         for word, what in _SNAPSHOT_OPTS.items():
             if word in str(opt) and not (
-                word == "--p2pmem" and create_backend(opts) == "whpx"
+                word == "--p2pmem" and whpx_create.backend_of_opts(opts)
             ):
                 return what
     return None

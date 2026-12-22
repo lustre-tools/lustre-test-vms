@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (
+    disk_floor,
     disk_reserve,
     host_dump,
     p2pmem,
@@ -87,6 +88,33 @@ def _check_pi_disks(vm: VMInfo) -> None:
                 )
 
 
+def ram_room(
+    directory: Path, requests: dict[str, tuple[Path, int]]
+) -> disk_floor.Room | None:
+    """Check backing allocations beyond the RAM already reserved for
+    these nodes. Call with host_lock held until QEMU records its PID."""
+    s = disk_reserve.scan(directory)
+    new = []
+    for name, (path, size) in requests.items():
+        old_path, old_size = s.ram.get(name, (path, 0))
+        if (disk_floor.device_of(old_path) or old_path) == (
+            disk_floor.device_of(path) or path
+        ):
+            size -= old_size
+        if size > 0:
+            new.append((path, size))
+    if not new:
+        return None
+    s.keep_only(path for path, _ in new)
+    return disk_floor.room(
+        disk_floor.floor_of({}),
+        new,
+        s.running,
+        claims=s.claims,
+        guard=disk_floor.GUARD if s.claims else 0,
+    )
+
+
 def _shortfall(
     vm: VMInfo, ram_dir: Path | None, reserve_dir: Path | None
 ) -> tuple[str, bool] | None:
@@ -99,7 +127,7 @@ def _shortfall(
     )
     if problem is not None or ram_dir is None or reserve_dir is None:
         return problem
-    room = disk_reserve.ram_room(
+    room = ram_room(
         reserve_dir,
         {vm.name: (ram_dir, whpx.ram_file_bytes(vm.mem))},
     )

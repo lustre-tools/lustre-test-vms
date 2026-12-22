@@ -17,7 +17,15 @@ import pytest
 
 from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
-from ltvm_pkg import disk_usage, suite_shape, vm_cluster, vm_commands, whpx
+from ltvm_pkg import (
+    disk_usage,
+    suite_shape,
+    vm_cluster,
+    vm_commands,
+    whpx,
+    whpx_create,
+    whpx_launch,
+)
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
@@ -647,9 +655,9 @@ class TestFileBackedRam:
                 "",
                 "15G",
                 0,
-                backend="whpx",
-                ram_dir=windows,
-                sizes={"cl-mds": 4096, "cl-client": 4096},
+                room=whpx_create.disk_room(
+                    "whpx", lambda: {"cl-mds": 4096, "cl-client": 4096}
+                ),
             )
         assert dr._mine == {}
 
@@ -678,8 +686,11 @@ class TestFileBackedRam:
         assert vm_commands._wait_for_disk(args, 0, 0, 0) == 0
         assert dr._mine == {}
         with dr.host_lock(rdir):
-            assert dr.ram_room(rdir, {"tt-a1": (windows, 8193 * M)}) is None
-            over = dr.ram_room(rdir, {"tt-a1": (windows, 9 * G)})
+            assert (
+                whpx_launch.ram_room(rdir, {"tt-a1": (windows, 8193 * M)})
+                is None
+            )
+            over = whpx_launch.ram_room(rdir, {"tt-a1": (windows, 9 * G)})
         assert over is not None and not over.ok
         assert over.need == {str(windows): 9 * G - 8193 * M}
 

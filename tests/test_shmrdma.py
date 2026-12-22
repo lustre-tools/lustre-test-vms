@@ -2578,7 +2578,7 @@ def test_cluster_create_refuses_before_any_node(
         patch.object(vm_cluster, "SOCKETS", tmp_path),
         patch(
             "ltvm_pkg.vm_cluster.host_node_problem",
-            side_effect=lambda n: "host_node_problem" if n >= 0 else None,
+            side_effect=lambda n, **k: "host_node_problem" if n >= 0 else None,
         ),
         patch(
             "ltvm_pkg.shmrdma_req.refusal",

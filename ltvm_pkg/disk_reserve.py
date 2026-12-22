@@ -438,33 +438,6 @@ def scan(
     return out
 
 
-def ram_room(
-    directory: Path, requests: dict[str, tuple[Path, int]]
-) -> disk_floor.Room | None:
-    """Check backing allocations beyond the RAM already reserved for
-    these nodes. Call with host_lock held until QEMU records its PID."""
-    s = scan(directory)
-    new = []
-    for name, (path, size) in requests.items():
-        old_path, old_size = s.ram.get(name, (path, 0))
-        if (disk_floor.device_of(old_path) or old_path) == (
-            disk_floor.device_of(path) or path
-        ):
-            size -= old_size
-        if size > 0:
-            new.append((path, size))
-    if not new:
-        return None
-    s.keep_only(path for path, _ in new)
-    return disk_floor.room(
-        disk_floor.floor_of({}),
-        new,
-        s.running,
-        claims=s.claims,
-        guard=disk_floor.GUARD if s.claims else 0,
-    )
-
-
 _seq_lock = threading.Lock()
 _seq = [0]
 

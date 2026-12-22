@@ -407,7 +407,7 @@ class Restore:
                     raise SnapshotError(
                         f"cannot restore WHPX RAM: {problem[0]}"
                     )
-            room = disk_reserve.ram_room(directory, requests)
+            room = whpx_launch.ram_room(directory, requests)
             if room is not None and not room.ok:
                 raise SnapshotError(f"cannot restore WHPX RAM: {room.reason}")
 

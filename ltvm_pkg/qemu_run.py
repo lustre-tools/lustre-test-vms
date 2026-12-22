@@ -1361,8 +1361,12 @@ def host_node_prefix(node: int, qemu_binds: bool) -> list[str]:
     return ["taskset", "-c", host_node_cpus(node)]
 
 
-def host_node_problem(node: int) -> str | None:
+def host_node_problem(node: int, *, backend: str = "") -> str | None:
     """Why *node* cannot hold a VM on this host, or None if it can."""
+    if backend:
+        from . import whpx_placement
+
+        return whpx_placement.host_node_problem(node)
     if node < 0:
         return None
     if not host_node_cpus(node):

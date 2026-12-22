@@ -28,9 +28,11 @@ from ltvm_pkg import (
     vcpu_pin,
     vm_commands,
     whpx,
+    whpx_create,
     whpx_launch,
     whpx_placement,
     whpx_qmp,
+    whpx_report,
     whpx_snapshot,
 )
 from ltvm_pkg.nic_spec import NicSpec
@@ -572,7 +574,7 @@ class TestHostProblem:
         )
         with pytest.raises(whpx.WhpxError, match=message):
             whpx_launch.prepare(_vm())
-        assert vm_commands._check_whpx([]) == 1
+        assert whpx_report.doctor([]) == 1
         assert message in capsys.readouterr().out
 
 
@@ -743,7 +745,7 @@ class TestWindowsMemory:
         vm = _vm(mem=1024)
         vm.save()
         monkeypatch.setattr(vm_commands.vm_claim, "require", _returns(None))
-        monkeypatch.setattr(vm_commands, "is_running", _returns(True))
+        monkeypatch.setattr(qemu_run, "is_running", _returns(True))
         calls = []
 
         def qmp(path: Path, command: str, args: dict[str, int]) -> None:
@@ -762,6 +764,17 @@ class TestWindowsMemory:
                 )
             )
         assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        "other", [{"mem": None}, {"vcpus": 4}, {"ksm": "off"}, {"kdump": "on"}]
+    )
+    def test_live_memory_accepts_no_other_change(
+        self, capsys: pytest.CaptureFixture[str], other: dict[str, Any]
+    ) -> None:
+        args = {"name": "a", "live": True, "mem": 768, "vcpus": None, **other}
+        with pytest.raises(SystemExit):
+            vm_commands.cmd_set(argparse.Namespace(**args))
+        assert "accepts no other changes" in capsys.readouterr().err
 
     def test_refuses_past_the_commit_limit(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
@@ -1154,19 +1167,39 @@ class TestBackendChoice:
         assert whpx.store().is_relative_to(tmp_path_factory.getbasetemp())
 
     def test_default_is_native(self, store: Path) -> None:
-        assert vm_commands._backend_for(argparse.Namespace()) == ""
+        assert whpx_create.backend_for(argparse.Namespace()) == ""
 
     def test_flag(self, store: Path) -> None:
         args = argparse.Namespace(backend="whpx")
-        assert vm_commands._backend_for(args) == "whpx"
+        assert whpx_create.backend_for(args) == "whpx"
+
+    @pytest.mark.parametrize(
+        ("opts", "site", "backend"),
+        [
+            ([], "whpx", "whpx"),
+            (["--backend", "native"], "whpx", ""),
+            (["--backend=native", "--backend=whpx"], "", "whpx"),
+            (["--mem", "2048"], "", ""),
+        ],
+    )
+    def test_queue_options(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        opts: list[str],
+        site: str,
+        backend: str,
+    ) -> None:
+        monkeypatch.setenv("LTVM_BACKEND", site)
+        assert whpx_create.backend_of_opts(opts) == backend
 
     def test_site_default_and_its_override(
         self, store: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LTVM_BACKEND", "whpx")
-        assert vm_commands._backend_for(argparse.Namespace()) == "whpx"
+        assert whpx_create.backend_for(argparse.Namespace()) == "whpx"
         native = argparse.Namespace(backend="native")
-        assert vm_commands._backend_for(native) == ""
+        assert whpx_create.backend_for(native) == ""
 
     def test_site_config(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1997,7 +2030,7 @@ class TestDoctor:
         executable = local / "qemu-system-x86_64.exe"
         monkeypatch.setenv("LTVM_WHPX_QEMU", str(local))
         monkeypatch.setattr(whpx, "host_problem", _returns(None))
-        monkeypatch.setattr(vm_commands, "is_running", _returns(True))
+        monkeypatch.setattr(qemu_run, "is_running", _returns(True))
         commands = []
 
         def run(
@@ -2016,7 +2049,7 @@ class TestDoctor:
 
         monkeypatch.setattr(whpx.shutil, "which", _returns("/usr/bin/cc"))
         monkeypatch.setattr(whpx.subprocess, "run", run)
-        assert vm_commands._check_whpx([vm]) == 3
+        assert whpx_report.doctor([vm]) == 3
         out = capsys.readouterr().out
         assert "OpenSSL development headers and libcrypto" in out
         assert "needs GnuTLS" in out
@@ -2027,13 +2060,11 @@ class TestDoctor:
     def test_names_a_disk_with_no_vm(
         self, store: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg import vm_commands
-
         vm = _vm()
         for name in ("co1-single.qcow2", "co1-single-disk1.img"):
             (store / "overlays" / name).write_text("")
         (store / "overlays" / "co9-gone-disk2.img").write_text("")
-        assert vm_commands._whpx_orphans({vm.name}) == 1
+        assert whpx_report._orphans({vm.name}) == 1
         out = capsys.readouterr().out
         assert "co9-gone-disk2.img (no VM 'co9-gone'" in out
         assert "co1-single" not in out

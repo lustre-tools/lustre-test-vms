@@ -3932,7 +3932,9 @@ def queue_create_opts(cfg: dict[str, Any], kind: str) -> list[str]:
 
 
 def queue_backend(cfg: dict[str, Any], kind: str) -> str:
-    return suite_shape.create_backend(queue_create_opts(cfg, kind))
+    from . import whpx_create
+
+    return whpx_create.backend_of_opts(queue_create_opts(cfg, kind))
 
 
 def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
@@ -4562,19 +4564,15 @@ class DiskWatch:
 
     def _ram(self, nodes: tuple[str, ...], shape: str) -> dict[str, int]:
         """The Windows files that back the nodes' RAM ([whpx] ram_dir)."""
-        from . import whpx
+        from . import whpx_create
 
         kind = self.q.kind_of(shape)
         if self.ram_dirs.get(kind) is None:
             return {}
-        mem = int(self.q.ops.spec(shape)["mem"])
         opts = queue_create_opts(self.q.cfg, kind)
-        for i, opt in enumerate(opts):
-            if opt == "--mem" and i + 1 < len(opts):
-                mem = int(opts[i + 1])
-            elif opt.startswith("--mem="):
-                mem = int(opt.partition("=")[2])
-        return dict.fromkeys(nodes, whpx.ram_file_bytes(mem))
+        return whpx_create.queue_ram(
+            nodes, opts, int(self.q.ops.spec(shape)["mem"])
+        )
 
     def publish(self) -> None:
         """Write the queue's counted machines as its host-wide
