@@ -3637,7 +3637,23 @@ HOST_DUMP_WAIT = 600
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
-    vm_claim.require(args.name, "collect a crash from")
+    from .cli.util import _claim_error, _stdout_to_stderr
+
+    use_json = bool(getattr(args, "json", False))
+    err = _claim_error([args.name], "collect a crash from", use_json)
+    if err is not None:
+        return err
+    result: dict[str, Any] = {}
+    with _stdout_to_stderr(use_json):
+        rc = _crash_collect(args, result)
+    if use_json and result:
+        print(json.dumps({"vm": args.name, **result, "rc": rc}))
+    return rc
+
+
+def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
+    """Collect the dump; *result* gets what --json prints once there is
+    one."""
     vm = VMInfo.load(args.name)
     raw_outdir = getattr(args, "outdir", None)
     outdir = Path(raw_outdir) if raw_outdir else Path.home() / "ltvm-crashes"
@@ -3743,7 +3759,10 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
 
-    return _triage_vmcore(args, vm, local_dir, running_build_id)
+    result.update(
+        dir=str(local_dir), vmcore=str(local_vmcore), vmlinux=None, match=None
+    )
+    return _triage_vmcore(args, vm, local_dir, running_build_id, result)
 
 
 def _fetch_guest_vmcore(
@@ -3820,6 +3839,7 @@ def _triage_vmcore(
     vm: VMInfo,
     local_dir: Path,
     running_build_id: str | None,
+    result: dict[str, Any],
 ) -> int:
     """Pair the collected vmcore with its vmlinux, and triage it with
     --mod-dir."""
@@ -3890,6 +3910,7 @@ def _triage_vmcore(
     else:
         match = "yes"
         problem = ""
+    result.update(vmlinux=str(vmlinux), match=match)
     if problem:
         print(
             f"warning: using {vmlinux}, which {problem}\n"

@@ -1599,7 +1599,8 @@ rest refuse it), `--kernel <name>` (those that act on one kernel) and
 `--json` is accepted everywhere but only some commands have anything
 structured to say.  The ones worth parsing: `list`, `host capacity`,
 `build status`, `target show/validate/fetch/delete`, `create`,
-`deploy-lustre`, `suite status`, `suite queue --status`, and `cluster
+`deploy-lustre`, `llmount`, `llumount`, `doctor`, `vm crash-collect`,
+`suite status`, `suite queue --status`, and `cluster
 status/list/exec/llmount/llumount/failover/failback/snapshot/restore`.
 The other `cluster` actions stream human progress under `--json` too, and
 `cluster ssh` execs an interactive session, so don't parse those.
