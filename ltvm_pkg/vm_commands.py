@@ -59,6 +59,7 @@ from .qemu_run import (
 )
 from .qmp import qmp_execute
 from .vm_net import (
+    GUEST_HOSTS_DEFAULT_SCRIPT,
     HOSTS_FILE,
     _ip_alloc_lock,
     _real_user_ssh_dir,
@@ -506,6 +507,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
             _console_level_script(vm),
             _io_uring_script(),
             _journald_console_script(),
+            GUEST_HOSTS_DEFAULT_SCRIPT,
         )
         if step
     )

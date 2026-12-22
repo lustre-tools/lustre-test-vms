@@ -30,6 +30,7 @@ from .qemu_run import (
     shared_numa_problem,
 )
 from .vm_net import (
+    GUEST_HOSTS_DEFAULT_SCRIPT,
     SSH_KEEPALIVE_OPTS,
     SSH_OPTS,
     nic_network_problem,
@@ -1967,6 +1968,7 @@ GUEST_HOSTS_END = "# --- END ltvm cluster"
 # new file, so /etc/hosts keeps its inode and mode; a file with no
 # trailing newline gets one, or the first entry would join its last line.
 _GUEST_HOSTS_SCRIPT = (
+    f"{{ {GUEST_HOSTS_DEFAULT_SCRIPT}; }} && "
     f"sed -i '/^{GUEST_HOSTS_BEGIN}/,/^{GUEST_HOSTS_END}/d' /etc/hosts && "
     '{ [ -z "$(tail -c 1 /etc/hosts)" ] || echo; cat; } >> /etc/hosts'
 )

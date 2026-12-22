@@ -118,5 +118,8 @@ RUN bash /tmp/setup-services.sh unattended-upgrades.service snapd.service snapd.
 RUN systemctl disable krb5-kdc.service krb5-admin-server.service \
         2>/dev/null || true
 
+# A RUN cannot write this file: podman bind mounts its own over it.
+COPY common/hosts /etc/hosts
+
 # Clean up
 RUN apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/*
