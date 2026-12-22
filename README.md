@@ -1284,6 +1284,8 @@ Linux VMs on `fcbr0` reserve their IPv4 addresses in shared host state
 under `/opt/qemu-vms`, including when their VM directories differ. ltvm
 checks the bridge for address conflicts during creation and before a
 guest starts. A stopped guest keeps its addresses until it is destroyed.
+If you cannot use that state, for example before `ltvm install` has made
+it, ltvm warns once and picks an address that no running guest answers on.
 
 An unprivileged QEMU starts in a systemd user scope of its own,
 `ltvm-<name>-<time>-<random>.scope` in `ltvm-guests.slice`, when the

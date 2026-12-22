@@ -3069,6 +3069,9 @@ def _setup_shared_vm_dirs() -> None:
         d = _admin_link_target(d)
         os.chown(d, 0, gid, follow_symlinks=False)
         d.chmod(rootless.SHARED_DIR_MODE)
+    bridge_addresses.install_registry(
+        _admin_link_target(bridge_addresses.HOST_STATE), gid
+    )
 
     name = os.environ.get("SUDO_USER")
     if not name or name == "root":

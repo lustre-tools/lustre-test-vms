@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -286,6 +288,92 @@ class TestAllocIp:
         vm.fork_ram = "private"
         assert not bridge_addresses.vm_ips(vm)
         bridge_addresses.verify_start(vm)
+
+    @pytest.fixture
+    def bridge_host(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Path:
+        """A host with fcbr0 whose shared state is still missing."""
+        shared = tmp_vmdir / "shared"
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", shared)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
+        monkeypatch.setattr(bridge_addresses, "_warned", set())
+        return shared
+
+    @pytest.mark.parametrize(
+        "problem", ["missing", "unwritable", "wrong group", "world writable"]
+    )
+    def test_an_unusable_registry_does_not_stop_vms(
+        self,
+        bridge_host: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        problem: str,
+    ) -> None:
+        registry = bridge_host / ".fcbr0-addresses"
+        if problem != "missing":
+            registry.mkdir(parents=True)
+            registry.chmod(0o2770)
+        if problem == "unwritable":
+            monkeypatch.setattr(
+                bridge_addresses.os, "access", lambda *a, **kw: False
+            )
+        elif problem == "world writable":
+            registry.chmod(0o2777)
+        elif problem == "wrong group":
+            real = os.fstat
+
+            def fstat(fd: int) -> object:
+                st = real(fd)
+                return SimpleNamespace(st_gid=st.st_gid + 1, st_mode=st.st_mode)
+
+            monkeypatch.setattr(bridge_addresses.os, "fstat", fstat)
+        with vm_net.alloc_ip("alice") as ips:
+            alice = VMInfo(name="alice", ip=ips[0])
+            alice.save()
+        bridge_addresses.verify_start(alice)
+        with vm_net.alloc_ip("bob") as ips:
+            assert ips != [alice.ip]
+        bridge_addresses.release(alice.info_path, [alice.ip])
+        assert caplog.text.count("ltvm install") == 1
+
+    def test_without_a_registry_a_conflict_still_refuses(
+        self, bridge_host: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = VMInfo(name="alice", ip="192.168.100.77")
+        vm.save()
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda ip, _own: ip == vm.ip
+        )
+        with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
+            bridge_addresses.verify_start(vm)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
+        monkeypatch.setattr(
+            bridge_addresses, "_booting_addresses", lambda: {vm.ip}
+        )
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("bob", explicit_ip=vm.ip),
+        ):
+            pytest.fail("took the address of a running VM")
+
+    def test_a_lease_that_cannot_be_written_does_not_stop_a_vm(
+        self,
+        bridge_host: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        bridge_host.mkdir()
+
+        def full(*_: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(Path, "symlink_to", full)
+        with vm_net.alloc_ip("alice", explicit_ip="192.168.100.77") as ips:
+            assert ips == ["192.168.100.77"]
+        assert "No space left" in caplog.text
 
     def test_first_vm_gets_an_ip(self, tmp_vmdir: Path) -> None:
         """With no peers, alloc_ip picks a hash-derived IP in the subnet."""
