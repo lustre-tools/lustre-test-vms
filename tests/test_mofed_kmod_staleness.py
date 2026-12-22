@@ -12,7 +12,11 @@ disagreement, taking ko2iblnd with them.
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import json
+import os
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,3 +261,174 @@ class TestMofedBuildBudget:
             _build(tc, _one_rpm(tc), force=True)
         assert [p.name for p in out.glob("*.rpm")] == ["kmod-a.rpm"]
         assert mk.is_stale(tc) is False
+
+
+class TestMofedBuildLock:
+    """Two builds of one directory delete and overwrite each other's
+    RPMs, so the second waits for the first."""
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_second_build_waits(
+        self,
+        tmp_targets: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        force: bool,
+    ) -> None:
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        monkeypatch.setattr(
+            mk.subprocess,
+            "run",
+            lambda *a, **kw: SimpleNamespace(returncode=0),
+        )
+        first_in = threading.Event()
+        second_waits = threading.Event()
+        running: list[int] = []
+        most: list[int] = []
+
+        def podman(cmd: list[str]) -> SimpleNamespace:
+            running.append(1)
+            most.append(len(running))
+            first_in.set()
+            if len(most) == 1:
+                second_waits.wait(5)
+            (mk.mofed_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
+            running.pop()
+            return SimpleNamespace(returncode=0)
+
+        flock = fcntl.flock
+
+        def watched(fd: Any, op: int) -> None:
+            if op == fcntl.LOCK_EX and first_in.is_set():
+                second_waits.set()
+            flock(fd, op)
+
+        monkeypatch.setattr(mk, "run_podman_with_cleanup", podman)
+        errors: list[BaseException] = []
+
+        def build() -> None:
+            try:
+                mk.build_mofed_kmods(tc, force=force)
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        a = threading.Thread(target=build)
+        b = threading.Thread(target=build)
+        a.start()
+        assert first_in.wait(10)
+        # build_budget takes its own locks, so watch only mk's.
+        monkeypatch.setattr(
+            mk,
+            "fcntl",
+            SimpleNamespace(
+                flock=watched,
+                LOCK_EX=fcntl.LOCK_EX,
+                LOCK_NB=fcntl.LOCK_NB,
+                LOCK_UN=fcntl.LOCK_UN,
+            ),
+            raising=False,
+        )
+        b.start()
+        a.join(30)
+        b.join(30)
+        assert not errors
+        assert max(most) == 1
+        # Without --force the second takes what the first built.
+        assert len(most) == (2 if force else 1)
+        assert "waiting for another build" in capsys.readouterr().err
+        assert mk.is_stale(tc) is False
+
+    def test_lock_file_of_another_user(self, tmp_targets: Path) -> None:
+        """A build under sudo leaves the lock file root's."""
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        out = _build(tc, _one_rpm(tc))
+        (out / mk.LOCK_NAME).chmod(0o444)
+        _build(tc, _one_rpm(tc), force=True)
+        assert mk.is_stale(tc) is False
+
+    @pytest.mark.skipif(os.getuid() == 0, reason="root ignores modes")
+    def test_parent_directory_of_another_user(self, tmp_targets: Path) -> None:
+        """A build under an older sudo ltvm left mofed-kmods/ root's and
+        only the version directory in it the user's."""
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        out = mk.mofed_kmod_dir(tc)
+        out.mkdir(parents=True)
+        out.parent.chmod(0o555)
+        try:
+            _build(tc, _one_rpm(tc))
+        finally:
+            out.parent.chmod(0o755)
+        assert mk.is_stale(tc) is False
+
+    def test_builds_where_no_lock_can_be_taken(
+        self,
+        tmp_targets: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Such as NFS without a lock manager."""
+
+        def no_locks(fd: int, op: int) -> None:
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(
+            mk,
+            "fcntl",
+            SimpleNamespace(
+                flock=no_locks, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB
+            ),
+        )
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        _build(tc, _one_rpm(tc))
+        assert mk.is_stale(tc) is False
+        assert "No locks available" in caplog.text
+
+    @pytest.mark.parametrize("owner", [0, 1234])
+    def test_sudo_build_gives_roots_parent_to_the_user(
+        self, tmp_targets: Path, monkeypatch: pytest.MonkeyPatch, owner: int
+    ) -> None:
+        import getpass
+
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        monkeypatch.setenv("SUDO_USER", getpass.getuser())
+        monkeypatch.setattr(mk.os, "getuid", lambda: 0)
+        parent = mk.mofed_kmod_dir(tc).parent
+        stat = os.stat
+
+        def fake_stat(p: Any, *a: Any, **kw: Any) -> Any:
+            if p == parent:
+                return SimpleNamespace(st_uid=owner)
+            return stat(p, *a, **kw)
+
+        cmds: list[list[str]] = []
+
+        def run(cmd: list[str], **kw: Any) -> SimpleNamespace:
+            cmds.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="{}")
+
+        monkeypatch.setattr(mk.subprocess, "run", run)
+        monkeypatch.setattr(mk, "run_podman_with_cleanup", _one_rpm(tc))
+        parent.mkdir(parents=True)
+        monkeypatch.setattr(mk.os, "stat", fake_stat)
+        out = mk.build_mofed_kmods(tc)
+        chowns = [c for c in cmds if c[0] == "chown"]
+        assert [c[-1] for c in chowns if "-R" in c] == [str(out)]
+        assert [c[-1] for c in chowns if "-R" not in c] == (
+            [str(parent)] if owner == 0 else []
+        )
+        assert (out / mk.LOCK_NAME).exists()
+
+    def test_up_to_date_build_takes_no_lock(self, tmp_targets: Path) -> None:
+        """Fetched artifacts may be read only for this user."""
+        tc = _mofed_tc(tmp_targets)
+        _seed_kernel(tc, None, "kernelhash1")
+        out = _build(tc, _one_rpm(tc))
+        lock = out / mk.LOCK_NAME
+        lock.unlink(missing_ok=True)
+        _build(tc, _one_rpm(tc))
+        assert not lock.exists()
