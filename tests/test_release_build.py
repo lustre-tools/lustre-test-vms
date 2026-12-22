@@ -1066,6 +1066,31 @@ class TestCommand:
         assert rc == 1
         prep.assert_not_called()
 
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_small_podman_machine_refuses(
+        self,
+        lustre_repo: Path,
+        tmp_path: Path,
+        dry_run: bool,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import host_setup
+        from ltvm_pkg.cli.release import cmd_build_release
+
+        small = host_setup.SmallMachine("pm", 4096, 8192)
+        with (
+            self._patches([]),
+            patch.object(rb, "disk_problems", return_value=[]),
+            patch.object(rb, "prepare_trees") as prep,
+            patch.object(host_setup, "small_podman_machine", lambda: small),
+        ):
+            rc = cmd_build_release(
+                self._args(lustre_repo, tmp_path, dry_run=dry_run)
+            )
+        assert rc == 1
+        prep.assert_not_called()
+        assert "machine set --memory 8192 pm" in "".join(capsys.readouterr())
+
     def test_run_skips_done_and_reports(
         self,
         lustre_repo: Path,

@@ -605,9 +605,12 @@ def _neutralize_podman_preflight() -> object:
 
     On Darwin, build commands call ``check_podman_machine_macos`` which
     would fail tests that don't mock podman. The tests already stub the
-    actual build functions, so the preflight is orthogonal.
+    actual build functions, so the preflight is orthogonal.  So is the
+    machine's memory, which doctor and kernel builds ask podman for;
+    tests/test_podman_machine_memory.py puts that back.
     """
     with (
+        patch("ltvm_pkg.host_setup.small_podman_machine", new=_returns(None)),
         patch(
             "ltvm_pkg.cli.build.check_podman_machine_macos",
             new=_returns(None),

@@ -4197,6 +4197,18 @@ suite -- otherwise a test that mocks only the build's own `podman run`,
 or runs clean or doctor, would create and list real volumes on a Mac.  `LTVM_PODMAN_AUTOSTOP=0` keeps the podman machine up for
 good; otherwise the first build after an idle stop pays ~12 s to start it.
 
+`ltvm install` gives the machine `build_budget.KERNEL_BUILD_MB` (8192
+MiB: what a kernel build is charged at -j4), or half of the Mac's memory
+if that is less (`host_setup.podman_machine_target_mib`).  It raises a
+smaller machine in place with `podman machine set --memory`, stopping and
+starting a running one, but only under the exclusive usage lock and with
+no container of the user's own running; otherwise it prints the commands.
+`ltvm doctor` reports a machine install would enlarge, and only notes one
+that is as large as a small Mac allows.  `build_budget.check_kernel_machine`
+runs before a kernel build, and before `build all` and `build release`
+start: under `PAHOLE_MB` (6144) the build is refused, unless `[build]
+memory_limit = off`, and between that and 8192 it warns.
+
 The stop is not immediate: a successful build starts a detached waiter,
 `python -m ltvm_pkg.podman_idle` (`host_setup.schedule_idle_stop`),
 which stops the machine once no ltvm has used podman for

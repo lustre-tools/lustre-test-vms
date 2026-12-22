@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg import build_budget
 from ltvm_pkg import release_build as rb
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_OK, _error, host_arch
 
@@ -400,6 +401,13 @@ def _plan_and_run(
         ),
     )
 
+    machine = None
+    if todo:
+        try:
+            build_budget.check_kernel_machine()
+        except build_budget.MachineTooSmall as e:
+            machine = str(e)
+
     plan: dict[str, Any] = {
         "arch": arch,
         "lustre_tree": str(tree),
@@ -415,6 +423,7 @@ def _plan_and_run(
         "podman_store": str(store) if store else None,
         "work_dir": str(work),
         "disk_problems": disk,
+        "podman_machine_problem": machine,
     }
     say(
         f"Release build for {arch}: Lustre {head[:12]} from {tree}, "
@@ -443,11 +452,15 @@ def _plan_and_run(
         )
     for p in disk:
         say(f"  NOT ENOUGH DISK: {p}")
+    if machine:
+        say(f"  NOT ENOUGH MEMORY: {machine}")
 
     if args.dry_run:
         if use_json:
             print(json.dumps(plan, indent=2))
-        return EXIT_ERROR if disk else EXIT_OK
+        return EXIT_ERROR if disk or machine else EXIT_OK
+    if machine:
+        return _error(machine, use_json)
     if disk:
         return _error(
             "not enough disk for this build",

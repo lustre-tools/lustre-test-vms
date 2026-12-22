@@ -5408,6 +5408,15 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
     for line in vm_disk_info:
         print(line)
 
+    from . import host_setup
+
+    found_small, small_notes = host_setup.podman_machine_report()
+    for line in found_small:
+        print(line)
+        issues += 1
+    for line in small_notes:
+        print(line)
+
     # macOS: what the build volumes inside the podman machine hold.
     from . import build_volumes
 
