@@ -318,7 +318,6 @@ def test_tag_is_for_reads_both_schemes() -> None:
     assert rt.tag_is_for(OLD, "rocky9")
     assert rt.tag_is_for(rt.keyed_tag(CORE, MINE), "rocky9")
     assert not rt.tag_is_for(rt.keyed_tag(CORE, MINE), "rocky8")
-    assert not rt.tag_is_for(f"bootable-{CORE}", "rocky9")
     assert not rt.tag_is_for("qemu-9.2.2", "rocky9")
 
 
@@ -824,18 +823,15 @@ def test_a_full_kernel_dir_name_is_its_declared_kernel() -> None:
     assert _named_fits(rt.Publisher(), "rocky9", "x86_64", "base", K) is None
 
 
-def test_fetch_still_reads_variants_and_bootable_as_before() -> None:
+def test_fetch_still_reads_variants_as_before() -> None:
     mofed = f"manifest-{CORE}-mofed-24.json"
     releases = [
         _rel(rt.keyed_tag(f"{CORE}-mofed-24", MINE), mofed, version="0.5.1+a"),
-        _rel(f"bootable-{CORE}", f"bootable-{CORE}.qcow2.zst"),
         _rel(rt.keyed_tag(CORE, MINE), version="0.5.1+a"),
     ]
     with _checkout():
         assert _find(releases).endswith(MANIFEST)
         assert _find(releases, variant="mofed-24").endswith(mofed)
-        boot = _find(releases, mode="bootable", kernel=None)
-    assert boot.endswith(".qcow2.zst")
 
 
 def test_schema_mismatch_asks_for_a_newer_ltvm(tmp_path: Path) -> None:
@@ -869,7 +865,6 @@ def _list_ns(**kw: Any) -> argparse.Namespace:
         "arch": "x86_64",
         "kernel": None,
         "variant": "base",
-        "image": False,
         "dry_run": False,
         "list": True,
     }
@@ -1243,8 +1238,7 @@ def test_publish_check_refuses_another_build_generation(
 ) -> None:
     """Old artifacts must not take a new generation's key: one built by
     another generation, or before generations were recorded, is not
-    what this checkout's build code makes.  An explicit --tag (no key)
-    is refused too."""
+    what this checkout's build code makes."""
     from ltvm_pkg.release_package import BUILD_GENERATION
 
     _edit_meta(artifacts.meta_path("kernel", K), build_generation=recorded)
@@ -1366,11 +1360,9 @@ def _pub_ns(**kw: Any) -> argparse.Namespace:
         "kernel": K,
         "variant": "base",
         "arch": "x86_64",
-        "image": False,
         "no_lustre": True,
         "no_upload": False,
         "output": None,
-        "tag": None,
         "dry_run": False,
         "no_prune": False,
         "replace_unmerged": False,
@@ -1470,24 +1462,6 @@ def test_publish_refuses_a_dirty_checkout(
     assert rc == EXIT_ERROR
     assert "uncommitted changes" in capsys.readouterr().err
     assert not up.called
-
-
-@pytest.mark.parametrize("tag", [OLD, "my-tag", rt.keyed_tag(CORE, MINE)])
-def test_publish_takes_no_tag_for_an_ecosystem_release(
-    artifacts: Any, tmp_path: Path, tag: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The tag is always derived: by hand it could carry a key the
-    artifacts were not built with, or be an unprefixed tag older ltvm
-    fetches and cannot load these archives from."""
-    for dry_run in (False, True):
-        rc, _, up, _ = _publish(
-            artifacts, tmp_path, [], tag=tag, dry_run=dry_run, json=False
-        )
-        assert rc == EXIT_ERROR
-        assert "always tagged from its kernel and key" in (
-            capsys.readouterr().err
-        )
-        assert not up.called
 
 
 def test_publish_from_a_branch_leaves_a_draft(
@@ -1636,22 +1610,6 @@ def test_publish_dry_run_reports_without_doing(
     out = json.loads(capsys.readouterr().out)
     assert (out["draft"], out["pruned"]) == (True, [])
     assert not api.called
-
-
-def test_publish_bootable_dry_run_uploads_nothing(
-    artifacts: Any, capsys: pytest.CaptureFixture[str]
-) -> None:
-    with (
-        patch("ltvm_pkg.release_package.package_bootable") as pb,
-        patch.object(cli_mod, "_gh_release_upload") as up,
-    ):
-        rc = cli_mod.cmd_publish(_pub_ns(image=True, dry_run=True))
-    assert rc == EXIT_OK
-    out = json.loads(capsys.readouterr().out)
-    assert out["tag"] == f"bootable-{CORE}"
-    assert out["dry_run"] is True
-    assert not pb.called
-    assert not up.called
 
 
 def test_publish_names_the_declared_kernel_for_a_full_kernel_dir(
@@ -2482,9 +2440,6 @@ def test_prune_reads_identity_from_the_notes_only() -> None:
         _cand(_k(key="7777777777"), 400, ("rocky9", "aarch64", K, "base")),
         _cand(_k(key="8888888888"), 400, ("rocky9-64k", "x86_64", K, "base")),
         _rel(_k(key="9999999999"), published=_at(400)),
-        _rel(
-            f"bootable-{CORE}", f"bootable-{CORE}.qcow2.zst", published=_at(400)
-        ),
         _rel("qemu-9.2.2", "qemu.tar.gz", published=_at(400)),
         # Two manifests in one release: never a candidate.
         _cand(
@@ -2916,8 +2871,8 @@ def test_the_finish_time_is_written_last_with_the_mark() -> None:
     unfinished = rt.incomplete_notes(done)
     assert rt.BUILT_AT_NOTE not in unfinished
     assert rt.COMPLETE_NOTE not in unfinished
-    # Notes that never carried the mark (bootable) are left alone.
-    assert rt.finished_notes("bootable image", now) == "bootable image"
+    # Notes that never carried the mark are left alone.
+    assert rt.finished_notes("plain notes", now) == "plain notes"
 
 
 @pytest.mark.parametrize(
