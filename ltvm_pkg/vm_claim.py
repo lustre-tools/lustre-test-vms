@@ -578,13 +578,19 @@ def _new_claim(
 ) -> Claim:
     now = time.time()
     keep = prev is not None and prev.owner == owner and prev.live(now)
+    if pid is not None:
+        start, ticks = _pid_start(pid), _pid_ticks(pid)
+    elif keep and prev is not None and not ttl:
+        pid, start, ticks = prev.pid, prev.pid_start, prev.pid_ticks
+    else:
+        start = ticks = None
     return Claim(
         vm=vm,
         owner=owner,
         user=_user_name(),
         pid=pid,
-        pid_start=_pid_start(pid) if pid is not None else None,
-        pid_ticks=_pid_ticks(pid) if pid is not None else None,
+        pid_start=start,
+        pid_ticks=ticks,
         since=prev.since if keep and prev is not None else now,
         expires=now + ttl if ttl else (prev.expires if keep and prev else None),
         tree=tree or (prev.tree if keep and prev else None),
