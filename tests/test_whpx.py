@@ -31,6 +31,7 @@ from ltvm_pkg import (
     whpx_launch,
     whpx_placement,
     whpx_qmp,
+    whpx_snapshot,
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
@@ -1410,22 +1411,24 @@ class TestFeatureGates:
         assert not windows_scope.exists()
         assert not native_scope.exists()
 
-    def test_stage_memory_file(self, store: Path, tmp_path: Path) -> None:
+    def test_stage_memory_file(
+        self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         vm = _vm()
         path = tmp_path / "guest.ram"
-        with mem_snapshot._ram_paths(
-            [vm], {vm.name: path}, saving=True, floor=0
-        ) as staged:
-            temp = staged[vm.name]
-            assert temp.parent.parent == store
-            temp.write_bytes(b"memory")
+        stage = whpx_snapshot.stage_save([vm], {vm.name: path}, 0)
+        temp = stage.paths[vm.name]
+        assert temp.parent.parent == store
+        temp.write_bytes(b"memory")
+        timings: dict[str, float] = {}
+        stage.finish(timings)
+        assert "ram_copy_s" in timings
         assert path.read_bytes() == b"memory"
         assert not temp.exists()
 
-        with mem_snapshot._ram_paths(
-            [vm], {vm.name: path}, saving=False, floor=0
-        ) as staged:
-            temp = staged[vm.name]
+        monkeypatch.setattr(whpx_snapshot, "_prepare_launches", _returns({}))
+        with whpx_snapshot.prepare_restore([vm], {vm.name: path}, 0) as staged:
+            temp = staged.paths[vm.name]
             assert temp.read_bytes() == b"memory"
         assert not temp.exists()
         assert path.read_bytes() == b"memory"
@@ -1455,16 +1458,58 @@ class TestFeatureGates:
         monkeypatch.setattr(
             mem_snapshot.disk_reserve, "forget", lambda name: None
         )
+        monkeypatch.setattr(whpx_snapshot, "_prepare_launches", _returns({}))
+        begin: Any = (
+            whpx_snapshot.stage_save
+            if saving
+            else whpx_snapshot.prepare_restore
+        )
         with pytest.raises(
             mem_snapshot.SnapshotError, match="WHPX RAM staging"
         ):
-            with mem_snapshot._ram_paths(
-                [vm], {vm.name: path}, saving=saving, floor=10 * 1024**3
-            ):
-                pytest.fail("disk admission should precede any RAM transfer")
+            begin([vm], {vm.name: path}, 10 * 1024**3)
 
         assert not list(store.glob(".snapshot-*"))
         assert path.read_bytes() == b"memory"
+
+    @pytest.mark.parametrize("step", ["abort", "copy"])
+    def test_a_staged_save_that_fails_leaves_nothing(
+        self,
+        store: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        step: str,
+    ) -> None:
+        vm = _vm()
+        ram = {vm.name: tmp_path / "guest.ram"}
+        forgotten = []
+        monkeypatch.setattr(
+            mem_snapshot.disk_reserve, "forget", forgotten.append
+        )
+        stage = whpx_snapshot.stage_save([vm], ram, 0)
+        if step == "abort":
+            stage.paths[vm.name].write_bytes(b"memory")
+            stage.abort()
+        else:
+            # QEMU never wrote the staged file, so the copy fails.
+            with pytest.raises(
+                mem_snapshot.SnapshotError, match="cannot stage WHPX RAM"
+            ):
+                stage.finish({})
+        stage.abort()
+        assert not list(store.glob(".snapshot-*"))
+        assert len(forgotten) == 1
+        assert not ram[vm.name].exists()
+
+    def test_only_whpx_nodes_are_staged(
+        self, store: Path, tmp_path: Path
+    ) -> None:
+        vms = [_vm(), _vm(name="native", backend="")]
+        ram = {vm.name: tmp_path / f"{vm.name}.ram" for vm in vms}
+        stage = whpx_snapshot.stage_save(vms, ram, 0)
+        assert stage.paths["native"] == ram["native"]
+        assert stage.paths[vms[0].name] != ram[vms[0].name]
+        stage.abort()
 
 
 class TestLaunch:

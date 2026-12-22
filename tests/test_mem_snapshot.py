@@ -15,7 +15,7 @@ import pytest
 
 from ltvm_pkg import mem_snapshot as ms
 from ltvm_pkg import mem_snapshot_qmp as qmp
-from ltvm_pkg import vm_state
+from ltvm_pkg import vm_state, whpx_snapshot
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
@@ -286,6 +286,53 @@ class TestCreate:
         assert not ms.scope_dir(ms.CLUSTER, "co1").joinpath("mounted").exists()
         assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
 
+    @pytest.mark.parametrize(
+        ("step", "resumes"),
+        [("pause", False), ("root", True), ("save", True), ("finish", True)],
+    )
+    def test_a_failed_whpx_save_drops_its_staged_files(
+        self,
+        fake: FakeQmp,
+        monkeypatch: pytest.MonkeyPatch,
+        vmdir: Path,
+        step: str,
+        resumes: bool,
+    ) -> None:
+        events = []
+
+        class Stage:
+            def __init__(self, ram: dict[str, Path]) -> None:
+                self.paths = {n: vmdir / p.name for n, p in ram.items()}
+
+            def finish(self, timings: dict[str, float]) -> None:
+                assert fake.order()[-1] == "resume"
+                events.append("finish")
+                raise ms.SnapshotError("copy failed")
+
+            def abort(self) -> None:
+                events.append("abort")
+
+        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
+        monkeypatch.setattr(ms, "effective_of", lambda vm: {})
+        monkeypatch.setattr(ms, "unsupported", lambda vm: [])
+        monkeypatch.setattr(
+            ms, "scope_dir", lambda kind, name, backend="": vmdir / "scope"
+        )
+        monkeypatch.setattr(ms.whpx, "qemu_build_id", lambda: "id")
+        monkeypatch.setattr(whpx_snapshot, "bundle_problems", lambda b, i: [])
+        monkeypatch.setattr(
+            whpx_snapshot, "stage_save", lambda vms, ram, floor: Stage(ram)
+        )
+        if step != "finish":
+            fake.fail[step] = qmp.SnapshotQmpError({"co1-a": "broken"})
+        with pytest.raises(ms.SnapshotError, match="broken|copy failed"):
+            _snap([_vm("co1-a", backend="whpx")])
+        assert events[-1] == "abort"
+        assert ("finish" in events) == (step == "finish")
+        assert ("resume" in fake.order()) == resumes
+        assert ("root-delete" in fake.order()) == (step in ("save", "finish"))
+        assert list((vmdir / "scope").iterdir()) == []
+
     def test_a_failed_pause_leaves_nothing(self, fake: FakeQmp) -> None:
         fake.fail["pause"] = qmp.SnapshotQmpError({"co1-a": "no reply"})
         with pytest.raises(ms.SnapshotError, match="could not pause"):
@@ -466,7 +513,15 @@ class TestRestore:
             vm.name: SimpleNamespace(ram_dir=path)
             for vm, path in zip(vms, paths, strict=True)
         }
-        monkeypatch.setattr(ms, "_prepare_whpx_restore", lambda _: plans)
+        for vm in vms:
+            vm.backend = "whpx"
+        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
+        monkeypatch.setattr(ms, "restore_problems", lambda *a, **kw: [])
+        monkeypatch.setattr(whpx_snapshot, "restore_ready", lambda: None)
+        monkeypatch.setattr(whpx_snapshot, "_prepare_launches", lambda _: plans)
+        monkeypatch.setattr(
+            whpx_snapshot, "_needs_staging", lambda vm, path: False
+        )
         probes = []
 
         def usage(path: Path) -> Any:
