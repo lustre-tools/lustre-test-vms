@@ -2482,6 +2482,11 @@ of their suite can fork (`suite_plan.plan`'s `apart`, from
 `suite_fork.refused_tests`), unless the rest is under
 `APART_MIN_SECONDS`. A plan without forking does not separate them.
 
+Jobs of every suite share a template when their shape, mount environment
+and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the
+template's mount is auster's own, made before any suite runs, and the
+suite's setup, `MOUNT_2` and SLOW come from the forked job.
+
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own
 `staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and

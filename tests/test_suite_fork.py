@@ -339,7 +339,17 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
         suite_fork.staging_sources, "needs_refresh", lambda *a: False
     )
     spec, job = {"kind": "single"}, {"suite": "sanity"}
-    real = suite_fork.inputs({"lustre_tree": str(tree)}, spec, job, [], [])
+    cfg = {"lustre_tree": str(tree)}
+    real = suite_fork.inputs(cfg, spec, job, [], [])
+    # Jobs share a template whatever suite they run, but not a mount.
+    other = {"suite": "sanityn"}
+    assert real == suite_fork.inputs(cfg, {**spec, "slow": 1}, other, [], [])
+    for change in (
+        suite_fork.inputs(cfg, spec, {**job, "env": ["A=1"]}, [], []),
+        suite_fork.inputs({**cfg, "short_timeouts": True}, spec, job, [], []),
+        suite_fork.inputs(cfg, spec, job, ["--disk", "5G"], []),
+    ):
+        assert real != change
     linked = suite_fork.inputs({"lustre_tree": str(symlink)}, spec, job, [], [])
     assert linked["staging"] == real["staging"]
     assert not suite_fork.stale(real)
@@ -1148,6 +1158,34 @@ def test_a_message_that_names_a_power_operation_is_not_one(
     job = {"suite": "sanity", "tests": ["1"]}
     found = suite_fork.job_problem({}, {"kind": "single"}, job, str(tmp_path))
     assert bool(found) is refused
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_suites_on_one_shape_are_one_group(tmp_path):
+    for suite in ("sanity", "sanityn"):
+        _suite(tmp_path, suite, "test_1() { true; }\n")
+    shapes = {
+        "single": {"kind": "single", "slow": 0},
+        "slow": {"kind": "single", "slow": 1},
+        "disk5g": {"kind": "single", "slow": 0, "disk": "5G"},
+    }
+    jobs = [
+        {"suite": suite, "shape": shape, "env": env, "tests": ["1"]}
+        for suite, shape, env in (
+            ("sanity", "single", []),
+            ("sanityn", "single", []),
+            ("sanity", "slow", []),
+            ("sanity", "disk5g", []),
+            ("sanity", "single", ["SHARED_KEY=true"]),
+        )
+    ]
+    for job in jobs:
+        job["state"] = "pending"
+    cfg = {"fork": True, "lustre_tree": str(tmp_path), "shapes": shapes}
+    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    first, *others = [job["fork_group"] for job in jobs]
+    assert others[:2] == [first, first]
+    assert len({first, *others}) == 3
 
 
 @pytest.mark.usefixtures("x86_host")

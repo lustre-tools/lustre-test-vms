@@ -770,7 +770,9 @@ class Ops:
                 run_id,
                 job["suite"],
                 env=env,
-                slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                # Jobs of any suite and either SLOW start from a template.
+                slow=not fresh
+                and bool(self.cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(self.cfg.get("short_timeouts")),
                 keep_mounted=True,
                 mount_only=True,
@@ -7706,10 +7708,7 @@ def plan_forks(
             job["fork_reason"] = reason
             ordinary.append(reason)
         else:
-            job["fork_group"] = json.dumps(
-                [spec, job["suite"], suite_fork.mount_env(spec, job)],
-                sort_keys=True,
-            )
+            job["fork_group"] = suite_fork.group(spec, job)
     if ordinary:
         reasons = ", ".join(sorted(set(ordinary)))
         return (

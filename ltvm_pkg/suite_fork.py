@@ -328,6 +328,12 @@ def artifacts(
     return target, variant, arts
 
 
+def group(spec: dict[str, Any], job: dict[str, Any]) -> str:
+    """The jobs of one queue with the same *inputs* have the same group."""
+    machine = {k: v for k, v in spec.items() if k != "slow"}
+    return json.dumps([machine, mount_env(spec, job)], sort_keys=True)
+
+
 def inputs(
     cfg: dict[str, Any],
     spec: dict[str, Any],
@@ -336,7 +342,9 @@ def inputs(
     deploy: list[list[str]],
     checked: dict[Any, list[Any]] | None = None,
 ) -> dict[str, Any]:
-    """What decides a template's content.  *checked* shares the staging
+    """What decides a template's content.  Not the suite or SLOW: auster
+    formats and mounts by itself, before it runs any suite, and only the
+    suites and their subtest filter read SLOW.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
     target, variant, arts = artifacts(cfg, spec)
@@ -363,8 +371,6 @@ def inputs(
         "machine": qemu_machine_for_arch(arts.arch),
         "backend": "ldiskfs",
         "mount": mount_env(spec, job),
-        "suite": job["suite"],
-        "slow": bool(cfg.get("slow") or spec.get("slow")),
         "short_timeouts": bool(cfg.get("short_timeouts")),
         "staging": staging,
     }
