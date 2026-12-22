@@ -159,6 +159,56 @@ class TestShapes:
         with pytest.raises(ss.ShapeError):
             ss.parse("single:disk=big", CFG)
 
+    @pytest.mark.parametrize("kind", ["single", "cluster"])
+    @pytest.mark.parametrize(
+        "size",
+        ["3000", "1T", "200G", "101G", "4096K", "1M", "0G"]
+        + ["64M", "100G", "3g"],
+    )
+    def test_a_shape_takes_the_disk_sizes_create_takes(
+        self, kind: str, size: str
+    ) -> None:
+        from ltvm_pkg import disk_floor, vm_commands
+
+        try:
+            want = vm_commands._parse_disk_size(size)
+        except SystemExit:
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.parse(f"{kind}:disk={size}", CFG)
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.shapes_from_args([], {**CFG, "disk_size": size})
+            return
+        shape = ss.parse(f"{kind}:disk={size}", CFG)
+        assert ss._disk_bytes(shape["disk"]) == want
+        assert disk_floor.disk_size(shape) == want
+
+    def test_resuming_a_queue_with_a_refused_disk_size_says_so(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(sq, "_run", lambda q, held: 0)
+        shapes = ss.shapes_from_args([], CFG)
+        shapes["old"] = {**shapes["single"], "disk": "3000"}
+        shapes["unused"] = {**shapes["single"], "disk": "1T"}
+        job = _cjob("a", ["1"], 60, "old")
+        state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
+        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(
+                _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
+            )
+        err = capsys.readouterr().err
+        assert "'old'" in err and "not 3000" in err
+        with pytest.raises(ss.ShapeError):
+            ss._disk_bytes("3000")
+
+    def test_a_disk_need_wants_a_suffix(self) -> None:
+        assert ss.parse_need("disk>=5G") == [("disk", ">=", "5G")]
+        with pytest.raises(ss.ShapeError):
+            ss.parse_need("disk>=3000")
+
     def test_slow_and_nics_key_their_own_timings(self) -> None:
         s = ss.parse("single:slow=1,nics=2", CFG)
         assert ss.tag(s, CFG) == "single:nics=2,slow=1"
