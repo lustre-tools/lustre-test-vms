@@ -4871,10 +4871,11 @@ def _check_host_setup_version(fix: bool) -> tuple[int, int]:
     if not rep["stale"]:
         return 0, 0
     if not hsv.is_installed_copy():
+        sudo = "" if is_macos() else "sudo "
         print(
             f"note: host setup is behind this checkout, but the installed "
             f"ltvm is {hsv.installed_script() or 'none'}, so doctor leaves "
-            f"it (to install this one: {hsv.this_script()} install)"
+            f"it (to install this one: {sudo}{hsv.this_script()} install)"
         )
         return 0, 0
     print(f"host setup is behind this ltvm: run {hsv.install_command()}")

@@ -492,6 +492,23 @@ class TestInstalledCopy:
         assert "so doctor leaves it" in out
         assert str(hsv.this_script()) in out
 
+    @pytest.mark.parametrize(("macos", "sudo"), [(False, "sudo "), (True, "")])
+    def test_doctor_names_the_command_that_installs_this_one(
+        self,
+        record: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        macos: bool,
+        sudo: str,
+    ) -> None:
+        """Install needs root on Linux and refuses it on macOS."""
+        _launcher(tmp_path, monkeypatch, tmp_path / "main" / "ltvm")
+        monkeypatch.setattr(vm_commands, "is_macos", lambda: macos)
+        vm_commands._check_host_setup_version(fix=False)
+        out = capsys.readouterr().out
+        assert f"install this one: {sudo}{hsv.this_script()} install)" in out
+
     def test_no_notice_from_other_checkout(
         self,
         record: Path,
