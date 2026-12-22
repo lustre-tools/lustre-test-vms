@@ -80,8 +80,9 @@ path does, through one helper (`update_check.run_install`: a new
 process on the current interpreter; sudo on Linux unless already root;
 on macOS as the user, dropping from `SUDO_UID` under `sudo ltvm
 update`).  It skips install when nothing was pulled and the host setup
-is current; `--no-install` skips it always, and a failed install fails
-the update.
+is current, or when this checkout is not the installed one, which it
+names; `--no-install` skips it always, and a failed install fails the
+update.
 
 **Adding or changing an install step means bumping
 `HOST_SETUP_VERSION`** in
