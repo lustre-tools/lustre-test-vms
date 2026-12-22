@@ -202,6 +202,27 @@ def disk_size(spec: dict[str, Any]) -> int:
         return CREATE_DISK
 
 
+def _option_values(
+    spec: dict[str, Any], cfg: dict[str, Any], flag: str
+) -> list[str]:
+    """The values of create option *flag* a queue passes for *spec*."""
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    return [
+        arg.partition("=")[2] if "=" in arg else opts[i + 1]
+        for i, arg in enumerate(opts)
+        if arg.startswith(flag + "=") or (arg == flag and i + 1 < len(opts))
+    ]
+
+
+def nvme_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
+    """The size of the --nvme disks a machine of shape *spec* gets."""
+    nodes = len(suite_shape.node_names("x", spec))
+    return nodes * sum(
+        parse_size(size) for size in _option_values(spec, cfg, "--nvme")
+    )
+
+
 @dataclass(frozen=True)
 class Growth:
     """What a machine is expected to hold once its jobs have run: its
@@ -227,17 +248,9 @@ class Growth:
         from .vm_state import ROOT_SIZE_BYTES
 
         cluster = spec["kind"] == suite_shape.CLUSTER
-        opts = (
-            cfg.get("cluster_create_opts" if cluster else "create_opts") or []
-        )
 
         def values(flag: str) -> list[str]:
-            return [
-                arg.partition("=")[2] if "=" in arg else opts[i + 1]
-                for i, arg in enumerate(opts)
-                if arg.startswith(flag + "=")
-                or (arg == flag and i + 1 < len(opts))
-            ]
+            return _option_values(spec, cfg, flag)
 
         nodes = len(suite_shape.node_names("x", spec))
         root_args = values("--root-size")
@@ -258,12 +271,11 @@ class Growth:
             disks = int((values("--mdt-disks") or [str(mdt)])[-1]) + int(
                 (values("--ost-disks") or [str(ost)])[-1]
             )
-        nvme = sum(parse_size(size) for size in values("--nvme"))
         # The queue's internal snapshot can pin a second copy of the root.
         root_copies = 2 if suite_shape.uses_snapshots(cfg, spec) else 1
         return cls(
             nodes * root_copies * (root + root // 64 + 16 * MIB),
-            disks * size + nodes * nvme,
+            disks * size + nvme_bytes(spec, cfg),
         )
 
 

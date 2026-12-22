@@ -38,11 +38,11 @@ class TestNetdev:
     def test_own_tap(self) -> None:
         assert (
             qemu_run.bridge_netdev("net0", "tap0", None, True)
-            == "tap,id=net0,ifname=tap0,script=no,downscript=no,vhost=on"
+            == "tap,id=net0,ifname=tap0,script=,downscript=,vhost=on"
         )
         assert (
             qemu_run.bridge_netdev("net0", "tap0", None, False)
-            == "tap,id=net0,ifname=tap0,script=no,downscript=no"
+            == "tap,id=net0,ifname=tap0,script=,downscript="
         )
 
 

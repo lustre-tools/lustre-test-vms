@@ -124,12 +124,30 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     """What the host's settings, not the .info, put on the QEMU command
     line in ways a migration stream depends on."""
     from . import page_reporting
-    from .vm_state import qemu_machine_for_arch
+    from .qemu_run import bound_node, machine_for
 
-    return {
-        "machine": qemu_machine_for_arch(vm.arch or "x86_64"),
+    out = {
+        "machine": machine_for(vm),
         "page_reporting": page_reporting.wanted(vm),
     }
+    if vm.host_node >= 0:
+        # QEMU names the RAM differently when it binds it to a node.
+        out["bound_node"] = bound_node(vm, qemu_binary_for_arch(vm.arch))
+    return out
+
+
+def _runs_recorded_machine(vm: VMInfo) -> bool:
+    """Whether *vm*'s QEMU was started with its recorded machine type.
+    An ltvm from before the record ignores it."""
+    from .qemu_run import machine_for
+
+    try:
+        argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
+        value = argv[argv.index(b"-machine") + 1].decode()
+    except (OSError, ValueError, IndexError):
+        return False
+    want = machine_for(vm)
+    return value == want or value.startswith(want + ",")
 
 
 def config_changes(saved: dict[str, Any], vm: VMInfo) -> list[str]:
@@ -178,8 +196,13 @@ def unsupported(vm: VMInfo) -> list[str]:
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
     if passthrough:
         why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
-    if vm.nvme_sizes or vm.ost_pi:
-        why.append("local NVMe disks (QEMU's NVMe device cannot migrate)")
+    if vm.ost_pi:
+        why.append(
+            "--ost-pi (QEMU saves an NVMe disk only without a namespace "
+            "device of its own)"
+        )
+    if vm.nvme_sizes and _version(qemu_build(vm.arch)) < NVME_SAVE_QEMU:
+        why.append("local NVMe disks (QEMU before 11.1 cannot save them)")
     return why
 
 
@@ -261,9 +284,8 @@ def data_disks(vms: list[VMInfo]) -> list[tuple[str, Path]]:
     seen: set[Path] = set()
     out = []
     for vm in vms:
-        if vm.disks_from:
-            continue
-        for path in vm.disk_paths():
+        own = [] if vm.disks_from else vm.disk_paths()
+        for path in own + vm.nvme_paths():
             if path not in seen:
                 seen.add(path)
                 out.append((vm.name, path))
@@ -392,8 +414,8 @@ def _space_problem(
 
 def qemu_build(arch: str) -> str:
     """The first line of ``qemu-system-ARCH --version``: a restore needs
-    the QEMU that saved the snapshot, whose machine type is unversioned
-    on ltvm's command line."""
+    the QEMU that saved the snapshot, or a newer one when the VM records
+    its machine type (_qemu_problem)."""
     binary = qemu_binary_for_arch(arch or "x86_64")
     try:
         r = subprocess.run(
@@ -414,15 +436,56 @@ def _qemu_builds(vms: list[VMInfo]) -> dict[str, str]:
 
 
 _VERSION_RE = re.compile(r"version (\d+)\.(\d+)\.(\d+)")
+# The first QEMU whose NVMe device can be saved.
+NVME_SAVE_QEMU = (11, 1, 0)
+
+
+def _version(build: str) -> tuple[int, ...]:
+    """The version in a ``--version`` line; () when there is none."""
+    m = _VERSION_RE.search(build)
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def _qemu_problem(built: str, running: str, vms: list[VMInfo]) -> str | None:
+    """Why QEMU *running* cannot load what *built* saved of *vms*.
+
+    A versioned machine type means the same devices in every later QEMU
+    that still has it.
+    """
+    from .qemu_run import machine_types
+
+    if running == built:
+        return None
+    changed = f"QEMU changed since the snapshot: {built!r} -> {running!r}"
+    plain = [vm.name for vm in vms if not vm.machine]
+    if plain:
+        return (
+            f"{changed} ({', '.join(plain)} made before ltvm recorded the "
+            f"machine type)"
+        )
+    was, now = _version(built), _version(running)
+    if not was or not now or now < was:
+        return f"{changed}; only the same QEMU or a newer one can load it"
+    for vm in vms:
+        if vm.machine not in machine_types(qemu_binary_for_arch(vm.arch)):
+            return f"{changed}, which has no machine type {vm.machine}"
+    return None
 
 
 def _version_problems(vms: list[VMInfo]) -> list[str]:
-    """A node whose QEMU is older than the installed one cannot be
-    restored by the installed one: refuse it now rather than then."""
+    """A node whose own QEMU saves what the installed one cannot load:
+    refuse it now rather than at the restore."""
     out = []
     for vm in vms:
-        m = _VERSION_RE.search(qemu_build(vm.arch))
-        if not m:
+        if vm.machine and not _runs_recorded_machine(vm):
+            out.append(
+                f"{vm.name}: its QEMU was not started with machine type "
+                f"{vm.machine} (an older ltvm started it?); stop and start "
+                f"it first"
+            )
+            continue
+        installed = _version(qemu_build(vm.arch))
+        if not installed:
             continue
         try:
             v = qmp.default_qmp(vm, "query-version")["qemu"]
@@ -430,10 +493,18 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
             out.append(f"{vm.name}: cannot ask its QEMU's version: {e}")
             continue
         running = (v.get("major"), v.get("minor"), v.get("micro"))
-        if running != tuple(int(x) for x in m.groups()):
+        if vm.nvme_sizes and running < NVME_SAVE_QEMU:
+            out.append(
+                f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, which "
+                f"cannot save local NVMe disks; stop and start it first"
+            )
+        elif running > installed or (
+            running != installed and (not vm.machine or vm.host_node >= 0)
+        ):
             out.append(
                 f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, but "
-                f"{m.group(0)} is installed; stop and start it first"
+                f"version {'.'.join(map(str, installed))} is installed; "
+                f"stop and start it first"
             )
     return out
 
@@ -775,11 +846,11 @@ def restore_problems(
                 f"the snapshot wrote {disk['bytes']}"
             )
     for arch, built in (manifest.get("qemu") or {}).items():
-        running = qemu_build(arch)
-        if running != built:
-            out.append(
-                f"QEMU changed since the snapshot: {built!r} -> {running!r}"
-            )
+        why = _qemu_problem(
+            built, qemu_build(arch), [vm for vm in vms if vm.arch == arch]
+        )
+        if why:
+            out.append(why)
     out += [f"{vm.name}: {why}" for vm in vms for why in unsupported(vm)]
     return out
 

@@ -1333,6 +1333,86 @@ def ksmtuned_visible(qemu_bin: str, kvm: bool) -> list[str]:
     return ["bash", "-c", 'exec -a "${0##*/}" "$0" "$@"', qemu_bin]
 
 
+_MACHINE_RE = re.compile(r"^(?:pc-q35|virt)-(\d+)\.(\d+)$")
+
+
+@functools.cache
+def machine_types(qemu_bin: str) -> dict[str, bool]:
+    """The machine types *qemu_bin* has, and whether each is current
+    (not deprecated)."""
+    try:
+        r = subprocess.run(
+            [qemu_bin, "-machine", "help"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return {
+        line.split()[0]: "(deprecated)" not in line
+        for line in r.stdout.splitlines()[1:]
+        if line.strip()
+    }
+
+
+def newest_machine(arch: str) -> str:
+    """The newest upstream machine type of the installed QEMU, such as
+    pc-q35-11.2, or "" when it has none.
+
+    A distro's own alias (Ubuntu's pc-q35-noble) is passed over: no other
+    QEMU has it.
+    """
+    prefix = "virt-" if arch == "aarch64" else "pc-q35-"
+    found = [
+        (int(m[1]), int(m[2]), name)
+        for name, current in machine_types(qemu_binary_for_arch(arch)).items()
+        if current
+        and name.startswith(prefix)
+        and (m := _MACHINE_RE.match(name))
+    ]
+    return max(found)[2] if found else ""
+
+
+def bound_node(vm: VMInfo, qemu_bin: str) -> int:
+    """The host node QEMU itself binds *vm*'s RAM to, or -1."""
+    bind = vm.host_node >= 0 and qemu_binds_numa(qemu_bin)
+    return vm.host_node if bind else -1
+
+
+def machine_for(vm: VMInfo) -> str:
+    """The -machine value for *vm*, before the options its RAM adds."""
+    arch = vm.arch or "x86_64"
+    machine = qemu_machine_for_arch(arch)
+    if not vm.machine:
+        return machine
+    options = machine.partition(",")[2]
+    # The guest never uses the HPET, and QEMU 9.2 and later wake the host
+    # 1000 times a second to run it.
+    hpet = ",hpet=off" if arch == "x86_64" else ""
+    return f"{vm.machine},{options}{hpet}"
+
+
+def _settle_machine(vm: VMInfo, qemu_bin: str) -> None:
+    """Move a cold-starting *vm* to a machine type *qemu_bin* has, after
+    a change to an older QEMU or one that dropped the recorded type."""
+    types = machine_types(qemu_bin)
+    if not vm.machine or not types or vm.machine in types:
+        return
+    new = newest_machine(vm.arch or "x86_64")
+    if not new:
+        die(f"'{vm.name}' needs machine type {vm.machine}, not in {qemu_bin}")
+    print(
+        f"note: {qemu_bin} has no machine type {vm.machine}; "
+        f"'{vm.name}' now uses {new}, and its memory snapshots no longer "
+        f"restore",
+        file=sys.stderr,
+    )
+    vm.machine = new
+    vm._update_fields({"MACHINE": new})
+
+
 def qemu_binds_numa(qemu_bin: str) -> bool:
     """Whether *qemu_bin* can bind memory backends to host nodes.
 
@@ -1776,7 +1856,7 @@ def bridge_netdev(
         if vhost:
             return f"tap,id={netdev_id},helper={helper},br={BRIDGE}{on}"
         return f"bridge,id={netdev_id},br={BRIDGE},helper={helper}"
-    return f"tap,id={netdev_id},ifname={tap},script=no,downscript=no{on}"
+    return f"tap,id={netdev_id},ifname={tap},script=,downscript={on}"
 
 
 def _guest_scope(vm: VMInfo) -> list[str]:
@@ -2327,7 +2407,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
 
     arch = vm.arch
     qemu_bin = qemu_binary_for_arch(arch)
-    machine = qemu_machine_for_arch(arch)
+    if not incoming:
+        _settle_machine(vm, qemu_bin)
+    machine = machine_for(vm)
     accel_args = []
     if arch == "aarch64" and "accel=hvf" in machine:
         macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
@@ -2350,6 +2432,9 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     blk_driver = "virtio-blk-pci"
     net_driver = "virtio-net-pci"
     rng_driver = "virtio-rng-pci"
+    # The guest boots from -kernel, never from a NIC, and a boot ROM whose
+    # size differs between QEMU builds stops a memory snapshot loading.
+    nic_opts = ",romfile=" if vm.machine else ""
 
     # KVM allows -cpu host; TCG (cross-arch emulation) needs a real model.
     #
@@ -2376,9 +2461,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     else:
         cpu_model = "Nehalem"
 
-    bind_node = (
-        vm.host_node if vm.host_node >= 0 and qemu_binds_numa(qemu_bin) else -1
-    )
+    bind_node = bound_node(vm, qemu_bin)
     if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
     if vm.fork_ram:
@@ -2409,7 +2492,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 "stream,id=forklan,addr.type=unix,server=off,addr.path="
                 + vm.fork_network.replace(",", ",,"),
                 "-device",
-                f"{net_driver},netdev=forklan,mac={vm.mac}"
+                f"{net_driver},netdev=forklan,mac={vm.mac}{nic_opts}"
                 + speed_device_opts(vm.eth0_speed),
             ]
     elif macos:
@@ -2462,7 +2545,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         "-netdev",
         netdev,
         "-device",
-        f"{net_driver},netdev=net0,mac={boot_mac}"
+        f"{net_driver},netdev=net0,mac={boot_mac}{nic_opts}"
         + ("" if vm.fork_network else speed_device_opts(vm.eth0_speed)),
         *network_args,
         "-daemonize",
@@ -2523,7 +2606,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 "-netdev",
                 _netdev_arg,
                 "-device",
-                f"{net_driver},netdev={_netdev_id},mac={_mac}"
+                f"{net_driver},netdev={_netdev_id},mac={_mac}{nic_opts}"
                 + speed_device_opts(_nic.speed),
             ]
         elif _base_type in ("shmnet", "shmrdma"):
@@ -2547,7 +2630,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 f"vhost-user,id={_netdev_id},chardev=char{_netdev_id}{_mq}",
                 "-device",
                 f"{net_driver},netdev={_netdev_id},mac={_mac},mrg_rxbuf=on"
-                f"{_dev_mq}{_tso}",
+                f"{_dev_mq}{_tso}{nic_opts}",
             ]
             if _base_type == "shmrdma":
                 # The RDMA device bound to this NIC: the guest driver

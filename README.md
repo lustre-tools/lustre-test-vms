@@ -681,8 +681,8 @@ two node cluster on QEMU 8.2), against about 70 s for a cleanup and
 setup.  A snapshot can be restored any number of times, so take one
 after `cluster deploy --mount` and restore it before each run.
 `ltvm vm snapshot NAME TAG --memory` does the same for a single VM.
-VMs with shmrdma, shmnet, p2pmem, passthrough or NVMe devices are
-refused.  Design, clocks, limits and timings:
+VMs with shmrdma, shmnet, p2pmem, passthrough or `--ost-pi` devices are
+refused, and `--nvme` disks need QEMU 11.1 or later.  Design, clocks, limits and timings:
 [docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md).
 
 ### Host memory

@@ -33,9 +33,10 @@ or `--no-update`, the QEMU offer gives the manual command.
 A QEMU upgrade activates a separate installation for future launches, so
 guests that are already running keep their current QEMU. On their next
 start they use the new QEMU and boot from their existing disks. Memory
-snapshots require the QEMU build
-that saved them. Restore with the old installation or cold boot and
-create a new memory snapshot. For a private installation,
+snapshots of a VM that records its machine type (`MACHINE=` in its
+`.info`, set by `ltvm create`) restore on the new QEMU. Those of a VM
+made before ltvm recorded it require the QEMU build that saved them:
+restore with the old installation, or cold boot and take a new one. For a private installation,
 run `LTVM_QEMU_PREFIX=/your/qemu/prefix ./ltvm install --qemu` and set the
 same prefix when running ltvm. The directory must be writable, and the
 host must already have the package's runtime libraries.

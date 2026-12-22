@@ -253,6 +253,14 @@ def _block_guest_launches(
 
 
 @pytest.fixture(autouse=True)
+def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create records the installed QEMU's machine type: no test may
+    depend on which QEMU the machine it runs on has."""
+    monkeypatch.setattr("ltvm_pkg.qemu_run.newest_machine", _returns(""))
+    monkeypatch.setattr("ltvm_pkg.vm_commands.newest_machine", _returns(""))
+
+
+@pytest.fixture(autouse=True)
 def _restore_umask() -> object:
     """Contain the group umask used by artifact-writing commands."""
     old = os.umask(0o022)

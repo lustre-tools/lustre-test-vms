@@ -519,7 +519,7 @@ class TestHelperLaunch:
         h = self._launch(vm, _ready())
         assert h.qemu_args is not None
         assert h.qemu_args[0] == "sudo"
-        assert "tap,id=net0,ifname=tap-co1-pt,script=no,downscript=no" in (
+        assert "tap,id=net0,ifname=tap-co1-pt,script=,downscript=" in (
             h.qemu_args
         )
 
