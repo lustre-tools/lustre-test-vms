@@ -475,10 +475,14 @@ def _qemu_problem(built: str, running: str, vms: list[VMInfo]) -> str | None:
     return None
 
 
-def _version_problems(vms: list[VMInfo]) -> list[str]:
+def _version_problems(
+    vms: list[VMInfo], builds: dict[str, str] | None = None
+) -> list[str]:
     """A node whose own QEMU saves what the installed one cannot load:
     refuse it now rather than at the restore."""
     out = []
+    if builds is None:
+        builds = _qemu_builds(vms)
     for vm in vms:
         if vm.machine and not _runs_recorded_machine(vm):
             out.append(
@@ -487,7 +491,7 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
                 f"it first"
             )
             continue
-        installed = _version(qemu_build(vm.arch))
+        installed = _version(builds[vm.arch])
         if not installed:
             continue
         try:
@@ -587,11 +591,25 @@ def create(
     space = _space_problem(kind, name, vms, floor)
     if space:
         raise SnapshotError(space)
-    versions = _version_problems(vms)
-    if versions:
-        raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
     with _locked(vms):
-        return _create(kind, name, vms, tag, final, cluster, log)
+        if final.exists():
+            raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
+        effective = {vm.name: effective_of(vm) for vm in vms}
+        builds = _qemu_builds(vms)
+        versions = _version_problems(vms, builds)
+        if versions:
+            raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
+        return _create(
+            kind,
+            name,
+            vms,
+            tag,
+            final,
+            cluster,
+            log,
+            effective,
+            builds,
+        )
 
 
 def _create(
@@ -602,6 +620,8 @@ def _create(
     final: Path,
     cluster: ClusterInfo | None,
     log: Callable[[str], None],
+    effective: dict[str, dict[str, Any]],
+    builds: dict[str, str],
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -676,7 +696,7 @@ def _create(
         "tag": tag,
         "created": int(time.time()),
         "mapped_ram": mapped,
-        "qemu": _qemu_builds(vms),
+        "qemu": builds,
         "root_id": root_id,
         "root_snapshot": qmp.root_snapshot_name(root_id),
         "nodes": {
@@ -684,7 +704,7 @@ def _create(
                 "ram": ram[vm.name].name,
                 "ram_bytes": sizes.get(vm.name, 0),
                 "config": config_of(vm),
-                "effective": effective_of(vm),
+                "effective": effective[vm.name],
                 "deploy": {k: getattr(vm, k) for k in _DEPLOY},
             }
             for vm in vms
