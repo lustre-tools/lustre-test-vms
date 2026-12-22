@@ -975,7 +975,7 @@ person's `ltvm create`, as under the reserved count.
 New `ltvm suite queue` runs use mounted templates for eligible single-VM
 and cluster ldiskfs jobs. The queue checks the selected QEMU for KVM,
 private RAM, device migration, private networking, and the private
-page reporting patch. The ltvm Linux QEMU 11.2.0-1 package provides
+page reporting patch. The ltvm Linux QEMU package provides
 these capabilities. Each fork gets private disk overlays, private RAM
 writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then

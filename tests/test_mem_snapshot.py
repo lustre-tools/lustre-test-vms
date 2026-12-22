@@ -341,6 +341,35 @@ def test_a_host_node_binding_must_match(
     assert "bound_node" not in ms.effective_of(vm)
 
 
+@pytest.mark.parametrize("ran_bound", [True, False])
+@pytest.mark.parametrize("binds", [True, False])
+def test_a_vm_whose_qemu_binds_otherwise_is_not_saved(
+    monkeypatch: pytest.MonkeyPatch, ran_bound: bool, binds: bool
+) -> None:
+    """The RAM's name in the stream follows the binding, and a rebuilt
+    package of the same QEMU version may bind where the last did not."""
+    vm = VMInfo(name="co1-a", ip="", pid=7, machine="pc-q35-11.2", host_node=0)
+    vm.kdump = True
+    monkeypatch.setattr("ltvm_pkg.qemu_run.qemu_binds_numa", lambda _b: binds)
+    ram = "memory-backend-ram,id=ram0,size=1M" + (
+        ",host-nodes=0,policy=bind" if ran_bound else ""
+    )
+    argv = ["qemu", "-machine", qemu_run.machine_for(vm), "-object", ram]
+    monkeypatch.setattr(
+        ms.Path, "read_bytes", lambda _p: "\0".join(argv).encode()
+    )
+    monkeypatch.setattr(
+        ms.qmp,
+        "default_qmp",
+        lambda *_a: {"qemu": {"major": 11, "minor": 2, "micro": 0}},
+    )
+    build = {vm.arch: "QEMU emulator version 11.2.0 (ltvm-11.2.0-2)"}
+    got = ms._version_problems([vm], {vm.name: ms.effective_of(vm)}, build)
+    assert len(got) == (ran_bound != binds)
+    if got:
+        assert "stop and start it first" in got[0]
+
+
 def test_a_vm_an_older_ltvm_started_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

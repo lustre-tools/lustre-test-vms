@@ -2500,6 +2500,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "libfdt1",
                         "libcap-ng0",
                         "libslirp0",
+                        "libnuma1",
                         no_recommends=True,
                     )
                 else:
@@ -2510,6 +2511,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "libfdt",
                         "libcap-ng",
                         "libslirp",
+                        "numactl-libs",
                         no_recommends=True,
                     )
             _validate_linux_qemu(stage)

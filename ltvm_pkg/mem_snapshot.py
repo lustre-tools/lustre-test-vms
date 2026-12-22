@@ -176,15 +176,27 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     return out
 
 
+def _argv(vm: VMInfo) -> list[bytes]:
+    try:
+        return Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
+def _runs_bound(vm: VMInfo) -> bool:
+    """Whether *vm*'s own QEMU binds its RAM to a host node."""
+    return any(b",host-nodes=" in arg for arg in _argv(vm))
+
+
 def _runs_recorded_machine(vm: VMInfo) -> bool:
     """Whether *vm*'s QEMU was started with its recorded machine type.
     An ltvm from before the record ignores it."""
     from .qemu_run import machine_for
 
     try:
-        argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
+        argv = _argv(vm)
         value = argv[argv.index(b"-machine") + 1].decode()
-    except (OSError, ValueError, IndexError):
+    except (ValueError, IndexError):
         return False
     want = machine_for(vm)
     return value == want or value.startswith(want + ",")
@@ -605,6 +617,15 @@ def _version_problems(
                 f"it first"
             )
             continue
+        if vm.host_node >= 0 and _runs_bound(vm) != (
+            effective[vm.name]["bound_node"] >= 0
+        ):
+            out.append(
+                f"{vm.name}: the installed QEMU binds its memory to host "
+                f"node {vm.host_node} differently from the one it runs on; "
+                f"stop and start it first"
+            )
+            continue
         installed = _version(builds[vm.arch])
         if not installed:
             continue
@@ -619,9 +640,7 @@ def _version_problems(
                 f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, which "
                 f"cannot save local NVMe disks; stop and start it first"
             )
-        elif running > installed or (
-            running != installed and (not vm.machine or vm.host_node >= 0)
-        ):
+        elif running > installed or (running != installed and not vm.machine):
             out.append(
                 f"{vm.name}: runs QEMU {'.'.join(map(str, running))}, but "
                 f"version {'.'.join(map(str, installed))} is installed; "

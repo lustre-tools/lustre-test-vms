@@ -25,7 +25,7 @@
 # The outer VM downloads its packages and QEMU.  To run offline, set
 # INNER_RPM_DIR to a directory with the RPMs of sshpass, python3.11,
 # python3.11-pyyaml, dnsmasq and QEMU's libraries (glib2, pixman, libfdt,
-# libcap-ng) and their dependencies, and INNER_QEMU_TARBALL to a packaged
+# libcap-ng, libslirp, numactl-libs) and their dependencies, and INNER_QEMU_TARBALL to a packaged
 # Linux QEMU for the outer VM's distro (qemu-<version>-<distro>-x86_64.tar.gz).
 #
 # Exit 0 on full pass; non-zero with "FAIL: <what>" on any assertion.
