@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import priv
+from .artifact_lock import uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
 from .podman_gc import Superseded, final_image_tag, remove_tag
@@ -963,6 +964,7 @@ def build_image_base(target_config: TargetConfig) -> str:
     return tag
 
 
+@uses_artifacts("target_config")
 def build_image(
     target_config: TargetConfig,
     force: bool = False,

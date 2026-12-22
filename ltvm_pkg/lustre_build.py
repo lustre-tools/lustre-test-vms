@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
+from .artifact_lock import uses_artifacts
 from .lustre_version import (
     check_configured,
     configure_is_stale,
@@ -784,6 +785,7 @@ def cross_host_tools_script(
     )
 
 
+@uses_artifacts("build_tree")
 def build_lustre(
     lustre_tree: str | Path,
     build_tree: str | Path,

@@ -195,12 +195,27 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
         return err
     assert image is not None
 
+    from ltvm_pkg import artifact_lock
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
     # write_manifest reads it too, but only after the build.
     try:
         read_manifest()
     except LocalInstallError as e:
         return _error(str(e), use_json)
 
+    # To the end: what it unpacks can be a ZFS from the artifacts.
+    with artifact_lock.using(ARTIFACTS_DIR / image.target / image.arch):
+        return _build_and_install(args, image, evidence, lustre_tree, use_json)
+
+
+def _build_and_install(
+    args: argparse.Namespace,
+    image: LocalImage,
+    evidence: str,
+    lustre_tree: Path,
+    use_json: bool,
+) -> int:
     if not use_json:
         print(f"  ltvm machine: {evidence}")
         print(f"  Lustre tree:  {lustre_tree}")

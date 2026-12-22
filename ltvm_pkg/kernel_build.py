@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, kernel_store
+from .artifact_lock import uses_artifacts
 from .cross_compile import host_podman_platform
 from .lustre_build import elf_build_id
 from .lustre_tree import kp_configs, kp_patches, kp_series, kp_targets
@@ -1101,6 +1102,7 @@ def _stage_config_inputs(target_config: TargetConfig, staging: Path) -> None:
 # ------------------------------------------------------------------
 
 
+@uses_artifacts("target_config")
 def build_kernel(
     target_config: TargetConfig,
     lustre_tree: str | Path | None,

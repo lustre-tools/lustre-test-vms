@@ -905,8 +905,8 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
     """Hold off other fetches of this target and arch.
 
     Its kernels and variants share directories, so one lock covers them
-    all.  Only fetch takes it: a build, a deploy or a publish that uses
-    the artifacts meanwhile is not held off.
+    all.  Only fetch takes it, for the whole download; what builds or
+    deploys meanwhile is held off by artifact_lock, for the install only.
     """
     from ltvm_pkg.lustre_build import _open_staging_lock
     from ltvm_pkg.release_package import remove_stale_staging
@@ -1295,9 +1295,15 @@ def _fetch(args: argparse.Namespace) -> int:
     if missing or not replace:
         tag_file.unlink(missing_ok=True)
 
+    import shutil as _shutil
+
+    aside: list[Path] = []
+
     def clear() -> None:
         """Remove what --replace replaces: called by fetch_target once
-        the new release is unpacked and ready to move in.
+        the new release is unpacked and ready to move in.  It holds the
+        artifacts' lock, so this only renames (*aside*), and what that
+        leaves is deleted when it has let go.
 
         Clears this kernel's artifacts so a partial or mismatched prior
         fetch doesn't leave stale files behind the new extraction.
@@ -1324,13 +1330,17 @@ def _fetch(args: argparse.Namespace) -> int:
         for f in stale_tags:
             f.unlink(missing_ok=True)
 
-        import shutil as _shutil
+        from ltvm_pkg.release_package import set_aside
 
         for victim in _replace_scope(target, arch, fetch_kver, variant):
             if victim.exists():
                 if not use_json:
                     print(f"  Removing existing {victim}...")
-                _shutil.rmtree(victim)
+                old = set_aside(victim, target, arch, tag_root)
+                if old == victim:
+                    _shutil.rmtree(victim)
+                else:
+                    aside.append(old)
 
     if not use_json:
         print(f"Fetching {target}...")
@@ -1365,6 +1375,9 @@ def _fetch(args: argparse.Namespace) -> int:
                 # propagate so they surface with a traceback.
                 pass
         return _error(f"Fetch failed: {e}", use_json)
+    finally:
+        for old in aside:
+            _shutil.rmtree(old, ignore_errors=True)
 
     result = {"target": target, "path": str(target_dir)}
     _output(result, use_json)
@@ -2161,6 +2174,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
     _publish_refusal and _publish_input_mismatches say what is refused.
     The manifest is uploaded alongside so ``fetch`` can verify.
     """
+    with contextlib.ExitStack() as held:
+        return _publish(args, held)
+
+
+def _publish(args: argparse.Namespace, held: contextlib.ExitStack) -> int:
+    """cmd_publish.  *held* gets the artifacts' lock, from the check of
+    their inputs until they are packed."""
     import ltvm_pkg.cli as _cli
 
     use_json = args.json
@@ -2199,6 +2219,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
             use_json,
             hint="drop one of them",
         )
+    if not dry_run:
+        from ltvm_pkg.artifact_lock import using
+
+        held.enter_context(using(tc.output_dir))
     # The kernel being published, as package_target will resolve it.
     try:
         pub_kernel, pub_kernel_dir = _resolve_kernel(
@@ -2431,6 +2455,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         )
     except Exception as e:
         return _error(f"Package failed: {e}", use_json)
+    held.close()  # an upload can take hours
 
     if no_upload:
         _output(

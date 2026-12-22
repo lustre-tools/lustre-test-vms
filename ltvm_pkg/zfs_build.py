@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from . import build_budget, build_timeout
+from .artifact_lock import uses_artifacts
 from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
@@ -703,6 +704,7 @@ def _chown_to_sudo_user(path: Path) -> None:
         pass
 
 
+@uses_artifacts("tc")
 def build_zfs(
     tc: TargetConfig,
     kernel: str | None = None,
