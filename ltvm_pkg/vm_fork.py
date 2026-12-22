@@ -56,6 +56,7 @@ behind_ns = int(sys.argv[1])
 ping_was = sys.argv[2]
 ping = Path('/sys/fs/lustre/ping_interval')
 floor = Path('/sys/module/ptlrpc/parameters/ldlm_enqueue_min')
+multiplier = ping.with_name('evict_multiplier')
 
 
 def restart_stats():
@@ -72,24 +73,31 @@ def restart_stats():
 
 def step():
     if behind_ns > 0:
-        now = time.time_ns()
-        time.clock_settime_ns(time.CLOCK_REALTIME, now + behind_ns)
+        # Python 3.6 has no clock_settime_ns.
+        time.clock_settime(time.CLOCK_REALTIME, time.time() + behind_ns / 1e9)
         restart_stats()
 
 
 if not ping_was:
+    # The server gives late clients three ping intervals before it evicts.
     step()
-elif not ping.with_name('evict_multiplier').exists():
+else:
     # Lustre keeps export deadlines in wall time, and the first request
-    # after a step can evict every other export. Have the pings that arrive
-    # before the step extend the deadlines past it.
-    was = floor.read_text()
-    floor.write_text(str(max(behind_ns, 0) // 10**9 + 1 + int(was)))
+    # after a step can evict every other export. Newer servers fix the
+    # deadline at each ping, so the pings must come before the step. With a
+    # multiplier they work it out at each check, so the pings must follow it.
+    at_check = multiplier.exists()
+    limit = multiplier if at_check else floor
+    was = limit.read_text()
+    limit.write_text(str(max(behind_ns, 0) // 10**9 + 1 + int(was)))
     try:
+        if at_check:
+            step()
         time.sleep(2.2)
-        step()
+        if not at_check:
+            step()
     finally:
-        floor.write_text(was)
+        limit.write_text(was)
 if ping_was:
     ping.write_text(ping_was)
 """.lstrip()

@@ -32,13 +32,16 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import kernel_store
+from . import artifact_lock, kernel_store
+from .artifact_lock import uses_artifacts
 from .meta_schema import require_kernel_meta
 from .paths import load_meta_safe
 
@@ -444,6 +447,26 @@ def remove_stale_staging(target: str, arch: str, arch_dir: Path) -> None:
         shutil.rmtree(left, ignore_errors=True)
 
 
+def set_aside(path: Path, target: str, arch: str, arch_dir: Path) -> Path:
+    """Rename the directory *path* out of the way.  Returns what to
+    delete, a temporary directory that remove_stale_staging() knows, or
+    *path* itself where it cannot be renamed."""
+    if path.is_symlink():
+        return path
+    parent = arch_dir
+    if path.stat().st_dev != arch_dir.stat().st_dev:
+        parent = arch_dir / path.relative_to(arch_dir).parts[0]
+    aside = Path(
+        tempfile.mkdtemp(prefix=staging_prefix(target, arch), dir=parent)
+    )
+    try:
+        path.rename(aside / path.name)
+    except OSError:
+        aside.rmdir()
+        return path
+    return aside
+
+
 def _staging_parent(arch_dir: Path, kind: str) -> Path:
     """Where to unpack an asset: *arch_dir*, unless the directory it goes
     to is on another file system."""
@@ -699,6 +722,14 @@ def loaded_image_ref(output: str) -> str | None:
     return ref.removeprefix("sha256:") or None
 
 
+def _load_timeout(archive: Path) -> float:
+    """Seconds to load *archive* in: ten minutes, and 5 MB/s."""
+    return 600 + _size_on_disk(archive) / 5_000_000
+
+
+_TAG_TIMEOUT = 120.0
+
+
 def load_container_archive(archive: Path, tag: str) -> str:
     """``podman load`` a build container archive and tag what it loads
     as ``tag``, the name every caller looks the container up by.
@@ -707,11 +738,35 @@ def load_container_archive(archive: Path, tag: str) -> str:
     carry no tag; older ones carry ``tag`` itself, and tagging them
     again changes nothing.  Raises RuntimeError on failure.
     """
+    ref = _podman_load(archive)
+    _podman_tag(ref, tag)
+    return ref
+
+
+def _names_its_image(archive: Path) -> bool:
+    """Whether loading *archive* moves a tag: one saved by name does.
+    True where that cannot be told."""
+    try:
+        with tarfile.open(archive, "r:") as t:
+            f = t.extractfile("manifest.json")
+            assert f is not None
+            return any(image.get("RepoTags") for image in json.load(f))
+    except Exception:  # noqa: BLE001 -- any other shape of archive
+        return True
+
+
+def _podman_load(archive: Path) -> str:
+    """Load *archive*; the image it held.  Raises RuntimeError."""
     try:
         load = subprocess.run(
             ["podman", "load", "-i", str(archive)],
             capture_output=True,
             text=True,
+            timeout=_load_timeout(archive),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"podman load of {archive.name} timed out after {e.timeout:.0f}s"
         )
     except FileNotFoundError:
         raise RuntimeError(
@@ -727,28 +782,41 @@ def load_container_archive(archive: Path, tag: str) -> str:
         raise RuntimeError(
             f"podman load of {archive} did not say which image it loaded"
         )
-    tagged = subprocess.run(
-        ["podman", "tag", ref, tag], capture_output=True, text=True
-    )
+    return ref
+
+
+def _podman_tag(ref: str, tag: str) -> None:
+    try:
+        tagged = subprocess.run(
+            ["podman", "tag", ref, tag],
+            capture_output=True,
+            text=True,
+            timeout=_TAG_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"podman tag {ref} {tag} timed out after {_TAG_TIMEOUT:.0f}s"
+        )
     if tagged.returncode != 0:
         raise RuntimeError(
             f"podman tag {ref} {tag} failed (rc={tagged.returncode}): "
             f"{tagged.stderr.strip()}"
         )
-    return ref
 
 
 def load_saved_container(tc: TargetConfig) -> bool:
     """Load a fetched or published build container into this user's store."""
     archive = tc.container_output_dir() / "image.tar"
-    if not archive.is_file():
-        return False
-    print(f"Loading build container from {archive}", file=sys.stderr)
-    try:
-        load_container_archive(archive, tc.container_tag)
-    except RuntimeError as e:
-        print(str(e), file=sys.stderr)
-        return False
+    # Or a fetch could tag its new container before this tags the old.
+    with artifact_lock.using(archive):
+        if not archive.is_file():
+            return False
+        print(f"Loading build container from {archive}", file=sys.stderr)
+        try:
+            load_container_archive(archive, tc.container_tag)
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return False
     return True
 
 
@@ -907,6 +975,7 @@ def _lustre_commit(lustre_tree: Path) -> str | None:
     return commit
 
 
+@uses_artifacts("output_dir")
 def snapshot_lustre(
     lustre_tree: str | Path,
     output_dir: str | Path,
@@ -1071,6 +1140,7 @@ def _asset_entry(kind: str, path: Path, tar_base: Path) -> dict[str, Any]:
     }
 
 
+@uses_artifacts("output_dir")
 def package_target(
     target_name: str,
     output_dir: str | Path,
@@ -1725,6 +1795,7 @@ def fetch_target(
     output_base: str | Path,
     arch: str = "x86_64",
     variant: str = DEFAULT_VARIANT,
+    clear: Callable[[], None] = lambda: None,
 ) -> Path:
     """Download and extract a split-asset release.
 
@@ -1732,9 +1803,14 @@ def fetch_target(
     the manifest, downloads each listed asset, verifies sha256, and
     extracts into ``output_base/<target>/<arch>/``.
 
-    After extraction, the build container tar is ``podman load``-ed so
-    ``ltvm build lustre`` can find it.
+    ``clear`` removes what the release replaces.  It runs once every
+    asset is unpacked, so a fetch that fails before then costs nothing.
+
+    The build container is ``podman load``-ed so ``ltvm build lustre``
+    can find it.
     """
+    from .target_config import build_container_tag
+
     output_base = Path(output_base)
     output_base.mkdir(parents=True, exist_ok=True)
 
@@ -1780,6 +1856,8 @@ def fetch_target(
         )
 
         progress = FetchProgress(total_bytes, len(manifest["assets"]))
+        arch_dir = output_base / target_name / arch
+        unpacked: list[tuple[str, Path]] = []
         try:
             for asset in manifest["assets"]:
                 name = asset["name"]
@@ -1793,7 +1871,6 @@ def fetch_target(
                 progress.set_phase("extracting")
                 # Unpacked beside its destination, then renamed in: other
                 # kernels and variants use the files it replaces.
-                arch_dir = output_base / target_name / arch
                 arch_dir.mkdir(parents=True, exist_ok=True)
                 staging = Path(
                     tempfile.mkdtemp(
@@ -1801,33 +1878,95 @@ def fetch_target(
                         dir=_staging_parent(arch_dir, asset["kind"]),
                     )
                 )
-                try:
-                    _untar_zstd(tarball, staging)
-                    if asset["kind"] == "image":
-                        _install_fetched_images(staging, output_base)
-                    elif asset["kind"] == "kernel":
-                        # The fetched vmlinuz gets a versioned name of
-                        # its own, beside those VMs boot (kernel_store).
-                        kdir = _variant_paths(
-                            arch_dir, manifest["kernel"], variant
-                        )["kernel_dir"]
-                        _forget_other_kernel_build(
-                            arch_dir,
-                            kdir,
-                            staging / kdir.relative_to(output_base),
-                        )
-                        with kernel_store.replacing(kdir):
-                            _install_unpacked(staging, output_base)
-                    else:
-                        _install_unpacked(staging, output_base)
-                finally:
-                    shutil.rmtree(staging, ignore_errors=True)
+                unpacked.append((asset["kind"], staging))
+                _untar_zstd(tarball, staging)
                 tarball.unlink()  # free disk eagerly on a multi-GB fetch
                 progress.finish_item()
+            progress.close()
+            container_dir = _variant_paths(
+                arch_dir, manifest["kernel"], variant
+            )["container_dir"]
+            archive = _container_archive(unpacked, container_dir, output_base)
+            tag = build_container_tag(target_name, arch, variant)
+            # A load can take minutes, so it goes before the lock, unless
+            # it moves the tag, which what uses the artifacts goes by.
+            _ensure_podman()
+            print(f"    Loading build container {tag}")
+            ref = None
+            if archive.parent != container_dir and not _names_its_image(
+                archive
+            ):
+                ref = _podman_load(archive)
+            # All in one step, the container's tag included, so nobody
+            # sees one asset of this release beside another's old one.
+            # Podman first: it can fail while the old release is whole.
+            with artifact_lock.replacing(arch_dir):
+                if ref is None:
+                    ref = load_container_archive(archive, tag)
+                else:
+                    _podman_tag(ref, tag)
+                print(f"    Loaded image {ref} as {tag}")
+                clear()
+                return _install_release(
+                    unpacked, output_base, target_name, arch, variant, manifest
+                )
+        except KeyboardInterrupt:
+            progress.close()
+            print(
+                "\n  interrupted: removing the files it unpacked...",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise
         finally:
             # Land the cursor below the bar before anything else prints,
             # including the traceback of whatever went wrong.
             progress.close()
+            for _kind, staging in unpacked:
+                shutil.rmtree(staging, ignore_errors=True)
+
+
+def _container_archive(
+    unpacked: list[tuple[str, Path]], container_dir: Path, output_base: Path
+) -> Path:
+    """The build container a fetch unpacked, or else the installed one."""
+    rel = container_dir.relative_to(output_base)
+    for d in (*(staging / rel for _kind, staging in unpacked), container_dir):
+        if (d / "image.tar").exists():
+            return d / "image.tar"
+    raise RuntimeError(
+        f"fetched asset set missing container image at "
+        f"{container_dir / 'image.tar'}"
+    )
+
+
+def _install_release(
+    unpacked: list[tuple[str, Path]],
+    output_base: Path,
+    target_name: str,
+    arch: str,
+    variant: str,
+    manifest: dict[str, Any],
+) -> Path:
+    """Move a release's unpacked assets into place.  The caller holds the
+    artifacts (artifact_lock)."""
+    arch_dir = output_base / target_name / arch
+    for kind, staging in unpacked:
+        if kind == "image":
+            _install_fetched_images(staging, output_base)
+        elif kind == "kernel":
+            # The fetched vmlinuz gets a versioned name of its own,
+            # beside those VMs boot (kernel_store).
+            kdir = _variant_paths(arch_dir, manifest["kernel"], variant)[
+                "kernel_dir"
+            ]
+            _forget_other_kernel_build(
+                arch_dir, kdir, staging / kdir.relative_to(output_base)
+            )
+            with kernel_store.replacing(kdir):
+                _install_unpacked(staging, output_base)
+        else:
+            _install_unpacked(staging, output_base)
 
     target_dir = output_base / target_name / arch
     if not target_dir.is_dir():
@@ -1835,20 +1974,5 @@ def fetch_target(
             f"expected {target_dir} after extraction but not found"
         )
     share_base_images(target_dir)
-
-    # Load the build container into podman storage.
-    paths = _variant_paths(target_dir, manifest["kernel"], variant)
-    container_image = paths["container_dir"] / "image.tar"
-    if not container_image.exists():
-        raise RuntimeError(
-            f"fetched asset set missing container image at {container_image}"
-        )
-    print(f"    Loading build container from {container_image}")
-    _ensure_podman()
-    from .target_config import build_container_tag
-
-    container_tag = build_container_tag(target_name, arch, variant)
-    ref = load_container_archive(container_image, container_tag)
-    print(f"    Loaded image {ref} as {container_tag}")
 
     return target_dir

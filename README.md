@@ -998,9 +998,9 @@ SSH forwarding port.
 
 A worker's clocks resume at the values its template was saved with, so
 its uptime starts there. The wall clock is then set to the host's
-before the job starts, to within about a second. Lustre 2.15.52 to
-2.16.54 could evict clients at that step, so there the wall clock keeps
-running from the time the template was saved.
+before the job starts, to within about a second. Where Lustre has a
+`ping_interval` parameter, the step waits about 2 seconds for client
+pings, so the server does not evict them for the time they were saved.
 
 One thing differs in a forked guest. It boots without `init_on_free=1`,
 which ordinary VMs get on a host with KSM, because KSM does not merge

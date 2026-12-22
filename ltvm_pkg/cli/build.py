@@ -20,10 +20,12 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg.artifact_lock import uses_artifacts, using
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -284,6 +286,7 @@ def _resolve_lustre_tree(
 # ------------------------------------------------------------------
 
 
+@uses_artifacts("target_config")
 def _do_build_container(target_config: TargetConfig) -> str:
     """Run podman build for the build container and write meta.
 
@@ -381,15 +384,18 @@ def cmd_build_all(args: argparse.Namespace) -> int:
     if err is not None:
         return err
 
-    with _podman_machine_autostop() as autostop:
-        rc = _cmd_build_all_body(args, tc, use_json)
+    with _podman_machine_autostop() as autostop, ExitStack() as held:
+        rc = _cmd_build_all_body(args, tc, use_json, held)
         if rc == EXIT_OK:
             autostop.success = True
         return rc
 
 
 def _cmd_build_all_body(
-    args: argparse.Namespace, tc: TargetConfig, use_json: bool
+    args: argparse.Namespace,
+    tc: TargetConfig,
+    use_json: bool,
+    held: ExitStack,
 ) -> int:
     lustre_tree, err_msg = _cli_attr("_resolve_lustre_tree")(args.lustre_tree)
     if err_msg:
@@ -446,6 +452,10 @@ def _cmd_build_all_body(
             if reply and reply not in ("y", "yes"):
                 print("aborted")
                 return EXIT_ERROR
+
+    # Across the steps, not in each: a fetch between two of them would
+    # pair one kernel's Lustre with another's image.
+    held.enter_context(using(tc.output_dir))
 
     results: dict[str, Any] = {}
 
@@ -1207,7 +1217,8 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
         return err
 
     timer = StepTimer(f"build lustre {args.target}", quiet=use_json)
-    with _podman_machine_autostop() as autostop:
+    # ZFS, the LND dependencies and Lustre against one kernel build.
+    with _podman_machine_autostop() as autostop, using(tc.output_dir):
         lustre_tree_arg = getattr(args, "lustre_tree_pos", None) or getattr(
             args, "lustre_tree", None
         )

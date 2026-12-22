@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ltvm_pkg.artifact_lock import uses_artifacts
 from ltvm_pkg.image_store import current_image
 from ltvm_pkg.priv import sudo_run
 from ltvm_pkg.vm_state import QEMU_IMG
@@ -760,6 +761,7 @@ def _package_gce(raw: Path, output: Path) -> None:
     )
 
 
+@uses_artifacts("target_config")
 def export_image(
     target_config: TargetConfig,
     kernel: str | None,

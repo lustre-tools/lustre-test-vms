@@ -282,7 +282,8 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     )
 
 
-def test_timewarp_jobs_can_fork_but_snapshots_cannot():
+def test_timewarp_jobs_can_fork_but_snapshots_cannot(monkeypatch):
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
     cfg = {"timewarp": True}
     assert suite_fork.job_problem(cfg, spec, job) is None
@@ -855,42 +856,52 @@ def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("ping_was", "params", "behind_s", "stepped"),
+    ("ping_was", "multiplier", "behind_s", "order"),
     [
-        ("", {}, 86400, True),
-        ("5", {}, 86400, True),
-        ("5", {}, -3, False),
-        ("5", {"evict_multiplier": "3"}, 86400, False),
+        ("", "", 86400, ["step"]),
+        ("5", "", 86400, ["pings", "step"]),
+        ("5", "", -3, ["pings"]),
+        ("5", "6", 86400, ["step", "pings"]),
+        ("5", "6", -3, ["pings"]),
     ],
 )
 def test_worker_clock_step_outlives_no_export_deadline(
-    tmp_path, monkeypatch, ping_was, params, behind_s, stepped
+    tmp_path, monkeypatch, ping_was, multiplier, behind_s, order
 ):
     lustre = tmp_path / "fs/lustre"
     lustre.mkdir(parents=True)
     ping = lustre / "ping_interval"
     ping.write_text("1")
-    for name, value in params.items():
-        (lustre / name).write_text(value)
     floor = tmp_path / "module/ptlrpc/parameters/ldlm_enqueue_min"
     floor.parent.mkdir(parents=True)
-    floor.write_text("100\n")
-    steps, slept = [], []
-    monkeypatch.setattr(time, "time_ns", lambda: 1000)
-    monkeypatch.setattr(time, "sleep", slept.append)
-    monkeypatch.setattr(
-        time,
-        "clock_settime_ns",
-        lambda clock, ns: steps.append((clock, ns, floor.read_text())),
-    )
-    behind = behind_s * 10**9
-    monkeypatch.setattr(sys, "argv", ["-", str(behind), ping_was])
+    limits = {floor: "100\n"}
+    if multiplier:
+        limits[lustre / "evict_multiplier"] = f"{multiplier}\n"
+    for path, value in limits.items():
+        path.write_text(value)
+    # The parameter this server measures an export's silence with.
+    limit = list(limits)[-1]
+    done, clocks = [], []
+
+    def note(what):
+        done.append((what, limit.read_text()))
+
+    def clock_settime(clock, seconds):
+        clocks.append((clock, seconds))
+        note("step")
+
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    monkeypatch.setattr(time, "sleep", lambda s: note("pings"))
+    monkeypatch.setattr(time, "clock_settime", clock_settime)
+    monkeypatch.setattr(sys, "argv", ["-", str(behind_s * 10**9), ping_was])
     exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
-    held = "86501" if ping_was else "100\n"
-    want = [(time.CLOCK_REALTIME, 1000 + behind, held)] if stepped else []
-    assert steps == want
-    assert bool(slept) == bool(ping_was and not params)
-    assert floor.read_text() == "100\n"
+    was = limits[limit]
+    held = str(max(behind_s, 0) + 1 + int(was)) if ping_was else was
+    assert done == [(what, held) for what in order]
+    assert clocks == [(time.CLOCK_REALTIME, 1000.0 + behind_s)] * (
+        "step" in order
+    )
+    assert {path: path.read_text() for path in limits} == limits
     assert ping.read_text() == (ping_was or "1")
 
 
@@ -905,7 +916,7 @@ def test_a_clock_step_restarts_statistics_with_an_age(
     aged.parent.mkdir(parents=True)
     aged.write_text("snapshot_time 9.0 secs.nsecs\nelapsed_time 5.0 secs\n")
     other.write_text("unstable_pages: 0\n")
-    monkeypatch.setattr(time, "clock_settime_ns", lambda clock, ns: None)
+    monkeypatch.setattr(time, "clock_settime", lambda clock, now: None)
     monkeypatch.setattr(sys, "argv", ["-", str(behind_s * 10**9), ""])
     exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
     assert (aged.read_text() == "clear") == (behind_s > 0)
