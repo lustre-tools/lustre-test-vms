@@ -36,6 +36,7 @@ _DEF = re.compile(
 )
 _DEF_KW = re.compile(r"^function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\{.*)?$")
 _END = re.compile(r"^\}\s*(?:#.*)?$")
+_END_SUBSHELL = re.compile(r"^\)\s*(?:#.*)?$")
 _TRAILER = re.compile(r"(?im)^test-parameters:[ \t]*(.*)$")
 _ENV_ITEM = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SCRIPT = re.compile(r"^lustre/tests/([A-Za-z0-9][A-Za-z0-9._+-]*)\.sh$")
@@ -88,13 +89,19 @@ def _git(tree: Path, *args: str, check: bool = True) -> str | None:
 
 def functions(text: str) -> tuple[dict[str, str], list[str]]:
     """A shell file's functions, {name: text from the definition to the
-    closing brace in column 0}, and the lines outside them.  A name
-    defined twice gets both texts."""
+    closing brace in column 0, or parenthesis for a subshell body}, and
+    the lines outside them.  A run_test line in column 0 ends a function
+    whose brace is written another way.  A name defined twice gets both
+    texts."""
     funcs: dict[str, str] = {}
     top: list[str] = []
     name: str | None = None
     body: list[str] = []
+    end = _END
     for line in text.splitlines():
+        if name is not None and _RUN_TEST.match(line):
+            funcs[name] = funcs.get(name, "") + "\n".join(body) + "\n"
+            name = None
         if name is None:
             m = _DEF.match(line) or _DEF_KW.match(line)
             if not m:
@@ -108,9 +115,10 @@ def functions(text: str) -> tuple[dict[str, str], list[str]]:
                 funcs[n] = funcs.get(n, "") + line + "\n"
                 continue
             name, body = n, [line]
+            end = _END_SUBSHELL if rest.startswith("(") else _END
             continue
         body.append(line)
-        if _END.match(line):
+        if end.match(line):
             funcs[name] = funcs.get(name, "") + "\n".join(body) + "\n"
             name = None
     if name is not None:

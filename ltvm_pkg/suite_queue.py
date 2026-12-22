@@ -8174,6 +8174,21 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         fork_note = None
         fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
 
+        def refused(
+            spec: suite_plan.SuiteSpec, env: list[str], tests: list[str]
+        ) -> set[str]:
+            shape = cfg["shapes"][spec.shape]
+            if snapshot_shape_refusal(cfg, shape):
+                return set()
+            return suite_fork.refused_tests(
+                cfg,
+                shape,
+                spec.suite,
+                env,
+                tests,
+                str(shape.get("lustre_tree") or tree),
+            )
+
         def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
             nonlocal fork_note
             result = suite_plan.plan(
@@ -8194,6 +8209,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 must_run=must_run,
                 keeps_mount=lambda shape: keeps_mounted(
                     cfg, cfg["shapes"][shape]
+                ),
+                apart=(
+                    refused if cfg.get("fork") and not fork_problem else None
                 ),
             )
             mark_fresh(result, headers)

@@ -1096,3 +1096,75 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
     template.measure_workers([vm])
     assert template.working_mb == 600
     assert VMInfo.load(vm.name).fork_mb == 600
+
+
+def _suite(tmp_path, name, text):
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True, exist_ok=True)
+    (scripts / f"{name}.sh").write_text(text)
+
+
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize(
+    "before",
+    [
+        "test_1() (\n\ttrue\n)\n",  # sanity 133f
+        "test_1() {\n\ttrue\n\t}\n",  # recovery-small 57
+        "test_1() {\n\ttrue\n}; # done\n",
+    ],
+)
+def test_a_subtest_after_an_oddly_closed_one_is_checked(tmp_path, before):
+    _suite(
+        tmp_path,
+        "sanity",
+        before
+        + 'run_test 1 "one"\n\ntest_2() { # bug 2\n\ttrue\n}\n'
+        + 'run_test 2 "two"\n\ntest_3() {\n\treboot\n}\nrun_test 3 "three"\n',
+    )
+    job = {"suite": "sanity", "tests": ["1", "2"]}
+    spec = {"kind": "single"}
+    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
+    job["tests"].append("3")
+    assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
+
+
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize(
+    ("line", "refused"),
+    [
+        ('echo "Querying files on shutdown $ost: lfs find"', False),
+        ('error "no reboot of $host"', False),
+        ('do_node $host "shutdown -r now"', True),
+        ('echo "now"; reboot', True),
+        ('echo "$(reboot)"', True),
+        ('echo "b" > /proc/sysrq-trigger', True),
+        ('do_node $host "echo b > /proc/sysrq-trigger"', True),
+    ],
+)
+def test_a_message_that_names_a_power_operation_is_not_one(
+    tmp_path, line, refused
+):
+    _suite(tmp_path, "sanity", f'test_1() {{\n\t{line}\n}}\nrun_test 1 "a"\n')
+    job = {"suite": "sanity", "tests": ["1"]}
+    found = suite_fork.job_problem({}, {"kind": "single"}, job, str(tmp_path))
+    assert bool(found) is refused
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_only_the_subtests_that_cannot_fork_are_named(tmp_path):
+    _suite(
+        tmp_path,
+        "sanity",
+        "test_1() {\n\ttrue\n}\ntest_2() {\n\treboot\n}\n"
+        "test_3() {\n\ttrue\n}\n",
+    )
+
+    def refused(spec, cfg=None):
+        return suite_fork.refused_tests(
+            cfg or {}, spec, "sanity", [], ["1", "2", "3"], str(tmp_path)
+        )
+
+    assert refused({"kind": "single"}) == {"2"}
+    # Nothing to separate where no job could fork anyway.
+    assert refused({"kind": "single", "failover": "mds"}) == set()
+    assert refused({"kind": "single"}, {"zfs": True}) == set()
