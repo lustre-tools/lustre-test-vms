@@ -8,7 +8,6 @@ import argparse
 import json
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -19,7 +18,7 @@ from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from ltvm_pkg import vm_cluster
 from ltvm_pkg.cli import EXIT_OK
-from ltvm_pkg.vm_state import ClusterInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_cluster_cli import _ns, cmd_cluster
 from tests.test_run_record import _dest, _probe_result, _target, no_topology
 
@@ -129,11 +128,12 @@ class TestDeploy:
             vm_cluster._deploy_image_lustre(_deploy_ns(fstype="zfs"))
         assert "ldiskfs" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("fork_ram", ["", "/private/ram"])
     def test_configures_without_building(
-        self, capsys: pytest.CaptureFixture[str]
+        self, capsys: pytest.CaptureFixture[str], fork_ram: str
     ) -> None:
         cluster = _cluster()
-        vm = SimpleNamespace(ip="10.0.0.1")
+        vm = VMInfo("co9", "10.0.0.1", fork_ram=fork_ram)
         with (
             patch.object(vm_cluster.ClusterInfo, "load", return_value=cluster),
             patch.object(vm_cluster.vm_claim, "require_all"),
@@ -147,12 +147,15 @@ class TestDeploy:
                 vm_cluster,
                 "image_lustre_versions",
                 return_value={n.name: VERSION for n in cluster.get_nodes()},
-            ),
+            ) as versions,
             patch.object(vm_cluster, "_configure_cluster") as conf,
             patch.object(vm_cluster.subprocess, "run") as run,
         ):
             vm_cluster._deploy_image_lustre(_deploy_ns(mount=True))
         assert not run.called, "nothing is built"
+        assert versions.call_args.args[2] == {
+            node.name: vm.ssh_host for node in cluster.get_nodes()
+        }
         kw = conf.call_args.kwargs
         assert kw["fstype"] == "ldiskfs"
         assert kw["mount"] is True

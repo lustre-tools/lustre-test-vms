@@ -39,14 +39,11 @@ def drive(
     untestable: dict[int, str] | None = None,
     seed: int = 0,
     check_ends: bool = True,
-    iterations: int = 1,
 ) -> tuple[CommitSearch, int, int]:
     """Run a whole search: commit i fails at *rate* when i >= first_bad.
     Returns the search, its rounds and the runs it spent."""
     rng = random.Random(seed)
-    s = CommitSearch(
-        commits(n), policy, check_ends=check_ends, iterations=iterations
-    )
+    s = CommitSearch(commits(n), policy, check_ends=check_ends)
     rounds = runs = 0
     untestable = untestable or {}
     while True:
@@ -68,7 +65,7 @@ def drive(
                 elif i >= first_bad and rng.random() < rate:
                     t.add(FAIL)
                 else:
-                    t.add(PASS, iterations)
+                    t.add(PASS)
     return s, rounds, runs
 
 
@@ -88,9 +85,6 @@ class TestPolicy:
         assert (p.repeats, p.needed) == (5, 5)
         p = Policy.make(repeats=2, iterations=3)
         assert (p.repeats, p.needed) == (2, 2)
-        t = Tally()
-        t.add(PASS, trials=3)
-        assert t.passes == 1
 
     def test_a_certain_failure_needs_one_run(self) -> None:
         assert Policy.make(fail_rate=1.0).needed == 1
@@ -204,7 +198,7 @@ class TestSearch:
 
     def test_flaky_failures_are_found_at_the_promised_rate(self) -> None:
         p = Policy.make(fail_rate=0.5, confidence=0.95)
-        wrong = stopped = 0
+        wrong = stopped = inconsistent = 0
         for seed in range(200):
             s, _, _ = drive(120, 61, p, ways=4, rate=0.5, seed=seed)
             r = s.result()
@@ -213,13 +207,19 @@ class TestSearch:
                 # says so, not a wrong answer.
                 assert "on the bad commit" in r["reason"]
                 stopped += 1
-            elif r["first_bad"] != commits(120)[61]:
-                wrong += 1
+                continue
+            # Right or wrong, a contradiction is no answer: there is one
+            # regression here.
+            inconsistent += r["status"] == "inconsistent"
+            wrong += r["first_bad"] != commits(120)[61]
         # The last good commit is confirmed to 95% over every commit
         # that could have ended as it; without that this went wrong 38
         # times in 200.
         assert wrong <= 10
         assert stopped <= 15
+        # A bad commit above the first bad one that passed its first
+        # runs by chance is run again; without that 5 of the 200 did.
+        assert inconsistent <= 2
 
     def test_flaky_without_a_policy_goes_wrong_more(self) -> None:
         loose = sum(
@@ -330,6 +330,55 @@ class TestSearch:
         assert s.result()["status"] == "inconsistent"
         assert s.result()["conflicts"] == [commits(10)[6]]
         assert s.result()["first_bad"] == commits(10)[4]
+
+    def flaky_conflict(self, **kw: int) -> CommitSearch:
+        """4 is the first bad commit, 3 the confirmed last good one, and
+        6 passed the 5 runs a good verdict needs."""
+        s = CommitSearch(commits(10), Policy.make(fail_rate=0.5, **kw))
+        need = s.final_needed()
+        assert need is not None and need > 5
+        for i, passes in ((0, 5), (3, need), (6, 5)):
+            for _ in range(passes):
+                s.slot(i).add(PASS)
+        s.slot(4).add(FAIL)
+        s.slot(9).add(FAIL)
+        assert s.bounds().conflicts == [6]
+        return s
+
+    def test_a_flaky_conflict_is_run_again(self) -> None:
+        s = self.flaky_conflict()
+        need = s.final_needed()
+        assert need is not None
+        assert s.next_round(4) == {6: need - 5}
+        assert s.result()["status"] == "searching"
+        s.slot(6).add(FAIL)
+        assert s.next_round(4) == {}
+        r = s.result()
+        assert r["status"] == "found" and r["first_bad"] == commits(10)[4]
+        assert "confidence" in r
+
+    def test_a_conflict_that_keeps_passing_is_real(self) -> None:
+        s = self.flaky_conflict()
+        for _ in range(s.next_round(4)[6]):
+            s.slot(6).add(PASS)
+        assert s.next_round(4) == {}
+        r = s.result()
+        assert r["status"] == "inconsistent"
+        assert r["conflicts"] == [commits(10)[6]]
+
+    def test_a_conflict_whose_runs_are_lost_stays(self) -> None:
+        s = self.flaky_conflict(infra_retries=1)
+        for _ in range(2):
+            s.slot(6).add(INFRA)
+        assert s.next_round(4) == {}
+        assert s.result()["status"] == "inconsistent"
+
+    def test_conflicts_run_at_most_ways_a_round(self) -> None:
+        s = self.flaky_conflict()
+        for i in (5, 7, 8):
+            for _ in range(5):
+                s.slot(i).add(PASS)
+        assert list(s.next_round(2)) == [5, 6]
 
     def test_resume_neither_reruns_nor_rebuilds(self) -> None:
         """A search rebuilt from the tallies plans what is left only."""

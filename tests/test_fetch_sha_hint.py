@@ -64,8 +64,7 @@ class TestExpectSha256Hints:
         assert "manifest" not in msg or "manifest says" not in msg
 
     def test_no_size_arg_keeps_legacy_message(self, tmp_path: Path) -> None:
-        """Older callers (fetch_bootable) don't pass expected_size; the
-        function must still raise without crashing -- and the legacy
+        """Without expected_size the function must still raise without crashing -- and the legacy
         message body is still present."""
         f = tmp_path / "asset"
         _write(f, b"x" * 50)

@@ -1,0 +1,57 @@
+--- a/include/system/ramblock.h
++++ b/include/system/ramblock.h
+@@ -20,0 +21,2 @@
++
++void qemu_ram_apply_madvise(void *addr, ram_addr_t size);
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -1853,0 +1854,13 @@
++void qemu_ram_apply_madvise(void *addr, ram_addr_t size)
++{
++    qemu_ram_setup_dump(addr, size);
++    qemu_madvise(addr, size, QEMU_MADV_HUGEPAGE);
++    /*
++     * MADV_DONTFORK is needed by KVM without a synchronous MMU.
++     * A qtest server can fork (for example, for fuzzing).
++     */
++    if (!qtest_enabled()) {
++        qemu_madvise(addr, size, QEMU_MADV_DONTFORK);
++    }
++}
++
+@@ -2283,11 +2296 @@
+-        qemu_ram_setup_dump(new_block->host, new_block->max_length);
+-        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
+-        /*
+-         * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
+-         * Configure it unless the machine is a qtest server, in which case
+-         * KVM is not used and it may be forked (eg for fuzzing purposes).
+-         */
+-        if (!qtest_enabled()) {
+-            qemu_madvise(new_block->host, new_block->max_length,
+-                         QEMU_MADV_DONTFORK);
+-        }
++        qemu_ram_apply_madvise(new_block->host, new_block->max_length);
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -367,0 +368,20 @@
++#ifdef CONFIG_LINUX
++            if (size && rb->fd >= 0 && (rb->flags & RAM_NAMED_FILE) &&
++                (rb->flags & RAM_READONLY_FD) &&
++                !(rb->flags & (RAM_SHARED | RAM_READONLY)) &&
++                rb->guest_memfd_private < 0 &&
++                rb->page_size == qemu_real_host_page_size() &&
++                g_strcmp0(g_getenv("QEMU_TEMPLATE_ANON_RECLAIM"), "1") == 0) {
++                /* Reported pages read as zero without changing the file. */
++                if (mmap(addr, size, PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
++                         -1, 0) == MAP_FAILED) {
++                    error_report_once("remapping reported template RAM: %s",
++                                      strerror(errno));
++                } else {
++                    qemu_ram_apply_madvise(addr, size);
++                }
++                continue;
++            }
++#endif
++

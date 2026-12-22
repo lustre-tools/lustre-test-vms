@@ -179,13 +179,26 @@ def replacing(kdir: Path) -> Iterator[None]:
     """Around a build or fetch that writes ``kdir/vmlinuz``.
 
     On success the new file is versioned and superseded versioned files
-    no VM uses are pruned; on failure the previous kernel is current
-    again unless the failed run left a ``vmlinuz`` of its own.
+    no VM uses are pruned; on failure the ``vmlinuz`` the failed run
+    left, which may be cut short, is removed and the previous kernel is
+    current again.  Nor is a ``vmlinux`` it brought left behind, which
+    current_kernel() would take for the kernel.
     """
+    vmlinux = kdir / "vmlinux"
+    had_vmlinux = os.path.lexists(vmlinux)
     previous = detach_current(kdir)
     try:
         yield
     except BaseException:
+        vmlinuz = kdir / CURRENT
+        left = [] if vmlinuz.is_symlink() else [vmlinuz]
+        if not had_vmlinux:
+            left.append(vmlinux)
+        for f in left:
+            try:
+                f.unlink()
+            except OSError:
+                pass
         restore_current(kdir, previous)
         raise
     if install_current(kdir) is None:

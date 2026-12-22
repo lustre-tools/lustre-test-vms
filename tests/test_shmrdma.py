@@ -2039,10 +2039,16 @@ class TestRequirements:
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
 
-    def test_nic_tags_refuse_only_new_vms(self, tmp_path: Path) -> None:
+    def test_nic_tags_refuse_only_new_vms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An image from before --nic shmrdma refuses a VM with one; a
         VM already made on it (its own record) is let start."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         _image_dir(tmp_path, {"shmrdma_kmod": True})
         (tmp_path / "build-tree").mkdir()
@@ -2096,9 +2102,15 @@ class TestRequirements:
         (r,) = sr.target_checks(t)
         assert not r.ok and r.detail == "No kernel matching 'x'"
 
-    def test_repairs_keep_the_arch(self, tmp_path: Path) -> None:
+    def test_repairs_keep_the_arch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """doctor --fix --arch builds the artifacts it was asked about."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         arch = sr._native_arch()
         calls: list[tuple[str, ...]] = []
@@ -2266,6 +2278,33 @@ class TestRequirements:
             caps["ivshmem-plain"] = False
             why = sr.refusal(feats, arch="aarch64")
         assert why is not None and "ivshmem-plain" in why
+
+    @pytest.mark.parametrize(
+        ("setting", "flag"),
+        [
+            (("auto", [], -1), "--shmrdma"),
+            (("/run/r.sock", [], -1), "--shmrdma"),
+            (("", ["shmrdma"], -1), "--nic shmrdma"),
+            (("", ["shmnet"], -1), "--nic shmnet"),
+            (("", ["shmnet:socket=/run/x.sock"], -1), "--nic shmnet"),
+            (("", [], 0), "--host-node"),
+            (("", [], -1, "64M"), "--p2pmem"),
+        ],
+    )
+    def test_refusal_names_the_flag(self, setting, flag) -> None:
+        from ltvm_pkg import shmrdma_req as sr
+
+        shm, nics, *rest = setting
+        feats = sr.features_of(shm, [NicSpec.parse(n) for n in nics], *rest)
+        reqs = [self._req("thing", feats, False)]
+        with (
+            patch("ltvm_pkg.shmrdma_req.host_checks", return_value=reqs),
+            patch("ltvm_pkg.shmrdma_req._root_daemon_check", return_value=None),
+        ):
+            why = sr.refusal(feats)
+        assert why is not None
+        asked = why.splitlines()[0].partition(" needs what")[0]
+        assert flag in asked
 
     def test_failed_probe_not_cached(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr

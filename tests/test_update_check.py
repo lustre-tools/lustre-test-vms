@@ -8,9 +8,13 @@ config persistence, and ancestry comparison.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -24,9 +28,27 @@ def _config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     import importlib
 
     import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
 
+    # This host's own launcher may well run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", tmp_path / "launcher")
     importlib.reload(uc)
     return tmp_path / "ltvm"
+
+
+def test_empty_xdg_variables_count_as_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    import importlib
+
+    import ltvm_pkg.update_check as uc
+
+    importlib.reload(uc)
+    assert uc._CONFIG_DIR == tmp_path / ".config" / "ltvm"
+    assert uc._STATE_DIR == tmp_path / ".local" / "state" / "ltvm"
 
 
 def test_default_mode_is_prompt(_config_dir: Path) -> None:
@@ -132,8 +154,26 @@ def test_json_mode_notifies_but_never_prompts(
     mock_apply.assert_not_called()
     captured = capsys.readouterr()
     assert "update available" in captured.err
-    assert "sudo ltvm update" in captured.err
     assert captured.out == ""
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_the_notice_names_ltvm_in_full(
+    _config_dir: Path, installed: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """sudo's path may lack /usr/local/bin, and no ltvm may be there."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version as hsv
+
+    if installed:
+        hsv.LAUNCHER.symlink_to(hsv.this_script())
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=False),
+    ):
+        uc.maybe_check_for_updates()
+    ltvm = hsv.LAUNCHER if installed else hsv.this_script()
+    assert f"Run: sudo {ltvm} update\n" in capsys.readouterr().err
 
 
 def test_non_tty_checks_and_notifies(
@@ -292,6 +332,430 @@ def test_prompt_never_persists(_config_dir: Path) -> None:
     assert cfg["update_check"]["mode"] == "never"
 
 
+@pytest.mark.parametrize("choice", ["a", "x"])
+def test_prompt_answer_keeps_the_telemetry_opt_out(
+    _config_dir: Path, choice: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """config.json is shared with telemetry, whose block must survive."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    telemetry._save_config({"enabled": False, "install_id": "abc"})
+    with (
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_local_hash", return_value="aaaaaaa"),
+        patch.object(uc, "_remote_hash", return_value="bbbbbbb"),
+        patch.object(uc, "_is_newer", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value=choice),
+        patch.object(uc, "_apply_update", return_value=False),
+    ):
+        uc.maybe_check_for_updates()
+    cfg = telemetry._load_config()
+    assert cfg["enabled"] is False
+    assert cfg["install_id"] == "abc"
+    assert uc._load_config()["update_check"]["mode"] in ("auto", "never")
+    # Removing the file would drop the opt-out as well.
+    assert "rm ~" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["prompt", "auto"])
+def test_another_checkout_is_told_but_never_updated(
+    _config_dir: Path,
+    tmp_path: Path,
+    mode: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Installing from it would point the installed ltvm at it."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    installed = tmp_path / "installed" / "ltvm"
+    installed.parent.mkdir()
+    installed.write_text("# stub\n")
+    host_setup_version.LAUNCHER.symlink_to(installed)
+    uc._save_config({"update_check": {"mode": mode}})
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value="y") as mock_prompt,
+        patch.object(uc, "_apply_update", return_value=False) as mock_apply,
+    ):
+        uc.maybe_check_for_updates()
+        uc.maybe_check_for_updates()
+    mock_prompt.assert_not_called()
+    mock_apply.assert_not_called()
+    err = capsys.readouterr().err
+    assert err.count("update available") == 1
+    # Its own advice, not the installed copy's.
+    assert "ltvm update" not in err
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def second_copy(
+    _config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """update_check runs from a git checkout on master, one commit
+    behind, that is not the installed ltvm and has an old baked hash."""
+    from types import SimpleNamespace
+
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    installed = tmp_path / "installed" / "ltvm"
+    installed.parent.mkdir()
+    installed.write_text("# stub\n")
+    host_setup_version.LAUNCHER.symlink_to(installed)
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    for n in ("one", "two"):
+        _git(repo, "commit", "-q", "--allow-empty", "-m", n)
+    remote = _git(repo, "rev-parse", "HEAD")[:7]
+    _git(repo, "branch", "upstream")
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    monkeypatch.setattr(
+        uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+    )
+    monkeypatch.setattr(
+        uc.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(BUILD_HASH="0ldba4e"),
+    )
+    monkeypatch.setattr(uc, "_remote_hash", lambda: remote)
+    monkeypatch.setattr(uc, "_is_interactive", lambda: False)
+    return repo
+
+
+def test_following_a_second_copys_notice_stops_it(
+    second_copy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pull does not rewrite the baked hash; HEAD is what counts."""
+    import ltvm_pkg.update_check as uc
+
+    uc.maybe_check_for_updates()
+    err = capsys.readouterr().err
+    assert f"Run: git -C {second_copy} pull --ff-only" in err
+    _git(second_copy, "merge", "-q", "--ff-only", "upstream")
+    # With the notice due again, then with the network check due again.
+    for key in ("last_notice_iso", "last_check_iso"):
+        state = uc._load_state()
+        state["last_notice_iso"] = state[key] = None
+        uc._save_state(state)
+        uc.maybe_check_for_updates()
+        assert capsys.readouterr().err == "", key
+
+
+def test_a_second_copy_on_another_branch_gets_no_pull_advice(
+    second_copy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    _git(second_copy, "checkout", "-q", "-b", "feature")
+    uc.maybe_check_for_updates()
+    err = capsys.readouterr().err
+    assert "update available" in err
+    assert "pull" not in err and "Run:" not in err
+    assert "not on master" in err
+
+
+def test_a_second_copy_keeps_the_installed_ones_verdict(
+    second_copy: Path,
+) -> None:
+    """Both read one state file, and the next check is a week away."""
+    import ltvm_pkg.update_check as uc
+
+    state = uc._load_state()
+    state["last_check_iso"] = uc._now_iso()
+    state["pending_update"] = {"local": "aaaaaaa", "remote": "bbbbbbb"}
+    uc._save_state(state)
+    uc.maybe_check_for_updates()
+    assert uc._load_state()["pending_update"]["local"] == "aaaaaaa"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches every directory")
+def test_an_installed_copy_this_user_cannot_see_counts(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    host_setup_version.LAUNCHER.write_text(
+        f"#!/bin/sh\nexec '/usr/bin/python3' '{closed}/repo/ltvm' \"$@\"\n"
+    )
+    closed.chmod(0)
+    try:
+        assert uc._is_second_copy() is True
+    finally:
+        closed.chmod(0o700)
+
+
+def test_a_launcher_of_a_removed_checkout_does_not_count(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version
+
+    host_setup_version.LAUNCHER.symlink_to(tmp_path / "gone" / "ltvm")
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=True),
+        patch.object(uc, "_prompt_choice", return_value="n") as mock_prompt,
+    ):
+        uc.maybe_check_for_updates()
+    mock_prompt.assert_called_once()
+
+
+def _run_that_pulls() -> Any:
+    """subprocess.run whose every output is new, HEAD after a pull too."""
+    n = itertools.count()
+    return lambda *a, **kw: subprocess.CompletedProcess(
+        a[0], 0, f"{next(n):07x}\n", ""
+    )
+
+
+def test_apply_update_under_sudo_pulls_as_the_owner(
+    _config_dir: Path, tmp_path: Path
+) -> None:
+    """Pulled as root, the user's checkout gets files they cannot edit."""
+    import ltvm_pkg.update_check as uc
+
+    repo = tmp_path / "fakerepo"
+    (repo / ".git").mkdir(parents=True)
+    with (
+        patch.object(
+            uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+        ),
+        patch(
+            "ltvm_pkg.cli.setup._repo_owner",
+            return_value=(1234, 5678, "/home/someone"),
+        ),
+        patch.object(uc, "run_install", return_value=True),
+        patch.object(
+            uc.subprocess, "run", side_effect=_run_that_pulls()
+        ) as mock_run,
+    ):
+        assert uc._apply_update() is True
+    (pull,) = [c for c in mock_run.call_args_list if "pull" in c.args[0]]
+    assert pull.args[0][-2:] == ["pull", "--ff-only"]
+    assert (pull.kwargs["user"], pull.kwargs["group"]) == (1234, 5678)
+    assert pull.kwargs["env"]["HOME"] == "/home/someone"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(1, "git", stderr="no tracking branch"),
+        subprocess.TimeoutExpired("git", 60),
+    ],
+)
+def test_apply_update_stops_when_the_pull_fails(
+    _config_dir: Path, tmp_path: Path, error: Exception
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    repo = tmp_path / "fakerepo"
+    (repo / ".git").mkdir(parents=True)
+    with (
+        patch.object(
+            uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+        ),
+        patch.object(uc, "run_install") as mock_install,
+        patch.object(uc.subprocess, "run", side_effect=error),
+    ):
+        assert uc._apply_update() is False
+    mock_install.assert_not_called()
+
+
+@pytest.fixture
+def behind(
+    _config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """update_check runs from the installed checkout, whose upstream is one
+    commit ahead, at an interactive prompt that is answered "y"."""
+    import ltvm_pkg.update_check as uc
+
+    up = tmp_path / "upstream"
+    up.mkdir()
+    _git(up, "init", "-q", "-b", "master")
+    _git(up, "commit", "-q", "--allow-empty", "-m", "one")
+    repo = tmp_path / "repo"
+    _git(tmp_path, "clone", "-q", str(up), str(repo))
+    _git(up, "commit", "-q", "--allow-empty", "-m", "two")
+    (repo / "ltvm_pkg").mkdir()
+    monkeypatch.setattr(
+        uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+    )
+    monkeypatch.setattr(uc, "_is_interactive", lambda: True)
+    monkeypatch.setattr(uc, "_local_hash", lambda: "aaaaaaa")
+    monkeypatch.setattr(uc, "_remote_hash", lambda: "bbbbbbb")
+    monkeypatch.setattr(uc, "_is_newer", lambda local, remote: True)
+    monkeypatch.setattr(uc, "_prompt_choice", lambda local, remote: "y")
+    return repo
+
+
+def _baked(repo: Path) -> str:
+    return (repo / "ltvm_pkg" / "_build_info.py").read_text()
+
+
+def test_yes_with_nothing_to_pull_runs_the_command(
+    behind: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After a plain `git pull` the baked hash is old, and so may be what
+    install last set up."""
+    import ltvm_pkg.update_check as uc
+
+    _git(behind, "pull", "-q", "--ff-only")
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()  # returns: the command goes on
+    install.assert_called_once_with(behind)
+    out = capsys.readouterr().out
+    assert "Nothing to pull" in out
+    assert "ltvm updated" not in out and "Re-run" not in out
+    assert uc._load_state()["pending_update"] is None
+    # Baked again, so the next check does not ask about it either.
+    assert f'"{_git(behind, "rev-parse", "--short", "HEAD")}"' in _baked(behind)
+
+
+def test_yes_on_a_branch_with_its_own_upstream(
+    behind: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Upstream master is ahead, so "up to date" would be wrong."""
+    import ltvm_pkg.update_check as uc
+
+    _git(behind, "checkout", "-q", "-b", "feature")
+    _git(behind, "push", "-q", "-u", "origin", "feature")
+    head = _git(behind, "rev-parse", "--short", "HEAD")
+    monkeypatch.setattr(uc, "_local_hash", lambda: head)
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+    install.assert_not_called()
+    out = capsys.readouterr().out
+    assert "ltvm is already up to date" not in out
+    assert "Nothing to pull: feature has all of origin/feature." in out
+
+
+def test_a_failed_install_is_offered_again(
+    behind: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pull worked, so the retry has nothing to pull."""
+    import ltvm_pkg.update_check as uc
+
+    baked = behind / "ltvm_pkg" / "_build_info.py"
+    baked.write_text('BUILD_HASH = "aaaaaaa"\n')
+    monkeypatch.setattr(
+        uc,
+        "_local_hash",
+        lambda: baked.read_text().split('BUILD_HASH = "')[1].split('"')[0],
+    )
+    with patch.object(uc, "run_install", return_value=False) as install:
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+    assert uc._load_state()["pending_update"] is not None
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+        install.assert_called_once_with(behind)
+        uc.maybe_check_for_updates()  # nothing pending any more
+    install.assert_called_once()
+
+
+def test_yes_with_nothing_to_pull_updates_a_stale_host(
+    behind: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(tmp_path / "none"))
+    _git(behind, "pull", "-q", "--ff-only")
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+
+
+def test_yes_with_a_pull_installs_and_stops(
+    behind: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    with (
+        patch.object(uc, "run_install", return_value=True) as install,
+        pytest.raises(SystemExit),
+    ):
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+    assert "ltvm updated" in capsys.readouterr().out
+    assert f'"{_git(behind, "rev-parse", "--short", "HEAD")}"' in _baked(behind)
+
+
+BROKEN_CONFIGS = [
+    b"",
+    b'{"telemetry": {"enabled": false',
+    b'{"telemetry": {"enabled": false}, "x": "\xe9"}',
+    b"[]",
+]
+
+
+@pytest.mark.parametrize("text", BROKEN_CONFIGS)
+def test_a_broken_config_is_replaced_with_telemetry_off(
+    _config_dir: Path, text: bytes
+) -> None:
+    """The file may have held a telemetry opt-out that is now lost."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    _config_dir.mkdir(parents=True)
+    uc._CONFIG_FILE.write_bytes(text)
+    cfg = uc._load_config()
+    cfg["update_check"]["mode"] = "never"
+    uc._save_config(cfg)
+    assert uc._load_config()["update_check"]["mode"] == "never"
+    assert telemetry._load_config()["enabled"] is False
+
+
+def test_a_new_config_leaves_telemetry_alone(_config_dir: Path) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    uc._save_config(uc._load_config())
+    assert telemetry._load_config()["enabled"] is True
+
+
+@pytest.mark.parametrize("writer", ["update_check", "telemetry"])
+def test_config_is_never_seen_half_written(
+    _config_dir: Path, tmp_path: Path, writer: str
+) -> None:
+    """A reader that opened the old file still sees all of it, and a
+    config.json that is a link stays one."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    real = tmp_path / "dotfiles.json"
+    real.write_text('{"telemetry": {"enabled": false}}')
+    real.chmod(0o600)
+    _config_dir.mkdir(parents=True)
+    uc._CONFIG_FILE.symlink_to(real)
+    with real.open() as before:
+        if writer == "update_check":
+            uc._save_config(uc._load_config())
+        else:
+            telemetry._save_config(telemetry._load_config())
+        assert before.read() == '{"telemetry": {"enabled": false}}'
+    assert uc._CONFIG_FILE.is_symlink()
+    assert real.stat().st_mode & 0o777 == 0o600
+    assert telemetry._load_config()["enabled"] is False
+
+
 class TestApplyUpdateInterpreterPinning:
     """`_apply_update` must invoke the installer under the same Python
     that's currently running ltvm -- not via the script's shebang.
@@ -303,7 +767,6 @@ class TestApplyUpdateInterpreterPinning:
         self, _config_dir: Path, tmp_path: Path
     ) -> None:
         import sys
-        from unittest.mock import MagicMock
 
         import ltvm_pkg.update_check as uc
 
@@ -324,11 +787,11 @@ class TestApplyUpdateInterpreterPinning:
             patch.object(uc.subprocess, "run") as mock_run,
             patch("platform.system", return_value="Linux"),
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _run_that_pulls()
             ok = uc._apply_update()
 
         assert ok is True
-        # Two subprocess calls: git pull, then sudo <python> ltvm install.
+        # git's calls, then sudo <python> ltvm install.
         # (We don't pin the order argument by argument -- just check the
         # install command included sys.executable as the python.)
         install_calls = [
@@ -348,7 +811,6 @@ class TestApplyUpdateInterpreterPinning:
         self, _config_dir: Path, tmp_path: Path
     ) -> None:
         import sys
-        from unittest.mock import MagicMock
 
         import ltvm_pkg.update_check as uc
 
@@ -363,7 +825,7 @@ class TestApplyUpdateInterpreterPinning:
             patch.object(uc.subprocess, "run") as mock_run,
             patch("platform.system", return_value="Darwin"),
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _run_that_pulls()
             uc._apply_update()
 
         install_calls = [

@@ -117,13 +117,11 @@ class Reducer:
         candidates: list[str],
         policy: Policy,
         tallies: dict[str, Tally] | None = None,
-        iterations: int = 1,
         confirm_runs: int | None = None,
     ):
         self.candidates: Case = tuple(candidates)
         self.policy = policy
         self.tallies = tallies or {}
-        self.iterations = max(1, iterations)
         # Runs of the final set, to report how often it fails.
         self.confirm_runs = (
             confirm_runs if confirm_runs is not None else policy.repeats

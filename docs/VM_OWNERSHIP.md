@@ -89,16 +89,19 @@ each JSON entry.
 
 These commands refuse a VM that another owner holds a live claim on, before
 asking for sudo or building anything: `deploy-lustre`, `llmount`/`llumount`,
-`start`, `stop`, `destroy`, `vm snapshot/restore/nmi/crash-collect/set`, and
-`cluster start/stop/deploy/llmount/exec/destroy` (all nodes are checked
-before any is touched).  `ltvm release --force <vm>` breaks the claim.
+`start`, `stop`, `destroy`, `vm
+exec/link/snapshot/restore/nmi/crash-collect/set`, `suite run`, and
+`cluster start/stop/deploy/llmount/exec/snapshot/restore/failover/failback/krb5/destroy`
+(all nodes are checked before any is touched).  `ltvm release --force <vm>` breaks the claim.
 `ssh` cannot be gated.
 
 The claimant is, in order: `--owner`; `LTVM_OWNER_ID`; `claude:<id>` from
 Claude Code's `CLAUDE_CODE_SESSION_ID`; otherwise `user:<name>`.  A claim
 ends when its process exits (`--pid`, `LTVM_OWNER_PID`, or Claude Code's
-`CLAUDE_PID`; checked by pid and start time), when a `--ttl` runs out, or
-on release; a claim with neither lasts until released.  The next claim
+`CLAUDE_PID`; checked by pid, boot and start time), when a `--ttl` runs out, or
+on release; a claim with neither lasts until released.  Claiming again
+keeps the process and the time, unless it names a new `--pid`, which
+replaces the process, or a new `--ttl`, which replaces both.  The next claim
 takes over a stale one, and `ltvm doctor --fix` clears them.
 
 `deploy-lustre` and `cluster deploy` claim unclaimed VMs for a session

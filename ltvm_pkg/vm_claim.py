@@ -43,6 +43,7 @@ from .vm_state import VM_DIR
 
 CLAIMS_DIR = VM_DIR / "claims"
 CLAIMS_DIR_MODE = 0o1777
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 OWNER_PID_ENV = "LTVM_OWNER_PID"
 
 # Claude Code exports these into every command it runs, so a session
@@ -68,6 +69,8 @@ class Claim:
     user: str
     pid: int | None = None
     pid_start: str | None = None
+    pid_ticks: str | None = None
+    pid_boot: str | None = None
     since: float = 0.0
     expires: float | None = None
     tree: str | None = None
@@ -79,7 +82,9 @@ class Claim:
             return False
         if self.pid is None:
             return True
-        return _pid_alive(self.pid, self.pid_start)
+        return _pid_alive(
+            self.pid, self.pid_start, self.pid_ticks, self.pid_boot
+        )
 
     def describe(self) -> str:
         parts = [f"owner {self.owner}", f"user {self.user}"]
@@ -171,7 +176,33 @@ def _pid_start(pid: int) -> str | None:
     return out or None
 
 
-def _pid_alive(pid: int, start: str | None) -> bool:
+def _pid_ticks(pid: int) -> str | None:
+    """Start time of *pid* in ticks since boot, or None without /proc.
+
+    Unlike ps's date, it stays the same when the wall clock is stepped.
+    """
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+        # comm may hold spaces and parentheses.
+        return text.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _boot_id() -> str | None:
+    """The running kernel's boot id, or None without /proc."""
+    try:
+        return BOOT_ID.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _pid_alive(
+    pid: int,
+    start: str | None,
+    ticks: str | None = None,
+    boot: str | None = None,
+) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -180,6 +211,12 @@ def _pid_alive(pid: int, start: str | None) -> bool:
         pass
     except OSError:
         return False
+    # Ticks count from boot, so they tell processes apart only within one.
+    if boot is not None and _boot_id() not in (None, boot):
+        return False
+    now_ticks = _pid_ticks(pid) if ticks is not None else None
+    if now_ticks is not None:
+        return now_ticks == ticks
     if start is None:
         return True
     now_start = _pid_start(pid)
@@ -505,6 +542,8 @@ def _read(fd: int, vm: str) -> Claim | None:
             user=str(d.get("user", "?")),
             pid=int(d["pid"]) if d.get("pid") is not None else None,
             pid_start=d.get("pid_start"),
+            pid_ticks=d.get("pid_ticks"),
+            pid_boot=d.get("pid_boot"),
             since=float(d.get("since", 0)),
             expires=float(d["expires"])
             if d.get("expires") is not None
@@ -560,12 +599,21 @@ def _new_claim(
 ) -> Claim:
     now = time.time()
     keep = prev is not None and prev.owner == owner and prev.live(now)
+    if pid is not None:
+        start, ticks, boot = _pid_start(pid), _pid_ticks(pid), _boot_id()
+    elif keep and prev is not None and not ttl:
+        pid, start = prev.pid, prev.pid_start
+        ticks, boot = prev.pid_ticks, prev.pid_boot
+    else:
+        start = ticks = boot = None
     return Claim(
         vm=vm,
         owner=owner,
         user=_user_name(),
         pid=pid,
-        pid_start=_pid_start(pid) if pid is not None else None,
+        pid_start=start,
+        pid_ticks=ticks,
+        pid_boot=boot,
         since=prev.since if keep and prev is not None else now,
         expires=now + ttl if ttl else (prev.expires if keep and prev else None),
         tree=tree or (prev.tree if keep and prev else None),
@@ -680,7 +728,9 @@ def require_all(vms: list[str], verb: str) -> None:
         require(vm, verb)
 
 
-def auto_claim(vm: str, tree: str | None = None) -> Claim | None:
+def auto_claim(
+    vm: str, tree: str | None = None, *, owner: str | None = None
+) -> Claim | None:
     """Claim *vm* for an agent session before changing what runs on it.
 
     People without a session ID are not claimed for, so a deploy by
@@ -688,7 +738,7 @@ def auto_claim(vm: str, tree: str | None = None) -> Claim | None:
     directory only gets a warning, but a VM another session claimed
     since the caller's check() raises ClaimHeld.
     """
-    owner = current_owner()
+    owner = current_owner(owner)
     if not is_session_owner(owner):
         return None
     try:

@@ -1453,7 +1453,7 @@ class TestSubnetCollision:
         assert "--subnet" in msg
         assert "--force" in msg
 
-    def test_force_proceeds(self) -> None:
+    def test_force_proceeds(self, tmp_path: Path) -> None:
         from ltvm_pkg.host_setup import setup_network
 
         with (
@@ -1465,7 +1465,7 @@ class TestSubnetCollision:
                 "ltvm_pkg.host_setup._network_already_configured",
                 return_value=True,
             ),
-            patch("ltvm_pkg.host_setup.VM_DIR", Path("/tmp/ltvm-test-vmdir")),
+            patch("ltvm_pkg.host_setup.VM_DIR", tmp_path),
         ):
             setup_network(MagicMock(), subnet="192.168.100", force=True)
 
@@ -1704,6 +1704,84 @@ class TestVerifyReportsNat:
 
 
 class TestPackagedLinuxQemu:
+    @pytest.mark.parametrize(
+        "version, offered",
+        [
+            ("11.2.0", "11.2.0"),
+            ("11.2.0 (ltvm-11.2.0)", "11.2.0"),
+            ("11.2.0 (Ubuntu 11.2.0-3)", "11.2.0"),
+            ("11.2.0 (ltvm-11.2.0-1)", None),
+            ("11.2.0 (ltvm-11.2.0-2)", None),
+            ("11.2.1", None),
+        ],
+    )
+    def test_update_compares_ltvm_package_revision(
+        self, tmp_path, monkeypatch, version, offered
+    ):
+        from types import SimpleNamespace
+
+        import ltvm_pkg.host_setup as hs
+        from ltvm_pkg import vm_state
+
+        binary = tmp_path / "qemu-system-x86_64"
+        binary.touch()
+        monkeypatch.setattr(hs.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(
+            hs,
+            "HostInfo",
+            lambda: SimpleNamespace(id="ubuntu", version="24.04"),
+        )
+        monkeypatch.setattr(hs, "_host_qemu_arch", lambda: "x86_64")
+        monkeypatch.setattr(hs, "QEMU_VERSION", "11.2.0-1")
+        monkeypatch.setattr(
+            vm_state, "qemu_binary_for_arch", lambda *a, **kw: str(binary)
+        )
+        monkeypatch.setattr(
+            hs,
+            "_run_quiet",
+            lambda argv, **kw: subprocess.CompletedProcess(
+                argv, 0, f"QEMU emulator version {version}\n", ""
+            ),
+        )
+
+        assert hs.linux_qemu_update() == offered
+
+    @pytest.mark.parametrize("revision", ["", "current", "other"])
+    def test_requires_the_patched_package(
+        self, tmp_path, monkeypatch, revision
+    ):
+        import ltvm_pkg.host_setup as hs
+
+        package = {
+            "": "",
+            "current": f" ({hs.QEMU_PACKAGE})",
+            "other": " (other)",
+        }
+        for name in (
+            "share/qemu/bios-256k.bin",
+            "share/qemu/linuxboot_dma.bin",
+            "share/qemu/efi-virtio.rom",
+            "libexec/qemu-bridge-helper",
+        ):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+        def run(argv, **kw):
+            output = (
+                f"QEMU emulator version {hs.QEMU_SOURCE_VERSION}{package[revision]}"
+                if argv[-1] == "--version"
+                else "q35 PC\nvirt ARM\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        monkeypatch.setattr(hs, "_run_quiet", run)
+        if revision == "current":
+            hs._validate_linux_qemu(tmp_path)
+        else:
+            with pytest.raises(RuntimeError, match="is not QEMU"):
+                hs._validate_linux_qemu(tmp_path)
+
     @pytest.mark.parametrize("euid", [0, 1000])
     def test_qemu_only_system_prefix(self, monkeypatch, euid):
         import ltvm_pkg.host_setup as hs

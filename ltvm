@@ -1541,7 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tag",
         default=None,
         help="(--remote) Explicit release tag to delete "
-        "(default: resolve from target/--kernel/--variant/--image)",
+        "(default: resolve from target/--kernel/--variant)",
     )
     _tdp_kernel = tdp.add_argument(
         "--kernel",
@@ -1555,13 +1555,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="(--remote) Variant to select when resolving tag (default: base)",
     )
     _tdp_variant.completer = complete_variants  # type: ignore[attr-defined]
-    tdp.add_argument(
-        "--image",
-        action="store_true",
-        default=False,
-        help="(--remote) Target the bootable release namespace "
-        "rather than the ecosystem one",
-    )
     tdp.add_argument(
         "--cleanup-tag",
         dest="cleanup_tag",
@@ -1683,12 +1676,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _tfp_variant.completer = complete_variants  # type: ignore[attr-defined]
     tfp.add_argument(
-        "--image",
-        action="store_true",
-        help="Fetch only a standalone bootable qcow2 (ignores the "
-        "ecosystem assets).  Lands under artifacts/<target>/<arch>/bootable/.",
-    )
-    tfp.add_argument(
         "--dry-run",
         dest="dry_run",
         action="store_true",
@@ -1698,11 +1685,6 @@ def build_parser() -> argparse.ArgumentParser:
     tfp.set_defaults(func=cmd_fetch)
 
     # export (bootable-disk packaging for non-ltvm users)
-    # variant_arg: `target publish --image --variant X` tells the user
-    # to run `ltvm target export <t> --variant X --format qcow2`, which
-    # argparse then rejected as an unrecognized argument -- there was
-    # no way to satisfy the error message, and no way to produce a
-    # bootable image for any non-base variant.
     tep = target_sub.add_parser(
         "export",
         parents=[common, kernel_arg, variant_arg],
@@ -1766,13 +1748,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_target_arg(tpbp, required=True)
     tpbp.add_argument(
-        "--tag",
-        default=None,
-        help="Release tag for --image (default: derived from the image "
-        "name); an ecosystem release is always tagged from its kernel "
-        "and key",
-    )
-    tpbp.add_argument(
         "--tarball",
         default=None,
         help="(Deprecated; unused by the split-asset publish flow.)",
@@ -1783,12 +1758,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target variant to publish (default: base). E.g. 'mofed'.",
     )
     _tpbp_variant.completer = complete_variants  # type: ignore[attr-defined]
-    tpbp.add_argument(
-        "--image",
-        action="store_true",
-        help="Publish only a standalone bootable qcow2 produced by "
-        "`ltvm target export` (separate release from the ecosystem).",
-    )
     tpbp.add_argument(
         "--no-lustre",
         action="store_true",
@@ -3982,8 +3951,9 @@ def build_parser() -> argparse.ArgumentParser:
     srp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time during tests (single x86_64 Rocky 9 or 10 "
-        "VMs only, requires the kernel build tree and build container)",
+        help="Skip idle guest time during tests (single x86_64 Rocky 8/9/10, "
+        "Debian 13, mainline or Ubuntu 26.04 server VMs only, requires the "
+        "kernel build tree and build container)",
     )
     srp.add_argument(
         "--timewarp-budget",
@@ -4413,8 +4383,9 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--timewarp",
         action="store_true",
-        help="Skip idle guest time on supported single x86_64 Rocky 9 or 10 "
-        "VMs (requires the kernel build tree and build container). "
+        help="Skip idle guest time on single x86_64 Rocky 8/9/10, Debian 13, "
+        "mainline or Ubuntu 26.04 server VMs (requires the kernel build tree "
+        "and build container). "
         "Other jobs run in ordinary time",
     )
     sqp.add_argument(
@@ -4458,6 +4429,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="SEED",
         help="Random order from SEED (implies --random-order)",
+    )
+    sqp.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Use ordinary VMs for all jobs (the default uses mounted "
+        "templates where supported)",
+    )
+    sqp.add_argument(
+        "--fork",
+        action="store_true",
+        help="Accepted for compatibility. New queues already try to fork.",
     )
     sqp.add_argument(
         "--snapshots",

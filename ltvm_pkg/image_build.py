@@ -1071,6 +1071,9 @@ def build_image(
             )
             return current
 
+    target_config.note_build_inputs(
+        "image", kernel=kernel, extra_hash=combined_extra_hash
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
@@ -1079,6 +1082,7 @@ def build_image(
     superseded = Superseded()
     tag = _build_base_layers(target_config, out_dir, superseded)
 
+    mofed_rpms: list[str] | None = None
     shmrdma_kmod = False
     p2pmem_kmod = False
 
@@ -1217,18 +1221,25 @@ def build_image(
             # These provide MOFED's mlx5_core / ib_core / rdma_cm symbol
             # versions, which Lustre's ko2iblnd was linked against in
             # the build container.
-            mofed_rpms = mofed_kmods_dir is not None and any(
-                mofed_kmods_dir.glob("*.rpm")
-            )
-            if mofed_kmods_dir is not None and mofed_rpms:
+            if mofed_kmods_dir is not None:
+                from .mofed_kmod_build import is_stale as _kmods_stale
+                from .mofed_kmod_build import kmod_dir_lock
+
                 kmod_dest = inject_dir / "mofed-kmods"
                 kmod_dest.mkdir(exist_ok=True)
-                for rpm in mofed_kmods_dir.glob("*.rpm"):
-                    shutil.copy2(rpm, kmod_dest / rpm.name)
-                log.info(
-                    "Including %d MOFED kmod RPMs",
-                    len(list(kmod_dest.iterdir())),
-                )
+                with kmod_dir_lock(mofed_kmods_dir):
+                    # Another build may have failed since they were built
+                    # or found fresh above.
+                    if _kmods_stale(target_config, kernel):
+                        raise RuntimeError(
+                            f"the MOFED kmods in {mofed_kmods_dir} changed "
+                            f"during the image build and are incomplete or "
+                            f"out of date; run it again"
+                        )
+                    for rpm in mofed_kmods_dir.glob("*.rpm"):
+                        shutil.copy2(rpm, kmod_dest / rpm.name)
+                mofed_rpms = sorted(p.name for p in kmod_dest.iterdir())
+                log.info("Including %d MOFED kmod RPMs", len(mofed_rpms))
                 lines.append("COPY mofed-kmods/ /tmp/mofed-kmods/")
                 # --nodeps because the kmod RPMs Require kernel-core =
                 # <stock-rhel-version>, which our Lustre-patched kernel
@@ -1244,7 +1255,7 @@ def build_image(
                     kernel,
                     kver,
                     inject_dir,
-                    mofed=mofed_rpms,
+                    mofed=mofed_rpms is not None,
                 )
                 lines.extend(shm_lines)
                 shmrdma_kmod = bool(shm_lines)
@@ -1353,11 +1364,7 @@ def build_image(
         if with_lustre is not None
         else None,
         lustre_version=lustre_version,
-        mofed_kmods=(
-            sorted(p.name for p in mofed_kmods_dir.glob("*.rpm"))
-            if mofed_kmods_dir is not None
-            else None
-        ),
+        mofed_kmods=mofed_rpms,
         shmrdma_kmod=shmrdma_kmod,
         # its driver binds a device tagged shmrdma@IFNAME (--nic shmrdma)
         shmrdma_nic_tags=shmrdma_kmod,

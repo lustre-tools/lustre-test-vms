@@ -564,6 +564,17 @@ class TestCmdCreateValidation:
         out = capsys.readouterr().out
         assert "already running" in out
 
+    def test_existing_fork_does_not_register_its_private_ip(self, tmp_vmdir):
+        VMInfo("forked", "10.77.0.15", fork_ram="/ram", ssh_port=1234).save()
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.wait_for_ssh") as wait,
+            patch("ltvm_pkg.vm_commands.register_ssh_name") as register,
+        ):
+            vm_commands.cmd_create(_create_args(name="forked"))
+        assert wait.call_args.args[0] == "ltvm-fork/forked"
+        register.assert_not_called()
+
     def test_existing_stopped_vm_starts(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

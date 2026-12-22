@@ -10,7 +10,6 @@ whole output is that target's log.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import getpass
 import json
@@ -22,14 +21,19 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import build_budget
 from ltvm_pkg import build_check as bc
 from ltvm_pkg import release_build as rb
-from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_OK, _error, arch_for
+from ltvm_pkg.cli.util import (
+    EXIT_ERROR,
+    EXIT_OK,
+    _error,
+    _stdout_to_stderr,
+    arch_for,
+)
 
 EXIT_INTERRUPTED = 130
 # A build whose log stops growing for this long is stopped, as in
@@ -59,23 +63,6 @@ def _work_dir(args: argparse.Namespace) -> Path:
         # a CI container's arbitrary uid has no passwd entry
         user = f"uid{os.getuid()}"
     return (ARTIFACTS_DIR / ".build-check" / user).resolve()
-
-
-@contextlib.contextmanager
-def _stdout_to_stderr(on: bool) -> Iterator[None]:
-    """Send stdout, the fd that child processes inherit too, to stderr."""
-    if not on:
-        yield
-        return
-    sys.stdout.flush()
-    saved = os.dup(1)
-    os.dup2(2, 1)
-    try:
-        yield
-    finally:
-        sys.stdout.flush()
-        os.dup2(saved, 1)
-        os.close(saved)
 
 
 def _configure_args(args: argparse.Namespace) -> list[str]:

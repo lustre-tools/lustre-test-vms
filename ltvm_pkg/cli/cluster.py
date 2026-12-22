@@ -238,6 +238,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             disk_size=args.disk_size,
             root_size=args.root_size,
             disk_dir=args.disk_dir,
+            disk_floor=getattr(args, "disk_floor", None),
             disk_cache=args.disk_cache,
             disk_prealloc=args.disk_prealloc,
             ost_pi=getattr(args, "ost_pi", None),

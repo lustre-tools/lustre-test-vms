@@ -354,6 +354,29 @@ class TestDownloadSrpm:
         assert calls[1].endswith(srpm)
 
 
+class TestDownloadMode:
+    """The cache is shared: another user's build must read the source."""
+
+    @pytest.mark.parametrize("source", ["srpm", "suse", "upstream"])
+    def test_cached_source_is_world_readable(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        from ltvm_pkg.kernel_build import _download
+        from ltvm_pkg.upstream_kernel import UpstreamRelease, download_tarball
+
+        with patch("subprocess.run", new=TestDownloadSrpm._curl_mock()):
+            if source == "srpm":
+                got = download_srpm("k.src.rpm", tmp_path, _ROCKY9_SRPM_URL)
+            elif source == "suse":
+                got = _download("https://x/k.tar.gz", tmp_path / "k.tar.gz")
+            else:
+                got = download_tarball(
+                    UpstreamRelease("7.2.3", "https://x/linux-7.2.3.tar.xz"),
+                    tmp_path,
+                )
+        assert got.stat().st_mode & 0o777 == 0o644
+
+
 class TestSrpmFallbackUrls:
     _PUB = "https://dl.rockylinux.org/pub/rocky/9/BaseOS/source/tree/Packages/k"
 
@@ -1145,8 +1168,13 @@ class TestArchiveOutgoingVmlinux:
         os.utime(old, (past, past))
 
         self._mk(tmp_path, "cccc")
-        with patch.object(kernel_build, "elf_build_id", return_value="cccc"):
-            kernel_build.archive_outgoing_vmlinux(tmp_path, keep=1)
+        with (
+            patch.object(
+                kernel_build, "elf_build_id", side_effect=["cccc", "dddd"]
+            ),
+            kernel_build.keeping_outgoing_vmlinux(tmp_path, keep=1),
+        ):
+            self._mk(tmp_path, "dddd")
 
         # newest archive survives, older ones pruned
         remaining = sorted(p.name for p in tmp_path.glob("vmlinux-*"))
@@ -1163,3 +1191,13 @@ class TestArchiveOutgoingVmlinux:
             kernel_build.archive_outgoing_vmlinux(tmp_path)
         assert (tmp_path / "vmlinux-dddd").read_bytes() == b"already-kept"
         assert not (tmp_path / "vmlinux").exists()
+
+    def test_archives_without_readelf(self, tmp_path, monkeypatch):
+        """macOS hosts may have no binutils."""
+        from ltvm_pkg import kernel_build
+        from tests.test_gaps import fake_vmlinux
+
+        monkeypatch.setenv("PATH", str(tmp_path))
+        fake_vmlinux(tmp_path / "vmlinux", b"\xab" * 20)
+        assert kernel_build.archive_outgoing_vmlinux(tmp_path) == "ab" * 20
+        assert (tmp_path / f"vmlinux-{'ab' * 20}").exists()

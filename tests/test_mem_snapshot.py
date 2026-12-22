@@ -14,7 +14,7 @@ import pytest
 
 from ltvm_pkg import mem_snapshot as ms
 from ltvm_pkg import mem_snapshot_qmp as qmp
-from ltvm_pkg import vm_state
+from ltvm_pkg import qemu_run, vm_state
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
@@ -235,6 +235,92 @@ def test_a_shared_disk_is_saved_once_under_its_owner(vmdir: Path) -> None:
         ("co1-a", "co1-a-disk2.img"),
         ("co1-c", "co1-c-disk1.img"),
     ]
+
+
+def test_nvme_disks_are_saved_with_the_others(vmdir: Path) -> None:
+    primary = _vm("co1-a", disks=1, share_disks=True)
+    partner = _vm("co1-b", disks_from="co1-a", nvme_sizes=[GB])
+    got = ms.data_disks([primary, partner])
+    assert [p.name for _o, p in got] == ["co1-a-disk1.img", "co1-b-nvme0.img"]
+
+
+@pytest.mark.parametrize(
+    "build,refused",
+    [
+        ("QEMU emulator version 9.2.2", True),
+        ("QEMU emulator version 11.0.1", True),
+        ("QEMU emulator version 11.1.0", False),
+        ("unknown (no such file)", True),
+    ],
+)
+def test_nvme_needs_a_qemu_that_saves_it(
+    vmdir: Path, monkeypatch: pytest.MonkeyPatch, build: str, refused: bool
+) -> None:
+    monkeypatch.setattr(ms, "qemu_build", lambda arch: build)
+    vm = _vm("co1-a", nvme_sizes=[GB])
+    assert bool(ms.unsupported(vm)) == refused
+    vm.ost_pi = "type1"
+    assert "--ost-pi" in ms.unsupported(vm)[0]
+
+
+V9 = "QEMU emulator version 9.2.2"
+V11 = "QEMU emulator version 11.2.0"
+
+
+@pytest.mark.parametrize(
+    "machine,built,running,problem",
+    [
+        ("", V9, V9, None),
+        ("", V9, V11, "made before ltvm recorded"),
+        ("pc-q35-9.2", V9, V11, None),
+        ("pc-q35-9.2", V9, V9 + " (Debian 1:9.2.2)", None),
+        ("pc-q35-9.2", V11, V9, "newer one"),
+        ("pc-q35-9.2", V9, "unknown (gone)", "newer one"),
+    ],
+)
+def test_which_qemu_may_load_a_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    machine: str,
+    built: str,
+    running: str,
+    problem: str | None,
+) -> None:
+    types = {"pc-q35-9.2": True}
+    monkeypatch.setattr("ltvm_pkg.qemu_run.machine_types", lambda _bin: types)
+    vm = VMInfo(name="co1-a", ip="192.168.100.5", machine=machine)
+    got = ms._qemu_problem(built, running, [vm])
+    assert got is None if problem is None else problem in (got or "")
+    if machine and problem is None:
+        types.clear()
+        got = ms._qemu_problem(built, V11, [vm])
+        assert "has no machine type" in (got or "")
+
+
+def test_a_host_node_binding_must_match(
+    vmdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vm = VMInfo(name="co1-a", ip="", machine="pc-q35-9.2", host_node=0)
+    monkeypatch.setattr("ltvm_pkg.qemu_run.qemu_binds_numa", lambda _b: True)
+    assert ms.effective_of(vm)["bound_node"] == 0
+    monkeypatch.setattr("ltvm_pkg.qemu_run.qemu_binds_numa", lambda _b: False)
+    assert ms.effective_of(vm)["bound_node"] == -1
+    vm.host_node = -1
+    assert "bound_node" not in ms.effective_of(vm)
+
+
+def test_a_vm_an_older_ltvm_started_is_not_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = VMInfo(name="co1-a", ip="", pid=7, machine="pc-q35-9.2")
+    argv = ""
+    monkeypatch.setattr(ms.Path, "read_bytes", lambda _p: argv.encode())
+    for extra in ("", ",mem-merge=off"):
+        machine = qemu_run.machine_for(vm) + extra
+        argv = "\0".join(["qemu", "-machine", machine, "-m", "1"])
+        assert ms._runs_recorded_machine(vm)
+    argv = "\0".join(["qemu", "-machine", "q35,accel=kvm"])
+    (why,) = ms._version_problems([vm])
+    assert "was not started with machine type pc-q35-9.2" in why
 
 
 # -- create ------------------------------------------------------------------
@@ -781,6 +867,16 @@ class TestReviewChecks:
         vm = VMInfo(name="co1-a", ip="192.168.100.5")
         (why,) = ms._version_problems([vm])
         assert "runs QEMU 9.1.0" in why
+        vm.machine = "pc-q35-9.1"
+        monkeypatch.setattr(ms, "_runs_recorded_machine", lambda vm: True)
+        assert ms._version_problems([vm]) == []
+        vm.nvme_sizes = [GB]
+        assert "cannot save local NVMe" in ms._version_problems([vm])[0]
+        vm.nvme_sizes = []
+        monkeypatch.setattr(
+            ms, "qemu_build", lambda arch: "QEMU emulator version 8.2.2"
+        )
+        assert "runs QEMU 9.1.0" in ms._version_problems([vm])[0]
 
 
 @pytest.mark.skipif(

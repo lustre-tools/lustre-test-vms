@@ -301,9 +301,17 @@ def lnet_from_probe(output: str, ip_family: str = "ipv4") -> ClusterLnet:
     raise ValueError(f"no {family} address on {where}, which carries {net}")
 
 
+def _node_ssh(name: str, ip: str) -> str:
+    try:
+        vm = VMInfo.load(name)
+    except VMNotFound:
+        return ip
+    return vm.ssh_host if vm.fork_ram else ip
+
+
 def _probe_node_lnet(node: ClusterNode, ip_family: str) -> ClusterLnet:
     """Ask *node* which net and address its NID is on."""
-    r = run_ssh(node.ip, LNET_PROBE, timeout=30)
+    r = run_ssh(_node_ssh(node.name, node.ip), LNET_PROBE, timeout=30)
     if r.returncode != 0:
         die(
             f"cannot read the LNet config of {node.name}: "
@@ -1764,7 +1772,7 @@ def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
     from ltvm_pkg.deploy import read_kept_blocks
 
     try:
-        ip = VMInfo.load(cluster.local_node().name).ip
+        ip = VMInfo.load(cluster.local_node().name).ssh_host
         block = read_kept_blocks(ip, os_family).get(CLUSTER_BLOCK_BEGIN, "")
     except (VMNotFound, OSError, subprocess.SubprocessError):
         return None
@@ -2008,7 +2016,9 @@ def _distribute_cluster_hosts(
     )
     return _parallel_cluster_op(
         nodes,
-        lambda node: _write_cluster_hosts(node.name, ips[node.name], block),
+        lambda node: _write_cluster_hosts(
+            node.name, _node_ssh(node.name, ips[node.name]), block
+        ),
         success_verb="/etc/hosts written",
         failure_verb="/etc/hosts FAILED",
     )
@@ -2119,7 +2129,9 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
     def run_on(n: ClusterNode, script: str, *args: str) -> tuple[str, int, str]:
         cmd = shlex.join(["bash", "-ec", script, "ltvm-shared-nfs", *args])
         try:
-            result = run_ssh(node_ips[n.name], cmd, timeout=60)
+            result = run_ssh(
+                _node_ssh(n.name, node_ips[n.name]), cmd, timeout=60
+            )
         except (OSError, subprocess.SubprocessError) as e:
             return n.name, 1, str(e)
         return (
@@ -2428,7 +2440,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
     node_ips: dict[str, str] = {}
     for n in nodes:
         vm, node_families[n.name] = _node_vm_family(cluster, n.name)
-        node_ips[n.name] = vm.ip
+        node_ips[n.name] = vm.ssh_host
     os_family = _cluster_os_family(node_families)
 
     print(
@@ -2785,6 +2797,24 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 success_verb="deployed",
                 failure_verb="FAILED",
             )
+            if not failed and (
+                stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")
+            ):
+                from .vm_fork import staging_id
+
+                for target, kernel_name, arch, variant in groups:
+                    if kernel_name is None:
+                        continue
+                    staging = _staging_path(
+                        build,
+                        target,
+                        arch=arch,
+                        kernel=kernel_name,
+                        variant=variant,
+                    )
+                    Path(stamp).write_text(
+                        json.dumps([str(staging), staging_id(staging)])
+                    )
 
         if failed:
             die(f"deploy failed for: {', '.join(failed)}")
@@ -2870,7 +2900,7 @@ def _configure_cluster(
         if node.is_oss and vm.ost_pi:
             ost_pi[node.name] = vm.ost_pi
             try:
-                nvme_pi.require_devices(vm.ip, node.name, vm.ost_disks)
+                nvme_pi.require_devices(vm.ssh_host, node.name, vm.ost_disks)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 die(str(e))
     if ost_pi and (fstype != "ldiskfs" or ost_count):
@@ -2880,13 +2910,14 @@ def _configure_cluster(
         node_ips = {node.name: VMInfo.load(node.name).ip for node in nodes}
     except VMNotFound as e:
         die(f"cluster node missing: {e}")
+    ssh_hosts = {name: _node_ssh(name, ip) for name, ip in node_ips.items()}
     # Also when going back to 0, to remove the files.
     ost_files = None
     if ost_count or ost_count_arg is not None:
         ost_files = plan_ost_files(
             cluster,
             ost_count,
-            node_ips,
+            ssh_hosts,
             disk_sizes,
             prune=prune,
         )
@@ -2898,7 +2929,7 @@ def _configure_cluster(
     failed_pdsh = _parallel_cluster_op(
         nodes,
         lambda node: _ensure_pdsh(
-            node.name, node_ips[node.name], node_families[node.name]
+            node.name, ssh_hosts[node.name], node_families[node.name]
         ),
         success_verb="pdsh ready",
         failure_verb="pdsh install FAILED",
@@ -2912,13 +2943,13 @@ def _configure_cluster(
         )
     failed_helpers = _parallel_cluster_op(
         nodes,
-        lambda node: _install_guest_helpers(node.name, node_ips[node.name]),
+        lambda node: _install_guest_helpers(node.name, ssh_hosts[node.name]),
         success_verb="helpers installed",
         failure_verb="helper install FAILED",
     )
     if failed_helpers:
         die(f"guest helper install failed for: {', '.join(failed_helpers)}")
-    failed_links = _link_lustre_libdirs(nodes, node_ips, node_families)
+    failed_links = _link_lustre_libdirs(nodes, ssh_hosts, node_families)
     if failed_links:
         die(f"Lustre directory links failed for: {', '.join(failed_links)}")
     local_sh = generate_local_sh(
@@ -2938,7 +2969,7 @@ def _configure_cluster(
         nodes,
         lambda node: _write_cluster_local_sh(
             node.name,
-            node_ips[node.name],
+            ssh_hosts[node.name],
             local_sh,
             ssh_opts,
             node_families[node.name],
@@ -3002,7 +3033,7 @@ def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
 
     node = cluster.local_node()
     try:
-        blocks = read_kept_blocks(VMInfo.load(node.name).ip, os_family)
+        blocks = read_kept_blocks(VMInfo.load(node.name).ssh_host, os_family)
     except subprocess.TimeoutExpired:
         return
     if CLUSTER_BLOCK_BEGIN not in blocks:
@@ -3068,7 +3099,7 @@ def _check_mounted(
     for name in sorted(servers | {node.name}):
         try:
             r = run(
-                sshpass_ssh_argv(VMInfo.load(name).ip, _COUNT_MOUNTS),
+                sshpass_ssh_argv(VMInfo.load(name).ssh_host, _COUNT_MOUNTS),
                 capture_output=True,
                 timeout=60,
             )
@@ -3144,7 +3175,7 @@ def _run_llmount(
         with contextlib.suppress(subprocess.TimeoutExpired):
             run(
                 sshpass_ssh_argv(
-                    VMInfo.load(down.name).ip,
+                    VMInfo.load(down.name).ssh_host,
                     f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} "
                     "bash llmountcleanup.sh; true",
                 ),
@@ -3155,7 +3186,7 @@ def _run_llmount(
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run(
                     sshpass_ssh_argv(
-                        VMInfo.load(n.name).ip, premount_sweep_script()
+                        VMInfo.load(n.name).ssh_host, premount_sweep_script()
                     ),
                     capture_output=True,
                     timeout=180,
@@ -3164,7 +3195,7 @@ def _run_llmount(
     print(f"Running {script} from {node.name}...", flush=True)
     try:
         r = run(
-            sshpass_ssh_argv(node_vm.ip, cmd),
+            sshpass_ssh_argv(node_vm.ssh_host, cmd),
             capture_output=False,
             timeout=timeout,
         )
@@ -3192,7 +3223,7 @@ def _run_llmount(
             try:
                 print(
                     nvme_pi.verify_mount(
-                        node_vm.ip, lustre_dir, server_only=server_only
+                        node_vm.ssh_host, lustre_dir, server_only=server_only
                     )
                 )
             except (RuntimeError, subprocess.TimeoutExpired) as e:
@@ -3202,7 +3233,7 @@ def _run_llmount(
         # A servers-only mount leaves the clients to whatever they hold.
         drop_page_cache(
             {
-                n.name: VMInfo.load(n.name).ip
+                n.name: VMInfo.load(n.name).ssh_host
                 for n in cluster.get_nodes()
                 if not server_only or n.is_mgs or n.is_mds or n.is_oss
             }
@@ -3454,11 +3485,14 @@ def cmd_cluster_ssh(args: argparse.Namespace) -> None:
         raise AssertionError("unreachable")
 
     vm = VMInfo.load(matched.name)
+    from .vm_net import ssh_endpoint
+
+    host, opts = ssh_endpoint(vm.ssh_host)
     ssh_args = [
         *sshpass_argv(),
         "ssh",
-        *SSH_OPTS,
-        f"root@{vm.ip}",
+        *opts,
+        f"root@{host}",
         *args.command,
     ]
     os.execvp("sshpass", ssh_args)
@@ -3518,7 +3552,7 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
         if multi and not use_json:
             print(f"--- {node.name} ---")
         try:
-            r = run_ssh(vm.ip, command, timeout=args.timeout)
+            r = run_ssh(vm.ssh_host, command, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             if not multi and not use_json:
                 die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)

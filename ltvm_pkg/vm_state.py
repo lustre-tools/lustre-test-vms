@@ -183,9 +183,8 @@ def default_disk_cache() -> str:
     from . import site_config
 
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         mode = parser.get(
             DISK_CACHE_SITE_SECTION, DISK_CACHE_SITE_KEY, fallback=""
         ).strip()
@@ -789,9 +788,32 @@ class VMInfo:
     nvme_sizes: list[int] = field(default_factory=list)  # bytes, in drive order
     ost_pi: str = ""
 
+    # QEMU's versioned machine type, set at create (qemu_run.machine_for).
+    # Empty for a VM made before ltvm recorded it: it keeps the command
+    # line it was made with, which its memory snapshots depend on.
+    machine: str = ""
+
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
     eth0_speed: int | None = None
+
+    fork_ram: str = ""
+    fork_network: str = ""
+    fork_hostname: str = ""
+    fork_mb: int = 0
+    ssh_port: int = 0
+
+    @property
+    def ssh_host(self) -> str:
+        return f"ltvm-fork/{self.name}" if self.fork_ram else self.ip
+
+    @property
+    def fork_key_path(self) -> Path:
+        return SOCKETS / f"{self.name}.hostkey"
+
+    @property
+    def identity_path(self) -> Path:
+        return SOCKETS / f"{self.name}.identity"
 
     @property
     def info_path(self) -> Path:
@@ -891,7 +913,14 @@ class VMInfo:
         text = (
             f"NAME={self.name}\n"
             f"IP={self.ip}\n"
-            f"PID={self.pid}\n"
+            + (
+                f"FORK_RAM={self.fork_ram}\nFORK_MB={self.fork_mb}\n"
+                f"SSH_PORT={self.ssh_port}\n"
+                f"FORK_NETWORK={self.fork_network}\nFORK_HOSTNAME={self.fork_hostname}\n"
+                if self.fork_ram
+                else ""
+            )
+            + f"PID={self.pid}\n"
             f"TAP={self.tap}\n"
             f"MAC={self.mac}\n"
             f"VCPUS={self.vcpus}\n"
@@ -954,6 +983,7 @@ class VMInfo:
             f"DISK_PREALLOC={self.disk_prealloc}\n"
             f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
             f"OST_PI={self.ost_pi}\n"
+            f"MACHINE={self.machine}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
         )
         _atomic_write(self.info_path, text)
@@ -1076,8 +1106,8 @@ class VMInfo:
         )
 
     @staticmethod
-    def load(name: str) -> VMInfo:
-        path = SOCKETS / f"{name}.info"
+    def load(name: str, *, sockets: Path | None = None) -> VMInfo:
+        path = (sockets or SOCKETS) / f"{name}.info"
         if not path.exists():
             raise VMNotFound(name)
         vals = {}
@@ -1117,6 +1147,11 @@ class VMInfo:
         return VMInfo(
             name=vals.get("NAME", name),
             ip=vals.get("IP", ""),
+            fork_ram=vals.get("FORK_RAM", ""),
+            fork_network=vals.get("FORK_NETWORK", ""),
+            fork_hostname=vals.get("FORK_HOSTNAME", ""),
+            fork_mb=_int("FORK_MB", 0),
+            ssh_port=_int("SSH_PORT", 0),
             pid=_int("PID", 0),
             tap=vals.get("TAP", ""),
             mac=vals.get("MAC", ""),
@@ -1188,6 +1223,7 @@ class VMInfo:
                 if size
             ],
             ost_pi=vals.get("OST_PI", ""),
+            machine=vals.get("MACHINE", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
         )
 

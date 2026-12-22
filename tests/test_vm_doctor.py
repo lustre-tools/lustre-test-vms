@@ -88,6 +88,9 @@ def doctor_env(
             return_value=([], [], 0),
         ),
         patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=False),
+        # The host's own QEMU, on a Mac.
+        patch("ltvm_pkg.host_setup.qemu_macos_outdated", return_value=None),
+        patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=None),
         patch("ltvm_pkg.vm_commands.is_running", return_value=False),
         patch("shutil.disk_usage", return_value=plenty),
     ):
@@ -177,7 +180,13 @@ def test_doctor_offers_packaged_qemu(
         )
 
 
-@pytest.mark.parametrize("version", [host_setup.QEMU_VERSION, "11.10.0"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        f"{host_setup.QEMU_SOURCE_VERSION} ({host_setup.QEMU_PACKAGE})",
+        "11.10.0",
+    ],
+)
 def test_doctor_qemu_current(
     qemu_offer: MagicMock, capsys: pytest.CaptureFixture[str], version: str
 ) -> None:
@@ -317,6 +326,61 @@ def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
     assert all(call.args == (binary,) for call in check.call_args_list)
     assert ("fixed: installed QEMU" in output) is supported_after_fix
     assert (rc == 0) is supported_after_fix
+
+
+@pytest.mark.parametrize(
+    ("fix", "after_fix", "ok"),
+    [
+        (False, "ltvm's 0.0.0-1", False),
+        (True, None, True),
+        (True, "ltvm's 0.0.0-1", False),
+    ],
+)
+def test_doctor_reports_and_updates_an_outdated_macos_qemu(
+    doctor_env: dict,
+    capsys: pytest.CaptureFixture[str],
+    fix: bool,
+    after_fix: str | None,
+    ok: bool,
+) -> None:
+    """Regression: doctor asked only for 11.1 or newer, so a Mac on an
+    older build of ltvm's QEMU, without ivshmem, had "no issues"."""
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch(
+            "ltvm_pkg.host_setup.qemu_macos_outdated",
+            side_effect=["ltvm's 0.0.0-1", after_fix],
+        ),
+        patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
+    ):
+        rc = vm_commands.cmd_doctor(_make_args(fix=fix))
+    output = capsys.readouterr().out
+    assert "ltvm's 0.0.0-1" in output
+    assert host_setup.QEMU_MACOS_VERSION in output
+    assert install.call_count == int(fix)
+    assert (rc == 0) is ok
+
+
+@pytest.mark.parametrize("nesting", [False, True])
+def test_doctor_fix_leaves_the_users_own_macos_qemu(
+    doctor_env: dict, capsys: pytest.CaptureFixture[str], nesting: bool
+) -> None:
+    """Regression: --fix replaced a QEMU the user built into ltvm's
+    prefix.  Too old for nested KVM is an issue; not ltvm's is not."""
+    own = Path("/opt/qemu/bin/qemu-system-aarch64")
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=nesting),
+        patch(
+            "ltvm_pkg.vm_commands.qemu_supports_hvf_vgic", return_value=False
+        ),
+        patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=own),
+        patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
+    ):
+        rc = vm_commands.cmd_doctor(_make_args(fix=True))
+    install.assert_not_called()
+    assert f"{own} is not one ltvm installed" in capsys.readouterr().out
+    assert (rc == 0) is not nesting
 
 
 # ── clean ─────────────────────────────────────────────────

@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from ltvm_pkg.cli.util import (
+    EXIT_ERROR,
     EXIT_OK,
     _error,
     _output,
+    _stdout_to_stderr,
 )
 from ltvm_pkg.local_install import (
     MANIFEST_PATH,
@@ -192,6 +194,12 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
         return err
     assert image is not None
 
+    # write_manifest reads it too, but only after the build.
+    try:
+        read_manifest()
+    except LocalInstallError as e:
+        return _error(str(e), use_json)
+
     if not use_json:
         print(f"  ltvm machine: {evidence}")
         print(f"  Lustre tree:  {lustre_tree}")
@@ -201,7 +209,8 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
             f"[detected via {image.source}]"
         )
 
-    meta, err = _build_lustre_locally(args, image, lustre_tree, use_json)
+    with _stdout_to_stderr(use_json):
+        meta, err = _build_lustre_locally(args, image, lustre_tree, use_json)
     if err is not None:
         return err
     assert meta is not None
@@ -222,17 +231,19 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
         files, dirs = staging_contents(staging)
         if zfs_staging is not None:
             zfs_files, zfs_dirs = staging_contents(zfs_staging)
-            install_staging_into_root(zfs_staging)
             files = sorted(set(files) | set(zfs_files))
             dirs = sorted(
                 set(dirs) | set(zfs_dirs),
                 key=lambda p: (-p.count("/"), p),
             )
-        install_staging_into_root(staging)
-        run_depmod_ldconfig(kver or None)
+        # Before the first unpack, which can fail with files written.
         write_manifest(
             image, staging, Path(meta["lustre_tree"]), kver, files, dirs
         )
+        if zfs_staging is not None:
+            install_staging_into_root(zfs_staging)
+        install_staging_into_root(staging)
+        run_depmod_ldconfig(kver or None)
     except LocalInstallError as e:
         return _error(str(e), use_json)
 
@@ -342,7 +353,9 @@ def _do_uninstall(
                 f"later -- check for a read-only mount, then re-run"
             ),
         )
-    _output(payload, use_json)
+    # A reinstall's one JSON document is the install's.
+    if not (missing_ok and use_json):
+        _output(payload, use_json)
     if not use_json:
         print(f"  Removed {removed} files, pruned {pruned} directories")
     return EXIT_OK
@@ -364,7 +377,19 @@ def cmd_make_reinstall(args: argparse.Namespace) -> int:
     because a previous install wasn't ltvm's would just be in the way.
     """
     use_json = args.json
+    installed = MANIFEST_PATH.exists()
     rc = _do_uninstall(args, use_json, missing_ok=True)
     if rc != EXIT_OK:
         return rc
-    return _do_install(args, use_json)
+    rc = EXIT_ERROR
+    try:
+        rc = _do_install(args, use_json)
+    finally:
+        # The build can also exit or be interrupted.
+        if rc != EXIT_OK and installed:
+            _error(
+                "make-reinstall failed after the old Lustre was uninstalled",
+                use_json,
+                hint="Fix the error above, then run: ltvm make-install",
+            )
+    return rc

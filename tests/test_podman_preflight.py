@@ -258,9 +258,8 @@ class TestCliPreflight:
         rc = _run_main(
             ["build", "mofed-kmods", "rocky9", "--variant", "mofed-24"]
         )
-        # Either the preflight fires (EXIT_ERROR) or an earlier arg
-        # validation path does; in both cases we should NOT reach EXIT_OK.
-        assert rc != EXIT_OK
+        assert rc == EXIT_ERROR
+        assert "need podman machine" in capsys.readouterr().err
 
 
 class TestPreflightContainerHelper:

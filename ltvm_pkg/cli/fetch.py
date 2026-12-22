@@ -15,17 +15,23 @@ signature helpers (``_kernel_release_signature``,
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
+    EXIT_NOT_FOUND,
     EXIT_OK,
+    _emit_error,
     _error,
     _load_target,
     _load_target_args,
@@ -57,6 +63,32 @@ def _cli_attr(name: str) -> Any:
 # ------------------------------------------------------------------
 
 
+def _gh_curl(url: str, token: str = "") -> subprocess.CompletedProcess[str]:
+    # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
+    # The token goes in on stdin: argv is readable by every user.
+    auth = ["-H", "@-"] if token else []
+    return subprocess.run(
+        ["curl", "-fsSL", "--max-time", "30", "-D", "-", *auth, url],
+        input=f"Authorization: Bearer {token}\n" if token else None,
+        capture_output=True,
+        text=True,
+        timeout=35,
+    )
+
+
+def _rate_limited(r: subprocess.CompletedProcess[str]) -> bool:
+    return (
+        r.returncode != 0
+        and re.search(r"^HTTP/\S+ (403|429)", r.stdout, re.M) is not None
+        and re.search(
+            r"^(x-ratelimit-remaining: *0$|retry-after:)",
+            r.stdout,
+            re.M | re.I,
+        )
+        is not None
+    )
+
+
 def _gh_api(endpoint: str) -> dict | list:
     """Call GitHub API and return parsed JSON.
 
@@ -66,6 +98,9 @@ def _gh_api(endpoint: str) -> dict | list:
     Without this, anything past the first 30 releases vanished from
     `ltvm target fetch --list` and produced "no release found" for older
     targets.
+
+    Calls are anonymous until GitHub's rate limit refuses one; from
+    there on they carry the token in GH_TOKEN or GITHUB_TOKEN, if set.
     """
     import ltvm_pkg.cli as _cli
 
@@ -75,19 +110,32 @@ def _gh_api(endpoint: str) -> dict | list:
     )
     aggregated: list = []
     first_result: dict | list | None = None
+    token = (
+        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    ).strip()
+    limited = False
 
     while url:
-        # -D - dumps headers to stdout, then \r\n\r\n separates headers from body.
         try:
-            r = subprocess.run(
-                ["curl", "-fsSL", "--max-time", "30", "-D", "-", url],
-                capture_output=True,
-                text=True,
-                timeout=35,
-            )
+            r = _gh_curl(url, token if limited else "")
+            if not limited and _rate_limited(r):
+                limited = True
+                if token:
+                    r = _gh_curl(url, token)
         except subprocess.TimeoutExpired as e:
             raise RuntimeError(
                 f"GitHub API timed out after {e.timeout}s: {url}"
+            )
+        if r.returncode != 0 and limited:
+            raise RuntimeError(
+                f"GitHub API rate limit reached: {url}\n"
+                + (
+                    f"  and the call with the token in GH_TOKEN or "
+                    f"GITHUB_TOKEN failed: {r.stderr.strip()}"
+                    if token
+                    else "  Set GH_TOKEN to a GitHub token, or try again "
+                    "within the hour."
+                )
             )
         if r.returncode != 0:
             raise RuntimeError(
@@ -375,73 +423,39 @@ def _find_release_url(
     arch: str = "x86_64",
     kernel_signature: str | None = None,
     variant: str = "base",
-    mode: str = "ecosystem",
     kernel: str | None = None,
 ) -> str:
-    """Find an asset download URL from GitHub releases.
-
-    ``mode`` selects which asset to look for:
-
-      * "ecosystem" (default) -- the manifest JSON produced by
-        ``package_target``; ``fetch_target`` consumes this URL.
-      * "bootable" -- a standalone bootable qcow2.zst produced by
-        ``package_bootable``.
+    """Find a release's manifest URL from GitHub releases: the JSON
+    produced by ``package_target``, which ``fetch_target`` consumes.
 
     The asset name encodes (target, arch, kver, [variant]); for a
     variant fetch we require the exact ``-<variant>`` suffix so a
     ``--variant mofed`` request doesn't silently grab the base
     asset and vice versa.
 
-    In ecosystem mode the releases of both tag schemes are candidates,
-    and the one keyed with this checkout's inputs wins (see
-    release_tags.pick_release).  ``kernel`` names the kernel the key is
-    computed for; without it each release's own kernel is used.
+    The releases of both tag schemes are candidates, and the one keyed
+    with this checkout's inputs wins (see release_tags.pick_release).
+    ``kernel`` names the kernel the key is computed for; without it
+    each release's own kernel is used.
     """
     releases = _cli_attr("_gh_api")("releases")
     if not isinstance(releases, list):
         releases = [releases]
 
-    arch_match = f"-{arch}-"
-    if mode == "bootable":
-        prefix = f"bootable-{target}{arch_match}"
-        suffix = ".zst"
-        # Bootable publish tags them as ``bootable-<target>-<arch>-<kver>[-<variant>]``,
-        # NOT ``<target>-<arch>-...`` like the ecosystem path -- the two
-        # release namespaces are intentionally separate (see cmd_publish
-        # docstring).  Filter tags accordingly or we'd never match.
-        tag_prefix = f"bootable-{target}"
-    else:
-        prefix = f"manifest-{target}{arch_match}"
-        suffix = ".json"
-        tag_prefix = target
+    prefix = f"manifest-{target}-{arch}-"
+    suffix = ".json"
 
     # Decide the variant from the asset's *stem* rather than matching a
-    # tail against the whole name.  Two reasons:
-    #
-    #  - bootable assets are named <...>-<kver>[-<variant>].<ext>.zst,
-    #    so the variant is not adjacent to the trailing .zst; matching
-    #    `-<variant>.zst` meant a published variant bootable image
-    #    could never be found.
-    #  - the old base-variant rejection asked whether the last dashed
-    #    segment contains a digit.  rocky9's only declared variant is
-    #    `mofed-24`, whose last segment is `24` -- so a base lookup
-    #    happily accepted a MOFED asset.
+    # tail against the whole name: the old base-variant rejection asked
+    # whether the last dashed segment contains a digit.  rocky9's only
+    # declared variant is `mofed-24`, whose last segment is `24` -- so a
+    # base lookup happily accepted a MOFED asset.
     #
     # Comparing against the variants the target actually declares is
     # exact, and needs no guessing about which tokens look like a kver.
     from ltvm_pkg.release_package import _declared_variant_names
 
     known_variants = _declared_variant_names(target, arch)
-
-    def _asset_stem(name: str) -> str:
-        """Asset name minus its format/compression extensions."""
-        stem = name[: -len(suffix)] if name.endswith(suffix) else name
-        if mode == "bootable":
-            # ...<kver>[-<variant>].qcow2 / .raw
-            dot = stem.rfind(".")
-            if dot > 0:
-                stem = stem[:dot]
-        return stem
 
     from ltvm_pkg.release_tags import (
         UPDATE_HINT,
@@ -451,35 +465,23 @@ def _find_release_url(
         selectable,
         tag_is_for,
         this_ltvm_version,
-        visible,
     )
-
-    def _tag_fits(tag: str) -> bool:
-        if mode == "bootable":
-            return tag == tag_prefix or tag.startswith(tag_prefix + "-")
-        return tag_is_for(tag, target)
 
     # (tag, manifest stem, url, publishing ltvm) of each fitting
     # release, newest first.
     candidates: list[tuple[str, str, str, Publisher]] = []
     names: dict[tuple[str, str, str], str] = {}
-    # Newest published first, whole releases only; the bootable
-    # namespace keeps the API's order.
-    usable = visible(releases) if mode == "bootable" else selectable(releases)
-    for rel in usable:
+    # Newest published first, whole releases only.
+    for rel in selectable(releases):
         tag = rel.get("tag_name", "")
-        if not _tag_fits(tag):
+        if not tag_is_for(tag, target):
             continue
         if filter_str and filter_str not in tag:
             continue
         # A release whose notes name its kernel and variant is chosen by
         # them; the name's signature is for those published before.
-        fits = (
-            None
-            if mode == "bootable"
-            else _named_fits(
-                Publisher.of(rel), target, arch, variant, kernel, names
-            )
+        fits = _named_fits(
+            Publisher.of(rel), target, arch, variant, kernel, names
         )
         if fits is False:
             continue
@@ -500,7 +502,7 @@ def _find_release_url(
                 continue
             if not name.endswith(suffix):
                 continue
-            stem = _asset_stem(name)
+            stem = name[: -len(suffix)]
             if fits is None:
                 if variant == "base":
                     if not _is_base_stem(stem, known_variants):
@@ -518,8 +520,6 @@ def _find_release_url(
                 )
             )
             break
-        if mode == "bootable" and candidates:
-            return candidates[0][2]
 
     memo: dict[tuple[str, str, str, str], str | None] = {}
 
@@ -565,13 +565,8 @@ def _find_release_url(
         hint += f" kernel-signature={kernel_signature!r}"
     if variant != "base":
         hint += f" variant={variant!r}"
-    kind = (
-        "published bootable image"
-        if mode == "bootable"
-        else "published artifacts"
-    )
     raise RuntimeError(
-        f"No {kind} found for '{target}'{hint}\n"
+        f"No published artifacts found for '{target}'{hint}\n"
         f"  Available releases: {', '.join(avail)}\n"
         f"  Try: ltvm target fetch --list"
     )
@@ -621,10 +616,10 @@ def _list_releases(
         ):
             continue
         # ltvm publishes zstd-compressed assets (.tar.zst for
-        # container/kernel/image/lustre, .qcow2.zst for bootable); the
-        # manifest .json is metadata, not a download.  The old ".tar.gz"
-        # filter predated the zstd switch and matched nothing, so
-        # `fetch --list --json` always reported an empty assets list.
+        # container/kernel/image/lustre); the manifest .json is
+        # metadata, not a download.  The old ".tar.gz" filter predated
+        # the zstd switch and matched nothing, so `fetch --list --json`
+        # always reported an empty assets list.
         assets = [
             a["name"]
             for a in rel.get("assets", [])
@@ -708,7 +703,7 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
     config or image fix), so the tag alone cannot tell the local copy
     from the release.  GitHub moves an asset's ``updated_at`` when it is
     uploaded again; the tag file's mtime is when it was fetched.  Any
-    failure reads as "not republished", the tag-only answer.
+    failure warns and reads as "not republished", the tag-only answer.
     """
     from datetime import datetime, timezone
 
@@ -720,7 +715,12 @@ def _republished_at(release_tag: str, tag_file: Any) -> str:
             for a in rel.get("assets", [])
             if a.get("updated_at")
         ]
-    except Exception:
+    except Exception as e:
+        print(
+            f"warning: could not check whether {release_tag} was "
+            f"republished since it was fetched: {e}",
+            file=sys.stderr,
+        )
         return ""
     newest = max(uploads, default=None)
     if newest is None or newest <= fetched:
@@ -749,25 +749,19 @@ def _dry_run_report(
     target: str,
     arch: str,
     variant: str,
-    mode: str,
     use_json: bool,
-    existing_tag: str = "",
-    release_tag: str = "",
-    republished: str = "",
+    existing_tag: str,
+    release_tag: str,
+    republished: str,
 ) -> None:
-    """Print (or JSON-emit) what a fetch would do without doing it.
-
-    Shared by the ecosystem and bootable paths.  ``existing_tag`` /
-    ``release_tag`` are ecosystem-only; the bootable path leaves them
-    as the empty-string defaults because it doesn't track them.
-    """
+    """Print (or JSON-emit) what a fetch would do without doing it."""
     if use_json:
         payload: dict[str, Any] = {
             "dry_run": True,
             "target": target,
             "arch": arch,
             "variant": variant,
-            "mode": mode,
+            "mode": "ecosystem",
             "url": url,
         }
         if release_tag:
@@ -829,12 +823,133 @@ def _replace_scope(
             # for a base fetch, which is what re-extracts it.
             if variant == DEFAULT_VARIANT:
                 victims.append(kdir)
+            else:
+                victims.append(kdir / "lustre-artifacts" / variant)
             img = root / "images" / kdir.name
             victims.append(img if variant == DEFAULT_VARIANT else img / variant)
     return victims
 
 
+def _missing_fetched_files(
+    target: str, arch: str, kver: str, variant: str
+) -> list[str]:
+    """Which of the kernel, image and container a release tag file
+    stands for are not on disk: --replace, ``ltvm clean`` or a failed
+    fetch can take them and leave the tag."""
+    from ltvm_pkg.image_store import current_image
+    from ltvm_pkg.paths import load_meta_safe
+    from ltvm_pkg.release_package import REPLACED, _variant_paths
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    root = ARTIFACTS_DIR / target / arch
+    container = _variant_paths(root, "", variant)["container_dir"]
+    missing = []
+    if not (container / "image.tar").is_file():
+        missing.append(str((container / "image.tar").relative_to(root)))
+    # An install that died in the container; without its trace no
+    # meta.json is no reason to fetch, which might not bring one.
+    meta_file = container / "meta.json"
+    if not meta_file.exists() and (container / f"meta.json{REPLACED}").exists():
+        missing.append(str(meta_file.relative_to(root)))
+    images: list[str] = []
+    for meta_file in root.glob("kernels/*/meta.json"):
+        meta = load_meta_safe(meta_file)
+        if meta is None or meta.get("kernel_version") != kver:
+            continue
+        image_dir = _variant_paths(root, meta_file.parent.name, variant)[
+            "image_dir"
+        ]
+        if current_image(image_dir) is not None:
+            return missing
+        images.append(f"an image in {image_dir.relative_to(root)}")
+    return missing + (images or [f"kernel {kver}"])
+
+
+def _incomplete_copy_error(
+    target: str,
+    arch: str,
+    kver: str,
+    variant: str,
+    *,
+    existing_tag: str,
+    remote: str,
+    missing: list[str],
+    use_json: bool,
+) -> int:
+    from ltvm_pkg.target_config import ARTIFACTS_DIR, DEFAULT_VARIANT
+
+    root = ARTIFACTS_DIR / target / arch
+    doomed = [
+        str(p.relative_to(root))
+        for p in _replace_scope(target, arch, kver, variant)
+        if p.exists()
+    ]
+    hint = "pass --replace to refetch it"
+    if doomed:
+        hint += f"; that removes, under {root}: {', '.join(doomed)}"
+        if variant == DEFAULT_VARIANT:
+            hint += (
+                " (with any local ZFS and MOFED builds in the kernel "
+                "directory, and every variant's container)"
+            )
+    return _error(
+        f"the local copy of {existing_tag} is incomplete (missing: "
+        f"{', '.join(missing)}) and does not match {remote}",
+        use_json,
+        hint=hint,
+    )
+
+
+@contextlib.contextmanager
+def _fetch_lock(target: str, arch: str) -> Iterator[None]:
+    """Hold off other fetches of this target and arch.
+
+    Its kernels and variants share directories, so one lock covers them
+    all.  Only fetch takes it: a build, a deploy or a publish that uses
+    the artifacts meanwhile is not held off.
+    """
+    from ltvm_pkg.lustre_build import _open_staging_lock
+    from ltvm_pkg.release_package import remove_stale_staging
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    # Not under the target: a fetch may find no release for it, and
+    # delete removes it.
+    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    if fd is None:
+        # Not this user's tree to write: the fetch itself will say so.
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"  waiting for another fetch of {target} ({arch}) to "
+                f"finish...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        remove_stale_staging(target, arch, ARTIFACTS_DIR / target / arch)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None)
+    if (
+        not target
+        or getattr(args, "list", False)
+        or getattr(args, "dry_run", False)
+        or target not in _cli_attr("list_targets")()
+    ):
+        return _fetch(args)
+    with _fetch_lock(target, resolve_arch(args, target) or _native_arch()):
+        return _fetch(args)
+
+
+def _fetch(args: argparse.Namespace) -> int:
     use_json = args.json
     url = getattr(args, "url", None)
     target = getattr(args, "target", None)
@@ -849,7 +964,6 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     arch = resolve_arch(args, target) or _native_arch()
     kernel = getattr(args, "kernel", None)
     variant = getattr(args, "variant", None) or "base"
-    image_mode = bool(getattr(args, "image", False))
     dry_run = bool(getattr(args, "dry_run", False))
 
     # Load TargetConfig whenever a target is named.  We need it for
@@ -969,65 +1083,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             tc, kernel=kernel, variant=variant, action="Fetching"
         )
 
-    # Bootable mode: fetch a single qcow2.zst asset, no manifest, no
-    # ecosystem.  Handled up-front so we skip all the tag/ecosystem
-    # plumbing below.
-    if image_mode:
-        from ltvm_pkg.release_package import fetch_bootable
-
-        if not url:
-            if not use_json:
-                print(
-                    f"Looking up bootable {target} ({variant}) "
-                    f"from GitHub releases..."
-                )
-            try:
-                url = _cli_attr("_find_release_url")(
-                    target,
-                    filter_str=filt,
-                    arch=arch,
-                    kernel_signature=kernel_signature,
-                    variant=variant,
-                    mode="bootable",
-                )
-            except RuntimeError as e:
-                return _error(str(e), use_json)
-
-        if dry_run:
-            _dry_run_report(
-                url,
-                target=target,
-                arch=arch,
-                variant=variant,
-                mode="bootable",
-                use_json=use_json,
-            )
-            return EXIT_OK
-
-        try:
-            path = fetch_bootable(
-                target, url, ARTIFACTS_DIR, arch=arch, variant=variant
-            )
-        except Exception as e:
-            return _error(f"Fetch bootable failed: {e}", use_json)
-
-        if not use_json:
-            print(f"  Bootable disk at: {path}")
-        _output(
-            {
-                "target": target,
-                "variant": variant,
-                "path": str(path),
-                "mode": "bootable",
-            },
-            use_json,
-        )
-        return EXIT_OK
-
-    # Resolve URL: explicit --url, or GitHub release lookup.  In the
-    # normal (ecosystem) path we look for the manifest; fetch_target
-    # pulls the rest of the assets from the same release by parsing
-    # their names out of the manifest.
+    # Resolve URL: explicit --url, or GitHub release lookup.  We look
+    # for the manifest; fetch_target pulls the rest of the assets from
+    # the same release by parsing their names out of the manifest.
     if not url:
         if not use_json:
             print(f"Looking up {target} ({variant}) from GitHub releases...")
@@ -1039,7 +1097,6 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 arch=arch,
                 kernel_signature=kernel_signature or default_signature,
                 variant=variant,
-                mode="ecosystem",
                 kernel=kernel or tc.default_kernel,
             )
         except RuntimeError as e:
@@ -1055,7 +1112,6 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                     arch=arch,
                     kernel_signature=None,
                     variant=variant,
-                    mode="ecosystem",
                 )
             except RuntimeError as e2:
                 return _error(str(e2), use_json)
@@ -1105,6 +1161,13 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         if release_tag and existing_tag == release_tag
         else ""
     )
+    missing = (
+        _missing_fetched_files(target, arch, fetch_kver, variant)
+        if existing_tag
+        else []
+    )
+    if missing and existing_tag == release_tag and not republished:
+        existing_tag = ""
     if dry_run:
         # Early return so --dry-run ALWAYS reports the resolved URL,
         # even in the no-op "already up to date" and divergent-tag
@@ -1115,7 +1178,6 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             target=target,
             arch=arch,
             variant=variant,
-            mode="ecosystem",
             use_json=use_json,
             existing_tag=existing_tag,
             release_tag=release_tag,
@@ -1124,6 +1186,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if republished and not replace:
+        if missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=f"the release, republished {republished}",
+                missing=missing,
+                use_json=use_json,
+            )
         return _error(
             f"{release_tag} was republished ({republished}) after the "
             f"local copy was fetched ({_tag_file_date(tag_file)})",
@@ -1174,6 +1247,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
                 release_tag,
             )
             replace = True
+        if not replace and missing:
+            return _incomplete_copy_error(
+                target,
+                arch,
+                fetch_kver,
+                variant,
+                existing_tag=existing_tag,
+                remote=release_tag,
+                missing=missing,
+                use_json=use_json,
+            )
         if not replace:
             remote_date = _lookup_release_date(release_tag)
             local_date = _tag_file_date(tag_file)
@@ -1205,6 +1289,18 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     # of the idempotency branches, precisely so --dry-run always
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
+
+    # Before anything is removed or extracted: a fetch that fails must
+    # not leave a tag behind.  A base --replace removes the kernel's
+    # variants too, so their tags go with it.
+    stale_tags = [tag_file]
+    if replace and variant == "base" and tag_file.parent.is_dir():
+        same_kernel = tag_file.name.removeprefix(variant)
+        stale_tags += [
+            f for f in tag_file.parent.iterdir() if f.name.endswith(same_kernel)
+        ]
+    for f in stale_tags:
+        f.unlink(missing_ok=True)
 
     # --replace: clear this kernel's artifacts so a partial or
     # mismatched prior fetch doesn't leave stale files behind the new
@@ -1299,6 +1395,40 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 
 
+# Seconds a `gh` call that moves no asset may take.
+_GH_TIMEOUT = 120.0
+_GH_TIMED_OUT = 124
+
+
+def _upload_timeout(asset: Path) -> float:
+    """Time for *asset* at 1 Mbit/s: a slow upload is not a stalled one."""
+    return 600 + asset.stat().st_size / (1_000_000 / 8)
+
+
+def _gh(
+    cmd: list[str], timeout: float | None = None, capture: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run a `gh` command; one that runs out of time is killed and
+    returned as failed with _GH_TIMED_OUT."""
+    limit = _GH_TIMEOUT if timeout is None else timeout
+    try:
+        return subprocess.run(
+            cmd, capture_output=capture, text=True, timeout=limit
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd,
+            _GH_TIMED_OUT,
+            "",
+            f"no answer from gh in {limit:.0f} s"
+            + (
+                ""
+                if cmd[2] in ("view", "list")
+                else ", and it may have taken effect on GitHub"
+            ),
+        )
+
+
 def _gh_release_info(tag: str) -> dict[str, Any] | None:
     """The release ``tag`` as the logged-in gh user sees it, drafts
     included: {"state": "absent" | "draft" | "published", "body": its
@@ -1306,7 +1436,7 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1317,8 +1447,6 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
                 "--json",
                 "isDraft,body,assets",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return None
@@ -1365,11 +1493,7 @@ def _gh_release_upload(
     import ltvm_pkg.cli as _cli
 
     def gh(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["gh", "release", *args, "--repo", _cli.GITHUB_REPO],
-            capture_output=True,
-            text=True,
-        )
+        return _gh(["gh", "release", *args, "--repo", _cli.GITHUB_REPO])
 
     def said(r: subprocess.CompletedProcess[str]) -> str:
         return ((r.stderr or "") + (r.stdout or "")).strip()
@@ -1404,7 +1528,11 @@ def _gh_release_upload(
                 return EXIT_ERROR, (
                     f"could not mark release {tag} incomplete before "
                     f"replacing its assets (rc={r.returncode}): {said(r)}; "
-                    f"nothing was changed"
+                    + (
+                        "no asset was changed, but it may be a draft now"
+                        if r.returncode == _GH_TIMED_OUT
+                        else "nothing was changed"
+                    )
                 )
     except FileNotFoundError:
         return EXIT_ERROR, "gh CLI not found (https://cli.github.com/)"
@@ -1413,7 +1541,7 @@ def _gh_release_upload(
         if not use_json:
             size_mb = a.stat().st_size / (1024 * 1024)
             print(f"  Uploading {a.name} ({size_mb:.0f} MB)...")
-        up = subprocess.run(
+        up = _gh(
             [
                 "gh",
                 "release",
@@ -1424,11 +1552,14 @@ def _gh_release_upload(
                 _cli.GITHUB_REPO,
                 "--clobber",
             ],
+            timeout=_upload_timeout(a),
+            capture=False,
         )
         if up.returncode != 0:
+            why = f": {up.stderr}" if up.stderr else ""
             return EXIT_ERROR, (
                 f"gh release upload failed (rc={up.returncode}) for "
-                f"{a.name}{left}"
+                f"{a.name}{why}{left}"
             )
     # The notes say what the release holds and who published it, which
     # fetch decides by: replaced with the assets, published with them.
@@ -1444,6 +1575,8 @@ def _gh_release_upload(
         "--draft=false" if public else "--draft=true",
     )
     if r.returncode != 0:
+        if r.returncode == _GH_TIMED_OUT:
+            left = f"; check release {tag} on GitHub, it may be finished"
         return EXIT_ERROR, (
             f"gh release edit failed (rc={r.returncode}) finishing {tag} "
             f"with its notes: {said(r)}{left}"
@@ -1456,7 +1589,7 @@ def _gh_release_delete(tag: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1467,8 +1600,6 @@ def _gh_release_delete(tag: str) -> str | None:
                 "--yes",
                 "--cleanup-tag",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1482,7 +1613,7 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1494,8 +1625,6 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
                 notes,
                 "--draft=false",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1512,7 +1641,7 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1524,8 +1653,6 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
                 "--json",
                 "tagName,isDraft,createdAt",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         raise RuntimeError("gh CLI not found (https://cli.github.com/)")
@@ -1945,33 +2072,6 @@ def _publish_refusal(
     )
 
 
-def _bootable_tag_refusal(tag: str) -> str | None:
-    """Why ``--image --tag tag`` must not publish there: the ecosystem
-    tag namespaces are the ecosystem's, and a bootable publish would
-    rewrite such a release's notes without its completion mark."""
-    if not tag.startswith("bootable-"):
-        return (
-            f"--tag {tag}: a bootable image's release tag must start with "
-            f"bootable-; other tags are ecosystem releases"
-        )
-    info = _cli_attr("_gh_release_info")(tag)
-    if info is None:
-        return (
-            f"cannot tell whether release {tag} exists (gh release view failed)"
-        )
-    held = [
-        n
-        for n in info["assets"]
-        if n.startswith("manifest-") and n.endswith(".json")
-    ]
-    if held:
-        return (
-            f"release {tag} holds an ecosystem manifest ({', '.join(held)}): "
-            f"a bootable image does not go there"
-        )
-    return None
-
-
 def _uncommitted_problem(
     identities: list[tuple[str, str, str, str]],
 ) -> str | None:
@@ -2028,74 +2128,20 @@ def _may_prune(position: str | None, no_prune: bool, use_json: bool) -> bool:
     return True
 
 
-def _publish_bootable_dry_run(
-    tc: Any, kernel: str | None, variant: str, tag: str | None, use_json: bool
-) -> int:
-    """What `publish --image` would upload, without packaging it."""
-    from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.release_package import (
-        _bootable_asset_name,
-        _declared_default_kernel,
-        _resolve_kernel,
-    )
-
-    if not tag:
-        try:
-            _, kdir = _resolve_kernel(
-                tc.output_dir,
-                kernel,
-                _declared_default_kernel(tc.name, tc.arch, variant),
-            )
-        except ValueError as e:
-            return _error(f"Package bootable failed: {e}", use_json)
-        kver = (load_meta_safe(kdir / "meta.json") or {}).get("kernel_version")
-        if not kver:
-            return _error(
-                f"kernel meta.json missing at {kdir / 'meta.json'}", use_json
-            )
-        tag = _bootable_asset_name(tc.name, tc.arch, kver, variant)[
-            : -len(".qcow2.zst")
-        ]
-    if use_json:
-        _output(
-            {
-                "dry_run": True,
-                "target": tc.name,
-                "variant": variant,
-                "tag": tag,
-                "mode": "bootable",
-            },
-            use_json,
-        )
-    else:
-        print("Dry run: nothing will be packaged or uploaded.")
-        print(f"  Tag: {tag}")
-    return EXIT_OK
-
-
 def cmd_publish(args: argparse.Namespace) -> int:
     """Upload a packaged asset set to a GitHub release.
 
-    Two modes, selected by ``--image``:
-
-    * default: publishes the ecosystem -- every asset listed by the
-      manifest produced by ``package_target`` (container, kernel, image,
-      optional lustre) to a single release tagged
-      ``rel-<target>-<arch>-<kver>[-<variant>]-<key>``, the key being
-      this checkout's inputs (release_tags.release_key).  From a
-      checkout whose HEAD is not on the release repository's default
-      branch (release_tags.default_branch_position) the release
-      stays a draft until ``ltvm target promote``; from the default
-      branch it is public, and this kernel and variant's superseded
-      releases are pruned.  _publish_refusal and
-      _publish_input_mismatches say what is refused.  The manifest is
-      uploaded alongside so ``fetch`` can verify.
-
-    * ``--image``: publishes only a bootable qcow2 (produced by
-      ``ltvm target export`` earlier) to a dedicated release tagged
-      ``bootable-<target>-<arch>-<kver>[-<variant>]``.  Completely
-      separate from the ecosystem release so fetching one doesn't
-      accidentally grab the other.
+    Publishes every asset listed by the manifest produced by
+    ``package_target`` (container, kernel, image, optional lustre) to a
+    single release tagged
+    ``rel-<target>-<arch>-<kver>[-<variant>]-<key>``, the key being
+    this checkout's inputs (release_tags.release_key).  From a checkout
+    whose HEAD is not on the release repository's default branch
+    (release_tags.default_branch_position) the release stays a draft
+    until ``ltvm target promote``; from the default branch it is public,
+    and this kernel and variant's superseded releases are pruned.
+    _publish_refusal and _publish_input_mismatches say what is refused.
+    The manifest is uploaded alongside so ``fetch`` can verify.
     """
     import ltvm_pkg.cli as _cli
 
@@ -2107,90 +2153,18 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     kernel = getattr(args, "kernel", None)
     variant = getattr(args, "variant", None) or "base"
-    image_mode = bool(getattr(args, "image", False))
     no_upload = bool(getattr(args, "no_upload", False))
-    tag = getattr(args, "tag", None)
-    # Read before either mode can package or upload anything.
     dry_run = bool(getattr(args, "dry_run", False))
     no_prune = bool(getattr(args, "no_prune", False))
 
     if not use_json:
         from ltvm_pkg.cli.util import _print_target_header
 
-        if image_mode:
-            action = "Publishing bootable"
-        elif no_upload:
-            action = "Packaging"
-        else:
-            action = "Publishing"
+        action = "Packaging" if no_upload else "Publishing"
         _print_target_header(tc, kernel=kernel, variant=variant, action=action)
 
-    if image_mode and tag:
-        bad_tag = _bootable_tag_refusal(tag)
-        if bad_tag is not None:
-            return _error(bad_tag, use_json)
-    if image_mode and dry_run:
-        return _publish_bootable_dry_run(tc, kernel, variant, tag, use_json)
-
-    if image_mode:
-        from ltvm_pkg.release_package import package_bootable
-
-        if not use_json:
-            print(f"Preparing bootable asset for {args.target}...")
-        try:
-            asset = package_bootable(
-                args.target,
-                tc.output_dir,
-                kernel=kernel,
-                arch=tc.arch,
-                variant=variant,
-            )
-        except Exception as e:
-            return _error(f"Package bootable failed: {e}", use_json)
-
-        # Tag: derive from the filename, stripping .qcow2.zst so the
-        # tag reads naturally.  Keeps bootable releases separate from
-        # ecosystem releases (they use different tag prefixes).
-        if not tag:
-            name = asset.name
-            for suffix in (".qcow2.zst", ".raw.zst", ".zst"):
-                if name.endswith(suffix):
-                    tag = name[: -len(suffix)]
-                    break
-            else:
-                tag = asset.stem
-
-        if not use_json:
-            print(f"  Tag: {tag}")
-        exit_code, err_msg = _cli_attr("_gh_release_upload")(
-            tag,
-            [asset],
-            notes=(
-                f"Bootable disk image for {args.target} ({variant}) -- "
-                f"self-contained, no ltvm runtime required"
-            ),
-            use_json=use_json,
-        )
-        if exit_code is not None:
-            return _error(err_msg or "upload failed", use_json)
-
-        url = f"https://github.com/{_cli.GITHUB_REPO}/releases/tag/{tag}"
-        if not use_json:
-            print(f"  Published: {url}")
-        _output(
-            {
-                "target": args.target,
-                "tag": tag,
-                "asset": str(asset),
-                "url": url,
-                "mode": "bootable",
-            },
-            use_json,
-        )
-        return EXIT_OK
-
-    # --- Ecosystem publish: package, then upload every asset (unless
-    # --no-upload, which short-circuits after packaging). ---
+    # --- Package, then upload every asset (unless --no-upload, which
+    # short-circuits after packaging). ---
     from ltvm_pkg import release_tags as rt
     from ltvm_pkg.paths import load_meta_safe
     from ltvm_pkg.release_package import (
@@ -2207,17 +2181,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
             use_json,
             hint="drop one of them",
         )
-    if tag:
-        # Always derived: a name given by hand could carry a key the
-        # artifacts were not built with, or be one of the unprefixed
-        # tags older ltvm fetches, whose loader cannot use a container
-        # archive saved by id.
-        return _error(
-            f"--tag {tag}: an ecosystem release is always tagged from its "
-            f"kernel and key; --tag names --image releases only",
-            use_json,
-        )
-
     # The kernel being published, as package_target will resolve it.
     try:
         pub_kernel, pub_kernel_dir = _resolve_kernel(
@@ -2234,6 +2197,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001
         decl_kernel = pub_kernel
 
+    tag: str | None = None
     key: str | None = None
     public = False
     position: str | None = None
@@ -2791,7 +2755,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     ``ltvm target clean``).  ``--remote`` instead deletes the published
     GitHub release -- tag is either explicit (``--tag``) or resolved
     via the same lookup ``fetch`` uses (target + optional
-    ``--kernel`` / ``--variant`` / ``--image``).
+    ``--kernel`` / ``--variant``).
     """
     import ltvm_pkg.cli as _cli
 
@@ -2875,34 +2839,50 @@ def cmd_delete(args: argparse.Namespace) -> int:
     tag = getattr(args, "tag", None)
     kernel = getattr(args, "kernel", None)
     variant = getattr(args, "variant", None) or "base"
-    image_mode = bool(getattr(args, "image", False))
     arch = arch_for(target, getattr(args, "arch", None))
     cleanup_tag = bool(getattr(args, "cleanup_tag", False))
 
     if not tag:
-        kernel_signature: str | None = None
-        if kernel:
-            tc, err = _load_target(target, use_json, arch=arch)
-            if err is not None:
-                return err
-            assert tc is not None
-            declared = tc.declared_kernels()
-            if kernel not in declared:
-                return _error(
-                    f"--kernel {kernel!r} not in targets.yaml "
-                    f"kernels.available for {target}",
-                    use_json,
-                    hint=f"Available: {', '.join(declared)}",
-                )
-            kernel_signature = _kernel_release_signature(kernel)
-        mode = "bootable" if image_mode else "ecosystem"
+        # Unlike fetch, no falling back to another kernel's release when
+        # the default kernel has none: this deletes what it finds.
+        declared_targets = _cli_attr("list_targets")()
+        if target not in declared_targets:
+            return _emit_error(
+                f"{target} is not in targets.yaml, so its release "
+                f"cannot be looked up",
+                use_json,
+                hint="name the release with --tag; targets: "
+                + ", ".join(declared_targets),
+                code=EXIT_NOT_FOUND,
+            )
+        tc, err = _load_target(target, use_json, arch=arch)
+        if err is not None:
+            return err
+        assert tc is not None
+        declared = tc.declared_kernels()
+        if not kernel:
+            kernel = tc.default_kernel
+        elif kernel not in declared:
+            return _error(
+                f"--kernel {kernel!r} not in targets.yaml "
+                f"kernels.available for {target}",
+                use_json,
+                hint=f"Available: {', '.join(declared)}",
+            )
+        kernel_signature = _kernel_release_signature(kernel)
+        if kernel_signature is None:
+            return _error(
+                f"cannot tell which release of {target} is kernel "
+                f"{kernel!r}: release names do not show it",
+                use_json,
+                hint="name the release with --tag",
+            )
         try:
             url = _cli_attr("_find_release_url")(
                 target,
                 arch=arch,
                 kernel_signature=kernel_signature,
                 variant=variant,
-                mode=mode,
                 kernel=kernel,
             )
         except RuntimeError as e:
@@ -2948,7 +2928,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     if cleanup_tag:
         cmd.append("--cleanup-tag")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = _gh(cmd)
     except FileNotFoundError:
         return _error("gh CLI not found (https://cli.github.com/)", use_json)
     if r.returncode != 0:

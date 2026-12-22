@@ -87,7 +87,7 @@ def _probe(node: ClusterNode) -> dict[str, Any]:
         "lctl get_param 'osp.*.import' 2>/dev/null"
     )
     try:
-        r = run_ssh(vm.ip, cmd, timeout=_SSH_PROBE, retry_connect=False)
+        r = run_ssh(vm.ssh_host, cmd, timeout=_SSH_PROBE, retry_connect=False)
     except subprocess.TimeoutExpired:
         return {"node": node.name, "reachable": False}
     # lctl's own status means nothing here: get_param fails on a server

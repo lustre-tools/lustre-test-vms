@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import os
 import platform
-import shlex
 import shutil
 import subprocess
 import time
@@ -30,7 +29,7 @@ from . import suite_run
 from .priv import invoking_user, sudo_run
 from .suite_run import Unreachable
 from .vm_commands import qmp_execute, run_state
-from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
+from .vm_net import sshpass_ssh_argv
 from .vm_state import VMInfo, VMNotFound
 
 DUMP_FORMATS = (
@@ -69,7 +68,7 @@ def _ssh_to_file(
     Returns the exit status and stderr.  The output goes straight to
     the file, since a debug buffer can be gigabytes.
     """
-    ip = VMInfo.load(node).ip
+    ip = VMInfo.load(node).ssh_host
     argv = sshpass_ssh_argv(ip, command, extra_opts=suite_run._SSH_EXTRA)
     with open(out, "wb") as f:
         try:
@@ -105,10 +104,9 @@ def _step_file(
 def _copy_crash(node: str, dest: Path, timeout: float) -> str | None:
     """/var/crash to dest/crash/, as Ops.save_crash does."""
     try:
-        ip = VMInfo.load(node).ip
+        ip, ssh = suite_run.rsync_transport(node)
     except VMNotFound as e:
         return str(e)
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *suite_run._SSH_EXTRA])
     try:
         r = subprocess.run(
             [

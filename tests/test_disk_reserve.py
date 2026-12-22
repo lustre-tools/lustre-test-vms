@@ -67,12 +67,8 @@ class TestTwoAdmitters:
     def test_two_queues_do_not_take_the_same_room(
         self, tmp_path: Path, rdir: Path
     ) -> None:
-        """22G free and a 15G floor: each queue alone has room for one
-        default single VM (about 4.5G), not both together."""
-        grow = qd.Growth.of(suite_shape.single_default({}))
-        assert 22 * G - (grow.root + grow.data) >= 15 * G
-        assert 22 * G - 2 * (grow.root + grow.data) < 15 * G
-        st = _statvfs(22 * G)
+        """19G free and a 15G floor fit one queue's VM."""
+        st = _statvfs(19 * G)
         (tmp_path / "a").mkdir()
         (tmp_path / "b").mkdir()
         qa = _queue(tmp_path / "a", [], HookOps({}))
@@ -242,7 +238,7 @@ def test_disk_history_uses_shape_and_suite_quantiles(tmp_path: Path) -> None:
     "cfg, shape_options",
     [
         ({"keep_mounted": False}, {}),
-        ({"create_opts": ["--nvme", "1G"]}, {}),
+        ({"create_opts": ["--p2pmem", "64M"]}, {}),
         ({}, {"ost_pi": "type1"}),
         ({}, {"failover": True}),
     ],
@@ -259,6 +255,12 @@ def test_refused_snapshot_preserves_capacity_and_history_key(
     assert disk_usage.profile(shape, requested) == disk_usage.profile(
         shape, cfg
     )
+
+
+def test_nvme_disks_count_for_every_node() -> None:
+    cfg = {"create_opts": ["--nvme", "1G", "--nvme=2G"]}
+    assert qd.nvme_bytes(suite_shape.single_default({}), cfg) == 3 * G
+    assert qd.nvme_bytes(suite_shape.single_default({}), {}) == 0
 
 
 def test_queue_records_disk_end_and_peak(
@@ -766,9 +768,13 @@ def test_planning_room_uses_same_claims_without_reserving(
     room = watch.planning_room([a, b])
     assert room.ok
     assert not _files(rdir)
-    assert not watch.planning_room(
-        [watch.candidate("single", "sanity", "fork")]
-    ).ok
+    fork = watch.candidate("single", "sanity", disk_usage.FORK)
+    assert watch.planning_room([fork]).ok
+    assert fork.root < 512 * M
+    assert fork.data < 2 * G
+    source = watch.candidate("single", "sanity", disk_usage.TEMPLATE)
+    assert source.snap >= 2 * G
+    assert not watch.planning_room([source]).ok
     before = watch.planning_room([a])
     q.vm_record("tt-q1", 1)
     q.disk = watch
@@ -799,3 +805,79 @@ def test_planning_baseline_credits_only_this_queues_files(
         assert not own.get("disk_admitted")
     finally:
         other.release()
+
+
+def test_unseen_standard_queue_counts_sparse_disks_with_a_margin(
+    tmp_path, rdir
+):
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(37 * G))
+    watch.history = disk_usage.History(tmp_path / "empty.json")
+    machines = [watch.candidate("single", "sanity") for _ in range(12)]
+
+    assert all(
+        m.root_estimate and m.root_estimate.mean == 512 * M for m in machines
+    )
+    room = watch.planning_room(machines)
+    assert room.ok
+    [fs] = room.filesystems
+    assert room.need[str(fs.path)] > 12 * (512 + 700) * M
+    assert room.need[str(fs.path)] < 21 * G
+    q.cfg["create_opts"] = ["--disk-prealloc"]
+    assert watch.candidate("single", "sanity").root_estimate is None
+
+
+def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
+    from ltvm_pkg import fork_cache
+
+    q = _queue(tmp_path, [], HookOps({}))
+    q.fork_cache = fork_cache.Cache(tmp_path / "fork-cache")
+    directory = q.fork_cache.root / ("a" * 64)
+    directory.mkdir(parents=True)
+    path = _write(directory / "guest.ram", 8 * M)
+    size = qd.allocated([path])
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.disk = watch
+    q.vm_record("tt-q1", 1)
+    machine = watch.candidate("single", "sanity", name="tt-q1")
+    initial = watch.room(machine)
+    [fs] = initial.filesystems
+    minimum = (
+        initial.floor + initial.guard + fs.owed + initial.need[str(fs.path)]
+    )
+    minimum = (minimum + 4095) // 4096 * 4096
+    watch.statvfs = lambda p: _statvfs(
+        minimum + (0 if path.exists() else size)
+    )(p)
+    actual = watch.room(machine)
+    watch.statvfs = lambda p: _statvfs(
+        minimum - 4096 + (0 if path.exists() else size)
+    )(p)
+    before = watch.room(machine)
+    assert actual.ok
+    assert not before.ok
+    assert (
+        watch.planning_baseline().filesystems[0].free
+        == before.filesystems[0].free + size
+    )
+    try:
+        assert watch.admit("tt-q1", "single", "sanity").ok
+        assert not directory.exists()
+    finally:
+        watch.stop()
+
+
+def test_fork_overrun_reserves_more_than_held_without_charging_full_disk(
+    tmp_path, rdir
+):
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    fields = watch._candidate_fields("tt-q1", "single", disk_usage.FORK)
+    base = dr.SharedBase("template", tmp_path / "template")
+    fields.update(base.as_dict(), disk_overrun=True, disk_held=[M, 2 * G])
+    machine = watch._machine(fields)
+    assert machine.data_estimate is not None
+    assert 2 * G < machine.data_estimate.mean < machine.capacity.data
+    claims = []
+    machine.new(claims)
+    assert len(claims) == 2

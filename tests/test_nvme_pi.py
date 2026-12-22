@@ -42,7 +42,7 @@ def test_ost_qemu_disks(
             f"nvme-ns,bus={drive_id},drive={drive_id},nsid=1,ms=8,mset=0,pi=1,"
             f"logical_block_size={expected},physical_block_size=4096"
         ) in args
-    assert "local NVMe disks" in mem_snapshot.unsupported(vm)[0] and len(
+    assert "--ost-pi" in mem_snapshot.unsupported(vm)[0] and len(
         {nvme_pi.serial(vm.name, n) for n in range(1, len(intervals) + 1)}
     ) == len(intervals)
 

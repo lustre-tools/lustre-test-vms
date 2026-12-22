@@ -72,6 +72,23 @@ def _output(data: Any, use_json: bool) -> None:
                 print(item)
 
 
+@contextlib.contextmanager
+def _stdout_to_stderr(on: bool) -> Iterator[None]:
+    """Send stdout, the fd that child processes inherit too, to stderr."""
+    if not on:
+        yield
+        return
+    sys.stdout.flush()
+    saved = os.dup(1)
+    os.dup2(2, 1)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
 def _emit_error(
     msg: str,
     use_json: bool,

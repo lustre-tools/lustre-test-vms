@@ -312,9 +312,8 @@ def ksmtuned_active() -> bool:
 
 def left_alone() -> bool:
     """Whether /etc/ltvm.conf says ``[host] ksm = leave``."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.get("host", "ksm", fallback="").strip() == "leave"
     except configparser.Error:
         return False
@@ -379,7 +378,7 @@ def apply() -> tuple[bool, str]:
     if any(not _equivalent(n, v, have.get(n)) for n, v in ours.items()):
         try:
             atomic_write(TMPFILES, tmpfiles_text(ours))
-        except (OSError, subprocess.CalledProcessError) as e:
+        except (OSError, RuntimeError) as e:
             return False, f"could not write {TMPFILES}: {e}"
     done = f"set {_settings(want)}, now and at boot"
     if conflicts:

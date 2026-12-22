@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -37,6 +40,17 @@ os.environ.update(
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
     }
 )
+
+# Past eight workers the suite gets no faster, only dearer: each one
+# loads every test file.
+_MAX_AUTO_WORKERS = 8
+
+
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers() -> Generator[None, int, int]:
+    """Cap `-n auto`; an explicit `-n 12` does not come through here."""
+    return min((yield), _MAX_AUTO_WORKERS)
+
 
 _ROCKY9_YAML: dict = {
     "defaults": {"arch": "x86_64", "os_family": "rhel"},
@@ -175,6 +189,100 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _block_guest_launches(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require unit tests to fake VM launches at the subprocess boundary."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        return
+    monkeypatch.setattr(
+        "ltvm_pkg.suite_fork.host_problem",
+        lambda: "unit tests do not probe QEMU",
+    )
+    popen_init = subprocess.Popen.__init__
+
+    def guarded(popen, args, *pos, **kw):
+        if isinstance(args, str):
+            argv = shlex.split(args) if kw.get("shell") else [args]
+        elif isinstance(args, (bytes, os.PathLike)):
+            argv = [os.fsdecode(args)]
+        else:
+            argv = [os.fsdecode(arg) for arg in args]
+        if kw.get("executable"):
+            argv = [os.fsdecode(kw["executable"]), *argv[1:]]
+        launcher = Path(argv[0]).name if argv else ""
+        wrapped = launcher.startswith("python") or launcher in {
+            "bash",
+            "sh",
+            "sudo",
+            "systemd-run",
+            "numactl",
+            "taskset",
+            "timeout",
+            "env",
+        }
+        for idx, arg in enumerate(argv if wrapped else argv[:1]):
+            tool = Path(arg).name
+            rest = argv[idx + 1 :]
+            if tool == "ltvm" and not {"--help", "--dry-run"}.intersection(
+                rest
+            ):
+                if {"create", "ensure", "start"}.intersection(rest) or {
+                    "suite",
+                    "queue",
+                }.issubset(rest):
+                    raise AssertionError(
+                        "Unit test attempted a real ltvm guest launch"
+                    )
+            if tool.startswith("qemu-system-") and rest not in (
+                ["--version"],
+                ["-version"],
+                ["--help"],
+                ["-help"],
+                ["-machine", "help"],
+                ["-accel", "help"],
+                ["-device", "help"],
+                ["-M", "none", "-device", "help"],
+                ["-M", "none", "-object", "help"],
+                ["-M", "none", "-netdev", "help"],
+            ):
+                raise AssertionError("Unit test attempted a real QEMU launch")
+        return popen_init(popen, args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create records the installed QEMU's machine type: no test may
+    depend on which QEMU the machine it runs on has."""
+    monkeypatch.setattr("ltvm_pkg.qemu_run.newest_machine", _returns(""))
+    monkeypatch.setattr("ltvm_pkg.vm_commands.newest_machine", _returns(""))
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask() -> object:
+    """Contain the group umask used by artifact-writing commands."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+@pytest.fixture(autouse=True)
+def _no_own_reservation_left() -> Iterator[None]:
+    """A create reserves its disk until the process exits: drop that
+    after each test, or the next one starts with it."""
+    from ltvm_pkg import disk_reserve
+
+    yield
+    for r in disk_reserve._mine.values():
+        r.release()
+    disk_reserve._mine.clear()
+
+
+@pytest.fixture(autouse=True)
 def _portable_proc_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the queue watcher a process start time off Linux.
 
@@ -291,6 +399,8 @@ def _isolate_user_state(
         f'{{"version": {host_setup_version.HOST_SETUP_VERSION}}}\n'
     )
     monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(record))
+    # Nor this host's launcher, which may run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", root / "launcher")
     monkeypatch.setattr(
         "ltvm_pkg.update_check.run_install", lambda *a, **kw: True
     )
@@ -327,6 +437,7 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     """
     with (
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
+        patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
         # `ltvm clean` reads every overlay's backing file
         # (image_store.referenced_images); the host's VMs must not
         # decide what a test may prune.
@@ -772,6 +883,16 @@ def _neutralize_podman_gc() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_orphan_builds() -> object:
+    """Keep Lustre builds from asking real podman for a killed build's
+    container.  tests/test_staging_stamp.py covers the real function."""
+    with patch(
+        "ltvm_pkg.lustre_build._remove_orphan_build", new=_returns(None)
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
@@ -809,6 +930,37 @@ def _neutralize_default_branch_check() -> object:
         ),
     ):
         yield
+
+
+def _no_real_github(event: str, args: tuple) -> None:
+    """Fail a test that starts a real `gh`, or fetches from GitHub.
+
+    An audit hook sees the process or the request itself, so it holds
+    whatever name the code under test calls it by.  pytest.fail is no
+    Exception, so the code cannot take it for a network error.
+    """
+    if event == "subprocess.Popen":
+        argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]
+        words = [os.fsdecode(a) for a in argv]
+        tool = Path(words[0]).name
+        if tool != "gh" and not (
+            tool == "curl" and any("github" in w for w in words)
+        ):
+            return
+        # A stand-in a test wrote under its own temporary directory.
+        found = shutil.which(words[0])
+        if found and Path(found).resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
+        ):
+            return
+    elif event == "urllib.Request" and "github" in args[0]:
+        words = [args[0]]
+    else:
+        return
+    pytest.fail(f"a unit test reached for the real GitHub: {words}")
+
+
+sys.addaudithook(_no_real_github)
 
 
 @pytest.fixture

@@ -219,6 +219,71 @@ class TestRunScript:
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
 
+    def test_fork_reuses_the_checked_mount(self) -> None:
+        exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", reuse=True, fork_mount=exports
+        )
+        assert exports in s
+        assert "mounted.env" in s
+        assert "check servers" not in s
+        assert "llmountcleanup.sh" not in s
+
+    def test_fresh_template_formats_and_mounts_once(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            mount_only=True,
+            fresh_mount=True,
+        )
+        assert "llmountcleanup.sh" not in s
+        assert "state.start" not in s
+        assert "/auster -k -v -r" in s
+        assert "/drop-cache; exit 0" in s
+
+    @pytest.mark.parametrize(
+        ("options", "written"),
+        [
+            ({}, True),
+            # A template of an image's own Lustre is never deployed to.
+            (
+                {
+                    "keep_mounted": True,
+                    "mount_only": True,
+                    "fresh_mount": True,
+                },
+                True,
+            ),
+            ({"reuse": True, "fork_mount": "export A=1\n"}, False),
+        ],
+        ids=["ordinary", "template", "fork"],
+    )
+    def test_start_writes_the_disk_layout_before_formatting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        options: dict[str, Any],
+        written: bool,
+    ) -> None:
+        class Launched(Exception):
+            pass
+
+        def launch(*_a: Any, **_kw: Any) -> str:
+            raise Launched
+
+        target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
+        vm = suite_run.VMInfo("vm", "10.0.0.1", os_id="rocky9")
+        monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+        layouts = []
+        monkeypatch.setattr(
+            suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
+        )
+        monkeypatch.setattr(suite_run, "run_script", launch)
+        with pytest.raises(Launched):
+            suite_run.start(target, RID, "sanity", **options)
+        assert layouts == (["vm"] if written else [])
+
     def test_every_run_drops_the_page_cache_after_its_setup(
         self, tmp_path: Path
     ) -> None:
@@ -618,7 +683,7 @@ class TestTarget:
 
         monkeypatch.setattr(suite_run.ClusterInfo, "load", no_cluster)
         monkeypatch.setattr(
-            suite_run.VMInfo, "load", lambda name: SimpleNamespace(ip="x")
+            suite_run.VMInfo, "load", lambda name: suite_run.VMInfo(name, "x")
         )
         t = suite_run.resolve_target("co1-single")
         assert (t.kind, t.exec_node, t.nodes) == (
@@ -701,7 +766,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         t = suite_run.SuiteTarget("co1", "vm", "co1", ["co1"])
         argv = suite_run.rsync_argv(t, RID, tmp_path)
@@ -718,7 +783,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         argvs: list[list[str]] = []
 
@@ -741,7 +806,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         monkeypatch.setattr(
             suite_run.subprocess,
@@ -1035,7 +1100,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         suite_run.VMInfo,
         "load",
-        lambda name: SimpleNamespace(
+        lambda name: suite_run.VMInfo(
+            name,
             ip="10.0.0.5",
             os_id="rocky9",
             mdt_disks=2,

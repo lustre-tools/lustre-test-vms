@@ -16,6 +16,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -332,6 +333,26 @@ class TestDoBuildContainer:
         # write_meta seeds target + input_hash
         assert meta["target"] == "rocky9"
         assert "input_hash" in meta
+
+    def test_dockerfile_edited_during_the_build(
+        self, tmp_targets: Path
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+        from ltvm_pkg import cli as cli_mod
+
+        tc = _make_tc(tmp_targets)
+        with (
+            patch.object(cfg, "TARGETS_DIR", tmp_targets / "targets"),
+            patch("ltvm_pkg.kernel_build.Superseded"),
+            patch("ltvm_pkg.kernel_build.subprocess.run") as podman,
+        ):
+            want = tc.input_hash("container")
+            podman.side_effect = lambda *a, **kw: (
+                tc.target_dir / "container.Dockerfile"
+            ).write_text("FROM edited\n")
+            cli_mod._do_build_container(tc)
+        meta = json.loads((tc.container_output_dir() / "meta.json").read_text())
+        assert meta["input_hash"] == want
 
 
 # ---------------------------------------------------------------------------
@@ -690,6 +711,69 @@ class TestCmdBuildLustre:
             )
         assert rc == EXIT_ERROR
         assert "Lustre build failed" in capsys.readouterr().err
+
+    def test_json_is_all_of_stdout(
+        self,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_targets: Path,
+        lustre_tree: Path,
+    ) -> None:
+        """What the ZFS, LND and Lustre builds print goes to stderr."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.cli import build as build_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        tc = _make_tc(tmp_targets)
+        bt = tc.kernel_output_dir() / "build-tree"
+        bt.mkdir(parents=True, exist_ok=True)
+        vr = ValidationResult(
+            status="ok",
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="ok",
+        )
+
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+        def says(what: str, result: object) -> Any:
+            def build(*a: object, **kw: object) -> object:
+                print(f"{what} progress")
+                os.write(1, f"{what} container\n".encode())
+                return result
+
+            return build
+
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(cli_mod, "validate_target", return_value=vr),
+            patch("subprocess.run", return_value=_ok_proc()),
+            patch.object(
+                build_mod, "_resolve_zfs", says("zfs", (None, None, None))
+            ),
+            patch.object(build_mod, "_resolve_lnds", says("lnd", (None, None))),
+            patch.object(
+                cli_mod, "build_lustre", says("lustre", {"staging": "/s"})
+            ),
+        ):
+            rc = _run_main(
+                [
+                    "build",
+                    "lustre",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                    "--json",
+                ]
+            )
+        assert rc == EXIT_OK
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert json.loads(out) == {"staging": "/s"}
+        for what in ("zfs", "lnd", "lustre"):
+            assert f"{what} progress" in err and f"{what} container" in err
 
     def test_disable_server_overrides_mode(
         self,

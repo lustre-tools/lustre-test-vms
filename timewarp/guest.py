@@ -78,6 +78,15 @@ def check_timers() -> None:
         )
 
 
+ADJ_OFFSET = 0x0001
+ADJ_FREQUENCY = 0x0002
+ADJ_STATUS = 0x0010
+ADJ_TICK = 0x4000
+ADJ_OFFSET_SINGLESHOT = 0x8001
+STA_PLL = 0x0001
+STA_UNSYNC = 0x0040
+
+
 class Timex(ctypes.Structure):
     # Linux x86_64 adjtimex ABI, including the unused output fields.
     _fields_ = [
@@ -105,11 +114,36 @@ def check_cmdline() -> None:
             raise RuntimeError(f"--timewarp conflicts with {word}")
 
 
-def check_rate() -> None:
+def adjtimex(**fields: int) -> Timex:
     tx = Timex()
+    for name, value in fields.items():
+        setattr(tx, name, value)
     if ctypes.CDLL(None, use_errno=True).adjtimex(ctypes.byref(tx)) < 0:
         raise OSError(ctypes.get_errno(), "adjtimex")
-    tick = 1_000_000 // os.sysconf("SC_CLK_TCK")
+    return tx
+
+
+def nominal_tick() -> int:
+    return 1_000_000 // os.sysconf("SC_CLK_TCK")
+
+
+def reset_rate() -> None:
+    """Drop the correction a stopped time service left in the kernel."""
+    # The kernel takes a new offset only while STA_PLL is set.
+    adjtimex(
+        modes=ADJ_OFFSET | ADJ_FREQUENCY | ADJ_STATUS | ADJ_TICK,
+        status=STA_PLL,
+        tick=nominal_tick(),
+    )
+    # Clears a pending leap second. STA_UNSYNC also keeps the kernel from
+    # copying the skipped wall time to the RTC.
+    adjtimex(modes=ADJ_STATUS, status=STA_UNSYNC)
+    adjtimex(modes=ADJ_OFFSET_SINGLESHOT)
+
+
+def check_rate() -> None:
+    tx = adjtimex()
+    tick = nominal_tick()
     if tx.freq or tx.tick != tick:
         raise RuntimeError(
             f"--timewarp needs adjtimex freq=0 tick={tick}, got freq={tx.freq} tick={tx.tick}"
@@ -442,6 +476,7 @@ def enable(directory: Path) -> None:
     state["accounted"] = False
     save(STATE, state)
     suspend_sync()
+    reset_rate()
     check_rate()
     for key, previous in state["keepalive"].items():
         if int(previous) > 2:

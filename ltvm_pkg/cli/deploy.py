@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -824,6 +825,14 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             )
         except RuntimeError as e:
             return _error(str(e), use_json)
+
+        if vm.fork_ram:
+            from ltvm_pkg.vm_fork import DEPLOY_STAMP, staging_id
+
+            if stamp := os.environ.get(DEPLOY_STAMP):
+                Path(stamp).write_text(
+                    json.dumps([str(staging), staging_id(staging)])
+                )
 
     # Record successful deploy.  Swallow VMNotFound: the deploy itself
     # already succeeded, so a concurrent `ltvm destroy` racing with the

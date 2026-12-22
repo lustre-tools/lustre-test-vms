@@ -9,13 +9,15 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO
 
-from . import rootless
+from . import bridge_addresses, rootless, vm_state
 from .nic_allocation import alloc_vm_addresses as alloc_vm_addresses
 from .nic_allocation import nic_network_problem as nic_network_problem
 from .priv import atomic_write as _priv_atomic_write
@@ -67,6 +69,42 @@ SSH_KEEPALIVE_OPTS = [
 ]
 
 
+_DEPLOY_CONTROL: ContextVar[tuple[str, str] | None] = ContextVar(
+    "deploy_control", default=None
+)
+
+
+@contextmanager
+def fork_source_ssh(vm: VMInfo) -> Iterator[None]:
+    """Share SSH authentication across the deploy of a disposable source."""
+    if not vm.fork_ram or vm.fork_mb:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="ltvm-ssh-", dir="/tmp") as tmp:
+        endpoint, opts = ssh_endpoint(vm.ssh_host)
+        control = str(Path(tmp) / "ssh")
+        token = _DEPLOY_CONTROL.set((vm.ssh_host, control))
+        try:
+            yield
+        finally:
+            _DEPLOY_CONTROL.reset(token)
+            if Path(control).exists():
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [
+                            "ssh",
+                            *opts,
+                            "-S",
+                            control,
+                            "-O",
+                            "exit",
+                            f"root@{endpoint}",
+                        ],
+                        timeout=2,
+                        capture_output=True,
+                    )
+
+
 def sshpass_argv() -> list[str]:
     """The ``sshpass`` prefix of an ssh or scp command line.
 
@@ -79,6 +117,45 @@ def sshpass_argv() -> list[str]:
     return ["sshpass", "-e"]
 
 
+def ssh_endpoint(host: str) -> tuple[str, list[str]]:
+    """Resolve a VM's isolated SSH forward and its pinned key."""
+    if not host.startswith("ltvm-fork/"):
+        return host, SSH_OPTS
+    control = _DEPLOY_CONTROL.get()
+    vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
+    if not vm.fork_ram or not 0 < vm.ssh_port < 65536:
+        raise ValueError(f"{vm.name} has no fork SSH endpoint")
+    opts = [
+        "-F",
+        "/dev/null",
+        "-o",
+        f"Port={vm.ssh_port}",
+        "-o",
+        f"HostKeyAlias={vm.name}",
+    ]
+    if vm.fork_mb:
+        opts += [
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={vm.fork_key_path}",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "HostKeyAlgorithms=ssh-ed25519",
+        ]
+    if control is not None and control[0] == host:
+        opts += [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={control[1]}",
+            "-o",
+            "ControlPersist=30",
+        ]
+    return "127.0.0.1", opts + SSH_OPTS
+
+
 def sshpass_ssh_argv(
     ip: str,
     command: str,
@@ -86,7 +163,8 @@ def sshpass_ssh_argv(
     extra_opts: list[str] | None = None,
 ) -> list[str]:
     """argv for `sshpass ssh [opts] root@<ip> <command>`."""
-    opts = SSH_OPTS + (extra_opts or [])
+    ip, opts = ssh_endpoint(ip)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "ssh",
@@ -107,7 +185,13 @@ def sshpass_scp_argv(
     Either src or dst may be a `root@host:/path` remote spec; scp
     figures out the direction itself.
     """
-    opts = SSH_OPTS + (extra_opts or [])
+    remote = src if src.startswith("root@") else dst
+    host, sep, path = remote.partition(":")
+    ip, opts = ssh_endpoint(host.removeprefix("root@"))
+    if host.startswith("root@") and sep:
+        target = f"root@{ip}:{path}"
+        src, dst = (target, dst) if remote == src else (src, target)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "scp",
@@ -273,6 +357,8 @@ def check_tap_collision(name: str, extra_nics: int) -> None:
             vm = VMInfo.load(other)
         except (VMNotFound, ValueError):
             continue
+        if vm.fork_ram:
+            continue
         theirs = taps_for_vm(other, len(vm.nics))
         clash = mine & theirs
         if clash:
@@ -341,6 +427,8 @@ def _used_ips_by_net(exclude_name: str) -> dict[str, set[str]]:
                 "skipping corrupt VM state for %r during IP scan: %s", n, e
             )
             continue
+        if vm.fork_ram:
+            continue
         for ip in [vm.ip, *vm.nic_ips]:
             if ip:
                 used.setdefault(_net_of(ip), set()).add(ip)
@@ -379,6 +467,8 @@ def alloc_ip(
     name: str,
     count: int = 1,
     explicit_ip: str | None = None,
+    *,
+    private_nics: tuple[int, ...] = (),
 ) -> Iterator[list[str]]:
     """Context manager that allocates *count* unique IPs for *name* under
     an exclusive lock held until the ``with`` block exits.
@@ -404,12 +494,17 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
-    with _ip_alloc_lock():
+    with (
+        _ip_alloc_lock(),
+        bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
+    ):
         used = _used_ips_by_net(name)
         ips: list[str] = []
         if explicit_ip:
             _validate_explicit_ip(explicit_ip)
-            if explicit_ip in used.get(_net_of(explicit_ip), set()):
+            if explicit_ip in used.get(
+                _net_of(explicit_ip), set()
+            ) or not bridge.take(explicit_ip):
                 die(f"IP {explicit_ip} already used by another VM")
             ips.append(explicit_ip)
             used.setdefault(_net_of(explicit_ip), set()).add(explicit_ip)
@@ -431,7 +526,7 @@ def alloc_ip(
             for delta in range(244):
                 octet = ((base_octet - 10 + delta) % 244) + 10
                 ip = f"{subnet}.{octet}"
-                if ip not in taken:
+                if ip not in taken and (idx in private_nics or bridge.take(ip)):
                     ips.append(ip)
                     taken.add(ip)
                     break
@@ -953,6 +1048,9 @@ def provision_vm_ssh(
     /etc/hosts populated even if wait_for_ssh times out, so the user
     can `ssh root@<name>` to diagnose a stalled boot.
     """
+    if vm.fork_ram:
+        wait_for_ssh(vm.ssh_host, timeout, vm=vm)
+        return
     if register_before_wait:
         register_ssh_name(vm.name, vm.ip)
         wait_for_ssh(vm.ip, timeout, vm=vm)
@@ -1140,11 +1238,14 @@ def wait_for_ssh(
                     flush=True,
                 )
         probed = time.monotonic()
+        # Slirp accepts the host connection while the guest is still
+        # booting, so an early probe can otherwise wait for a banner.
+        timeout = 1 if ip.startswith("ltvm-fork/") and probed - start < 5 else 5
         try:
             # retry_connect=False: this loop is the retry.  run_ssh's own
             # backoff (2+5+10s) slept through the moment sshd came up, on
             # every probe a booting guest refused.
-            r = run_ssh(ip, "true", timeout=5, retry_connect=False)
+            r = run_ssh(ip, "true", timeout=timeout, retry_connect=False)
             if r.returncode == 0:
                 return
             err = _one_line(r.stderr or "")
@@ -1157,7 +1258,7 @@ def wait_for_ssh(
                 )
             last = f"rc={r.returncode}: {err}" if err else f"rc={r.returncode}"
         except subprocess.TimeoutExpired:
-            last = "ssh probe timed out after 5s"
+            last = f"ssh probe timed out after {timeout}s"
         except FileNotFoundError as e:
             die(
                 f"required command missing on host ({e}); is sshpass installed?"

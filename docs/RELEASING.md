@@ -213,10 +213,8 @@ moves every release key, and no input hash.
 Releases published before keys existed are tagged
 `<target>-<arch>-<kver>[-<variant>]`.  Fetch reads both kinds, and
 those old releases are never pruned or replaced: they are what an ltvm
-older than keyed tags fetches.  An ecosystem release's tag is always
-derived from its kernel and key; `--tag` names `--image` releases
-only, and must start with `bootable-` and name no release holding an
-ecosystem manifest.  A tag given by hand could carry a key the
+older than keyed tags fetches.  A release's tag is always derived from
+its kernel and key.  A tag given by hand could carry a key the
 artifacts were not built with, or be an unprefixed one, which older
 ltvm would fetch and could not load the container archive of.
 
@@ -284,8 +282,7 @@ Publish refuses:
 `--dry-run` shows the tag, runs these checks, including that the
 Lustre snapshot, or the `--lustre-tree` staging, is there, and says
 whether the release would be public or a draft, and what a public one would prune,
-without packaging, uploading or deleting anything; with `--image` it
-shows the bootable release's tag.
+without packaging, uploading or deleting anything.
 
 Before publish changes any asset of a release, new or existing, draft
 or public, it rewrites the release's notes without their last line,
@@ -389,9 +386,9 @@ whose version moved (a new minor update of the same declared kernel)
 is the same declared kernel.  Drafts are never pruned, nor are
 old-scheme releases, releases whose notes do not name their contents
 or that hold more than one manifest, or anything outside the target's
-releases (bootable images, QEMU builds).  Each release is listed as
-deleted or kept, with the reason.  A failed upload prunes nothing, and
-a failed delete is a warning.  `--no-prune` skips it.
+releases (QEMU builds).  Each release is listed as deleted or kept,
+with the reason.  A failed upload prunes nothing, and a failed delete
+is a warning.  `--no-prune` skips it.
 
 A checkout further back on the default branch may still publish and
 promote, but does not prune, and says so: its releases are not what
@@ -422,7 +419,17 @@ when the builder can run it. The build runs inside Podman. EL8 links GLib and PC
 because the system libraries are older than QEMU and GLib require.
 
 Upload both files for each distro and host architecture to the
-`qemu-<version>` GitHub release before shipping the ltvm update. The
-installer checks the companion digest and tests the staged binaries before
-activating the package. When bumping Linux QEMU, update the version and
-the upstream tarball digest together in `ltvm_pkg/qemu_config.py`.
+`qemu-<version>` GitHub release before shipping the ltvm update. When
+bumping Linux QEMU, update the version and the upstream tarball digest
+together in `ltvm_pkg/qemu_config.py`, and add an entry for the new
+version to `QEMU_LINUX_SHA256` there with the SHA-256 of every archive.
+Take the digests from the build output, not from the GitHub release.
+The installer checks each download against that table, refuses an
+archive with no entry, and tests the staged binaries before activating
+the package. Rebuilding an archive changes its digest, so never replace
+one under a published version. The `.sha256` companions are still
+needed by older ltvm versions, which check against them.
+
+Bump the package revision (the `-1` in `11.2.0-1`) for changes to the
+Linux patches or build options. The private RAM page reporting patch is
+Linux specific and is enabled only for forked suite workers.

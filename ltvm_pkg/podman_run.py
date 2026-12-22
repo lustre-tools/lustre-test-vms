@@ -11,11 +11,11 @@ additions:
 
   1. ``podman run`` gets a ``--cidfile`` injected so we know the
      container id even if we never got to read stdout.
-  2. SIGINT / SIGTERM received by the parent are translated into
-     ``podman kill --signal TERM <cid>`` followed (after a brief
-     grace period) by ``podman kill --signal KILL <cid>`` and a
-     final ``killpg(SIGKILL)`` belt on the podman child's process
-     group.
+  2. SIGINT / SIGTERM received by the parent interrupt every process
+     in the container, as a terminal's Ctrl-C would.  After
+     ``_STOP_SECONDS``, or once the container has ended,
+     ``podman rm -f`` removes it, with a final ``killpg(SIGKILL)``
+     belt on the podman child's process group.
 
 The child runs in its own session via ``preexec_fn=os.setsid`` so
 the terminal's process-group SIGINT doesn't auto-kill it before
@@ -68,12 +68,17 @@ def _stderr_matches_cleanup_eof(stderr: str) -> bool:
     return any(m.search(stderr) for m in _CLEANUP_EOF_MARKERS)
 
 
-# Grace period between initial cleanup attempt and the nuclear
-# `podman rm -f` fallback.  Kept short because the container's PID 1
-# (bash waiting on make children) typically ignores SIGTERM -- there's
-# no graceful shutdown to wait for, and a long grace just extends the
-# user-visible hang after Ctrl+C.
+# How long podman-run gets to exit once its container is removed.
 _GRACE_SECONDS = 0.5
+
+# How long an interrupted container gets to end by itself.  An
+# interrupted make deletes the targets it was writing; one killed
+# outright leaves them half written, and newer than their sources.
+_STOP_SECONDS = 5
+
+# PID 1 is a shell that ignores the signals podman can send it, so
+# signal the rest.  The sleep ends early with the container.
+_INTERRUPT_ALL = f"kill -s INT -- -1; sleep {_STOP_SECONDS}"
 
 
 # Kernel kbuild's worst observed fd usage is ~4k; 64k is a generous
@@ -123,9 +128,10 @@ def run_podman_with_cleanup(
     the helper:
 
       1. reads the cidfile
-      2. runs ``podman kill --signal TERM <cid>`` (best-effort)
-      3. waits up to ``_GRACE_SECONDS`` for podman to exit
-      4. if still alive: ``podman kill --signal KILL <cid>`` plus
+      2. sends SIGINT to every process in the container and gives it
+         up to ``_STOP_SECONDS`` to end (best-effort)
+      3. runs ``podman rm -f --time 0 <cid>``
+      4. if podman is still alive after ``_GRACE_SECONDS``:
          ``killpg(SIGKILL)`` on the podman process group
       5. restores the previous signal handlers and re-raises
          :class:`KeyboardInterrupt` (for SIGINT) or exits the
@@ -141,6 +147,7 @@ def run_podman_with_cleanup(
     is_podman_run = len(cmd) >= 2 and cmd[0] == "podman" and cmd[1] == "run"
 
     cidfile_path: Path | None = None
+    own_pids = False
     final_cmd = cmd
     if is_podman_run:
         injected: list[str] = []
@@ -166,6 +173,11 @@ def run_podman_with_cleanup(
             # than it on hosts that set less.  Ask for 64k, and never
             # for more than this process can actually pass on.
             injected += ["--ulimit", f"nofile={_nofile_limit()}"]
+        if not any(c == "--pid" or c.startswith("--pid=") for c in cmd):
+            # Whatever containers.conf says: _INTERRUPT_ALL in the
+            # host's PID namespace would signal the user's session.
+            injected += ["--pid", "private"]
+            own_pids = True
         # A container writing into a group-shared artifacts tree must
         # leave what it makes group-writable (storage.py); podman's
         # own umask would not.
@@ -210,14 +222,34 @@ def run_podman_with_cleanup(
             return None
         return text or None
 
+    def _interrupt_container() -> None:
+        """Let the container's processes stop as on a terminal's Ctrl-C.
+
+        Another Ctrl-C ends the wait: it reaches this podman too.
+        """
+        cid = _read_cid()
+        if not cid or not own_pids:
+            return
+        try:
+            subprocess.run(
+                ["podman", "exec", cid, "/bin/sh", "-c", _INTERRUPT_ALL],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_STOP_SECONDS + 5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     def _force_remove_container() -> None:
         """Tear the container down through podman's own database.
 
         ``podman rm -f`` sends SIGKILL to the container's PID 1 and
         waits for the runtime to tear down the namespace, so it works
         even when the podman-run process is already gone and our killpg
-        reached no one.  The signal handler below explains why this is
-        the only step rather than the last of several.
+        reached no one.  The signal handler below explains why nothing
+        else is relied on.
         """
         cid = _read_cid()
         if not cid:
@@ -237,7 +269,7 @@ def run_podman_with_cleanup(
             pass
 
     def _handler(signum: int, _frame: object) -> None:
-        # First signal wins; subsequent ones are swallowed so a
+        # First signal wins; subsequent ones are swallowed here so a
         # double Ctrl-C doesn't interrupt our cleanup.
         if signal_received:
             return
@@ -246,6 +278,7 @@ def run_podman_with_cleanup(
             "Received signal %s, tearing down container...",
             signum,
         )
+        _interrupt_container()
         # `podman rm -f --time 0` is the only reliable cleanup:
         # conmon has typically daemonized into its own session by the
         # time we run, so `killpg` on our podman-run child doesn't

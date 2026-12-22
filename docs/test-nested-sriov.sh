@@ -10,8 +10,8 @@
 #   3. Verify VFs appear in lspci and land in distinct IOMMU groups.
 #   4. Bind one VF to vfio-pci as the ltvm `--nic passthrough` prep.
 #
-# Requires: /dev/kvm (nested), passwordless sudo, the rocky9 ltvm
-# artifacts in artifacts/ already built, and fcbr0 bridge up from
+# Requires: /dev/kvm (nested), passwordless sudo, the ltvm artifacts of
+# $TARGET (rocky9) already built, and fcbr0 bridge up from
 # `ltvm install`.  Uses 192.168.100.99 -- pick another free IP if it
 # clashes with an active VM (check `ltvm list`).
 #
@@ -19,14 +19,13 @@
 # Cleans up on exit.
 set -euo pipefail
 
-REPO="${REPO:-/home/paf/lustre-test-vms-v2}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
-KVER="${KVER:-5.14-rhel9.7-5.14.0-611.13.1.el9_7}"
-OUT="$REPO/artifacts/$TARGET/x86_64"
-VMLINUZ="$OUT/kernels/$KVER/vmlinuz"
-BASE_IMG="$OUT/images/$KVER/base.ext4"
-QEMU_BIN=$(PYTHONPATH="$REPO" python3 -c \
-    'from ltvm_pkg.qemu_config import QEMU_PREFIX, qemu_bin_dir; print(qemu_bin_dir(QEMU_PREFIX))')
+KVER="${KVER:-}"            # default: the target's default kernel
+source "$HERE/test-nested-pci-common.sh"
+nested_artifacts
+QEMU_BIN=$(nested_qemu_bin)
 QEMU="$QEMU_BIN/qemu-system-x86_64"
 
 WORK="${WORK:-/tmp/nested-sriov}"

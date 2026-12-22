@@ -18,8 +18,9 @@ sys.path.insert(0, str(ROOT))
 
 from ltvm_pkg.qemu_config import (  # noqa: E402
     LINUX_BUILD_IMAGES,
+    QEMU_PACKAGE,
     QEMU_SOURCE_SHA256,
-    QEMU_VERSION,
+    QEMU_SOURCE_VERSION,
     linux_asset,
 )
 
@@ -68,7 +69,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix=".qemu-build-", dir=output) as temp:
         work = Path(temp)
-        src = work / f"qemu-{QEMU_VERSION}.tar.xz"
+        src = work / f"qemu-{QEMU_SOURCE_VERSION}.tar.xz"
         if args.source:
             shutil.copyfile(args.source, src)
         else:
@@ -95,6 +96,8 @@ def main() -> None:
                 "--rm",
                 "--platform",
                 platforms[args.arch],
+                "--cpus",
+                str(args.jobs),
                 "--entrypoint",
                 "bash",
                 "-v",
@@ -102,12 +105,15 @@ def main() -> None:
                 "-v",
                 f"{inner}:/input/build.sh:ro,z",
                 "-v",
+                f"{inner.with_name('qemu-private-reporting.patch')}:/input/private-reporting.patch:ro,z",
+                "-v",
                 f"{work}:/output:Z",
                 image_id,
                 "/input/build.sh",
-                QEMU_VERSION,
+                QEMU_SOURCE_VERSION,
                 str(args.jobs),
                 args.arch,
+                QEMU_PACKAGE,
             ],
             check=True,
         )
