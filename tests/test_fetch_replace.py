@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -280,3 +281,74 @@ def test_variant_replace_clears_its_lustre_only(root: Path) -> None:
     assert rc == EXIT_OK
     assert not (lustre / "mofed-24" / "dropped.ko").exists()
     assert (lustre / "base.ko").exists()
+
+
+def _fetch_args(kver: str, variant: str = "base", **kw: Any) -> Any:
+    core = _core(kver, variant)
+    return argparse.Namespace(
+        json=False,
+        target="rocky9",
+        url=f"https://x/releases/download/{core}/manifest-{core}.json",
+        arch="x86_64",
+        variant=variant,
+        **kw,
+    )
+
+
+@pytest.mark.parametrize("variant", ["base", "mofed-24"])
+def test_a_second_fetch_waits_for_the_first(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variant: str,
+) -> None:
+    """The variants of a target share its container and kernel dirs."""
+    inside: list[str] = []
+    overlaps: list[list[str]] = []
+    done: list[str] = []
+    rcs: list[int] = []
+    second = threading.Thread(
+        target=lambda: rcs.append(cmd_fetch(_fetch_args(K7, variant)))
+    )
+
+    def download(*a: Any, variant: str, **k: Any) -> Path:
+        inside.append(variant)
+        if len(inside) > 1:
+            overlaps.append(list(inside))
+        if not done and len(inside) == 1:
+            second.start()
+            second.join(timeout=0.5)
+        _populate(root, K7, variant)
+        inside.pop()
+        done.append(variant)
+        return root
+
+    monkeypatch.setattr(cli_mod, "fetch_target", download)
+    rcs.append(cmd_fetch(_fetch_args(K7)))
+    second.join(timeout=30)
+
+    assert rcs == [EXIT_OK, EXIT_OK]
+    assert overlaps == []
+    # The second looks at what is on disk only once the first is done.
+    assert done == (["base"] if variant == "base" else ["base", variant])
+    assert "waiting for another" in capsys.readouterr().err
+
+
+def test_a_dry_run_takes_no_lock(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fcntl.flock", None)
+    rc = cmd_fetch(_fetch_args(K7, dry_run=True))
+    assert rc == EXIT_OK
+    assert not list(cfg.ARTIFACTS_DIR.rglob(".*.lock"))
+
+
+def test_a_fetch_that_finds_nothing_makes_no_target_dir(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root.parent.rmdir()
+    monkeypatch.setattr(cli_mod, "_gh_api", lambda endpoint: [])
+    args = _fetch_args(K7)
+    args.url = None
+    assert cmd_fetch(args) == EXIT_ERROR
+    assert not root.parent.exists()

@@ -15,12 +15,15 @@ signature helpers (``_kernel_release_signature``,
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -956,7 +959,56 @@ def _incomplete_copy_error(
     )
 
 
+@contextlib.contextmanager
+def _fetch_lock(target: str, arch: str) -> Iterator[None]:
+    """Hold off other fetches of this target and arch.
+
+    Its kernels and variants share directories, so one lock covers them
+    all.  Only fetch takes it: a build, a deploy or a publish that uses
+    the artifacts meanwhile is not held off.
+    """
+    from ltvm_pkg.lustre_build import _open_staging_lock
+    from ltvm_pkg.release_package import remove_stale_staging
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    # Not under the target: a fetch may find no release for it, and
+    # delete removes it.
+    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    if fd is None:
+        # Not this user's tree to write: the fetch itself will say so.
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"  waiting for another fetch of {target} ({arch}) to "
+                f"finish...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        remove_stale_staging(target, arch, ARTIFACTS_DIR / target / arch)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None)
+    if (
+        not target
+        or getattr(args, "list", False)
+        or getattr(args, "dry_run", False)
+        or target not in _cli_attr("list_targets")()
+    ):
+        return _fetch(args)
+    with _fetch_lock(target, resolve_arch(args, target) or _native_arch()):
+        return _fetch(args)
+
+
+def _fetch(args: argparse.Namespace) -> int:
     use_json = args.json
     url = getattr(args, "url", None)
     target = getattr(args, "target", None)
