@@ -1817,7 +1817,13 @@ class TestCmdDeployForceCompat:
         gate_calls: list = []
 
         def fake_gate(
-            tc, lustre_tree, *, force, kernel_build_tree=None, kernel=None
+            tc,
+            lustre_tree,
+            *,
+            force,
+            kernel_build_tree=None,
+            kernel=None,
+            use_json=False,
         ):
             gate_calls.append({"force": force, "kernel": kernel})
 
@@ -1882,6 +1888,43 @@ class TestCmdDeployForceCompat:
 
         assert exc.value.code == 1
         deploy_mock.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["refuse", "error"])
+    def test_a_refusal_is_json_under_json(
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        status: str,
+    ) -> None:
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        build_path = tmp_path / "lustre-release"
+        _setup_lustre_tree(build_path)
+        vm = _make_vm(name="co1-fc-json", ip="10.0.0.25")
+        vm.os_id = "rocky9"
+        vm.save()
+        result = ValidationResult(
+            status=status,
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="no such series",
+        )
+        args = _deploy_args(
+            vm="co1-fc-json", lustre_tree=str(build_path), json=True
+        )
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(cli_mod, "validate_target", return_value=result),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli_mod.cmd_deploy(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err)["error"] == "no such series"
 
 
 class TestCmdDeployMountAndKver:

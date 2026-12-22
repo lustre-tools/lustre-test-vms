@@ -655,6 +655,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
                     / "build-tree",
                     kernel=deploy_kernel,
+                    use_json=use_json,
                 )
                 build_cmd = [
                     "ltvm",
