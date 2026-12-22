@@ -7,6 +7,10 @@ With `--backend whpx` a guest runs instead as a Windows QEMU process
 on the Windows Hypervisor Platform, one level down.  ltvm itself, the
 build containers and every command stay in WSL.
 
+This backend is experimental.  No CI job runs a Windows guest, so a
+change to ltvm can break it without a test failing.  It is checked by
+hand on one Windows 11 machine.  Report problems to Patrick.
+
 On the machine it was developed on (i7-14700KF, rocky9 guests, 2 vCPUs
 and 2 GB each), sanity tests 1 to 33 across a two node cluster took
 559 s on whpx and 1312 s on nested KVM, and creating 20,000 files took
