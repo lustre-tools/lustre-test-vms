@@ -297,7 +297,7 @@ MAX_MDTS = 4
 
 # A wrapper inherits ONLY into its child suites, so size the whole wrapper.
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
-_SIZE_RE = re.compile(r"^[0-9]+[KMGT]?$")
+_SIZE_RE = re.compile(r"^[0-9]+[MG]$")
 
 
 class ShapeError(ValueError):
@@ -391,6 +391,20 @@ def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+def check_disk(spec: str, disk: Any) -> None:
+    """Refuse a disk size `ltvm create --disk-size` would refuse."""
+    from .vm_commands import _MAX_DISK_BYTES, _MIN_DISK_BYTES
+
+    if (
+        not _SIZE_RE.match(str(disk))
+        or not _MIN_DISK_BYTES <= _disk_bytes(str(disk)) <= _MAX_DISK_BYTES
+    ):
+        raise ShapeError(
+            f"shape {spec!r}: disk wants a size from 64M to 100G with "
+            f"suffix M or G, like 3G, not {disk}"
+        )
+
+
 def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
     """A SPEC (`cluster:clients=3`) resolved against the defaults."""
     kind, _, rest = spec.partition(":")
@@ -425,8 +439,8 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")
         out["mgs"] = int(out["mgs"])
-        if out["disk"] and not _SIZE_RE.match(str(out["disk"])):
-            raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
+        if out["disk"]:
+            check_disk(spec, out["disk"])
         if out["mdts"] < 1 or out["vcpus"] < 1 or out["nics"] < 1:
             raise ShapeError(f"shape {spec!r}: needs an MDT, a vCPU, a NIC")
         return out
@@ -450,8 +464,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             f"shape {spec!r}: servers=combined is one MDS and one OSS on "
             f"one host, with the MGS combined or separate and no failover"
         )
-    if not _SIZE_RE.match(str(out["disk"])):
-        raise ShapeError(f"shape {spec!r}: disk wants a size like 3G")
+    check_disk(spec, out["disk"])
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
         raise ShapeError(f"shape {spec!r}: needs an MDS, an OSS, a client")
     if out["mdts"] < 1 or out["osts"] < 1 or out["vcpus"] < 1:
@@ -465,6 +478,9 @@ def shapes_from_args(
     """The queue's shapes: single and cluster, the PRESETS named in
     *wanted*, then --shape NAME=SPEC."""
     out = {SINGLE: single_default(cfg), CLUSTER: cluster_default(cfg)}
+    for name, shape in out.items():
+        if shape["disk"]:
+            check_disk(name, shape["disk"])
     for name in sorted(set(wanted)):
         if name in PRESETS:
             out[name] = parse(PRESETS[name], cfg)
@@ -510,15 +526,13 @@ _NEED_RE = re.compile(r"^(mem|mdts|osts|disk)(>=|<=)([0-9]+[MG]?)$")
 
 
 def _disk_bytes(size: str) -> int:
-    """A disk size (500M, 3G; a bare number is bytes), '' for create's
-    default."""
+    """A disk size (500M, 3G) in bytes, '' for create's default."""
     if not size:
         return DISK_SIZE_BYTES
     size = size.upper()
-    scale = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
-    if size[-1] in scale:
-        return int(size[:-1]) * scale[size[-1]]
-    return int(size)
+    if not _SIZE_RE.match(size):
+        raise ShapeError(f"{size!r} is not a disk size like 500M or 3G")
+    return int(size[:-1]) * {"M": 1 << 20, "G": 1 << 30}[size[-1]]
 
 
 def _need_value(key: str, value: Any) -> int:
@@ -541,7 +555,7 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
             out.append((CLUSTER, "=", REMOTE_SPEC.partition(":")[2]))
             continue
         m = _NEED_RE.match(item)
-        if not m or (m.group(1) != "disk" and not m.group(3).isdigit()):
+        if not m or (m.group(1) == "disk") == m.group(3).isdigit():
             raise ShapeError(
                 f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, "
                 f"disk>=SIZE (or <= for any of them), remote or a "

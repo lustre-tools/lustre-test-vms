@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -145,6 +145,63 @@ def _read_meminfo_mb(key: str) -> int:
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
+def _cgroup_dirs(
+    proc_cgroup: Path, root: Path, relative: str | None
+) -> list[Path]:
+    """The directories of a cgroup and its parents, up to ``root``: the
+    one ``relative`` to ``root`` when given, else this process's own."""
+    if relative is None:
+        try:
+            text = proc_cgroup.read_text()
+        except OSError:
+            return []
+        relative = next(
+            (line[3:] for line in text.splitlines() if line.startswith("0::")),
+            None,
+        )
+    if relative is None:
+        return []
+    directory = root / relative.strip().lstrip("/")
+    dirs = [directory]
+    while directory != root and root in directory.parents:
+        directory = directory.parent
+        dirs.append(directory)
+    return dirs
+
+
+# What the kernel drops from a cgroup at its memory.max.
+_CGROUP_RECLAIMABLE = re.compile(
+    r"^(?:active_file|inactive_file|slab_reclaimable) (\d+)$", re.MULTILINE
+)
+
+
+def _cgroup_limits(
+    relative: str | None, total_mb: int
+) -> tuple[mem_pool.Limit, ...]:
+    """The cgroup (as for _cgroup_memory_limit_mb) and its parents that
+    have a memory.max under ``total_mb``, with what each may still take."""
+    limits = []
+    for d in _cgroup_dirs(_PROC_SELF_CGROUP, _CGROUP_ROOT, relative):
+        try:
+            top = int((d / "memory.max").read_text())
+            used = int((d / "memory.current").read_text())
+            stat = (d / "memory.stat").read_text()
+        except (OSError, ValueError):  # no limit reads "max"
+            continue
+        if top >> 20 >= total_mb:
+            continue
+        used -= sum(int(n) for n in _CGROUP_RECLAIMABLE.findall(stat))
+        path = d.relative_to(_CGROUP_ROOT).as_posix()
+        limits.append(
+            mem_pool.Limit(
+                "/" if path == "." else f"/{path}",
+                top >> 20,
+                (top - max(0, used)) >> 20,
+            )
+        )
+    return tuple(limits)
+
+
 def _cgroup_memory_limit_mb(
     proc_cgroup: Path = Path("/proc/self/cgroup"),
     root: Path = _CGROUP_ROOT,
@@ -157,29 +214,14 @@ def _cgroup_memory_limit_mb(
     In a container MemTotal is the host's, not what the container's QEMU
     may use: past its limit the kernel kills a guest instead.
     """
-    if relative is None:
-        try:
-            text = proc_cgroup.read_text()
-        except OSError:
-            return 0
-        relative = next(
-            (line[3:] for line in text.splitlines() if line.startswith("0::")),
-            None,
-        )
-    if relative is None:
-        return 0
-    directory = root / relative.strip().lstrip("/")
     limits = []
-    while True:
+    for directory in _cgroup_dirs(proc_cgroup, root, relative):
         try:
             value = (directory / "memory.max").read_text().strip()
         except OSError:
             value = "max"
         if value.isdigit():
             limits.append(int(value))
-        if directory == root or root not in directory.parents:
-            break
-        directory = directory.parent
     return min(limits) // (1024 * 1024) if limits else 0
 
 
@@ -218,10 +260,8 @@ _site_config_warned: set[str] = set()
 
 def _memory_overcommit() -> float:
     """/etc/ltvm.conf's ``[memory] overcommit``, or 1.0 if unset or bad."""
-    site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         ratio = parser.getfloat("memory", "overcommit", fallback=1.0)
     except (configparser.Error, ValueError) as e:
         problem = str(e)
@@ -264,9 +304,8 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
             total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
         ),
     )
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         value = parser.get("memory", "reserve", raw=True, fallback=None)
     except configparser.Error as e:
         _warn_site_config(str(e))
@@ -572,6 +611,8 @@ class LiveMemory:
     pressure: str = ""
     # Memory PSI's some avg10 when it made the pressure critical.
     psi: float | None = None
+    # The limited cgroups a new guest will live in.
+    limits: tuple[mem_pool.Limit, ...] = ()
 
     def describe_pressure(self) -> str:
         if self.psi is None:
@@ -579,17 +620,25 @@ class LiveMemory:
         return f"{self.pressure} (PSI some avg10 {self.psi:g}%)"
 
 
-def live_memory() -> LiveMemory | None:
+def live_memory(vm: VMInfo | None = None) -> LiveMemory | None:
     """The host's available memory and pressure now, or None.
 
-    On Linux, MemAvailable.  On macOS, kern.memorystatus_level (the
-    percentage of RAM the kernel counts as available) and the pressure
-    level.  vm_stat's free pages are no use there: macOS keeps few pages
-    free, 88 MiB of 48 GiB with 82% available.
+    On Linux, MemAvailable, and the limits of the cgroup the QEMU of
+    *vm* (None: of a plain VM) will live in.  On macOS,
+    kern.memorystatus_level (the percentage of RAM the kernel counts as
+    available) and the pressure level.  vm_stat's free pages are no use
+    there: macOS keeps few pages free, 88 MiB of 48 GiB with 82%
+    available.
     """
     if not is_macos():
         available = _read_meminfo_mb("MemAvailable")
-        return LiveMemory(available) if available > 0 else None
+        if available <= 0:
+            return None
+        cgroup = _guest_cgroup(vm or VMInfo(name="ltvm-live", ip=""))
+        return LiveMemory(
+            available,
+            limits=_cgroup_limits(cgroup, _read_meminfo_mb("MemTotal")),
+        )
     total = _read_meminfo_mb("MemTotal")
     try:
         r = subprocess.run(
@@ -611,8 +660,41 @@ def live_memory() -> LiveMemory | None:
     return LiveMemory(total * percent // 100, _MACOS_PRESSURE.get(level, ""))
 
 
-def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
-    """MiB a new guest may take now by the host's live numbers, and
+def _within_limits(
+    room: int,
+    live: LiveMemory,
+    new: int,
+    growth: list[tuple[VMInfo, int, float]],
+) -> int:
+    """*room*, or the least left in one of the *new* guests' cgroups
+    after the growth of the running guests in it: *growth* has each one,
+    what it is expected to hold and how much of that is to come.  Every
+    QEMU uses QEMU_EXTRA_MB more."""
+    if not live.limits:
+        return room
+    extra = mem_pool.QEMU_EXTRA_MB
+    inside = [
+        (
+            mem_pool.cgroup_of(o.pid),
+            up + min(extra, max(0, want + extra - (resident_mb(o.pid) or 0))),
+        )
+        for o, want, up in growth
+    ]
+    return min(
+        room,
+        *(
+            limit.room_mb
+            - extra * new
+            - math.ceil(sum(up for c, up in inside if limit.holds(c)))
+            for limit in live.limits
+        ),
+    )
+
+
+def live_headroom(
+    skip: str = "", vm: VMInfo | None = None, new: int = 1
+) -> tuple[int, LiveMemory] | None:
+    """MiB *new* guests may take now by the host's live numbers, and
     those numbers; None when the host cannot say.
 
     The running guests have not all touched their ``-m`` yet, so what
@@ -623,7 +705,7 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     still to come counts at ``1 / overcommit``, except for a guest whose
     RAM is not merged (shared memory, --no-ksm).
     """
-    live = live_memory()
+    live = live_memory(vm)
     if live is None:
         return None
     packing = mem_packing.settings()
@@ -631,21 +713,25 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
         found = pooled_room([], False, skip, packing, live)
         return found[0].room, found[1]
     if packing is not None:
-        return _measured_headroom(live, packing, skip)
-    return _reserved_room(live, skip), live
+        return _measured_headroom(live, packing, skip, new)
+    return _reserved_room(live, skip, new), live
 
 
-def _reserved_room(live: LiveMemory, skip: str) -> int:
+def _reserved_room(live: LiveMemory, skip: str, new: int) -> int:
     """live_headroom's room under the reserved count."""
     untouched = 0.0
+    growth = []
     overcommit = _memory_overcommit()
     for other in _running_vms(skip=skip):
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
         left = max(0, other.mem - resident)
-        untouched += left if other.unmerged_ram else left / overcommit
-    return live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+        up = left if other.unmerged_ram else left / overcommit
+        untouched += up
+        growth.append((other, other.mem, up))
+    room = live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+    return _within_limits(room, live, new, growth)
 
 
 def live_admits(
@@ -655,16 +741,18 @@ def live_admits(
     kind: str = "single",
     owner: str | None = None,
     reclaim: bool = False,
+    vm: VMInfo | None = None,
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
     when the host cannot say.  Measured packing admits whatever the
     reserved count would, unless memory pressure stops everything.
     Under pooled packing *owner* (the new guests' owner id) says
-    whether a suite queue may evict them (mem_watch.evictable)."""
+    whether a suite queue may evict them (mem_watch.evictable).  *vm*
+    is the new guest, for its cgroup (live_memory)."""
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
-        live = live_memory()
+        live = live_memory(vm)
         if live is None:
             return None
         pool, live = pooled_room(
@@ -672,7 +760,7 @@ def live_admits(
         )
         headroom, need = pool.room, pool.need
     else:
-        room = live_headroom(skip=skip)
+        room = live_headroom(skip=skip, vm=vm, new=len(mems))
         if room is None:
             return None
         headroom, live = room
@@ -687,26 +775,33 @@ def live_admits(
     fits = (
         packing is not None
         and not packing.pooled
-        and sum(mems) <= _reserved_room(live, skip)
+        and sum(mems) <= _reserved_room(live, skip, len(mems))
     )
     return fits, need, headroom, live
 
 
 def _measured_headroom(
-    live: LiveMemory, packing: mem_packing.Packing, skip: str
+    live: LiveMemory, packing: mem_packing.Packing, skip: str, new: int
 ) -> tuple[int, LiveMemory]:
     """live_headroom under ``[memory] packing = measured``: what is
     available, less what the running guests may yet grow into and the
     reserve; critical pressure when memory PSI is over packing_psi."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
-    growth = sum(
-        mem_packing.growth_mb(working_mb(o), o.unmerged_ram, o.pid, packing)
+        live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
+    growth = [
+        (
+            o,
+            mem_packing.expected_mb(working_mb(o), o.unmerged_ram, packing),
+            mem_packing.growth_mb(
+                working_mb(o), o.unmerged_ram, o.pid, packing
+            ),
+        )
         for o in _running_vms(skip=skip)
-    )
+    ]
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
-    return live.available_mb - growth - reserve, live
+    room = live.available_mb - sum(up for _, _, up in growth) - reserve
+    return _within_limits(room, live, new, list(growth)), live
 
 
 def pooled_room(
@@ -727,7 +822,7 @@ def pooled_room(
     other QEMUs and build containers at what they may grow."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+        live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
     forecast = mem_watch.forecasts(owner).get(skip) if evict else None
@@ -741,6 +836,7 @@ def pooled_room(
         ksm,
         reclaim,
         new_memory=forecast.memory if forecast else None,
+        limits=live.limits,
     )
     return room, live
 
@@ -781,6 +877,7 @@ def pooled_inputs(
                 memory=forecast.memory if forecast else None,
                 cpu=forecast.cpu if forecast else None,
                 forked=bool(forecast and forecast.forked),
+                cgroup=mem_pool.cgroup_of(o.pid),
             )
         )
     tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
@@ -964,6 +1061,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
         skip=vm.name,
         owner=vm.owner_id,
         reclaim=reclaim,
+        vm=vm,
     )
     if verdict is None:
         return None
@@ -998,6 +1096,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     )
     lines += [
         f"  available:    {live.available_mb} MiB",
+        *(limit.describe() for limit in live.limits),
         f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
         "running VMs and other programs hold this memory; close "
@@ -1788,7 +1887,7 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
 
     A guest that gets a user scope of its own (``_guest_scope``) leaves the
     caller's cgroup, so a memory.max on that -- a tool's transient scope, a
-    service -- does not bound it, and the user manager's app.slice does.
+    service -- does not bound it, and GUEST_SLICE does.
     ``None`` means the caller's cgroup, as for a root QEMU.
     """
     if os.geteuid() == 0 or any(n.type == "passthrough" for n in vm.nics):
@@ -1796,7 +1895,12 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
     if not _guest_scope(vm) or not rootless.readiness().ok:
         return None
     uid = os.geteuid()
-    return f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    # systemd puts a-b.slice inside a.slice.
+    parts = GUEST_SLICE.removesuffix(".slice").split("-")
+    nested = "/".join(
+        "-".join(parts[: i + 1]) + ".slice" for i in range(len(parts))
+    )
+    return f"/user.slice/user-{uid}.slice/user@{uid}.service/{nested}"
 
 
 VHOST_NET = Path("/dev/vhost-net")
@@ -1807,9 +1911,8 @@ def vhost_net_setting() -> str:
     ``[network] vhost_net``, else auto."""
     value = os.environ.get("LTVM_VHOST_NET")
     if value is None:
-        parser = configparser.ConfigParser()
         try:
-            parser.read(site_config.path())
+            parser = site_config.load()
             value = parser.get("network", "vhost_net", fallback="auto")
         except configparser.Error as e:
             _warn_site_config(str(e))
@@ -2096,9 +2199,8 @@ HOST_CLOCKSOURCE = Path(
 def _host_setting(key: str, settings: tuple[str, ...]) -> str:
     """``[host] key`` from /etc/ltvm.conf: one of *settings*, the first
     when the file does not say or says something else."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         setting = parser.get("host", key, fallback=settings[0]).strip()
     except configparser.Error as e:
         _warn_host_setting(key, str(e))
@@ -2330,6 +2432,10 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         import getpass as _getpass
 
         _user = _getpass.getuser()
+        try:
+            bridge_addresses.refuse_running("TAP device", all_taps)
+        except bridge_addresses.AddressError as exc:
+            die(str(exc))
         for _tap in all_taps:
             sudo_run(["ip", "link", "del", _tap], check=False, quiet=True)
         sudo_run(
@@ -2942,7 +3048,10 @@ def kill_qemu(vm: VMInfo) -> None:
     # one Unix socket -- so teardown is a no-op there.
     if is_macos() or vm.fork_ram:
         return
+    # This VM's QEMU is gone, so one in use is another VM directory's.
+    in_use = bridge_addresses.running_nics()
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
+    taps = [t for t in taps if t not in in_use]
     if os.geteuid() != 0 and rootless.readiness().ok:
         # A helper-attached tap closes with QEMU.  Only one left by an
         # earlier privileged start can still be here, and removing it

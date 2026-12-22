@@ -511,6 +511,41 @@ def _current_version(refresh: bool = False) -> str:
     return _compute_version(refresh=refresh)
 
 
+def _bake_build_info(repo: Path) -> None:
+    """Write *repo*'s HEAD into _build_info.py after a pull.
+
+    The new version then takes effect immediately, even if the
+    post-commit hook isn't installed.
+    """
+    import ltvm_pkg.cli as _cli
+
+    try:
+        from ltvm_pkg import version_info
+
+        new_hash = _cli._git(
+            repo, "rev-parse", "--short", "HEAD"
+        ).stdout.strip()
+        if new_hash:
+            desc = _cli._git(
+                repo, *version_info.describe_args(), check=False
+            ).stdout
+            build_info = repo / "ltvm_pkg" / "_build_info.py"
+            build_info.write_text(
+                version_info.build_info_text(
+                    "ltvm update",
+                    new_hash,
+                    version_info.version_from(new_hash, desc or ""),
+                )
+            )
+            owner = _repo_owner(repo)
+            if owner is not None:
+                os.chown(build_info, owner[0], owner[1])
+    except (subprocess.SubprocessError, OSError):
+        # Non-fatal: version reporting will fall back to the runtime
+        # git rev-parse path.
+        pass
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Pull the latest ltvm from the upstream git remote.
 
@@ -593,34 +628,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             "Resolve manually with git.",
         )
 
-    # Refresh _build_info.py so the new version takes effect
-    # immediately, even if the post-commit hook isn't installed.
-    try:
-        from ltvm_pkg import version_info
-
-        new_hash = _cli._git(
-            repo, "rev-parse", "--short", "HEAD"
-        ).stdout.strip()
-        if new_hash:
-            desc = _cli._git(
-                repo, *version_info.describe_args(), check=False
-            ).stdout
-            build_info = repo / "ltvm_pkg" / "_build_info.py"
-            build_info.write_text(
-                version_info.build_info_text(
-                    "ltvm update",
-                    new_hash,
-                    version_info.version_from(new_hash, desc or ""),
-                )
-            )
-            owner = _repo_owner(repo)
-            if owner is not None:
-                os.chown(build_info, owner[0], owner[1])
-    except (subprocess.CalledProcessError, OSError):
-        # Non-fatal: version reporting will fall back to the runtime
-        # git rev-parse path.
-        pass
-
+    _bake_build_info(repo)
     new_version = _cli._current_version(refresh=True)
 
     result = {
@@ -640,11 +648,21 @@ def cmd_update(args: argparse.Namespace) -> int:
     # New code can bring new install steps, which only `ltvm install`
     # applies; the automatic update path has always run it.  Also run
     # it with nothing pulled when this host's setup is behind the code,
-    # as after a plain `git pull`.
+    # as after a plain `git pull`.  Never from a checkout other than the
+    # installed one: the launcher would then run this one.
     from ltvm_pkg import host_setup_version, update_check
 
     if getattr(args, "no_install", False):
         result["install"] = "skipped"
+    elif update_check._is_second_copy():
+        result["install"] = "skipped"
+        sudo = "" if host_setup_version._is_macos() else "sudo "
+        print(
+            f"`ltvm install` not run: the installed ltvm is "
+            f"{host_setup_version.installed_script()} (to install this one: "
+            f"{sudo}{host_setup_version.this_script()} install)",
+            file=sys.stderr,
+        )
     elif result["changed"] or host_setup_version.is_stale():
         # Under --json, install's chatter goes to stderr.
         ok = update_check.run_install(

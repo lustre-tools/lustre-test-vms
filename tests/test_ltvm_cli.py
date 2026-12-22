@@ -881,6 +881,31 @@ class TestValidationGating:
         err = capsys.readouterr().err
         assert "parse failure" in err
 
+    @pytest.mark.parametrize("status", ["refuse", "error"])
+    @pytest.mark.parametrize("command", ["all", "kernel", "lustre"])
+    def test_gate_error_is_json_under_json(
+        self,
+        command: str,
+        status: str,
+        capsys: pytest.CaptureFixture[str],
+        tmp_targets: Path,
+        lustre_tree: Path,
+    ) -> None:
+        cli_mod, tc = self._common_patches(tmp_targets, lustre_tree)
+        argv = ["build", command, "rocky9", "--json", "--lustre-tree"]
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(
+                cli_mod, "validate_target", return_value=self._vr(status, "no")
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            _run_main([*argv, str(lustre_tree)], capsys)
+        assert exc.value.code == EXIT_ERROR
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err)["error"] == "no"
+
     # --- per-command gating ------------------------------------------
 
     def _common_patches(self, tmp_targets: Path, lustre_tree: Path) -> Any:
@@ -2125,7 +2150,6 @@ class TestFetchPrefersTheDefaultKernel:
             list=False,
             json=False,
             variant="base",
-            image=False,
             dry_run=True,
         )
         base.update(kw)

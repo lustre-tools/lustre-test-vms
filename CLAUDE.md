@@ -66,7 +66,8 @@ invocation.
 The self-update check ([ltvm_pkg/update_check.py](ltvm_pkg/update_check.py))
 runs before every command but `install`, `uninstall` and `completion`.
 In auto mode an interactive run pulls, reinstalls and exits without
-running the command, so `--no-update` or `LTVM_NO_UPDATE=1` skips the
+running the command (it goes on when there was nothing to pull), so
+`--no-update` or `LTVM_NO_UPDATE=1` skips the
 check for one run (`_update_check_disabled` in `ltvm`).  A checkout
 other than the installed one gets only the daily notice, since installing
 from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked
@@ -80,8 +81,9 @@ path does, through one helper (`update_check.run_install`: a new
 process on the current interpreter; sudo on Linux unless already root;
 on macOS as the user, dropping from `SUDO_UID` under `sudo ltvm
 update`).  It skips install when nothing was pulled and the host setup
-is current; `--no-install` skips it always, and a failed install fails
-the update.
+is current, or when this checkout is not the installed one, which it
+names; `--no-install` skips it always, and a failed install fails the
+update.
 
 **Adding or changing an install step means bumping
 `HOST_SETUP_VERSION`** in
@@ -94,7 +96,8 @@ Application Support/ltvm/`; `LTVM_HOST_SETUP_RECORD` moves it, and
 1 (vhost-net for the ltvm group, #63).  Every command the update check
 runs for (same exclusions and `--no-update`), less `update` and
 `doctor`, then prints "ltvm: host setup is older than this ltvm (N <
-M). Run: sudo ltvm install" on stderr, with or without a TTY, at most
+M). Run: sudo /usr/local/bin/ltvm install" (the full path, since sudo's
+own may lack that directory until install has run) on stderr, with or without a TTY, at most
 once a day per user (`last_host_setup_notice_iso` in the update
 check's state file).  This is what reaches a host updated by a plain
 `git pull`.  `ltvm doctor` reports both versions and counts a stale
@@ -265,6 +268,8 @@ ltvm build mofed-kmods rocky9 --variant mofed-24 # MOFED kmods per variant
 
 All build commands accept `--arch <arch>` to override
 the target's configured architecture (e.g. `aarch64`).
+Commands that do not read it refuse it (`_ARCH_COMMANDS` in `ltvm`):
+a VM keeps the arch it was created with.
 
 ### Pruning stale artifacts
 
@@ -286,6 +291,13 @@ kernel and any variant-pinned kernel.  Preserved even with
 `KERNEL`), and any image file an overlay is backed by.
 Distinct from `ltvm target clean`, which wipes a single
 target's whole arch dir in one shot.
+
+It also offers what a killed `target fetch` had unpacked
+(`.ltvm-fetch-*`, several GB), but only while it can hold
+that target's fetch lock (`artifacts/.fetch-<target>-<arch>.lock`),
+so a running fetch keeps its own; it lists those it leaves and why.
+An image an older ltvm was unpacking (`artifacts/.ltvm-fetch-image-*`)
+has no lock: a full scan offers it a day after its last write.
 
 A scan of every target also offers the dead ltvm podman
 images (`podman_gc.dead_tags`): an image build's `-final`
@@ -1548,8 +1560,8 @@ performance, now and at boot (`/etc/tmpfiles.d/ltvm-cpufreq.conf`;
 [ltvm_pkg/host_cpufreq.py](ltvm_pkg/host_cpufreq.py)).  A vCPU runs in
 bursts on whichever CPU it lands, so schedutil never clocks one up: on
 Sookie performance took the sanity subset from 185 s to 152 s.  `ltvm
-install` sets it too, and `[host] cpufreq = leave` in /etc/ltvm.conf
-opts out of both.  intel_pstate
+install` sets it too, also at boot on a host already at performance, and
+`[host] cpufreq = leave` in /etc/ltvm.conf opts out of both.  intel_pstate
 and amd-pstate-epp (active mode) are not touched.  `tests/conftest.py`
 points the module at an empty sysfs.
 

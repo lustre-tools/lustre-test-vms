@@ -111,7 +111,9 @@ class TestRecord:
         monkeypatch.delenv("LTVM_HOST_SETUP_RECORD")
         monkeypatch.setattr(hsv, "_is_macos", lambda: False)
         assert hsv.record_path() == Path("/var/lib/ltvm/host-setup.json")
-        assert hsv.install_command() == "sudo ltvm install"
+        # In full: a stale host's sudo may not search /usr/local/bin.
+        monkeypatch.setattr(hsv, "LAUNCHER", Path("/usr/local/bin/ltvm"))
+        assert hsv.install_command() == "sudo /usr/local/bin/ltvm install"
         monkeypatch.setattr(hsv, "_is_macos", lambda: True)
         assert hsv.record_path().parts[:2] == ("/", "Library")
         assert hsv.install_command() == "ltvm install"
@@ -123,7 +125,7 @@ class TestNotice:
         monkeypatch.setattr(hsv, "_is_macos", lambda: False)
         assert hsv.notice_text(1) == (
             "ltvm: host setup is older than this ltvm (1 < 3). "
-            "Run: sudo ltvm install"
+            f"Run: sudo {hsv.LAUNCHER} install"
         )
 
     def test_once_a_day(
@@ -293,8 +295,15 @@ class TestRunInstall:
         assert not ok
 
     def test_apply_update_uses_it(self, tmp_path: Path) -> None:
+        from tests.test_update_check import _run_that_pulls
+
+        (tmp_path / ".git").mkdir()
+        fake = str(tmp_path / "ltvm_pkg" / "update_check.py")
         with (
-            patch.object(update_check.subprocess, "run"),
+            patch.object(update_check, "__file__", fake),
+            patch.object(
+                update_check.subprocess, "run", side_effect=_run_that_pulls()
+            ),
             patch.object(update_check, "run_install", return_value=True) as ri,
         ):
             assert update_check._apply_update()
@@ -368,6 +377,33 @@ class TestUpdateRunsInstall:
         rc, _ = self._update(tmp_path, ["0.1.a", "0.1.b"], install_ok=False)
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("macos", [False, True])
+    @pytest.mark.parametrize("use_json", [False, True])
+    def test_a_second_checkout_never_installs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        use_json: bool,
+        macos: bool,
+    ) -> None:
+        """Installing from it would point the installed ltvm at it."""
+        monkeypatch.setattr(hsv, "_is_macos", lambda: macos)
+        installed = tmp_path / "main" / "ltvm"
+        installed.parent.mkdir()
+        installed.write_text("# stub\n")
+        _launcher(tmp_path, monkeypatch, installed)
+        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=use_json)
+        assert rc == EXIT_OK
+        ri.assert_not_called()
+        cap = capsys.readouterr()
+        assert str(installed) in cap.err
+        # Install needs root on Linux and refuses it on macOS.
+        assert f"{hsv.this_script()} install" in cap.err
+        assert (f"sudo {hsv.this_script()} install" in cap.err) is not macos
+        if use_json:
+            assert json.loads(cap.out)["install"] == "skipped"
 
     def test_json_keeps_stdout_clean(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -455,6 +491,23 @@ class TestInstalledCopy:
         out = capsys.readouterr().out
         assert "so doctor leaves it" in out
         assert str(hsv.this_script()) in out
+
+    @pytest.mark.parametrize(("macos", "sudo"), [(False, "sudo "), (True, "")])
+    def test_doctor_names_the_command_that_installs_this_one(
+        self,
+        record: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        macos: bool,
+        sudo: str,
+    ) -> None:
+        """Install needs root on Linux and refuses it on macOS."""
+        _launcher(tmp_path, monkeypatch, tmp_path / "main" / "ltvm")
+        monkeypatch.setattr(vm_commands, "is_macos", lambda: macos)
+        vm_commands._check_host_setup_version(fix=False)
+        out = capsys.readouterr().out
+        assert f"install this one: {sudo}{hsv.this_script()} install)" in out
 
     def test_no_notice_from_other_checkout(
         self,

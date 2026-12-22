@@ -4,8 +4,9 @@ Distinct from ``ltvm target clean`` (the per-target wipe-it-all hammer
 in build.py): this command walks artifacts/<target>/<arch>/{kernels,
 images}/, identifies superseded kernel builds, off-list (no longer in
 targets.yaml ``kernels.available``) kernel groups, orphan images
-(no matching kernel) and superseded image files (image_store), and
-previews them.  Default is dry-run; pass ``--apply`` to actually delete.
+(no matching kernel), superseded image files (image_store) and what a
+killed fetch left half unpacked, and previews them.  Default is dry-run;
+pass ``--apply`` to actually delete.
 
 Always preserved (unless --force):
   - The target's default kernel (latest within its short-prefix group).
@@ -23,10 +24,13 @@ it never removes.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import shutil
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +64,8 @@ class _TargetReport:
     arch: str
     candidates: list[_Candidate] = field(default_factory=list)
     skipped: int = 0  # known-but-protected entries (informational only)
+    # What fetches unpacked and may still use, and why it stays.
+    fetch_kept: list[tuple[Path, str]] = field(default_factory=list)
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -148,6 +154,35 @@ def _file_age_days(path: Path) -> float | None:
     return (datetime.now(tz=timezone.utc) - dt).total_seconds() / 86400.0
 
 
+@contextlib.contextmanager
+def _no_fetch_running(target: str, arch: str) -> Iterator[str | None]:
+    """Hold off fetches of this target and arch (cli.fetch._fetch_lock).
+
+    Yields why not when one is running, or when there is no way to tell.
+    """
+    from ltvm_pkg.lustre_build import _open_staging_lock
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    lock = ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock"
+    # Not created here: a fetch that could not make it runs without it.
+    fd = _open_staging_lock(lock) if lock.exists() else None
+    if fd is None:
+        yield (
+            f"cannot tell whether a fetch is running, without {lock}; the "
+            f"next fetch of {target} ({arch}) removes it"
+        )
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = None
+        except OSError:
+            busy = "a fetch is running"
+        yield busy
+    finally:
+        os.close(fd)
+
+
 def _scan_target(
     target: str,
     arch: str,
@@ -180,6 +215,33 @@ def _scan_target(
         return None
 
     report = _TargetReport(target=target, arch=arch)
+
+    # ---- Killed fetches: what they had unpacked ----
+    from ltvm_pkg.release_package import STAGING, staging_dirs
+
+    with _no_fetch_running(target, arch) as busy:
+        left = staging_dirs(target, arch, arch_dir)
+    if busy:
+        report.fetch_kept = [(d, busy) for d in left]
+        left = []
+    for d in left:
+        age = _entry_age_days(d)
+        if older_than_days is not None and (
+            age is None or age < older_than_days
+        ):
+            continue
+        report.candidates.append(
+            _Candidate(
+                target=target,
+                arch=arch,
+                kind="fetch-temp",
+                path=d,
+                bytes=_dir_size_bytes(d),
+                reason="left by a fetch that was killed",
+                age_days=age,
+            )
+        )
+
     refs, unknown_refs = (
         referenced if referenced is not None else referenced_images()
     )
@@ -236,7 +298,9 @@ def _scan_target(
     on_disk_kernel_dirs: list[Path] = []
     if kernels_dir.exists():
         on_disk_kernel_dirs = sorted(
-            d for d in kernels_dir.iterdir() if d.is_dir()
+            d
+            for d in kernels_dir.iterdir()
+            if d.is_dir() and not d.name.startswith(STAGING)
         )
 
     groups: dict[str, list[Path]] = {}
@@ -341,7 +405,7 @@ def _scan_target(
         # kernel_pruned together say the same thing a precomputed
         # "surviving kernels" set used to.
         for kdir in sorted(images_dir.iterdir()):
-            if not kdir.is_dir():
+            if not kdir.is_dir() or kdir.name.startswith(STAGING):
                 continue
             kernel_alive_on_disk = (kernels_dir / kdir.name).is_dir()
             kernel_pruned = kdir.name in pruned_kernel_names
@@ -424,6 +488,42 @@ def _scan_target(
                     )
                 )
 
+    return report
+
+
+def _scan_old_fetches(older_than_days: float | None) -> _TargetReport:
+    """Images half unpacked by the fetches of an older ltvm.
+
+    Those took no lock, so what one wrote to within a day stays.
+    """
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    report = _TargetReport(target="*", arch="*")
+    for d in sorted(ARTIFACTS_DIR.glob(".ltvm-fetch-image-*")):
+        try:
+            # ctime: tar sets the mtime of what it unpacks.
+            last = max(p.lstat().st_ctime for p in (d, *d.rglob("*")))
+        except OSError:
+            continue
+        age = (datetime.now(tz=timezone.utc).timestamp() - last) / 86400.0
+        if age < 1:
+            report.fetch_kept.append(
+                (d, "written to within a day: an older ltvm may be fetching")
+            )
+            continue
+        if older_than_days is not None and age < older_than_days:
+            continue
+        report.candidates.append(
+            _Candidate(
+                target="*",
+                arch="*",
+                kind="fetch-temp-image",
+                path=d,
+                bytes=_dir_size_bytes(d),
+                reason="left by a fetch that was killed",
+                age_days=age,
+            )
+        )
     return report
 
 
@@ -752,7 +852,12 @@ def cmd_prune(args: argparse.Namespace) -> int:
             if r is not None:
                 reports.append(r)
 
+    # Their names do not say which target and arch they are of.
+    if targets and not target_arg and not arch_flag:
+        reports.append(_scan_old_fetches(older_than_days))
+
     all_candidates = [c for r in reports for c in r.candidates]
+    fetch_kept = [k for r in reports for k in r.fetch_kept]
     total_bytes = sum(c.bytes for c in all_candidates)
 
     # Host-wide extras, only on a full scan of the shared artifacts.
@@ -799,7 +904,13 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 removed.append(c)
                 continue
             try:
-                if c.path.is_dir() and not c.path.is_symlink():
+                if c.kind == "fetch-temp":
+                    # One may have started since the scan.
+                    with _no_fetch_running(c.target, c.arch) as busy:
+                        if busy:
+                            raise OSError(busy)
+                        podman_rmtree(c.path)
+                elif c.path.is_dir() and not c.path.is_symlink():
                     podman_rmtree(c.path)
                 else:
                     c.path.unlink()
@@ -842,6 +953,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
             }
             for c in all_candidates
         ],
+        "fetch_temp_kept": [
+            {"path": str(p), "reason": why} for p, why in fetch_kept
+        ],
         "removed": [str(c.path) for c in removed],
         "errors": [{"path": str(p), "error": msg} for p, msg in apply_errors],
         "total_bytes": total_bytes,
@@ -882,9 +996,17 @@ def cmd_prune(args: argparse.Namespace) -> int:
 
     _print_volumes(volumes)
 
+    if fetch_kept:
+        print("What a fetch unpacked, kept:")
+        for p, why in fetch_kept:
+            print(f"  {p}\n    -> {why}")
+        print()
+
     if not all_candidates:
         if not podman_dead and not volumes.prune:
-            print("Nothing to prune.")
+            print(
+                "Nothing else to prune." if fetch_kept else "Nothing to prune."
+            )
         elif apply:
             print(f"Removed {_podman_counts(removed_podman, removed_volumes)}.")
         else:

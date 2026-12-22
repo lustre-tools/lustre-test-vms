@@ -87,9 +87,8 @@ def site_floor() -> int | None:
     """`[storage] vm_free_floor` from /etc/ltvm.conf, or None.  A bad
     value warns once and is ignored, as the other site settings are."""
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         raw = parser.get(SITE_SECTION, SITE_KEY, fallback="").strip()
     except configparser.Error as e:
         _warn(f"ignoring [{SITE_SECTION}] in {site}: {e}")

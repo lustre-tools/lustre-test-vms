@@ -172,6 +172,11 @@ CGROUP = Path("/sys/fs/cgroup")
 _BUILD_COMMS = frozenset(
     {"make", "gmake", "cc1", "cc1plus", "gcc", "ld", "ld.bfd", "rpmbuild"}
 )
+# What a QEMU uses beside its guest's RAM, its page tables included, taken
+# off a cgroup's room; the host's reserve covers it there.  A guest of
+# 2 GiB had 40 MiB resident outside its RAM.
+QEMU_EXTRA_MB = 64
+
 _CONTAINER = re.compile(r"^libpod-([0-9a-f]{12,64})\.scope$")
 
 
@@ -193,6 +198,7 @@ class Guest:
     memory: resource_estimate.Estimate | None = None
     cpu: resource_estimate.Estimate | None = None
     forked: bool = False
+    cgroup: str = ""  # its QEMU's (cgroup_of)
 
 
 @dataclass(frozen=True)
@@ -204,6 +210,29 @@ class Tenant:
     held: int
     growth: int
     path: str = ""  # a container's cgroup
+    cgroup: str = ""  # the same as cgroup_of has it, or a QEMU's
+
+
+@dataclass(frozen=True)
+class Limit:
+    """A cgroup with a memory.max that new guests will live in or under."""
+
+    cgroup: str
+    max_mb: int
+    room_mb: int  # what it may still take
+
+    def holds(self, cgroup: str) -> bool:
+        """Whether *cgroup* (cgroup_of) is this one or in it."""
+        return cgroup == self.cgroup or (
+            cgroup.startswith(self.cgroup.rstrip("/") + "/")
+            and not cgroup.startswith("/..")
+        )
+
+    def describe(self) -> str:
+        return (
+            f"  cgroup:       {self.room_mb} MiB left of memory.max "
+            f"{self.max_mb} MiB in {self.cgroup}"
+        )
 
 
 @dataclass
@@ -242,10 +271,15 @@ class Room:
     owners: dict[str, Usage] = field(default_factory=dict)
     # [memory] overcommit, which divides the not-evictable worst case.
     overcommit: float = 1.0
+    limits: tuple[Limit, ...] = ()
+    # The room in the tightest of limits, after the growth and margin of
+    # the guests in it; None without limits.
+    limit_room: int | None = None
 
     @property
     def room(self) -> int:
-        return self.available - self.reserve - self.growth - self.margin
+        room = self.available - self.reserve - self.growth - self.margin
+        return room if self.limit_room is None else min(room, self.limit_room)
 
     @property
     def fits(self) -> bool:
@@ -369,6 +403,7 @@ def plan(
     ksm: bool,
     reclaim: bool = False,
     new_memory: resource_estimate.Estimate | None = None,
+    limits: tuple[Limit, ...] = (),
 ) -> Room:
     """The pooled count for guests *new* ((MiB, kind, unmerged,
     evictable) each, booted with guest reclaim when *reclaim*) on a
@@ -378,7 +413,10 @@ def plan(
     and adds its variance to the shared margin.  Every other guest
     counts at its own worst case (fixed_share; packing_others instead
     for running ones when set), with no margin, since nothing will
-    evict it if the host runs short."""
+    evict it if the host runs short.
+
+    The new guests must also fit each of *limits*, the cgroups they will
+    live in, beside the running guests and tenants in it."""
     seen = observed_shares(guests)
     shares = {}
     used = {False, reclaim} | {g.reclaim for g in guests}
@@ -393,6 +431,8 @@ def plan(
         return shares[_label(kind, r and ksm)]
 
     spreads = []
+    # (cgroup, growth, spread) of everything running, for limits.
+    grown: list[tuple[str, int, float | None]] = []
     growth = 0
     pooled = 0
     breakdown = {
@@ -402,14 +442,17 @@ def plan(
     owners: dict[str, Usage] = {}
     for g in guests:
         share = share_of(g.kind, g.reclaim)
+        spread = None
         if g.unmerged:
-            expect = g.mem
+            want = expect = g.mem
         elif g.evictable:
             use = guest_estimate(
                 g.mem, g.kind, ksm, g.reclaim, history=g.memory, share=share
             )
-            expect = max(g.held, math.ceil(use.mean))
-            spreads.append(use.spread)
+            want = math.ceil(use.mean)
+            expect = max(g.held, want)
+            spread = use.spread
+            spreads.append(spread)
             pooled += 1
         else:
             peak = packing.others
@@ -420,8 +463,11 @@ def plan(
                     expected_share(share, g.mem),
                     packing.overcommit,
                 )
-            expect = max(g.held, math.ceil(peak * g.mem))
+            want = math.ceil(peak * g.mem)
+            expect = max(g.held, want)
         growth += max(0, expect - g.held)
+        up = max(0, want + QEMU_EXTRA_MB - g.held)
+        grown.append((g.cgroup, up, spread))
         b = breakdown["evictable" if g.evictable else "fixed"]
         b["count"] += 1
         b["held_mb"] += g.held
@@ -440,7 +486,9 @@ def plan(
         b["count"] += 1
         b["held_mb"] += t.held
         b["counted_mb"] += t.held + t.growth
+        grown.append((t.cgroup, t.growth, None))
     running_pooled = pooled
+    new_spreads = []
     others = sum(t.growth for t in tenants)
     need = 0
     fixed = 0
@@ -462,14 +510,25 @@ def plan(
             mem, kind, ksm, reclaim, history=new_memory, share=share
         )
         need += math.ceil(use.mean)
-        spreads.append(use.spread)
+        new_spreads.append(use.spread)
+
+    def limit_room(limit: Limit) -> int:
+        inside = [(up, s) for c, up, s in grown if limit.holds(c)]
+        spreads = [s for _, s in inside if s is not None] + new_spreads
+        return (
+            limit.room_mb
+            - sum(up for up, _ in inside)
+            - margin(spreads, packing)
+            - QEMU_EXTRA_MB * len(new)
+        )
+
     return Room(
         available=available,
         reserve=reserve,
         growth=growth + others,
         tenants=others,
         need=need,
-        margin=margin(spreads, packing),
+        margin=margin(spreads + new_spreads, packing),
         ksm=ksm,
         shares={k: round(v, 3) for k, v in shares.items()},
         fixed=fixed,
@@ -478,6 +537,8 @@ def plan(
         breakdown=breakdown,
         owners=owners,
         overcommit=packing.overcommit,
+        limits=limits,
+        limit_room=min(map(limit_room, limits), default=None),
     )
 
 
@@ -489,6 +550,14 @@ def _read(path: Path) -> str:
         return path.read_text()
     except OSError:
         return ""
+
+
+def cgroup_of(pid: int) -> str:
+    """*pid*'s cgroup (v2) from the root this process sees, or ""."""
+    for line in _read(PROC / str(pid) / "cgroup").splitlines():
+        if line.startswith("0::"):
+            return line[3:]
+    return ""
 
 
 def ksm_counters() -> dict[str, int]:
@@ -590,6 +659,7 @@ def foreign_qemus(ours: set[int], share: float) -> list[Tenant]:
                 "qemu",
                 rss,
                 int(share * max(0, mem - rss)),
+                cgroup=cgroup_of(int(d.name)),
             )
         )
     return out
@@ -647,6 +717,7 @@ def builds(allowance_mb: int) -> list[Tenant]:
                 cur,
                 max(0, top - cur),
                 str(scope),
+                f"/{scope.relative_to(CGROUP)}",
             )
         )
     return out

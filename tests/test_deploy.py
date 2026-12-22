@@ -1204,6 +1204,31 @@ class TestCmdDeployErrorPaths:
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
 
+    def test_kernel_the_vm_does_not_boot_errors(
+        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """--kernel was checked, then replaced by the VM's own kernel."""
+        from ltvm_pkg import cli as cli_mod
+
+        vm = _make_vm(name="co1-kern", ip="10.0.0.15")
+        vm.os_id = "rocky9"
+        vm.kernel = "/a/kernels/5.14-rhel9.7-5.14.0-611.el9_7/vmlinuz"
+        vm.save()
+
+        def deploy(kernel: str) -> str:
+            args = _deploy_args(vm="co1-kern", lustre_tree="/no/such/tree")
+            args.kernel = kernel
+            with patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()):
+                assert cli_mod.cmd_deploy(args) == 1
+            return capsys.readouterr().err
+
+        err = deploy("5.14-rhel9.5")
+        assert "boots kernel 5.14-rhel9.7-5.14.0-611.el9_7" in err
+        assert "5.14-rhel9.5" in err
+        # Its own, by either name, goes on to the missing tree.
+        for own in ("5.14-rhel9.7", "5.14-rhel9.7-5.14.0-611.el9_7"):
+            assert "boots kernel" not in deploy(own)
+
     def test_build_path_missing_errors(
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:

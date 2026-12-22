@@ -60,9 +60,8 @@ class Choice:
 
 def site_default() -> bool:
     """``[host] l3_bind`` in /etc/ltvm.conf; on unless set."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.getboolean("host", "l3_bind", fallback=DEFAULT_ON)
     except (configparser.Error, ValueError):
         return DEFAULT_ON

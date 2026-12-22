@@ -8,11 +8,13 @@ config persistence, and ancestry comparison.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -152,8 +154,26 @@ def test_json_mode_notifies_but_never_prompts(
     mock_apply.assert_not_called()
     captured = capsys.readouterr()
     assert "update available" in captured.err
-    assert "sudo ltvm update" in captured.err
     assert captured.out == ""
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_the_notice_names_ltvm_in_full(
+    _config_dir: Path, installed: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """sudo's path may lack /usr/local/bin, and no ltvm may be there."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import host_setup_version as hsv
+
+    if installed:
+        hsv.LAUNCHER.symlink_to(hsv.this_script())
+    with (
+        _pending(uc),
+        patch.object(uc, "_is_interactive", return_value=False),
+    ):
+        uc.maybe_check_for_updates()
+    ltvm = hsv.LAUNCHER if installed else hsv.this_script()
+    assert f"Run: sudo {ltvm} update\n" in capsys.readouterr().err
 
 
 def test_non_tty_checks_and_notifies(
@@ -367,7 +387,7 @@ def test_another_checkout_is_told_but_never_updated(
     err = capsys.readouterr().err
     assert err.count("update available") == 1
     # Its own advice, not the installed copy's.
-    assert "sudo ltvm update" not in err
+    assert "ltvm update" not in err
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -496,12 +516,18 @@ def test_a_launcher_of_a_removed_checkout_does_not_count(
     mock_prompt.assert_called_once()
 
 
+def _run_that_pulls() -> Any:
+    """subprocess.run whose every output is new, HEAD after a pull too."""
+    n = itertools.count()
+    return lambda *a, **kw: subprocess.CompletedProcess(
+        a[0], 0, f"{next(n):07x}\n", ""
+    )
+
+
 def test_apply_update_under_sudo_pulls_as_the_owner(
     _config_dir: Path, tmp_path: Path
 ) -> None:
     """Pulled as root, the user's checkout gets files they cannot edit."""
-    from unittest.mock import MagicMock
-
     import ltvm_pkg.update_check as uc
 
     repo = tmp_path / "fakerepo"
@@ -515,11 +541,12 @@ def test_apply_update_under_sudo_pulls_as_the_owner(
             return_value=(1234, 5678, "/home/someone"),
         ),
         patch.object(uc, "run_install", return_value=True),
-        patch.object(uc.subprocess, "run") as mock_run,
+        patch.object(
+            uc.subprocess, "run", side_effect=_run_that_pulls()
+        ) as mock_run,
     ):
-        mock_run.return_value = MagicMock(returncode=0, stdout="")
         assert uc._apply_update() is True
-    pull = mock_run.call_args_list[0]
+    (pull,) = [c for c in mock_run.call_args_list if "pull" in c.args[0]]
     assert pull.args[0][-2:] == ["pull", "--ff-only"]
     assert (pull.kwargs["user"], pull.kwargs["group"]) == (1234, 5678)
     assert pull.kwargs["env"]["HOME"] == "/home/someone"
@@ -548,6 +575,127 @@ def test_apply_update_stops_when_the_pull_fails(
     ):
         assert uc._apply_update() is False
     mock_install.assert_not_called()
+
+
+@pytest.fixture
+def behind(
+    _config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """update_check runs from the installed checkout, whose upstream is one
+    commit ahead, at an interactive prompt that is answered "y"."""
+    import ltvm_pkg.update_check as uc
+
+    up = tmp_path / "upstream"
+    up.mkdir()
+    _git(up, "init", "-q", "-b", "master")
+    _git(up, "commit", "-q", "--allow-empty", "-m", "one")
+    repo = tmp_path / "repo"
+    _git(tmp_path, "clone", "-q", str(up), str(repo))
+    _git(up, "commit", "-q", "--allow-empty", "-m", "two")
+    (repo / "ltvm_pkg").mkdir()
+    monkeypatch.setattr(
+        uc, "__file__", str(repo / "ltvm_pkg" / "update_check.py")
+    )
+    monkeypatch.setattr(uc, "_is_interactive", lambda: True)
+    monkeypatch.setattr(uc, "_local_hash", lambda: "aaaaaaa")
+    monkeypatch.setattr(uc, "_remote_hash", lambda: "bbbbbbb")
+    monkeypatch.setattr(uc, "_is_newer", lambda local, remote: True)
+    monkeypatch.setattr(uc, "_prompt_choice", lambda local, remote: "y")
+    return repo
+
+
+def _baked(repo: Path) -> str:
+    return (repo / "ltvm_pkg" / "_build_info.py").read_text()
+
+
+def test_yes_with_nothing_to_pull_runs_the_command(
+    behind: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After a plain `git pull` the baked hash is old, and so may be what
+    install last set up."""
+    import ltvm_pkg.update_check as uc
+
+    _git(behind, "pull", "-q", "--ff-only")
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()  # returns: the command goes on
+    install.assert_called_once_with(behind)
+    out = capsys.readouterr().out
+    assert "Nothing to pull" in out
+    assert "ltvm updated" not in out and "Re-run" not in out
+    assert uc._load_state()["pending_update"] is None
+    # Baked again, so the next check does not ask about it either.
+    assert f'"{_git(behind, "rev-parse", "--short", "HEAD")}"' in _baked(behind)
+
+
+def test_yes_on_a_branch_with_its_own_upstream(
+    behind: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Upstream master is ahead, so "up to date" would be wrong."""
+    import ltvm_pkg.update_check as uc
+
+    _git(behind, "checkout", "-q", "-b", "feature")
+    _git(behind, "push", "-q", "-u", "origin", "feature")
+    head = _git(behind, "rev-parse", "--short", "HEAD")
+    monkeypatch.setattr(uc, "_local_hash", lambda: head)
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+    install.assert_not_called()
+    out = capsys.readouterr().out
+    assert "ltvm is already up to date" not in out
+    assert "Nothing to pull: feature has all of origin/feature." in out
+
+
+def test_a_failed_install_is_offered_again(
+    behind: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pull worked, so the retry has nothing to pull."""
+    import ltvm_pkg.update_check as uc
+
+    baked = behind / "ltvm_pkg" / "_build_info.py"
+    baked.write_text('BUILD_HASH = "aaaaaaa"\n')
+    monkeypatch.setattr(
+        uc,
+        "_local_hash",
+        lambda: baked.read_text().split('BUILD_HASH = "')[1].split('"')[0],
+    )
+    with patch.object(uc, "run_install", return_value=False) as install:
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+    assert uc._load_state()["pending_update"] is not None
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+        install.assert_called_once_with(behind)
+        uc.maybe_check_for_updates()  # nothing pending any more
+    install.assert_called_once()
+
+
+def test_yes_with_nothing_to_pull_updates_a_stale_host(
+    behind: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(tmp_path / "none"))
+    _git(behind, "pull", "-q", "--ff-only")
+    with patch.object(uc, "run_install", return_value=True) as install:
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+
+
+def test_yes_with_a_pull_installs_and_stops(
+    behind: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ltvm_pkg.update_check as uc
+
+    with (
+        patch.object(uc, "run_install", return_value=True) as install,
+        pytest.raises(SystemExit),
+    ):
+        uc.maybe_check_for_updates()
+    install.assert_called_once_with(behind)
+    assert "ltvm updated" in capsys.readouterr().out
+    assert f'"{_git(behind, "rev-parse", "--short", "HEAD")}"' in _baked(behind)
 
 
 BROKEN_CONFIGS = [
@@ -619,7 +767,6 @@ class TestApplyUpdateInterpreterPinning:
         self, _config_dir: Path, tmp_path: Path
     ) -> None:
         import sys
-        from unittest.mock import MagicMock
 
         import ltvm_pkg.update_check as uc
 
@@ -640,11 +787,11 @@ class TestApplyUpdateInterpreterPinning:
             patch.object(uc.subprocess, "run") as mock_run,
             patch("platform.system", return_value="Linux"),
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _run_that_pulls()
             ok = uc._apply_update()
 
         assert ok is True
-        # Two subprocess calls: git pull, then sudo <python> ltvm install.
+        # git's calls, then sudo <python> ltvm install.
         # (We don't pin the order argument by argument -- just check the
         # install command included sys.executable as the python.)
         install_calls = [
@@ -664,7 +811,6 @@ class TestApplyUpdateInterpreterPinning:
         self, _config_dir: Path, tmp_path: Path
     ) -> None:
         import sys
-        from unittest.mock import MagicMock
 
         import ltvm_pkg.update_check as uc
 
@@ -679,7 +825,7 @@ class TestApplyUpdateInterpreterPinning:
             patch.object(uc.subprocess, "run") as mock_run,
             patch("platform.system", return_value="Darwin"),
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _run_that_pulls()
             uc._apply_update()
 
         install_calls = [

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import podman_run
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -158,6 +160,56 @@ class TestShapes:
         assert argv[argv.index("--disk-size") + 1] == "3G"
         with pytest.raises(ss.ShapeError):
             ss.parse("single:disk=big", CFG)
+
+    @pytest.mark.parametrize("kind", ["single", "cluster"])
+    @pytest.mark.parametrize(
+        "size",
+        ["3000", "1T", "200G", "101G", "4096K", "1M", "0G"]
+        + ["64M", "100G", "3g"],
+    )
+    def test_a_shape_takes_the_disk_sizes_create_takes(
+        self, kind: str, size: str
+    ) -> None:
+        from ltvm_pkg import disk_floor, vm_commands
+
+        try:
+            want = vm_commands._parse_disk_size(size)
+        except SystemExit:
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.parse(f"{kind}:disk={size}", CFG)
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.shapes_from_args([], {**CFG, "disk_size": size})
+            return
+        shape = ss.parse(f"{kind}:disk={size}", CFG)
+        assert ss._disk_bytes(shape["disk"]) == want
+        assert disk_floor.disk_size(shape) == want
+
+    def test_resuming_a_queue_with_a_refused_disk_size_says_so(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(sq, "_run", lambda q, held: 0)
+        shapes = ss.shapes_from_args([], CFG)
+        shapes["old"] = {**shapes["single"], "disk": "3000"}
+        shapes["unused"] = {**shapes["single"], "disk": "1T"}
+        job = _cjob("a", ["1"], 60, "old")
+        state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
+        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(
+                _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
+            )
+        err = capsys.readouterr().err
+        assert "'old'" in err and "not 3000" in err
+        with pytest.raises(ss.ShapeError):
+            ss._disk_bytes("3000")
+
+    def test_a_disk_need_wants_a_suffix(self) -> None:
+        assert ss.parse_need("disk>=5G") == [("disk", ">=", "5G")]
+        with pytest.raises(ss.ShapeError):
+            ss.parse_need("disk>=3000")
 
     def test_slow_and_nics_key_their_own_timings(self) -> None:
         s = ss.parse("single:slow=1,nics=2", CFG)
@@ -1566,7 +1618,9 @@ class TestChildren:
                 "x",
             ],
         )
-        monkeypatch.setattr(sq, "kill_group", lambda pg: sq.os.killpg(pg, 9))
+        monkeypatch.setattr(
+            sq, "kill_group", lambda pg, child: sq.os.killpg(pg, 9)
+        )
         seen: list[Any] = []
         ops = sq.Ops({}, tmp_path)
         ops.on_child = lambda name, child: seen.append(child)
@@ -1583,6 +1637,62 @@ class TestChildren:
             time.sleep(0.1)
         else:
             raise AssertionError("the per-node create outlived the timeout")
+
+    def test_a_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm", lambda: ["sleep", "300"]
+        )
+        ops = sq.Ops({}, tmp_path)
+        t0 = time.monotonic()
+        assert not ops._ltvm("tt-q-1", [], 0.1)
+        assert time.monotonic() - t0 < 10
+
+    def test_a_cancelled_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kills: list[int] = []
+        killpg = os.killpg
+
+        def spy(pgid: int, sig: int) -> None:
+            kills.append(sig)
+            killpg(pgid, sig)
+
+        monkeypatch.setattr(sq.os, "killpg", spy)
+        p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        ops = sq.Ops({}, tmp_path)
+        ops.cancel = threading.Event()
+        ops.cancel.set()
+        assert ops._wait_child(p, 60) is None
+        assert signal.SIGKILL not in kills
+
+    def test_the_grace_outlasts_a_build_stopping_its_container(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # podman_run's handler: podman exec at most _STOP_SECONDS + 5,
+        # podman rm at most 30, then _GRACE_SECONDS.
+        stop = podman_run._STOP_SECONDS + 5 + 30 + podman_run._GRACE_SECONDS
+        clock = [0.0]
+        sent: list[int] = []
+
+        def killpg(pgid: int, sig: int) -> None:
+            if clock[0] > stop:
+                raise ProcessLookupError
+            sent.append(sig)
+
+        monkeypatch.setattr(sq.os, "killpg", killpg)
+        monkeypatch.setattr(
+            sq,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock[0],
+                sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+            ),
+        )
+        sq.kill_group(4242)
+        assert clock[0] > stop
+        assert signal.SIGKILL not in sent
 
     def test_failover_clusters_get_two_waits(self) -> None:
         cfg = {**CFG, "create_wait": 100}

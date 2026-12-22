@@ -50,6 +50,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -58,10 +59,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -109,6 +111,8 @@ SEND_INTERVAL = timedelta(days=7)
 # Long enough that a stalled network never delays the child past the
 # point of being noticed; short enough to cross an ocean.
 SEND_TIMEOUT = 5
+# A writer holds the lock for milliseconds.
+CONFIG_LOCK_TIMEOUT = 2.0
 
 # Resolved per call rather than at import.  As module constants these
 # were fixed by whatever the environment happened to be when the module
@@ -187,6 +191,33 @@ def read_shared_config(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+@contextlib.contextmanager
+def shared_config_lock(path: Path) -> Iterator[None]:
+    """Hold off other writers of config.json from the read to the write.
+
+    Locks the directory, since the file itself is replaced.  Goes on
+    without the lock where there is none (NFS) or its holder is stuck.
+    """
+    fd = -1
+    try:
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            deadline = time.monotonic() + CONFIG_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+        yield
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def write_shared_config(path: Path, data: dict[str, Any]) -> None:
     """Replace config.json in one step, so no reader sees half of it.
 
@@ -244,13 +275,23 @@ def _load_config() -> dict[str, Any]:
     return out
 
 
-def _save_config(block: dict[str, Any]) -> None:
-    """Merge *block* into config.json without disturbing update_check.
+def _save_config(changes: dict[str, Any]) -> None:
+    """Merge *changes* into config.json's telemetry block.
 
-    Read-modify-write rather than a whole-file rewrite: this file is
+    Pass only the keys to change: one read earlier may be out of date,
+    and writing it back would undo an opt-out made since.
+    """
+    with shared_config_lock(_config_file()):
+        _save_config_locked(changes)
+
+
+def _save_config_locked(changes: dict[str, Any]) -> None:
+    """Read-modify-write rather than a whole-file rewrite: this file is
     shared with update_check, and clobbering someone's `mode` to record
     an install ID would be a memorable bug.
     """
+    block = _load_config()
+    block.update(changes)
     data = read_shared_config(_config_file()) or {}
     data["telemetry"] = block
     try:
@@ -322,12 +363,10 @@ def _site_disabled() -> bool:
     parsed may hold an opt-out, so it counts as one.
     """
     site = _site_config()
-    parser = configparser.ConfigParser()
     try:
         if not stat.S_ISREG(site.stat().st_mode):
             return False
-        # Not parser.read(), which skips a file it cannot open.
-        parser.read_string(site.read_text())
+        parser = site_config.load(strict=True)
         return not all(
             parser.getboolean(name, "enabled", fallback=True)
             for name in parser.sections()
@@ -344,11 +383,10 @@ def _site_disabled() -> bool:
 def _site_settings() -> dict[str, str]:
     """The [telemetry] section of /etc/ltvm.conf, or nothing."""
     site = _site_config()
-    parser = configparser.ConfigParser()
     try:
         if not site.is_file():
             return {}
-        parser.read(site)
+        parser = site_config.load()
         if not parser.has_section("telemetry"):
             return {}
         return dict(parser["telemetry"])
@@ -420,13 +458,16 @@ def install_id() -> str:
     site = _site_install_id()
     if site is not None:
         return site
-    cfg = _load_config()
-    existing = cfg.get("install_id")
+    existing = _load_config().get("install_id")
     if isinstance(existing, str) and existing:
         return existing
     new = str(uuid.uuid4())
-    cfg["install_id"] = new
-    _save_config(cfg)
+    with shared_config_lock(_config_file()):
+        # Another first run may have saved one by now.
+        existing = _load_config().get("install_id")
+        if isinstance(existing, str) and existing:
+            return existing
+        _save_config_locked({"install_id": new})
     return new
 
 
@@ -869,8 +910,7 @@ def _maybe_show_notice(cfg: dict[str, Any]) -> None:
     if cfg.get("notice_shown"):
         return
     print(NOTICE, file=sys.stderr)
-    cfg["notice_shown"] = True
-    _save_config(cfg)
+    _save_config({"notice_shown": True})
 
 
 # ---------------------------------------------------------------------------
@@ -956,12 +996,9 @@ def user_enabled() -> bool:
 
 
 def set_enabled(value: bool) -> None:
-    cfg = _load_config()
-    cfg["enabled"] = value
     # Someone turning it on explicitly has seen the notice by
     # definition; don't print it at them afterwards.
-    cfg["notice_shown"] = True
-    _save_config(cfg)
+    _save_config({"enabled": value, "notice_shown": True})
 
 
 def preview() -> dict[str, Any]:
