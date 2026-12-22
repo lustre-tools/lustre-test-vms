@@ -17,6 +17,7 @@ here instead.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import importlib
 import importlib.machinery
@@ -28,11 +29,13 @@ import platform
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+import uuid
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +52,7 @@ GOLDENS = Path(__file__).resolve().parent / "goldens"
 UPDATE_ENV = "LTVM_UPDATE_GOLDENS"
 
 FIRST_PID = 4242
+FORK_PORT = 40001
 CLOCK = 1700000000
 USER = "golden-user"
 # The files a test makes belong to whoever runs it, and ltvm compares
@@ -263,6 +267,62 @@ def _confined(fake: Path) -> Callable[..., Path]:
     return make
 
 
+class _Port:
+    """The socket launch_qemu binds to find a free port for a fork's ssh:
+    nothing is bound, and the ports count up from FORK_PORT."""
+
+    taken = 0
+
+    def __enter__(self) -> _Port:
+        return self
+
+    def __exit__(self, *_a: Any) -> None:
+        pass
+
+    def bind(self, _address: Any) -> None:
+        type(self).taken += 1
+
+    def getsockname(self) -> tuple[str, int]:
+        return "127.0.0.1", FORK_PORT - 1 + self.taken
+
+
+class _Identity:
+    """The guest's end of a fork's identity port: it quiesces, or takes
+    the name and seed it is sent and answers with its new host key."""
+
+    def __init__(self, host: Host, vm: str) -> None:
+        self.host = host
+        self.vm = vm
+        self.replies = [b"QUIESCED\n"]
+
+    def __enter__(self) -> _Identity:
+        return self
+
+    def __exit__(self, *_a: Any) -> None:
+        pass
+
+    def makefile(self, _mode: str) -> _Identity:
+        return self
+
+    def sendall(self, data: bytes) -> None:
+        self.host.note(f"identity {self.vm} {data.decode().strip()}")
+        self.replies = [b"HOSTKEY ssh-ed25519 AAAA\n", b"READY\n"]
+
+    def readline(self, _limit: int) -> bytes:
+        return self.replies.pop(0)
+
+
+class _Child:
+    """A child ltvm that has already run, as Popen would return it."""
+
+    def __init__(self, pid: int, rc: int) -> None:
+        self.pid = pid
+        self.rc = rc
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.rc
+
+
 def _completed(
     argv: list[str], rc: int = 0, out: str = ""
 ) -> subprocess.CompletedProcess[str]:
@@ -304,6 +364,8 @@ class Host:
     no_signals: bool = False  # neither kill() nor sudo reaches a QEMU
     # Internal snapshots of each qcow2, as qemu-img and QMP make them.
     snapshots: dict[str, list[str]] = field(default_factory=dict)
+    # The backing file each qcow2 was made with.
+    backing: dict[str, Path] = field(default_factory=dict)
     # Extra answers for commands a test expects: (argv) -> result or None.
     responders: list[Callable[[list[str]], Any]] = field(default_factory=list)
     # Extra QMP answers: (vm, command, arguments) -> result or None.
@@ -511,6 +573,11 @@ class Host:
     def _run(self, cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         argv = [str(c) for c in cmd]
         with self.lock:
+            if "-pidfile" in argv:
+                # What this launch alone sets in QEMU's environment.
+                for var, value in sorted((kwargs.get("env") or {}).items()):
+                    if os.environ.get(var) != value:
+                        self.note(f"env {var}={value}")
             return self._dispatch(argv)
 
     def _popen(self, cmd: Any, **kwargs: Any) -> Any:
@@ -519,6 +586,13 @@ class Host:
             got = respond(argv)
             if got is not None:
                 return got
+        if argv[:2] == [sys.executable, str(REPO / "ltvm")]:
+            # A suite queue's child.
+            with self.monkeypatch.context() as mp:
+                for var, value in (kwargs.get("env") or {}).items():
+                    if os.environ.get(var) != value:
+                        mp.setenv(var, value)
+                return _Child(0, self.child(argv, argv[2:]).returncode)
         raise AssertionError(f"unstubbed Popen: {argv}")
 
     def _dispatch(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -597,6 +671,8 @@ class Host:
             # followed by its size.
             target = bare[-1] if "-b" in bare else bare[-2]
             Path(target).write_bytes(b"")
+            if "-b" in bare:
+                self.backing[target] = Path(bare[bare.index("-b") + 1])
         elif verb == "snapshot":
             image = bare[-1]
             tags = self.snapshots.setdefault(image, [])
@@ -662,6 +738,16 @@ class Host:
             as_root=argv[0] == "sudo" or self.kind.mode == "root",
         )
         return _completed(argv)
+
+    # -- VM records -----------------------------------------------------
+
+    def forget_machine(self, vm: str) -> None:
+        """Make *vm*'s record one from before ltvm kept the machine type."""
+        info = self.sockets / f"{vm}.info"
+        lines = info.read_text().splitlines(keepends=True)
+        kept = [line for line in lines if not line.startswith("MACHINE=")]
+        assert len(kept) == len(lines) - 1
+        info.write_text("".join(kept))
 
     # -- running ltvm ---------------------------------------------------
 
@@ -792,6 +878,33 @@ def _run_sequential(
     return results
 
 
+def _fake_forks(host: Host) -> None:
+    """Give fork templates and workers fixed names for what they draw at
+    random, and stand in for their guests and the cluster network."""
+    from ltvm_pkg import fork_net, mem_packing, qemu_run, vm_fork
+
+    mp = host.monkeypatch
+    drawn = iter(range(1, 1000))
+    mp.setattr(_Port, "taken", 0)
+    mp.setattr(qemu_run, "socket", _Proxy(socket, socket=_Port))
+    mp.setattr(
+        qemu_run, "uuid", _Proxy(uuid, uuid4=lambda: uuid.UUID(int=next(drawn)))
+    )
+    mp.setattr(
+        vm_fork, "os", _Proxy(os, urandom=lambda n: bytes([next(drawn)]) * n)
+    )
+    mp.setattr(vm_fork, "_identity_socket", lambda vm: _Identity(host, vm.name))
+    mp.setattr(mem_packing, "pss_mb", _returns(1000))
+
+    @contextlib.contextmanager
+    def network() -> Iterator[Path]:
+        host.note("fork network up")
+        yield host.sockets / ".fn-golden" / "s"
+        host.note("fork network released by the launcher")
+
+    mp.setattr(fork_net, "network", network)
+
+
 def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # noqa: C901, PLR0915
     """Build the simulated host under *root* and point ltvm at it."""
     _import_everything()
@@ -813,6 +926,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         vm_claim,
         vm_cluster,
         vm_commands,
+        vm_fork,
         vm_net,
         vm_state,
     )
@@ -959,7 +1073,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         monotonic=lambda: elapsed[0],
         sleep=sleep,
     )
-    for mod in (qemu_run, vcpu_pin, vm_commands, cluster_failover):
+    for mod in (qemu_run, vcpu_pin, vm_commands, cluster_failover, vm_fork):
         mp.setattr(mod, "time", clock)
     mp.setattr(mem_snapshot, "time", clock)
     # Memory, CPU and share admission read the host's RAM and load.
@@ -981,6 +1095,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     _everywhere(mp, "qmp_execute", host._qmp)
     mp.setattr(mem_snapshot, "_parallel", _sequential)
     mp.setattr(mem_snapshot_qmp, "run_parallel", _run_sequential)
+
+    _fake_forks(host)
 
     # -- shmrdmad: one daemon, already running --
     daemon = shmrdma.Daemon(USER, UID, host.shm_dir)
@@ -1010,7 +1126,11 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         return vm_state.OSArtifacts(image, vmlinuz, 2048, arch)
 
     _everywhere(mp, "resolve_os_artifacts", resolve_os_artifacts)
-    mp.setattr(image_store, "overlay_backing_file", _returns(None))
+    mp.setattr(
+        image_store,
+        "overlay_backing_file",
+        lambda overlay: host.backing.get(str(overlay)),
+    )
 
     # -- the guest: it boots and answers, and nothing is asked of it --
     for name in (

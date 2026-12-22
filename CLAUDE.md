@@ -3661,9 +3661,9 @@ takes its scratch directories with `_scratch`, not
 before to pick a number, and five calls per test made setup quadratic:
 most of the suite's time.
 
-`tests/goldens/` pins what a launch, a memory snapshot and a failover do
-to the host: QEMU's argv in order, the QMP commands, signals and host
-commands.  [tests/golden_host.py](tests/golden_host.py) is the simulated
+`tests/goldens/` pins what a launch, a memory snapshot, a fork and a
+failover do to the host: QEMU's argv in order, the QMP commands, signals
+and host commands.  [tests/golden_host.py](tests/golden_host.py) is the simulated
 Linux or macOS host they run on.  The order of QEMU's devices decides
 the guest's PCI addresses, so a changed golden is a behaviour change.
 When it is meant, regenerate and review the diff in the same commit:

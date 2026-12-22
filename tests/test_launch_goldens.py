@@ -34,6 +34,8 @@ from tests.golden_host import (
 
 DIR = GOLDENS / "launch"
 OWNER = ("--owner", "golden")
+# Not an ltvm command: rewrites the VM's record.
+FORGET_MACHINE = "forget-machine"
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,19 @@ COMMON = [
             ("start", "co1-vm"),
         ),
     ),
+    # A VM from before ltvm recorded the machine type starts with the
+    # command line it was made with, which its memory snapshots depend
+    # on; a VM made next to it gets the versioned type.
+    Case(
+        "before-machine-type",
+        (
+            create("co1-old", "--nic", "tcp"),
+            ("stop", "co1-old"),
+            (FORGET_MACHINE, "co1-old"),
+            ("start", "co1-old"),
+            create("co1-new", "--nic", "tcp"),
+        ),
+    ),
     # `vm set` changes what the next start launches.
     Case(
         "set-then-start",
@@ -289,6 +304,7 @@ VARIANTS: list[tuple[HostKind, list[str]]] = [
             "shmrdma",
             "pin",
             "stop-start",
+            "before-machine-type",
             "failover-pair",
         ],
     ),
@@ -345,6 +361,10 @@ def run_case(
         mp.setenv(var, value)
         lines.append(f"# env: {var}={value}")
     for step in case.steps:
+        if step[0] == FORGET_MACHINE:
+            host.forget_machine(step[1])
+            lines.append(f"# {step[1]}: MACHINE dropped from its record")
+            continue
         lines += host.play(step, capsys)
     return "\n".join(lines) + "\n"
 

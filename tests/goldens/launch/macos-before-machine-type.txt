@@ -1,0 +1,211 @@
+# host: macos (Darwin arm64)
+> ltvm create co1-old rocky9 --owner golden --nic tcp
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co1-old.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-old.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk2.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk3.img
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co1-old
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co1-old.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:33:6c:2d,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co1-old.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-old.qmp,server,nowait
+  -netdev
+  stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:86:d9:8a,romfile=,speed=100000,duplex=full
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-old.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+watcher co1-old 0
+exit 0
+> ltvm stop co1-old
+ssh root@192.168.105.242 sync -f /
+signal SIGTERM co1-old
+exit 0
+# co1-old: MACHINE dropped from its record
+> ltvm start co1-old
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co1-old
+  -machine
+  virt,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co1-old.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:33:6c:2d,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co1-old.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-old.qmp,server,nowait
+  -netdev
+  stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:86:d9:8a,speed=100000,duplex=full
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-old.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+watcher co1-old 0
+exit 0
+> ltvm create co1-new rocky9 --owner golden --nic tcp
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co1-new.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-new.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk2.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk3.img
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co1-new
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.205 fc_gw=192.168.105.1 fc_name=co1-new fc_nics=tcp fc_nic_ips=172.16.100.205 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f205 fc_nic_ip6_prefixes=64 quiet
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co1-new.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co1-new.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:67:b3:6e,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co1-new.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-new.qmp,server,nowait
+  -netdev
+  stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:16:77:04,romfile=,speed=100000,duplex=full
+  -qmp
+  unix:@ROOT@/vms/sockets/co1-new.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co1-new-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co1-new-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/co1-new-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+watcher co1-new 0
+exit 0

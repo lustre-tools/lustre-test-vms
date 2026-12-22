@@ -13,6 +13,7 @@ Regenerate like the launch goldens, with ``LTVM_UPDATE_GOLDENS=1``.
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 from collections.abc import Callable
@@ -178,6 +179,11 @@ CASES = [
         (RESTORE,),
         arrange=_fails("migrate-incoming", RuntimeError("refused")),
     ),
+    # QEMU 11.1 and later can save an NVMe disk, if it has no namespace
+    # device of its own.
+    Case("vm-save-nvme", ((*VM, "--nvme", "1G"),), (SAVE,)),
+    Case("vm-restore-nvme", ((*VM, "--nvme", "1G"), SAVE), (RESTORE,)),
+    Case("vm-save-ost-pi", ((*VM, "--ost-pi", "512"),), (SAVE,)),
     Case("vm-save-macos", (VM,), (SAVE,), kind=MACOS),
     Case(
         "vm-save-shmrdma",
@@ -280,5 +286,69 @@ def test_qmp_golden(
     check_golden(DIR / f"{case.name}.txt", "\n".join(lines) + "\n")
 
 
+FORK_SHAPES = ("single", "cluster")
+
+
+@pytest.mark.parametrize("shape", FORK_SHAPES)
+def test_fork_golden(
+    shape: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A suite queue's fork template and a worker started from it: the
+    queue's own create, vm_fork.freeze and Template.launch.  The deploy
+    and mount between them are guest work, which launches nothing."""
+    from ltvm_pkg import suite_queue, vm_fork
+    from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+
+    host = make_host(LINUX, tmp_path / "host", monkeypatch)
+    lines = [f"# host: linux, shape: {shape}"]
+
+    def record(what: str) -> None:
+        err = capsys.readouterr().err
+        assert "error" not in err and "warning" not in err, err
+        lines.extend([f"> {what}", *host.take()])
+
+    cache = host.root / "forks"
+    partial = cache / ".new"
+    ops = suite_queue.Ops(
+        {"target": "rocky9", "owner": "golden"}, host.root / "queue"
+    )
+    nodes = ops.nodes("tpl", shape)
+    clustered = ops.is_cluster(shape)
+    config = {}
+    # The addresses are those Queue._build_template gives.
+    for i, node in enumerate(nodes, 100):
+        (partial / node).mkdir(parents=True)
+        config[node] = {
+            "ram": str(partial / node / vm_fork.RAM),
+            "ip": f"10.77.0.{i if clustered else 15}",
+        }
+    network = str(host.sockets / ".fn-tpl" / "s") if clustered else ""
+    source = partial / "source.json"
+    source.write_text(json.dumps({"network": network, "nodes": config}))
+    assert ops.create("tpl", shape, source), capsys.readouterr().err
+    source.unlink()
+    record("create the template")
+
+    template = vm_fork.freeze(
+        [VMInfo.load(node) for node in nodes],
+        partial,
+        cache / "template",
+        {"deploy": []},
+        "",
+        0.0,
+        ClusterInfo.load("tpl") if clustered else None,
+        {},
+    )
+    record("freeze the template")
+
+    template.launch("wrk", "golden", 0)
+    record("launch a worker")
+    check_golden(DIR / f"fork-{shape}.txt", "\n".join(lines) + "\n")
+
+
 def test_every_golden_has_a_case() -> None:
-    check_no_strays(DIR, {f"{c.name}.txt" for c in CASES})
+    names = [c.name for c in CASES] + [f"fork-{s}" for s in FORK_SHAPES]
+    check_no_strays(DIR, {f"{name}.txt" for name in names})
