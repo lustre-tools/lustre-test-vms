@@ -375,6 +375,22 @@ class TestCreate:
             _snap([_vm("co1-a")])
         assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
 
+    @pytest.mark.parametrize("step", ["pause", "resume"])
+    def test_an_interrupted_pause_or_resume_leaves_no_guest_paused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        interrupted = getattr(fake, f"{step}_all")
+
+        def interrupt(vms: list[VMInfo]) -> None:
+            monkeypatch.setattr(qmp, f"{step}_all", interrupted)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(qmp, f"{step}_all", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _snap([_vm("co1-a", disks=1)])
+        assert "resume" in fake.order()
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
     def test_a_node_that_will_not_resume_keeps_the_snapshot(
         self, fake: FakeQmp
     ) -> None:

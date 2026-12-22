@@ -623,13 +623,16 @@ def _create(
     timings: dict[str, float] = {}
 
     t0 = time.monotonic()
+    needs_resume = True
+    stuck: qmp.SnapshotQmpError | None = None
     try:
-        qmp.pause_all(vms)
-    except qmp.SnapshotQmpError as e:
-        shutil.rmtree(work, ignore_errors=True)
-        raise SnapshotError(f"could not pause every node:\n{e}") from e
-    paused = time.monotonic()
-    try:
+        try:
+            qmp.pause_all(vms)
+        except qmp.SnapshotQmpError as e:
+            needs_resume = False  # pause_all has resumed them
+            raise SnapshotError(f"could not pause every node:\n{e}") from e
+        paused = time.monotonic()
+
         errors = _parallel(vms, lambda vm: _root_create(vm, root_id, rooted))
         if errors:
             raise SnapshotError("; ".join(errors))
@@ -644,9 +647,19 @@ def _create(
         t_ram = time.monotonic()
         sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
         timings["ram_s"] = round(time.monotonic() - t_ram, 2)
+        timings["paused_s"] = round(time.monotonic() - paused, 2)
+
+        # Publish a complete snapshot even if a node will not resume.
+        try:
+            qmp.resume_all(vms)
+        except qmp.SnapshotQmpError as e:
+            stuck = e
+        else:
+            needs_resume = False
     except BaseException as e:
         # Interrupted too: never leave the guests paused.
-        _resume_after_failure(vms)
+        if needs_resume:
+            _resume_after_failure(vms)
         for vm in rooted:
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
@@ -654,14 +667,6 @@ def _create(
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
             raise SnapshotError(f"snapshot failed: {e}") from e
         raise
-    timings["paused_s"] = round(time.monotonic() - paused, 2)
-    # A node that will not resume does not spoil a complete snapshot:
-    # publish it, then report the node.
-    stuck: qmp.SnapshotQmpError | None = None
-    try:
-        qmp.resume_all(vms)
-    except qmp.SnapshotQmpError as e:
-        stuck = e
     timings["total_s"] = round(time.monotonic() - t0, 2)
 
     manifest: dict[str, Any] = {
