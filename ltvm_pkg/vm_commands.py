@@ -5147,6 +5147,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # No --fix for partial degradation: the user may want to
             # recreate the missing nodes manually.
 
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
     hosts = HOSTS_FILE
     if hosts.exists():
         for line in hosts.read_text().splitlines():
@@ -5156,7 +5159,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             if m:
                 hname = m.group(1)
-                if not (SOCKETS / f"{hname}.info").exists():
+                if (
+                    not (SOCKETS / f"{hname}.info").exists()
+                    and hname not in in_use.values()
+                ):
                     print(f"stale hosts entry: {hname}")
                     issues += 1
                     if args.fix:
@@ -5194,7 +5200,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             # every extra-NIC TAP.  Anything under tap-* that isn't in
             # this set (and is currently visible to `ip link`) is an
             # orphan.
-            live_taps: set[str] = set()
+            live_taps: set[str] = set(in_use)
             for name in unreadable:
                 # Its QEMU may be running; never take its TAPs for orphans.
                 live_taps |= _unreadable_vm_taps(name)
@@ -5351,7 +5357,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             if m:
                 sname = m.group(1)
-                if not (SOCKETS / f"{sname}.info").exists():
+                if (
+                    not (SOCKETS / f"{sname}.info").exists()
+                    and sname not in in_use.values()
+                ):
                     print(f"stale ssh config: {sname}")
                     issues += 1
                     if args.fix:
