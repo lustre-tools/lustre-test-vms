@@ -1783,7 +1783,7 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
 
     A guest that gets a user scope of its own (``_guest_scope``) leaves the
     caller's cgroup, so a memory.max on that -- a tool's transient scope, a
-    service -- does not bound it, and the user manager's app.slice does.
+    service -- does not bound it, and GUEST_SLICE does.
     ``None`` means the caller's cgroup, as for a root QEMU.
     """
     if os.geteuid() == 0 or any(n.type == "passthrough" for n in vm.nics):
@@ -1791,7 +1791,12 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
     if not _guest_scope(vm) or not rootless.readiness().ok:
         return None
     uid = os.geteuid()
-    return f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    # systemd puts a-b.slice inside a.slice.
+    parts = GUEST_SLICE.removesuffix(".slice").split("-")
+    nested = "/".join(
+        "-".join(parts[: i + 1]) + ".slice" for i in range(len(parts))
+    )
+    return f"/user.slice/user-{uid}.slice/user@{uid}.service/{nested}"
 
 
 VHOST_NET = Path("/dev/vhost-net")

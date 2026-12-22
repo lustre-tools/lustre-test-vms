@@ -1648,9 +1648,9 @@ class TestMemoryBudgetCheck:
         self, tmp_vmdir: Path
     ) -> None:
         """A caller in a capped transient scope does not cap a guest that
-        systemd-run moves out of it: the limit read is the app.slice's."""
+        systemd-run moves out of it: the limit read is the guest slice's."""
         vm = _make_vm(tmp_vmdir, mem=2048)
-        slice_path = "/user.slice/user-1000.slice/user@1000.service/app.slice"
+        slice_path = "/user.slice/user-1000.slice/user@1000.service/x.slice"
         with (
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=16384),
             patch("ltvm_pkg.qemu_run._guest_cgroup", return_value=slice_path),
@@ -2831,19 +2831,83 @@ class TestGuestScope:
 class TestGuestCgroup:
     """_guest_cgroup names where a launched QEMU's memory is bounded."""
 
-    def test_own_scope_means_the_user_app_slice(self, tmp_vmdir: Path) -> None:
-        vm = _make_vm(tmp_vmdir)
-        ready = MagicMock(ok=True)
+    MANAGER = "/user.slice/user-1000.slice/user@1000.service"
+
+    @contextmanager
+    def _own_scope(self) -> Iterator[None]:
+        """A user whose guests get a scope, with the real _guest_scope."""
         with (
             patch("os.geteuid", return_value=1000),
+            patch("ltvm_pkg.qemu_run.sys.platform", "linux"),
             patch(
-                "ltvm_pkg.qemu_run._guest_scope", return_value=["systemd-run"]
+                "ltvm_pkg.qemu_run.shutil.which",
+                return_value="/usr/bin/systemd-run",
             ),
-            patch("ltvm_pkg.rootless.readiness", return_value=ready),
+            patch(
+                "ltvm_pkg.qemu_run._manager_outlives_login", return_value=True
+            ),
+            patch.dict(
+                "os.environ",
+                {"XDG_RUNTIME_DIR": "/run/user/1000", "LTVM_GUEST_SCOPE": "1"},
+            ),
+            patch(
+                "ltvm_pkg.rootless.readiness",
+                return_value=MagicMock(ok=True),
+            ),
         ):
-            assert qemu_run._guest_cgroup(vm) == (
-                "/user.slice/user-1000.slice/user@1000.service/app.slice"
-            )
+            yield
+
+    @pytest.mark.parametrize(
+        ("name", "nested"),
+        [
+            (qemu_run.GUEST_SLICE, "ltvm.slice/ltvm-guests.slice"),
+            ("a-b-c.slice", "a.slice/a-b.slice/a-b-c.slice"),
+            ("vms.slice", "vms.slice"),
+        ],
+    )
+    def test_it_is_the_slice_the_scope_is_started_in(
+        self, tmp_vmdir: Path, name: str, nested: str
+    ) -> None:
+        """systemd nests a slice under one for each dash in its name."""
+        vm = _make_vm(tmp_vmdir)
+        with (
+            self._own_scope(),
+            patch("ltvm_pkg.qemu_run.GUEST_SLICE", name),
+        ):
+            assert f"--slice={name}" in qemu_run._guest_scope(vm)
+            assert qemu_run._guest_cgroup(vm) == f"{self.MANAGER}/{nested}"
+
+    def test_the_budget_reads_the_guests_slice(
+        self, tmp_vmdir: Path, tmp_path: Path
+    ) -> None:
+        """A limit on the guests' slice bounds them; one on app.slice
+        does not.  Before the first guest there is no such slice, and
+        its parents' limits count."""
+        root = tmp_path / "cgroup"
+        manager = root / self.MANAGER.lstrip("/")
+        (manager / "app.slice").mkdir(parents=True)
+        (manager / "app.slice/memory.max").write_text(f"{4 << 30}\n")
+        limit = qemu_run._cgroup_memory_limit_mb
+
+        def read(relative: str | None = None) -> int:
+            return limit(root=root, relative=relative)
+
+        vm = _make_vm(tmp_vmdir)
+        with (
+            self._own_scope(),
+            patch("ltvm_pkg.qemu_run._cgroup_memory_limit_mb", read),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
+        ):
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 65536
+            (manager / "memory.max").write_text(f"{32 << 30}\n")
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 32768
+            guests = manager / "ltvm.slice/ltvm-guests.slice"
+            guests.mkdir(parents=True)
+            (guests / "memory.max").write_text(f"{16 << 30}\n")
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 16384
 
     def test_no_scope_means_the_callers(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
