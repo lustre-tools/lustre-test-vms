@@ -44,7 +44,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import host_setup, host_setup_version, rootless
+from . import (
+    host_cpufreq,
+    host_ksm,
+    host_setup,
+    host_setup_version,
+    rootless,
+    vhost_net,
+)
 from .host_setup import QEMU_PREFIX, VM_DIR
 from .priv import atomic_write, sudo_run, which
 from .qemu_config import DEFAULT_QEMU_PREFIX as _DEFAULT_QEMU_PREFIX
@@ -335,7 +342,8 @@ def describe(s: Survey, c: Choices) -> list[str]:
         )
         lines.append(
             "  ltvm's files in /etc (dnsmasq, sysctl, sudoers, profile, "
-            "bridge.conf line, root's ssh config block)"
+            "cpufreq, KSM and vhost-net at boot, bridge.conf line, root's "
+            "ssh config block)"
         )
         lines.append(f"  {QEMU_PREFIX}, {DK_FILTER}")
     lines.append(f"  {VM_DIR} and the '{rootless.GROUP}' group")
@@ -473,6 +481,10 @@ def left_in_place(s: Survey, c: Choices | None = None) -> list[str]:
         "...): other software may use them",
         "/etc/modules-load.d/br_netfilter.conf, and net.ipv4.ip_forward "
         "until the next reboot",
+        "the CPU governor, the KSM settings, the vhost_net module and the "
+        "group of /dev/vhost-net as install set them, until the next reboot",
+        "the subordinate uid and gid ranges in /etc/subuid and /etc/subgid, "
+        "which rootless podman uses",
         "membership of the kvm group",
         "this ltvm checkout",
     ]
@@ -875,7 +887,13 @@ def _linux_files() -> str | None:
         QEMU_PROFILE,
         SUDOERS_FRAGMENT,
         DK_FILTER,
+        host_cpufreq.TMPFILES,
+        host_ksm.TMPFILES,
+        vhost_net.MODULES_LOAD,
+        vhost_net.UDEV_RULE,
     )
+    if str(vhost_net.UDEV_RULE) in removed and which("udevadm"):
+        _quiet(["udevadm", "control", "--reload"])
     removed += _rmdir_if_empty(host_setup.LTVM_DNSMASQ_CONF.parent)
     return " ".join(removed) or None
 

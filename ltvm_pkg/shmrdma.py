@@ -997,9 +997,8 @@ def daemon_nodes() -> list[int]:
 
         from . import site_config
 
-        parser = configparser.ConfigParser()
         try:
-            parser.read(site_config.path())
+            parser = site_config.load()
             raw = parser.get("shmrdma", "nodes", fallback="")
         except configparser.Error:
             raw = ""

@@ -113,9 +113,8 @@ def _setting(env: str, key: str, default: str) -> str:
     value = os.environ.get(env)
     if value:
         return value
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.get("whpx", key, fallback=default) or default
     except configparser.Error:
         return default

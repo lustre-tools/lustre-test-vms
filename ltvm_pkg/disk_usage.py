@@ -17,6 +17,82 @@ KEEP = 64
 JOB_SAMPLES = "resource_samples"
 ORDINARY = "ordinary"
 FORK = "fork"
+TEMPLATE = "template"
+
+
+def queue_memory(
+    spec: dict[str, Any], cfg: dict[str, Any], kind: str
+) -> resource_estimate.Estimate | None:
+    """PSS, including resident template pages, for standard queue guests."""
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    nodes, _, memory = suite_shape.size(spec)
+    if (
+        not 1536 <= memory / nodes <= 2560
+        or cfg.get("zfs")
+        or cfg.get("no_ksm")
+        or cfg.get("cluster_create_opts" if cluster else "create_opts")
+        or suite_shape.uses_snapshots(cfg, spec)
+    ):
+        return None
+    mean, spread = {
+        ORDINARY: (530, 225) if cluster else (720, 240),
+        FORK: (400, 100) if cluster else (680, 260),
+        TEMPLATE: (1152, 180),
+    }[kind]
+    return resource_estimate.Estimate(
+        mean * nodes, spread * math.sqrt(nodes), memory
+    )
+
+
+def queue_prior(
+    spec: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, resource_estimate.Estimate]:
+    """Cold forecasts for the standard sparse ldiskfs queue layouts."""
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    opts = cfg.get("cluster_create_opts" if cluster else "create_opts")
+    size = disk_floor.disk_size(spec)
+    if (
+        opts
+        or cfg.get("disk_size")
+        or cfg.get("root_size")
+        or cfg.get("zfs")
+        or spec.get("nvme")
+        or size > 5 * disk_floor.GIB
+        or suite_shape.uses_snapshots(cfg, spec)
+    ):
+        return {}
+    nodes = suite_shape.size(spec)[0]
+    disks = disk_floor.data_disks(spec)
+    mib = disk_floor.MIB
+    # Review roots clustered around 440 MiB per node. Formatted target
+    # allocation grows with disk size, even in the absence of test I/O.
+    root = 512 * mib * nodes
+    data = disks * min(size, 64 * mib + size * 0.14)
+    return {
+        resource_estimate.ROOT: resource_estimate.Estimate(
+            root, 128 * mib * math.sqrt(nodes), root
+        ),
+        resource_estimate.DATA: resource_estimate.Estimate(
+            data, max(128 * mib, size * 0.04) * math.sqrt(disks), data
+        ),
+    }
+
+
+def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
+    nodes = suite_shape.size(spec)[0]
+
+    def disk(mean: int, spread: int, peak: int) -> resource_estimate.Estimate:
+        m = disk_floor.MIB
+        return resource_estimate.Estimate(
+            mean * m, spread * m, max(mean, peak) * m
+        )
+
+    return {
+        resource_estimate.ROOT: disk(32 * nodes, 32, 128),
+        resource_estimate.DATA: (
+            disk(192, 192, 1152) if nodes == 1 else disk(32 * nodes, 64, 512)
+        ),
+    }
 
 
 def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:

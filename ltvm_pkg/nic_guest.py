@@ -33,7 +33,7 @@ def _read(vm: VMInfo, command: str, deadline: float | None = None) -> str:
         if remaining < 1:
             raise TimeoutError(f"{vm.name}: timed out waiting for NIC setup")
         timeout = min(timeout, int(remaining))
-    result = run_ssh(vm.ip, command, timeout=timeout, retry_connect=False)
+    result = run_ssh(vm.ssh_host, command, timeout=timeout, retry_connect=False)
     if result.returncode:
         # An unreadable guest state must not look like a valid layout.
         raise ValueError(

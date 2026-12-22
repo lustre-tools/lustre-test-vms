@@ -18,7 +18,10 @@ import hashlib
 import json
 import os
 import platform
+import re
+import shlex
 import stat
+import subprocess
 import tarfile
 import urllib.error
 from io import BytesIO
@@ -623,15 +626,73 @@ class TestInnerScript:
         s = self._script()
         assert "no dnf or apt-get in this container" in s
 
-    def test_verifies_both_consumers_outputs(self) -> None:
+    _OUTPUTS = (
+        "zfs-staging/lib/modules/5.14/extra/zfs.ko",
+        "zfs-staging/usr/sbin/zpool",
+        "zfs-staging/usr/lib64/libzfs.so.6",
+        "zfs-src/zfs_config.h",
+        "zfs-src/module/Module.symvers",
+        "zfs-src/include/libzfs.h",
+    )
+
+    def _run(
+        self, tmp_path: Path, leave_out: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the script with its mounts under tmp_path and a `make`
+        whose install writes every output but *leave_out*."""
+        script = self._script()
+        for mount in ("zfs-staging", "zfs-src", "kernel"):
+            (tmp_path / mount).mkdir()
+            script = re.sub(
+                rf"(?<![\w/]){re.escape('/' + mount)}\b",
+                str(tmp_path / mount),
+                script,
+            )
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        install = "\n".join(
+            f'mkdir -p "$(dirname {p})"; : > {p}; chmod 755 {p}'
+            for p in (
+                shlex.quote(str(tmp_path / o))
+                for o in self._OUTPUTS
+                if o != leave_out
+            )
+        )
+        for path, body in (
+            (bindir / "dnf", ""),
+            (bindir / "rpm", "echo /usr/lib64"),
+            (bindir / "make", f'[ "$1" = install ] || exit 0\n{install}'),
+            (tmp_path / "zfs-src" / "configure", ""),
+        ):
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={
+                "PATH": f"{bindir}:/usr/bin:/bin",
+                "KVER": "5.14",
+                "JOBS": "1",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    def test_a_complete_build_passes(self, tmp_path: Path) -> None:
+        r = self._run(tmp_path)
+        assert r.returncode == 0, r.stderr
+        assert "ZFS build complete" in r.stdout
+
+    @pytest.mark.parametrize("output", _OUTPUTS)
+    def test_verifies_both_consumers_outputs(
+        self, tmp_path: Path, output: str
+    ) -> None:
         """`make install` can return 0 with a partial DESTDIR, and
         LB_ZFS silently disables ZFS when its probes miss -- so the
         script checks for both halves before the host stamps it."""
-        s = self._script()
-        for probe in ("zfs.ko", "usr/sbin/zpool", "libzfs.so"):
-            assert probe in s
-        for probe in ("zfs_config.h", "module/Module.symvers"):
-            assert probe in s
+        r = self._run(tmp_path, leave_out=output)
+        assert r.returncode == 3, r.stderr
+        # libzfs.so.6 is reported without its soname version
+        assert Path(output).name.removesuffix(".6") in r.stderr
 
 
 class TestPodmanInvocation:

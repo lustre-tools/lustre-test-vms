@@ -508,8 +508,8 @@ def incomplete_notes(notes: str) -> str:
 
 def finished_notes(notes: str, now: datetime) -> str:
     """The notes a publish writes last: ``notes`` with when it finished
-    and COMPLETE_NOTE.  Notes that never carried the mark (a bootable
-    release's) are returned as they are."""
+    and COMPLETE_NOTE.  Notes that never carried the mark are
+    returned as they are."""
     if COMPLETE_NOTE not in notes.split("\n"):
         return notes
     stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

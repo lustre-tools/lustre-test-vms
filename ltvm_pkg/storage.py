@@ -81,9 +81,8 @@ def _read(key: str) -> tuple[Path | None, str | None]:
     against whatever directory ltvm happened to run in.
     """
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         raw = parser.get(SECTION, key, fallback="").strip()
     except configparser.Error as e:
         return None, f"ignoring [{SECTION}] in {site}: {e}"

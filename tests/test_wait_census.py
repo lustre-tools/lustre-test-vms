@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -224,11 +223,8 @@ class TestStartAndCollect:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(
-                ip=f"10.0.0.{len(name)}",
-                os_id="rocky9",
-                ost_pi=False,
-                disk_prealloc="",
+            lambda name: suite_run.VMInfo(
+                name, f"10.0.0.{len(name)}", os_id="rocky9"
             ),
         )
         return suite_run.SuiteTarget(

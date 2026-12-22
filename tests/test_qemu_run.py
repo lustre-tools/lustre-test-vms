@@ -510,6 +510,22 @@ class TestLaunchQemuCommand:
         assert "netdev=net1" in joined
         assert "netdev=net2" in joined
 
+    def test_fork_cluster_advertises_speed_on_its_lnet_nic(self, tmp_vmdir):
+        vm = _make_vm(tmp_vmdir)
+        vm.ip = "10.77.0.100"
+        vm.fork_ram = str(tmp_vmdir / "ram")
+        vm.fork_network = str(tmp_vmdir / "lan")
+        vm.eth0_speed = 25000
+        vm.save()
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        management = next(a for a in h.qemu_args if "netdev=net0," in a)
+        lnet = next(a for a in h.qemu_args if "netdev=forklan," in a)
+        assert "speed=25000,duplex=full" in lnet
+        assert "speed=" not in management
+        append = h.qemu_args[h.qemu_args.index("-append") + 1]
+        assert "fc_nic_ips=10.77.0.100" in append
+
     def test_extra_nic_taps_created(self, tmp_vmdir: Path) -> None:
         """Pre-launch: each extra NIC gets an ip-tuntap-add + master + up."""
         vm = _make_vm(tmp_vmdir, name="co1-two")
@@ -2841,3 +2857,97 @@ class TestGuestCgroup:
         vm = _make_vm(tmp_vmdir)
         with patch("os.geteuid", return_value=0):
             assert qemu_run._guest_cgroup(vm) is None
+
+
+_MACHINE_HELP = """Supported machines are:
+pc-q35-noble         Ubuntu 24.04 PC (Q35 + ICH9, 2009)
+ubuntu-q35           Ubuntu 24.04 PC (alias of pc-q35-noble)
+q35                  Standard PC (Q35 + ICH9, 2009) (alias of pc-q35-9.2)
+pc-q35-9.2           Standard PC (Q35 + ICH9, 2009)
+pc-q35-10.0          Standard PC (Q35 + ICH9, 2009)
+pc-q35-4.0.1         Standard PC (Q35 + ICH9, 2009) (deprecated)
+pc-q35-2.12          Standard PC (Q35 + ICH9, 2009) (deprecated)
+virt-10.1            QEMU 10.1 ARM Virtual Machine
+"""
+
+
+class TestRecordedMachine:
+    """The versioned machine type create records, and what it changes."""
+
+    # conftest stubs newest_machine; these test the real one.
+    newest = staticmethod(qemu_run.newest_machine)
+
+    def _types(self, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+        def run(cmd: list[str], **_kw: Any) -> Any:
+            return subprocess.CompletedProcess(cmd, 0, text, "")
+
+        types = qemu_run.machine_types.__wrapped__
+        with patch.object(qemu_run.subprocess, "run", run):
+            got = types("qemu")
+        monkeypatch.setattr(qemu_run, "machine_types", lambda _bin: got)
+
+    @pytest.mark.parametrize(
+        "text,arch,want",
+        [
+            (_MACHINE_HELP, "x86_64", "pc-q35-10.0"),
+            (_MACHINE_HELP, "aarch64", "virt-10.1"),
+            ("Supported machines are:\npc-q35-rhel9.6.0 RHEL\n", "x86_64", ""),
+            ("", "x86_64", ""),
+        ],
+    )
+    def test_newest(
+        self, monkeypatch: pytest.MonkeyPatch, text: str, arch: str, want: str
+    ) -> None:
+        self._types(monkeypatch, text)
+        assert self.newest(arch) == want
+
+    def _args(self, vm: VMInfo, base: str) -> list[str]:
+        h = _LaunchHarness()
+        with patch.object(qemu_run, "qemu_machine_for_arch", return_value=base):
+            _run_launch(vm, h)
+        return h.qemu_args
+
+    def test_an_older_vm_keeps_its_command_line(self, tmp_vmdir: Path) -> None:
+        args = self._args(_make_vm(tmp_vmdir), "q35,accel=kvm")
+        assert args[args.index("-machine") + 1].startswith("q35,accel=kvm")
+        assert "hpet" not in " ".join(args)
+        assert "romfile" not in " ".join(args)
+
+    def test_a_recorded_type(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._types(monkeypatch, _MACHINE_HELP)
+        vm = _make_vm(tmp_vmdir)
+        vm.machine = "pc-q35-9.2"
+        args = self._args(vm, "q35,accel=kvm")
+        machine = args[args.index("-machine") + 1]
+        assert machine.startswith("pc-q35-9.2,accel=kvm,hpet=off")
+        nics = [a for a in args if a.startswith("virtio-net-pci,")]
+        assert nics and all(",romfile=" in a for a in nics)
+
+    def test_aarch64_has_no_hpet(self) -> None:
+        vm = VMInfo(name="a", ip="", arch="aarch64", machine="virt-10.1")
+        with patch.object(
+            qemu_run,
+            "qemu_machine_for_arch",
+            return_value="virt,accel=hvf,gic-version=max",
+        ):
+            assert (
+                qemu_run.machine_for(vm)
+                == "virt-10.1,accel=hvf,gic-version=max"
+            )
+
+    def test_a_type_this_qemu_lacks(
+        self,
+        tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        self._types(monkeypatch, _MACHINE_HELP)
+        monkeypatch.setattr(qemu_run, "newest_machine", self.newest)
+        vm = _make_vm(tmp_vmdir)
+        vm.machine = "pc-q35-11.2"
+        vm.save()
+        qemu_run._settle_machine(vm, "qemu")
+        assert VMInfo.load(vm.name).machine == vm.machine == "pc-q35-10.0"
+        assert "no longer restore" in capsys.readouterr().err

@@ -2039,10 +2039,16 @@ class TestRequirements:
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
 
-    def test_nic_tags_refuse_only_new_vms(self, tmp_path: Path) -> None:
+    def test_nic_tags_refuse_only_new_vms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An image from before --nic shmrdma refuses a VM with one; a
         VM already made on it (its own record) is let start."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         _image_dir(tmp_path, {"shmrdma_kmod": True})
         (tmp_path / "build-tree").mkdir()
@@ -2096,9 +2102,15 @@ class TestRequirements:
         (r,) = sr.target_checks(t)
         assert not r.ok and r.detail == "No kernel matching 'x'"
 
-    def test_repairs_keep_the_arch(self, tmp_path: Path) -> None:
+    def test_repairs_keep_the_arch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """doctor --fix --arch builds the artifacts it was asked about."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         arch = sr._native_arch()
         calls: list[tuple[str, ...]] = []

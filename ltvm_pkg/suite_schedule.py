@@ -54,6 +54,7 @@ class Host:
     overcommit: float = 1.0
     disk_paths: dict[Path, str] = field(default_factory=dict)
     disk_k: float = mem_packing.DEFAULT_K
+    held: dict[str, int] = field(default_factory=dict)
 
     def demand(
         self,
@@ -64,6 +65,8 @@ class Host:
         unmerged: bool,
         machine: disk_reserve.Machine | None,
         forecast: dict[str, resource_estimate.Estimate] | None = None,
+        *,
+        pool_unmerged: bool = False,
     ) -> Demand:
         forecast = forecast or {}
         node = mem_pool.NODE if kind == suite_shape.CLUSTER else mem_pool.SINGLE
@@ -72,7 +75,7 @@ class Host:
             min(cpu.mean, vcpus) if cpu else nodes * mem_pool.CPU_PRIORS[node]
         )
         spreads: tuple[float, ...] = ()
-        if self.pool is not None and not unmerged:
+        if self.pool is not None and (not unmerged or pool_unmerged):
             ksm = self.pool.ksm
             label = f"{node} reclaim" if ksm and self.reclaim else node
             memory = forecast.get(resource_estimate.MEMORY)
@@ -148,6 +151,7 @@ def host(
     live = qemu_run.live_memory()
     overcommit = budget.overcommit if budget is not None else 1.0
     pool = None
+    held: dict[str, int] = {}
     vcpus = math.inf
     busy = mem_packing.cpu_busy(window=0.2)
     target_cpus = cpus * (packing.cpu_target if packing else 1.0)
@@ -161,6 +165,7 @@ def host(
         reclaim = guest_reclaim.site_default()
         guests, tenants, ksm = qemu_run.pooled_inputs(packing)
         mine = [g for g in guests if owner and g.owner == owner]
+        held = {g.name: g.held for g in mine}
         others = [g for g in guests if not owner or g.owner != owner]
         pool = mem_pool.plan(
             live.available_mb + sum(g.held for g in mine),
@@ -201,6 +206,7 @@ def host(
         pool,
         reclaim,
         overcommit,
+        held=held,
     )
 
 
@@ -212,6 +218,7 @@ class Job:
     setup: float
     reuse_setup: float = 0.0
     mount_key: tuple[Any, ...] = ()
+    reusable: bool = True
 
     @property
     def estimate(self) -> float:
@@ -290,14 +297,14 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
     idle: list[Job] = []
     timeline: list[dict[str, Any]] = []
     while waiting or active:
-        idle.extend(j for end, j in active if end <= time)
+        idle.extend(j for end, j in active if end <= time and j.reusable)
         active = [(end, j) for end, j in active if end > time]
         while waiting:
             reusable = {}
             choices = []
             for j in waiting:
                 same = [i for i, x in enumerate(idle) if x.shape == j.shape]
-                if j.entry.get("fresh") or not same:
+                if j.entry.get("fresh") or not j.reusable or not same:
                     choices.append(j)
                     continue
                 mounted = next(
@@ -339,14 +346,20 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
                     start = max(start, next_cluster)
                     next_cluster = start + CLUSTER_CREATE_SECONDS
             active.append((start + max(1.0, chosen.estimate), j))
-            wanted = {j.shape for j in waiting if not j.entry.get("fresh")}
+            wanted = {
+                j.shape
+                for j in waiting
+                if j.reusable and not j.entry.get("fresh")
+            }
             idle = [j for j in idle if j.shape in wanted]
             running = [j.demand for _, j in active]
             while idle and not capacity.fits(
                 [*running, *(j.demand for j in idle)]
             ):
                 idle.pop()
-        reusable_shapes = {j.shape for j in waiting if not j.entry.get("fresh")}
+        reusable_shapes = {
+            j.shape for j in waiting if j.reusable and not j.entry.get("fresh")
+        }
         idle = [j for j in idle if j.shape in reusable_shapes]
         shapes = dict(
             sorted(

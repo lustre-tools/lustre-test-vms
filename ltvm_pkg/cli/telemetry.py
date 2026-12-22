@@ -32,6 +32,13 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
 
     if action in ("on", "off"):
         telemetry.set_enabled(action == "on")
+        if action == "off" and telemetry.user_enabled():
+            return _error(
+                "telemetry is still on: cannot write "
+                f"{telemetry._config_file()}",
+                use_json,
+                hint="Set LTVM_TELEMETRY=0 in the environment instead.",
+            )
         state = telemetry.status()
         # An env var or /etc/ltvm.conf outranks the per-user setting we
         # just wrote, so say so rather than reporting a change that

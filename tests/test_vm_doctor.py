@@ -180,7 +180,13 @@ def test_doctor_offers_packaged_qemu(
         )
 
 
-@pytest.mark.parametrize("version", [host_setup.QEMU_VERSION, "11.10.0"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        f"{host_setup.QEMU_SOURCE_VERSION} ({host_setup.QEMU_PACKAGE})",
+        "11.10.0",
+    ],
+)
 def test_doctor_qemu_current(
     qemu_offer: MagicMock, capsys: pytest.CaptureFixture[str], version: str
 ) -> None:

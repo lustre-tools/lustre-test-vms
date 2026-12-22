@@ -57,7 +57,13 @@ from . import (
     wait_census,
 )
 from .qemu_run import die, is_running
-from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
+from .vm_net import (
+    SSH_CONNECT_RETRY_DELAYS,
+    ssh_endpoint,
+    ssh_never_connected,
+    sshpass_argv,
+    sshpass_ssh_argv,
+)
 from .vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -125,7 +131,7 @@ def resolve_target(name: str) -> SuiteTarget:
 def _ssh(
     node: str, command: str, *, stdin: str | None = None, timeout: int = 60
 ) -> subprocess.CompletedProcess[str]:
-    ip = VMInfo.load(node).ip
+    ip = VMInfo.load(node).ssh_host
     try:
         return subprocess.run(
             sshpass_ssh_argv(ip, command, extra_opts=_SSH_EXTRA),
@@ -326,6 +332,35 @@ DROP_CACHE_HOOK = r"""(
 """
 
 
+def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
+    from .vm_commands import _os_family_for_vm
+
+    libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
+    cmd = " ".join(
+        [*env_assignments(env), "bash", "-c", shlex.quote(REUSE_CHECK)]
+    )
+    command = f"cd {shlex.quote(libdir)}/tests && export LUSTRE={shlex.quote(libdir)} && {cmd}"
+    r = _ssh(vm.name, command, timeout=30)
+    for delay in SSH_CONNECT_RETRY_DELAYS:
+        if not ssh_never_connected(r.returncode, r.stderr):
+            break
+        print(
+            f"{vm.name}: fork SSH not ready, retrying in {delay}s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        r = _ssh(vm.name, command, timeout=30)
+    if r.returncode:
+        raise RuntimeError(
+            f"{vm.name}: inherited mount check failed: {r.stderr.strip()}"
+        )
+    return "".join(
+        line
+        for line in r.stdout.splitlines(keepends=True)
+        if line.startswith("export ")
+    )
+
+
 def run_script(
     run_id: str,
     libdir: str,
@@ -344,8 +379,10 @@ def run_script(
     layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    fresh_mount: bool = False,
     check_pi: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
@@ -438,14 +475,20 @@ def run_script(
         lines += random_order.run_lines(d, random_record)
     assigns = env_assignments(env or [])
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
-    if reuse:
+    if fork_mount is not None:
+        lines += [
+            f"printf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
+            f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
+        ]
+    elif reuse:
         lines += [
             " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
         ]
-    else:
+    elif not fresh_mount:
         lines.append(cleanup)
     setup_hooks = []
     if check_pi:
@@ -458,7 +501,7 @@ def run_script(
         ]
         setup_hooks.append(f". {d}/check-pi.sh")
     cleanup_hook = ""
-    if keep_mounted:
+    if keep_mounted and not fresh_mount:
         # Sample the mount settings after setup and before cleanup so
         # mount_state can tell whether another run may reuse the mount.
         start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
@@ -1033,8 +1076,7 @@ DEBUG_LOG_GLOB = "*.debug_log.*"
 def rsync_argv(
     t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
 ) -> list[str]:
-    ip = VMInfo.load(t.exec_node).ip
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    ip, ssh = rsync_transport(t.exec_node)
     exclude = [] if debug_logs else ["--exclude", DEBUG_LOG_GLOB]
     return [
         "rsync",
@@ -1171,9 +1213,13 @@ def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
         die(f"rsync from {node} failed (rc={r.returncode}): {r.stderr.strip()}")
 
 
+def rsync_transport(node: str) -> tuple[str, str]:
+    ip, opts = ssh_endpoint(VMInfo.load(node).ssh_host)
+    return ip, shlex.join([*sshpass_argv(), "ssh", *opts, *_SSH_EXTRA])
+
+
 def census_rsync_argv(node: str, run_id: str, dest: Path) -> list[str]:
-    ip = VMInfo.load(node).ip
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA])
+    ip, ssh = rsync_transport(node)
     return [
         "rsync",
         "-a",
@@ -1489,7 +1535,7 @@ def _ensure_layout(
 
         try:
             configure_test_disks(
-                exec_vm.ip,
+                exec_vm.ssh_host,
                 exec_vm.mdt_disks,
                 exec_vm.ost_disks,
                 disk_size_bytes=exec_vm.disk_size,
@@ -1556,8 +1602,10 @@ def start(
     timewarp_budget: int | None = None,
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
     stop_on_error: str | None = None,
     mount_only: bool = False,
+    fresh_mount: bool = False,
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
     census: bool = False,
@@ -1604,7 +1652,7 @@ def start(
         layout = test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
-    else:
+    elif fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
@@ -1646,8 +1694,10 @@ def start(
         layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
+        fork_mount=fork_mount,
         stop_on_error=stop_on_error,
         mount_only=mount_only,
+        fresh_mount=fresh_mount,
         check_pi=check_pi,
         random_seed=random_seed,
         random_record=random_record,

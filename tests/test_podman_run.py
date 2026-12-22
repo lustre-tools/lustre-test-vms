@@ -168,6 +168,73 @@ class TestSignalHandling:
             t.join()
 
 
+FAKE_PODMAN = """\
+#!/bin/bash
+args=$*
+[ "$1" = run ] || echo "$args" >> "$FAKE_LOG"
+case "$1" in
+run)
+    while [ "$1" != --cidfile ]; do shift; done
+    echo cid123 > "$2"
+    echo "$args" >> "$FAKE_LOG"
+    for ((i = 0; i < 200; i++)); do
+        [ -e "$FAKE_LOG.gone" ] && break
+        sleep 0.05
+    done
+    ;;
+rm)
+    touch "$FAKE_LOG.gone"
+    ;;
+esac
+"""
+
+
+class TestContainerInterrupted:
+    """A killed make leaves its targets half written, so the container
+    is interrupted, and given time, before it is removed."""
+
+    def _calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str
+    ) -> list[str]:
+        podman = tmp_path / "podman"
+        podman.write_text(FAKE_PODMAN)
+        podman.chmod(0o755)
+        log = tmp_path / "log"
+        monkeypatch.setenv("FAKE_LOG", str(log))
+        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+        def interrupt_when_running() -> None:
+            deadline = time.monotonic() + 10
+            while not log.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        t = threading.Thread(target=interrupt_when_running)
+        t.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                run_podman_with_cleanup(["podman", "run", *args, "img"])
+        finally:
+            t.join()
+        return log.read_text().splitlines()
+
+    def test_processes_get_sigint_before_the_container_is_removed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, interrupt, remove = self._calls(tmp_path, monkeypatch)
+        assert "--pid private" in run
+        assert interrupt.startswith("exec cid123 ")
+        assert "kill -s INT -- -1" in interrupt
+        assert remove == "rm -f --time 0 cid123"
+
+    def test_never_signals_a_shared_pid_namespace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, remove = self._calls(tmp_path, monkeypatch, "--pid=host")
+        assert "private" not in run
+        assert remove == "rm -f --time 0 cid123"
+
+
 class TestCleanupEofDetection:
     """Pattern matcher for podman-machine cleanup-EOF symptom.
 

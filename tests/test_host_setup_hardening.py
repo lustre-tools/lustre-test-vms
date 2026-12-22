@@ -136,6 +136,62 @@ class TestSudoersFragmentRerun:
         self._install(target, self.ROCKY, visudo_rc=1)
         assert target.read_text() == first
 
+    @staticmethod
+    def _secure_path(target: Path, user: str) -> str | None:
+        """The secure_path sudo takes from the fragment for ``user``."""
+        path = None
+        for line in target.read_text().splitlines():
+            m = re.fullmatch(
+                r'Defaults(:ALL,!root)? secure_path="([^"]*)"', line
+            )
+            if m and not (m[1] and user == "root"):
+                path = m[2]
+        return path
+
+    def test_a_killed_reinstall_keeps_secure_path(self, tmp_path: Path) -> None:
+        """`sudo ltvm install` must still be found to run it again."""
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        first = target.read_text()
+
+        def killed(cmd: list[str], **kw: object) -> MagicMock:
+            if cmd[0] == "visudo":
+                return MagicMock(returncode=0, stdout="", stderr="")
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(host_setup.subprocess, "run", side_effect=killed),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            host_setup._install_sudoers_fragment(target)
+        path = self._secure_path(target, "someone")
+        assert path is not None and "/usr/local/bin" in path.split(":")
+        # The next install works from the host's own path again.
+        self._install(target, self.ROCKY)
+        assert target.read_text() == first
+
+    @pytest.mark.parametrize("scoped_visudo_rc", [0, 1])
+    def test_a_sudo_without_scoped_defaults_keeps_the_line(
+        self, tmp_path: Path, scoped_visudo_rc: int
+    ) -> None:
+        """Whether it refuses the scoped line or applies it to root too,
+        the path it reports is ltvm's own, which says nothing."""
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        first = target.read_text()
+
+        def fake_run(cmd: list[str], **kw: object) -> MagicMock:
+            if cmd[0] == "visudo":
+                scoped = "Defaults:" in Path(cmd[-1]).read_text()
+                rc = scoped_visudo_rc if scoped else 0
+                return MagicMock(returncode=rc, stdout="", stderr="")
+            path = self._secure_path(target, "someone")
+            return MagicMock(returncode=0, stdout=f"{path}\n")
+
+        with patch.object(host_setup.subprocess, "run", side_effect=fake_run):
+            host_setup._install_sudoers_fragment(target)
+        assert target.read_text() == first
+
 
 class TestQemuAssetVerification:
     """The archive is unpacked as root, so its digest is pinned in ltvm's
@@ -196,11 +252,14 @@ class TestQemuAssetVerification:
         assert "tar" not in self.programs
 
     @pytest.mark.parametrize(
-        "pins",
+        ("pins", "problem"),
         [
-            {},
-            {"1.2.2": {ASSET: "0" * 64}},
-            {"1.2.3": {"qemu-1.2.3-el8-x86_64.tar.gz": "0" * 64}},
+            ({}, "1.2.3 is not published yet"),
+            ({"1.2.2": {ASSET: "0" * 64}}, "1.2.3 is not published yet"),
+            (
+                {"1.2.3": {"qemu-1.2.3-el8-x86_64.tar.gz": "0" * 64}},
+                f"No pinned SHA-256 for {ASSET}",
+            ),
         ],
     )
     def test_unpinned_archive_refused(
@@ -208,13 +267,21 @@ class TestQemuAssetVerification:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         pins: dict[str, dict[str, str]],
+        problem: str,
     ) -> None:
-        with pytest.raises(RuntimeError, match="No pinned SHA-256"):
+        with pytest.raises(RuntimeError, match=problem):
             self._fetch(tmp_path, monkeypatch, pins, b"anything")
         assert self.programs == []
 
-    def test_every_packaged_host_is_pinned(self) -> None:
-        pins = qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
+    def test_the_current_version_is_pinned(self) -> None:
+        qemu_config.QEMU_LINUX_SHA256[qemu_config.QEMU_VERSION]
+
+    @pytest.mark.parametrize("version", qemu_config.QEMU_LINUX_SHA256)
+    def test_every_packaged_host_is_pinned(
+        self, monkeypatch: pytest.MonkeyPatch, version: str
+    ) -> None:
+        monkeypatch.setattr(qemu_config, "QEMU_VERSION", version)
+        pins = qemu_config.QEMU_LINUX_SHA256[version]
         assert set(pins) == {
             qemu_config.linux_asset(distro, arch)
             for distro in qemu_config.LINUX_BUILD_IMAGES

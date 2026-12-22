@@ -30,7 +30,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 from ltvm_pkg.priv import sudo_run
 
@@ -553,6 +553,8 @@ def install_staging_into_root(staging: Path, root: Path = Path("/")) -> None:
                     "-C",
                     str(root),
                     "--keep-directory-symlink",
+                    # Or / and /usr take the staging tree's modes.
+                    "--no-overwrite-dir",
                     "--no-same-owner",
                 ]
             ),
@@ -596,10 +598,19 @@ def write_manifest(
     dirs: list[str],
     path: Path | None = None,
 ) -> None:
-    """Record what we installed so uninstall can undo exactly that."""
+    """Record what we install so uninstall can undo exactly that.
+
+    Adds to a manifest already there: an install over an earlier one
+    leaves the files only the earlier one had.
+    """
     from ltvm_pkg.priv import atomic_write
 
     path = MANIFEST_PATH if path is None else path
+    old = read_manifest(path) or {}
+    files = sorted({*files, *old.get("files", [])})
+    dirs = sorted(
+        {*dirs, *old.get("dirs", [])}, key=lambda p: (-p.count("/"), p)
+    )
 
     payload = {
         "schema": MANIFEST_SCHEMA,
@@ -611,23 +622,43 @@ def write_manifest(
         "files": files,
         "dirs": dirs,
     }
-    atomic_write(path, json.dumps(payload, indent=2) + "\n")
+    try:
+        atomic_write(path, json.dumps(payload, indent=2) + "\n")
+    except (OSError, RuntimeError) as e:
+        raise LocalInstallError(
+            f"Cannot write the install manifest {path}, so nothing was "
+            f"installed: {e}"
+        ) from e
 
 
 def read_manifest(path: Path | None = None) -> dict | None:
     path = MANIFEST_PATH if path is None else path
     try:
         raw = json.loads(path.read_text())
+        if not isinstance(raw, dict):
+            raise ValueError("not a JSON object")
+        if raw.get("schema") != MANIFEST_SCHEMA:
+            raise ValueError(
+                f"it has schema {raw.get('schema')!r}, "
+                f"expected {MANIFEST_SCHEMA!r}"
+            )
+        for key in ("files", "dirs"):
+            names = raw.get(key, [])
+            if not isinstance(names, list) or not all(
+                isinstance(n, str) for n in names
+            ):
+                raise ValueError(f"{key!r} is not a list of paths")
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
-        raise LocalInstallError(f"Unreadable install manifest {path}: {e}")
-    if raw.get("schema") != MANIFEST_SCHEMA:
         raise LocalInstallError(
-            f"Install manifest {path} has schema {raw.get('schema')!r}, "
-            f"expected {MANIFEST_SCHEMA!r}"
-        )
-    return cast("dict[Any, Any]", raw)
+            f"Unreadable install manifest {path}: {e}.  It lists the files "
+            f"make-install put on this machine.  Repair it, or start a new "
+            f"one: sudo mv {path} {path}.bad, then ltvm make-install.  "
+            f"make-uninstall will not remove files that only the old one "
+            f"lists."
+        ) from e
+    return raw
 
 
 # ----------------------------------------------------------------------

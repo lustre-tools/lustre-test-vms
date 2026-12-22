@@ -336,9 +336,9 @@ class TestPlanAndRoom:
             SNAPSHOT_QUEUE_ENV: "1"
         }
         assert (
-            sq.Ops({**cfg, "create_opts": ["--nvme"]}, tmp_path)._snapshot_env(
-                "single"
-            )
+            sq.Ops(
+                {**cfg, "create_opts": ["--ost-pi"]}, tmp_path
+            )._snapshot_env("single")
             == {}
         )
         assert (
@@ -358,7 +358,7 @@ class TestPlanAndRoom:
         assert sq.snapshot_shape_refusal({**cfg, "keep_mounted": False}, single)
         for opt, what in (
             ("--nic=shmnet:net=tcp0", "shmnet"),
-            ("--nvme", "NVMe"),
+            ("--ost-pi=type1", "NVMe PI"),
             ("--p2pmem", "p2pmem"),
         ):
             why = sq.snapshot_shape_refusal(

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -20,6 +22,8 @@ from ltvm_pkg import lustre_build as lb
 from ltvm_pkg.cli.deploy import staging_is_fresh
 
 KVER = "5.14.0-fake"
+# conftest.py replaces the module's own.
+_remove_orphan_build = lb._remove_orphan_build
 
 
 class _Tree:
@@ -33,7 +37,9 @@ class _Tree:
         self.source.write_text("int v = 1;\n")
         (self.path / "lnet" / "lnet.h").write_text("")
         (self.path / "configure.ac").write_text("")
-        (self.path / ".gitignore").write_text("*.o\nMakefile\n")
+        (self.path / ".gitignore").write_text(
+            "*.o\n*.cmd\n*.lo\n*.so\nMakefile\n"
+        )
         for args in (["init", "-q"], ["add", "."]):
             subprocess.run(["git", "-C", str(self.path), *args], check=True)
         for name in ("configure", "config.status"):
@@ -63,7 +69,11 @@ class _Tree:
         (self.staging / "sbin").mkdir(exist_ok=True)
         (self.staging / "sbin" / "mount.lustre").write_text("")
 
-    def build(self, podman: Callable[[list[str]], int] | None = None) -> None:
+    def build(
+        self,
+        podman: Callable[[list[str]], int] | None = None,
+        jobs: int = 1,
+    ) -> None:
         def run(cmd: list[str], **kw: object) -> SimpleNamespace:
             if podman is not None:
                 return SimpleNamespace(returncode=podman(cmd))
@@ -87,7 +97,7 @@ class _Tree:
                 KVER,
                 True,
                 None,
-                1,
+                jobs,
                 False,
                 target="rocky9",
                 kernel="5.14-fake",
@@ -213,3 +223,257 @@ class TestInstallCutShort:
         with pytest.raises(RuntimeError, match="Container build failed"):
             tree.build(lambda cmd: 2)
         assert tree.fresh()
+
+
+class TestBuildInterrupted:
+    def test_make_can_report_the_targets_it_deletes(self, tree: _Tree) -> None:
+        """make's stderr filter outlives the SIGINT that make gets, or
+        make dies of SIGPIPE before it deletes what it was writing."""
+        scripts = []
+
+        def podman(cmd: list[str]) -> int:
+            scripts.append(cmd[-1])
+            tree.install()
+            return 0
+
+        tree.build(podman)
+        filters = re.findall(r"^make .*( 2> >\(.*\))$", scripts[0], re.M)
+        assert len(filters) == 2
+        for stderr_filter in filters:
+            p = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    "trap : INT; { echo up >&2; sleep 30; echo kept >&2; }"
+                    + stderr_filter,
+                ],
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            time.sleep(0.5)
+            os.killpg(p.pid, signal.SIGINT)
+            _, err = p.communicate(timeout=20)
+            assert err == b"up\nkept\n"
+
+    def _run_script_head(self, tree: _Tree, cmd: list[str], status: int) -> int:
+        """The build script up to its EXIT trap, then exit *status*."""
+        head = cmd[-1].splitlines()[:3]
+        assert head[1] == "cd /lustre"
+        head[1] = f"cd {tree.path}"
+        script = "\n".join([*head, f"exit {status}"])
+        return subprocess.run(["bash", "-c", script]).returncode
+
+    def test_next_build_deletes_what_a_killed_one_compiled(
+        self, tree: _Tree
+    ) -> None:
+        old = tree.path / "lnet" / "old.o"
+        cut = [
+            tree.path / "lnet" / n for n in ("lnet.o", ".lnet.o.cmd", "x.lo")
+        ]
+        nested = tree.path / "other" / "theirs.o"
+        subprocess.run(["git", "init", "-q", str(nested.parent)], check=True)
+        old.write_text("")
+        os.utime(old, (1, 1))
+
+        def killed(cmd: list[str]) -> int:
+            for path in (*cut, nested):
+                path.write_text("$(wildcard ")
+            tree.compile()
+            tree.install()
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            tree.build(killed)
+
+        left: list[bool] = []
+
+        def podman(cmd: list[str]) -> int:
+            left.extend(p.exists() for p in cut)
+            assert old.exists() and nested.exists()
+            assert (tree.path / "lnet" / "Makefile").exists()
+            assert list(tree.staging.rglob("*.ko"))
+            return 0
+
+        with contextlib.suppress(RuntimeError):
+            tree.build(podman)
+        assert left == [False] * 3
+
+    @pytest.mark.parametrize("status", [0, 2])
+    def test_build_that_ended_keeps_its_objects(
+        self, tree: _Tree, status: int
+    ) -> None:
+        """The build's shell clears the marker, whether or not make passed."""
+        obj = tree.path / "lnet" / "lnet.o"
+
+        def podman(cmd: list[str]) -> int:
+            obj.write_text("")
+            tree.install()
+            return self._run_script_head(tree, cmd, status)
+
+        with contextlib.suppress(RuntimeError):
+            tree.build(podman)
+        assert obj.exists()
+        with contextlib.suppress(RuntimeError):
+            tree.build()
+        assert obj.exists()
+
+    def test_out_of_memory_retry_starts_on_a_repaired_tree(
+        self, tree: _Tree
+    ) -> None:
+        cut = tree.path / "lnet" / ".lnet.o.cmd"
+        seen: list[bool] = []
+
+        def podman(cmd: list[str]) -> int:
+            seen.append(cut.exists())
+            tree.install()
+            if len(seen) == 1:
+                cut.write_text("$(wildcard ")
+                return 137
+            return self._run_script_head(tree, cmd, 0)
+
+        tree.build(podman, jobs=4)
+        assert seen == [False, False]
+
+    def test_out_of_memory_retry_is_marked_too(self, tree: _Tree) -> None:
+        """One compiler was killed, so the first shell ended by itself;
+        the retry is then killed outright."""
+        cut = tree.path / "lnet" / ".lnet.o.cmd"
+        runs = []
+
+        def podman(cmd: list[str]) -> int:
+            runs.append(cmd)
+            if len(runs) == 1:
+                return self._run_script_head(tree, cmd, 137)
+            cut.write_text("$(wildcard ")
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            tree.build(podman, jobs=4)
+        assert len(runs) == 2
+        tree.build()
+        assert not cut.exists()
+
+    def test_repair_deletes_only_what_git_ignores(self, tree: _Tree) -> None:
+        tracked = tree.path / "lnet" / "tracked.so"
+        tracked.write_text("1")
+        subprocess.run(
+            ["git", "-C", str(tree.path), "add", "-f", str(tracked)], check=True
+        )
+        untracked = tree.path / "lnet" / "go.mod"
+
+        def killed(cmd: list[str]) -> int:
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            tree.build(killed)
+        tracked.write_text("2")
+        untracked.write_text("module x")
+        tree.build()
+        assert tracked.exists()
+        assert untracked.exists()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can delete it")
+    def test_undeletable_file_only_warns(
+        self, tree: _Tree, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        locked = tree.path / "locked"
+        locked.mkdir()
+        cut = tree.path / "lnet" / "lnet.o"
+
+        def killed(cmd: list[str]) -> int:
+            (locked / "a.o").write_text("")
+            cut.write_text("")
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            tree.build(killed)
+        locked.chmod(0o555)
+        try:
+            tree.build()
+        finally:
+            locked.chmod(0o755)
+        assert not cut.exists()
+        assert "locked/a.o" in capsys.readouterr().out
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write it")
+    def test_marker_of_another_user_is_replaced(self, tree: _Tree) -> None:
+        marker = tree.path / lb.UNFINISHED_MARKER
+        marker.write_text("1\n")
+        marker.chmod(0o444)
+        tree.build()
+        assert marker.read_text() != "1\n"
+
+    def test_unwritable_marker_only_warns(
+        self, tree: _Tree, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (tree.path / lb.UNFINISHED_MARKER).mkdir()
+
+        def podman(cmd: list[str]) -> int:
+            tree.install()
+            return self._run_script_head(tree, cmd, 0)
+
+        tree.build(podman)
+        assert lb.UNFINISHED_MARKER in capsys.readouterr().out
+
+
+class TestOrphanContainer:
+    """ltvm was killed and its container goes on building the tree."""
+
+    @pytest.fixture
+    def podman(
+        self, tree: _Tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Path:
+        """A podman with one container, "orphan", labelled for *tree*."""
+        fake = tmp_path / "bin" / "podman"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE_LOG"\n'
+            'case "$*" in\n'
+            f'ps*"label={lb.TREE_LABEL}={tree.path}") echo orphan ;;\n'
+            'rm*) echo "is stuck" >&2; exit "${FAKE_RM_RC:-0}" ;;\n'
+            "esac\n"
+        )
+        fake.chmod(0o755)
+        log = tmp_path / "podman.log"
+        monkeypatch.setenv("FAKE_LOG", str(log))
+        monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+        monkeypatch.setattr(lb, "_remove_orphan_build", _remove_orphan_build)
+        return log
+
+    def test_removed_before_the_tree_is_touched(
+        self, tree: _Tree, podman: Path
+    ) -> None:
+        obj = tree.path / "lnet" / "lnet.o"
+        obj.write_text("")
+        (tree.path / lb.UNFINISHED_MARKER).write_text("1\n")
+        discard = lb._discard_unfinished
+
+        def check_order(path: Path) -> None:
+            assert "rm -f --time 0 orphan" in podman.read_text()
+            discard(path)
+
+        cmds = []
+
+        def run(cmd: list[str]) -> int:
+            cmds.append(cmd)
+            tree.install()
+            return 0
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(lb, "_discard_unfinished", check_order)
+            tree.build(run)
+        assert not obj.exists()
+        label = cmds[0][cmds[0].index("--label") + 1]
+        assert label == f"{lb.TREE_LABEL}={tree.path}"
+
+    def test_build_refuses_when_it_cannot_be_removed(
+        self, tree: _Tree, podman: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        obj = tree.path / "lnet" / "lnet.o"
+        obj.write_text("")
+        (tree.path / lb.UNFINISHED_MARKER).write_text("1\n")
+        monkeypatch.setenv("FAKE_RM_RC", "1")
+        with pytest.raises(RuntimeError, match="orphan.*is stuck"):
+            tree.build()
+        assert obj.exists()

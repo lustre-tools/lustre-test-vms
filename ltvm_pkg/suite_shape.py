@@ -318,7 +318,6 @@ _SNAPSHOT_OPTS = {
     "shmnet": "shmnet NICs",
     "passthrough": "passthrough NICs",
     "--p2pmem": "--p2pmem",
-    "--nvme": "local NVMe disks",
     "--ost-pi": "NVMe PI disks",
 }
 

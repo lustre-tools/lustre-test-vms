@@ -1,4 +1,4 @@
-"""The host-wide budget that Lustre, ZFS and kernel build containers share.
+"""The host-wide budget Lustre, ZFS, MOFED and kernel build containers share.
 
 One build sized itself from the whole host: one make job per CPU,
 capped by MemAvailable at ``job_mb`` a job.  Fifty builds started
@@ -203,10 +203,9 @@ def settings() -> Settings:
     A malformed setting warns once and takes its default.
     """
     # No interpolation: a reserve is written "10%".
-    parser = configparser.ConfigParser(interpolation=None)
     site = site_config.path()
     try:
-        parser.read(site)
+        parser = site_config.load(interpolation=False)
     except configparser.Error as e:
         _warn(f"ignoring [build] in {site}: {e}")
         parser = configparser.ConfigParser(interpolation=None)
@@ -555,9 +554,15 @@ class Slot:
             if self.memory_limit
             else "memory"
         )
+        # `ltvm build kernel` and `build mofed-kmods` have no --jobs.
+        jobs = {
+            "kernel": ", or set a smaller LTVM_KERNEL_JOBS",
+            "mofed": "",
+        }.get(self.kind, ", or give a smaller --jobs")
         return (
             f"the build ran out of {limit} at -j{self.jobs}; raise [build] "
-            f"job_mb in {site_config.path()}, or give a smaller --jobs"
+            f"job_mb, or lower max_jobs_per_build, in "
+            f"{site_config.path()}{jobs}"
         )
 
     def run(
@@ -667,7 +672,7 @@ def podman_limits_memory() -> bool:
 @contextlib.contextmanager
 def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
     """Take a host build slot for one *kind* build ("lustre", "zfs",
-    "kernel") of *what*, waiting until the budget has room; free it on
+    "mofed", "kernel") of *what*, waiting until the budget has room; free it on
     exit.  *want* is an explicit -j, granted as given."""
     s = settings()
     base = BASE_MB.get(kind, BASE_MB["lustre"])

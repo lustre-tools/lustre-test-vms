@@ -656,7 +656,6 @@ class TestArchivedTargetElsewhere:
             arch="x86_64",
             kernel=None,
             variant=None,
-            image=False,
             dry_run=False,
             list=False,
         )

@@ -1519,6 +1519,24 @@ class TestFeatureGates:
         assert any("Windows shared section" in reason for reason in reasons)
         assert any("ivshmem on shared memory" in reason for reason in reasons)
 
+    def test_snapshot_of_nvme_disks_needs_a_new_enough_qemu(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = _vm(nvme_sizes=[1 << 30])
+        asked = []
+
+        def build(platform: str) -> str:
+            asked.append(platform)
+            return f"QEMU emulator version {version}"
+
+        monkeypatch.setattr(mem_snapshot, "qemu_build", build)
+        version = "11.2.0 (ltvm 6)"
+        assert mem_snapshot.unsupported(vm) == []
+        version = "11.0.0"
+        assert "before 11.1" in mem_snapshot.unsupported(vm)[0]
+        assert asked == ["whpx", "whpx"]
+        assert "--ost-pi" in mem_snapshot.unsupported(_vm(ost_pi="4k"))[0]
+
     def test_restore_ignores_old_windows_process_id(self) -> None:
         vm = _vm(windows_pid=101)
         saved = mem_snapshot.config_of(vm)

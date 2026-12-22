@@ -83,9 +83,8 @@ def crash_root() -> Path:
 
 def site_kdump() -> bool:
     """``[crash] kdump`` in /etc/ltvm.conf, or DEFAULT_KDUMP."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.getboolean("crash", "kdump", fallback=DEFAULT_KDUMP)
     except (configparser.Error, ValueError):
         return DEFAULT_KDUMP

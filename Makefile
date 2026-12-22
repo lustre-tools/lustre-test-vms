@@ -1,4 +1,4 @@
-.PHONY: lint fix format typecheck test test-fast test-e2e test-sh coverage check hooks install uninstall
+.PHONY: lint fix format typecheck test test-fast test-e2e test-sh shellcheck coverage check hooks install uninstall
 
 # Lint only (report errors, don't fix)
 lint:
@@ -44,11 +44,28 @@ test-e2e:
 	$(PYTEST) tests/test_e2e/ -v --no-cov
 
 # Shell-level tests for the LNet setup scripts baked into every image.
-# Plain bash, no pytest -- 44 assertions over targets/common/setup-*.sh.
+# Plain bash, no pytest: they run targets/common/setup-*.sh.
 test-sh:
 	@for t in tests/test_setup_*.sh; do \
 		echo "== $$t"; bash "$$t" || exit 1; \
 	done
+
+# shellcheck at warning level.  SC2034 (unused variable) and SC2148 (no
+# shebang) misread files that are sourced.  The files skipped have
+# reports of their own; some feed artifact input hashes, so cleaning one
+# of those up makes what is built from it stale.
+SHELLCHECK_SKIP = \
+	ltvm_pkg/mofed-kmod-build-inner.sh \
+	ltvm_pkg/wait-census.sh \
+	scripts/build-linux-qemu-inner.sh \
+	shmrdma/bench/bench-matrix.sh \
+	targets/common/setup-ssh.sh
+
+shellcheck:
+	@git ls-files '*.sh' .githooks targets/common/rc.local \
+		ltvm_pkg/host-config/ltvm-dnsmasq-reload \
+		$(SHELLCHECK_SKIP:%=':!%') ':!tests/fixtures' | \
+		xargs shellcheck -S warning -e SC2034,SC2148
 
 # Run tests + open HTML coverage report
 coverage:

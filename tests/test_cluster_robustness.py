@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import vm_cluster
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
+from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 
 
 class TestParallelClusterOpErrorHandling:
@@ -111,7 +111,7 @@ class TestClusterExecFansOutAcrossRole:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(ip=f"ip-{n}"),
+                side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
             patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit) as exc,
@@ -136,7 +136,7 @@ class TestClusterExecFansOutAcrossRole:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(ip=f"ip-{n}"),
+                side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
             patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit) as exc,
@@ -161,7 +161,7 @@ class TestClusterExecFansOutAcrossRole:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(ip=f"ip-{n}"),
+                side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
             patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit),

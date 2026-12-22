@@ -61,11 +61,29 @@ def slow_cpus() -> dict[Path, tuple[str, str]]:
     return found
 
 
+def wanted() -> bool:
+    """Whether install should set the governor here.
+
+    After an uninstall the CPUs stay at performance until a reboot, with
+    nothing to set it at the next boot.
+    """
+    if left_alone():
+        return False
+    if slow_cpus():
+        return True
+    if TMPFILES.exists():
+        return False
+    return any(
+        _read(f) == WANT
+        and _read(f.with_name("scaling_driver")) not in HARDWARE_DRIVERS
+        for f in SYSFS_CPU.glob("cpu[0-9]*/cpufreq/scaling_governor")
+    )
+
+
 def left_alone() -> bool:
     """Whether /etc/ltvm.conf says ``[host] cpufreq = leave``."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.get("host", "cpufreq", fallback="").strip() == "leave"
     except configparser.Error:
         return False

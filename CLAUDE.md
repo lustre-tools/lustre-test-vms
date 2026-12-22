@@ -66,8 +66,12 @@ invocation.
 The self-update check ([ltvm_pkg/update_check.py](ltvm_pkg/update_check.py))
 runs before every command but `install`, `uninstall` and `completion`.
 In auto mode an interactive run pulls, reinstalls and exits without
-running the command, so `--no-update` or `LTVM_NO_UPDATE=1` skips the
-check for one run (`_update_check_disabled` in `ltvm`).  The flag is on
+running the command (it goes on when there was nothing to pull), so
+`--no-update` or `LTVM_NO_UPDATE=1` skips the
+check for one run (`_update_check_disabled` in `ltvm`).  A checkout
+other than the installed one gets only the daily notice, since installing
+from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked
+hash, says whether it is current.  The flag is on
 the top-level parser and in `common`, with `default=SUPPRESS`: a
 subparser's False default would otherwise overwrite the top-level True,
 so `ltvm --no-update list` and `ltvm list --no-update` both work.
@@ -77,8 +81,9 @@ path does, through one helper (`update_check.run_install`: a new
 process on the current interpreter; sudo on Linux unless already root;
 on macOS as the user, dropping from `SUDO_UID` under `sudo ltvm
 update`).  It skips install when nothing was pulled and the host setup
-is current; `--no-install` skips it always, and a failed install fails
-the update.
+is current, or when this checkout is not the installed one, which it
+names; `--no-install` skips it always, and a failed install fails the
+update.
 
 **Adding or changing an install step means bumping
 `HOST_SETUP_VERSION`** in
@@ -91,7 +96,8 @@ Application Support/ltvm/`; `LTVM_HOST_SETUP_RECORD` moves it, and
 1 (vhost-net for the ltvm group, #63).  Every command the update check
 runs for (same exclusions and `--no-update`), less `update` and
 `doctor`, then prints "ltvm: host setup is older than this ltvm (N <
-M). Run: sudo ltvm install" on stderr, with or without a TTY, at most
+M). Run: sudo /usr/local/bin/ltvm install" (the full path, since sudo's
+own may lack that directory until install has run) on stderr, with or without a TTY, at most
 once a day per user (`last_host_setup_notice_iso` in the update
 check's state file).  This is what reaches a host updated by a plain
 `git pull`.  `ltvm doctor` reports both versions and counts a stale
@@ -1545,8 +1551,8 @@ performance, now and at boot (`/etc/tmpfiles.d/ltvm-cpufreq.conf`;
 [ltvm_pkg/host_cpufreq.py](ltvm_pkg/host_cpufreq.py)).  A vCPU runs in
 bursts on whichever CPU it lands, so schedutil never clocks one up: on
 Sookie performance took the sanity subset from 185 s to 152 s.  `ltvm
-install` sets it too, and `[host] cpufreq = leave` in /etc/ltvm.conf
-opts out of both.  intel_pstate
+install` sets it too, also at boot on a host already at performance, and
+`[host] cpufreq = leave` in /etc/ltvm.conf opts out of both.  intel_pstate
 and amd-pstate-epp (active mode) are not touched.  `tests/conftest.py`
 points the module at an empty sysfs.
 
@@ -2492,6 +2498,24 @@ NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
 
+A new queue forks eligible jobs from mounted templates. On a cold cache,
+a job waits for its template. Template builders count against the same
+VM and cluster limits as workers. The queue probes QEMU once and reports
+ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
+`--fork` is accepted for compatibility. Resume uses the saved
+setting, so queues written before this default keep their original
+behavior. An explicit `--no-fork` on resume turns off forking for
+pending jobs.
+
+A template is used only while a deploy would neither rebuild nor
+refresh its staging (`suite_fork._staging`, on deploy's own
+`staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and
+matches no template, and the template builder's deploy brings the staging
+up to date. The check runs once per tree in a planning pass and again
+before each fork. A job whose tree was edited after the plan gets an
+ordinary VM, as does a group whose staging is still stale after one
+template build.
+
 Every VM, single or cluster node, gets 4 vCPUs unless `--vcpus` or a
 shape's `vcpus=` says otherwise.  Fewer CPUs hide races, so 4 is the
 default even though most suites run as fast on fewer; a lower count is
@@ -2617,6 +2641,9 @@ with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 from its lettered subtests (ONLY=56 runs every 56*). With neither
 option given, `cut_for_resources` compares cuts up to the default
 40-minute chunk length and chooses the earliest projected finish.
+It tries cutting singles and clusters independently. For equal
+projected finishes, it reduces splittable jobs that would occupy
+more than two thirds of the queue and then prefers fewer jobs.
 `--target-minutes M` takes the first cut projected to finish within M,
 starting with the coarsest. If none meets M, it takes the fastest.
 Use `--chunk-minutes` separately to fix a nominal chunk length.
@@ -2718,8 +2745,11 @@ the packing mode) until each filesystem its disks go on -- the one
 holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 `--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
 new machine and the queue's running ones have grown to what they are
-expected to hold (`Growth`: 3 GiB of root overlay per node, half the
-size of each data disk), less what their files hold now (st_blocks).
+expected to hold, less what their files hold now (`st_blocks`).
+The queue uses disk history when available and pooled forecasts for
+standard sparse ldiskfs layouts without history. Custom layouts fall
+back to the standalone `Growth` estimate. The disk watcher tries to
+reclaim idle fork templates before evicting a running job near the floor.
 A machine let through is marked `disk_admitted` and counts from then,
 so two creates never take the same room.  Once its gates let it through
 (and again after the cluster create lock), a create checks that it
@@ -2883,7 +2913,7 @@ remade (`keep_for_restore`; not an evicted one), and `fresh` jobs may
 take a restored machine.  A queue resumed on a host `mem_snapshot.host_problems` refuses (one a
 remote `ltvm bisect` wrote) runs without snapshots, with a note.
 Failover shapes, `--no-keep-mounted`, and
-shmrdma, shmnet, passthrough, p2pmem or NVMe create options run as
+shmrdma, shmnet, passthrough, p2pmem or `--ost-pi` create options run as
 without the flag (`snapshot_shape_refusal`; the plan prints
 `snapshots:` lines), as does a machine `mem_snapshot.unsupported`
 refuses.  A failed mount, snapshot, or a restore refused before it
@@ -3243,7 +3273,7 @@ more runs than the host's VMs takes none, since each run then has a
 machine of its own and a snapshot only costs its first job about 20 s.
 Runs that may share a VM (no `--fresh-vm` or `--fail-rate`, `subtests
 --reuse-vm`) take no snapshot.  A shape `snapshot_shape_refusal`
-refuses (failover, NVMe, shmrdma and the rest) or a local host
+refuses (failover, `--ost-pi`, shmrdma and the rest) or a local host
 `mem_snapshot.host_problems` refuses runs as before, with one note in
 bisect.log; a remote host that cannot take snapshots turns them off in
 its queue on `--resume`, with a note in the queue's log, and a machine

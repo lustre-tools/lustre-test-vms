@@ -2125,7 +2125,6 @@ class TestFetchPrefersTheDefaultKernel:
             list=False,
             json=False,
             variant="base",
-            image=False,
             dry_run=True,
         )
         base.update(kw)

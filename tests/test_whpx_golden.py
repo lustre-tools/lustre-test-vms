@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    bridge_addresses,
     host_dump,
     image_store,
     kernel_store,
@@ -173,6 +174,22 @@ def test_launch(
     if os.environ.get("LTVM_WRITE_GOLDEN"):
         golden[case] = got
     assert got == golden[case]
+
+
+def test_an_address_in_use_stops_the_launch(
+    host: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def taken(vm: VMInfo) -> None:
+        raise bridge_addresses.AddressError(f"IP {vm.ip} already used")
+
+    monkeypatch.setattr(bridge_addresses, "verify_start", taken)
+    vm = VMInfo(name="co1-a", ip="192.168.100.50", kernel="/k", backend="whpx")
+    with pytest.raises(SystemExit):
+        qemu_run.launch_qemu(vm)
+    assert "192.168.100.50 already used" in capsys.readouterr().err
+    assert host == []
 
 
 def test_endpoint_of_a_saved_record(

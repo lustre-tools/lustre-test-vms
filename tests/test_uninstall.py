@@ -20,12 +20,15 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    host_cpufreq,
     host_firewall,
+    host_ksm,
     host_setup,
     host_setup_version,
     host_uninstall,
     rootless,
     shmrdma,
+    vhost_net,
 )
 from ltvm_pkg.host_uninstall import Choices, Survey
 
@@ -151,6 +154,18 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
     monkeypatch.delenv("LTVM_HOST_SETUP_RECORD", raising=False)
     for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
         m(host_setup_version, name, root / "var/lib/ltvm/host-setup.json")
+    m(host_cpufreq, "TMPFILES", root / "etc/tmpfiles.d/ltvm-cpufreq.conf")
+    m(host_ksm, "TMPFILES", root / "etc/tmpfiles.d/ltvm-ksm.conf")
+    m(
+        vhost_net,
+        "MODULES_LOAD",
+        root / "etc/modules-load.d/ltvm-vhost-net.conf",
+    )
+    m(
+        vhost_net,
+        "UDEV_RULE",
+        root / "etc/udev/rules.d/70-ltvm-vhost-net.rules",
+    )
     m(rootless, "BRIDGE_ACL", root / "etc/qemu/bridge.conf")
     m(rootless, "HOSTS_DIR", vm_dir / "hosts.d")
     m(rootless, "hosts_entries", _HOSTS_ENTRIES)
@@ -581,6 +596,28 @@ def test_linux_removes_what_install_made(
         0o600,
     )
     assert host.ran("groupdel", "ltvm")
+
+
+def test_linux_removes_what_acts_at_boot(host: FakeSudo) -> None:
+    """Left behind, they set the governor and KSM, load vhost_net and
+    name a group that is gone, at every boot."""
+    ours = [
+        _touch(p)
+        for p in (
+            host_cpufreq.TMPFILES,
+            host_ksm.TMPFILES,
+            vhost_net.MODULES_LOAD,
+            vhost_net.UDEV_RULE,
+        )
+    ]
+    other = _touch(host_ksm.TMPFILES.parent / "other.conf")
+    report = host_uninstall.run(Survey(macos=False), Choices())
+    assert host_uninstall.FAILED not in _statuses(report).values(), report
+    assert [p for p in ours if p.exists()] == []
+    assert other.exists()
+    # What they set stays until a reboot, which the user is told.
+    left = " ".join(host_uninstall.left_in_place(Survey(macos=False)))
+    assert "KSM" in left and "governor" in left and "vhost_net" in left
 
 
 def test_a_failed_step_does_not_stop_the_rest(

@@ -37,9 +37,8 @@ DEVICE = (
 
 def site_default() -> bool:
     """``[memory] page_reporting`` in /etc/ltvm.conf, or DEFAULT."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.getboolean("memory", "page_reporting", fallback=DEFAULT)
     except (configparser.Error, ValueError):
         return DEFAULT

@@ -90,8 +90,15 @@ def unsupported(vm: VMInfo) -> list[str]:
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
     if passthrough:
         why.append(f"passthrough NICs {', '.join(passthrough)} (vfio)")
-    if vm.nvme_sizes or vm.ost_pi:
-        why.append("local NVMe disks (QEMU's NVMe device cannot migrate)")
+    if vm.ost_pi:
+        why.append(
+            "--ost-pi (QEMU saves an NVMe disk only without a namespace "
+            "device of its own)"
+        )
+    if vm.nvme_sizes:
+        build = mem_snapshot.qemu_build(platform(vm))
+        if mem_snapshot._version(build) < mem_snapshot.NVME_SAVE_QEMU:
+            why.append("local NVMe disks (QEMU before 11.1 cannot save them)")
     return why
 
 

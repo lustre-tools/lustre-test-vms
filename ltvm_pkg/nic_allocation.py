@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
+from . import bridge_addresses, vm_state
 from .nic_network import (
     data_networks,
     network_problem,
@@ -60,12 +61,17 @@ def _stored_address_state(
     return used4, used6, subnets4, subnets6
 
 
-def _default_address(name: str, prefix: str, used: set[str]) -> str:
+def _default_address(
+    name: str,
+    prefix: str,
+    used: set[str],
+    take: Callable[[str], bool] | None = None,
+) -> str:
     """Keep the existing deterministic .10 through .253 default pool."""
     base = int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % 244
     for delta in range(244):
         address = f"{prefix}.{(base + delta) % 244 + 10}"
-        if address not in used:
+        if address not in used and (take is None or take(address)):
             return address
     raise ValueError(f"No free IP addresses available in {prefix}.0/24")
 
@@ -89,7 +95,10 @@ def alloc_vm_addresses(
         raise ValueError(problem)
     _management, default4, default6 = _data_defaults()
     nets4, nets6 = data_networks(nics, default4, default6)
-    with _ip_alloc_lock():
+    with (
+        _ip_alloc_lock(),
+        bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
+    ):
         used4, used6, stored4, stored6 = _stored_address_state(name)
         # Reserving defaults also protects future implicit creates.
         overlap = overlap_problem(
@@ -101,19 +110,26 @@ def alloc_vm_addresses(
             raise ValueError(overlap)
         if explicit_ip:
             _validate_explicit_ip(explicit_ip)
-            if explicit_ip in used4:
+            if explicit_ip in used4 or not bridge.take(explicit_ip):
                 die(f"IP {explicit_ip} already used by another VM")
             primary = explicit_ip
         else:
-            primary = _default_address(name, subnet_for_nic(0), used4)
+            primary = _default_address(
+                name, subnet_for_nic(0), used4, bridge.take
+            )
         ips, ip6s = [primary], []
         used4.add(primary)
         for idx, (nic, net4, net6) in enumerate(zip(nics, nets4, nets6)):
             # Preserve the existing pool for an implicit data subnet.
+            take = (
+                bridge.take if nic.type in bridge_addresses.NIC_TYPES else None
+            )
             address = (
-                select_address(name, net4, used4)
+                select_address(name, net4, used4, take)
                 if nic.subnet
-                else _default_address(name, subnet_for_nic(idx + 1), used4)
+                else _default_address(
+                    name, subnet_for_nic(idx + 1), used4, take
+                )
             )
             used4.add(address)
             address6 = (

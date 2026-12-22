@@ -51,9 +51,8 @@ _HAS_ORDER = b"page_reporting.parm=page_reporting_order"
 
 def site_default() -> bool:
     """``[memory] guest_reclaim`` in /etc/ltvm.conf, or DEFAULT."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.getboolean("memory", "guest_reclaim", fallback=DEFAULT)
     except (configparser.Error, ValueError):
         return DEFAULT

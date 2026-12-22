@@ -15,11 +15,12 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
 from . import (
+    bridge_addresses,
     guest_reclaim,
     host_dump,
     kernel_store,
@@ -54,12 +55,14 @@ from .qemu_run import (
     is_running,
     kill_qemu,
     launch_qemu,
+    newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
     run,
 )
 from .vm_net import (
     HOSTS_FILE,
+    _ip_alloc_lock,
     _real_user_ssh_dir,
     alloc_ip,
     alloc_vm_addresses,
@@ -342,7 +345,7 @@ def _wait_crash_kernel(vm: VMInfo) -> None:
         "&& exit 0; sleep 1; done; exit 1"
     )
     try:
-        r = run_ssh(vm.ip, script, timeout=CRASH_KERNEL_WAIT + 30)
+        r = run_ssh(vm.ssh_host, script, timeout=CRASH_KERNEL_WAIT + 30)
     except Exception as e:  # noqa: BLE001 - the guest may be hung
         print(
             f"note: could not check '{vm.name}' for a loaded crash kernel: {e}",
@@ -384,7 +387,7 @@ def _check_shmrdma_nics(vm: VMInfo) -> None:
         return
     try:
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             SHMRDMA_NIC_PROBE.format(nics=" ".join(nics)),
             timeout=KDUMP_PROBE_TIMEOUT + 15,
         )
@@ -416,7 +419,9 @@ def _check_p2pmem(vm: VMInfo) -> None:
     if not vm.p2pmem:
         return
     try:
-        r = run_ssh(vm.ip, p2pmem.GUEST_CHECK, timeout=KDUMP_PROBE_TIMEOUT + 15)
+        r = run_ssh(
+            vm.ssh_host, p2pmem.GUEST_CHECK, timeout=KDUMP_PROBE_TIMEOUT + 15
+        )
     except Exception as e:  # noqa: BLE001 - best-effort check
         print(
             f"warning: could not check P2P memory on '{vm.name}': {e}",
@@ -453,7 +458,7 @@ def _check_nic_numa(vm: VMInfo) -> None:
         for idx in wanted
     )
     try:
-        r = run_ssh(vm.ip, probe, timeout=KDUMP_PROBE_TIMEOUT)
+        r = run_ssh(vm.ssh_host, probe, timeout=KDUMP_PROBE_TIMEOUT)
     except Exception as e:  # noqa: BLE001 - best-effort check
         print(
             f"warning: could not check NIC NUMA nodes on '{vm.name}': {e}",
@@ -510,7 +515,9 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         # The host takes the dump: no kdump to start.
         if setup:
             try:
-                run_ssh(vm.ip, setup + "true", timeout=KDUMP_PROBE_TIMEOUT)
+                run_ssh(
+                    vm.ssh_host, setup + "true", timeout=KDUMP_PROBE_TIMEOUT
+                )
             except Exception as e:  # noqa: BLE001 - best-effort step
                 print(
                     f"warning: could not set up '{vm.name}' for crash "
@@ -558,7 +565,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
         # so the boot's own run carries on; one that failed is retried.
         # --no-block returns once the job is queued.
         probe = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             f"test -f /boot/vmlinuz-{kver} && test -f {initrd_path}; "
             "rc=$?; "
             + setup
@@ -594,7 +601,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
     scp_r = run(
         sshpass_scp_argv(
             str(vmlinuz),
-            f"root@{vm.ip}:/boot/vmlinuz-{kver}",
+            f"root@{vm.ssh_host}:/boot/vmlinuz-{kver}",
             extra_opts=["-o", "ConnectTimeout=5"],
         ),
     )
@@ -622,7 +629,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
     # with no initramfs and `vm crash-collect` later reported "no
     # vmcore found" with nothing pointing at the cause.
     try:
-        regen = run_ssh(vm.ip, regen_cmd, timeout=KDUMP_REGEN_TIMEOUT)
+        regen = run_ssh(vm.ssh_host, regen_cmd, timeout=KDUMP_REGEN_TIMEOUT)
     except Exception as e:  # noqa: BLE001 - best-effort step
         print(
             f"warning: initramfs regen on '{vm.name}' did not "
@@ -648,7 +655,7 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
     # which aborted `ltvm create` outright.  Allow more time and treat a
     # slow or failed reload as non-fatal.
     try:
-        run_ssh(vm.ip, reload_cmd, timeout=KDUMP_RELOAD_TIMEOUT)
+        run_ssh(vm.ssh_host, reload_cmd, timeout=KDUMP_RELOAD_TIMEOUT)
     except Exception as e:  # noqa: BLE001 - best-effort step
         print(f"warning: kdump reload on '{vm.name}' did not complete: {e}")
 
@@ -1033,9 +1040,10 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
         die(f"{name} already exists with a different OST PI layout")
     _warn_ignored_resource_flags(vm, args)
     if is_running(vm):
-        wait_for_ssh(vm.ip, SSH_TIMEOUT)
+        wait_for_ssh(vm.ssh_host, SSH_TIMEOUT)
         check_layout(vm)
-        register_ssh_name(vm.name, vm.ip)
+        if not vm.fork_ram:
+            register_ssh_name(vm.name, vm.ip)
         if args.json:
             print(
                 json.dumps(
@@ -1088,20 +1096,25 @@ def _create_addresses(
     name: str, nics: list[NicSpec], explicit_ip: str | None
 ) -> Iterator[tuple[list[str], list[str]]]:
     """Keep both address families reserved until the new .info is saved."""
-    if any(n.subnet or n.subnet6 for n in nics):
-        # Explicit pools share the existing lock and peer allocation state.
-        try:
+    try:
+        if any(n.subnet or n.subnet6 for n in nics):
             with alloc_vm_addresses(name, nics, explicit_ip) as addresses:
                 yield addresses
-        except ValueError as exc:
-            # This CLI boundary owns the allocation failure message.
-            die(str(exc))
-    else:
-        # Existing tests and callers retain the original allocator interface.
-        with alloc_ip(
-            name, count=1 + len(nics), explicit_ip=explicit_ip
-        ) as ips:
-            yield ips, [nic_ip6(address) for address in ips[1:]]
+        else:
+            private_nics = tuple(
+                idx
+                for idx, nic in enumerate(nics, 1)
+                if nic.type not in bridge_addresses.NIC_TYPES
+            )
+            with alloc_ip(
+                name,
+                count=1 + len(nics),
+                explicit_ip=explicit_ip,
+                **({"private_nics": private_nics} if private_nics else {}),
+            ) as ips:
+                yield ips, [nic_ip6(address) for address in ips[1:]]
+    except (bridge_addresses.AddressError, ValueError) as exc:
+        die(str(exc))
 
 
 def _allocate_and_persist_vm(
@@ -1127,17 +1140,34 @@ def _allocate_and_persist_vm(
     """
     name = args.name
     backend = whpx_create.backend_for(args)
+    fork_ram = os.environ.get("LTVM_FORK_SOURCE_RAM", "")
+    private = os.environ.get("LTVM_FORK_SOURCE_NODES")
+    fork_network = ""
+    fork_ip = "10.77.0.15"
+    if private:
+        source = json.loads(Path(private).read_text())
+        fork_ram = source["nodes"][name]["ram"]
+        fork_ip = source["nodes"][name]["ip"]
+        fork_network = source["network"]
     # Allocate IPs for the mgmt NIC + every extra --nic under a file
     # lock so that concurrent creates cannot race and claim the same
     # addresses.  The lock is held until vm.save() commits the .info
     # file, at which point the IPs are visible to peers.
-    with _create_addresses(
-        name,
-        extra_nic_types,
-        explicit_ip=getattr(args, "ip", None) or None,
-    ) as (ips, nic_ip6s):
-        ip = ips[0]
-        nic_ips = ips[1:]
+    with ExitStack() as stack:
+        if fork_ram:
+            stack.enter_context(_ip_alloc_lock())
+            ip = fork_ip
+            nic_ips: list[str] = []
+            nic_ip6s: list[str] = []
+        else:
+            ips, nic_ip6s = stack.enter_context(
+                _create_addresses(
+                    name,
+                    extra_nic_types,
+                    explicit_ip=getattr(args, "ip", None) or None,
+                )
+            )
+            ip, nic_ips = ips[0], ips[1:]
         # Re-check existence under the alloc_ip lock: the earlier check
         # at the top of the function is unsynchronized so two concurrent
         # `ltvm create <same name>` could both pass it.
@@ -1147,7 +1177,9 @@ def _allocate_and_persist_vm(
         vm = VMInfo(
             name=name,
             ip=ip,
-            tap=tap,
+            tap="" if fork_ram else tap,
+            fork_ram=fork_ram,
+            fork_network=fork_network,
             mac=mac,
             vcpus=args.vcpus,
             mem=args.mem,
@@ -1200,6 +1232,7 @@ def _allocate_and_persist_vm(
             disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
             ost_pi=getattr(args, "ost_pi", None) or "",
+            machine="" if backend else newest_machine(os_arts.arch),
             eth0_speed=getattr(args, "eth0_speed", None),
             backend=backend,
         )
@@ -2066,7 +2099,8 @@ def _rollback_launch_failure(vm: VMInfo) -> None:
             file=sys.stderr,
         )
     try:
-        unregister_ssh_name(vm.name)
+        if not vm.fork_ram:
+            unregister_ssh_name(vm.name)
     except Exception as e:
         print(
             f"  rollback: unregister_ssh_name failed: {e}",
@@ -2463,7 +2497,7 @@ GUEST_SYNC_TIMEOUT = 30
 def _sync_guest(vm: VMInfo) -> str:
     """Flush the guest's root filesystem; "" or why it could not."""
     try:
-        r = run_ssh(vm.ip, GUEST_SYNC_COMMAND, timeout=GUEST_SYNC_TIMEOUT)
+        r = run_ssh(vm.ssh_host, GUEST_SYNC_COMMAND, timeout=GUEST_SYNC_TIMEOUT)
     except subprocess.TimeoutExpired:
         return f"no answer in {GUEST_SYNC_TIMEOUT}s"
     except OSError as e:
@@ -2544,7 +2578,15 @@ def _destroy_vm_artifacts(name: str) -> None:
     if vm is not None and vm.disk_dir and vm.disk_dir_path != OVERLAYS:
         targets += _disk_dir_files(vm.disk_dir_path, name)
     targets += whpx_create.artifacts(vm, name)
-    for ext in ("qmp", "watch.qmp", "pid", "info", "log"):
+    for ext in (
+        "qmp",
+        "watch.qmp",
+        "pid",
+        "info",
+        "log",
+        "identity",
+        "hostkey",
+    ):
         targets.append(SOCKETS / f"{name}.{ext}")
     # The host's crash dumps go with the VM, as /var/crash in its disk did.
     host_dump.remove_all(name)
@@ -2562,6 +2604,8 @@ def _destroy_vm_artifacts(name: str) -> None:
             check=False,
             quiet=True,
         )
+    if vm is not None:
+        bridge_addresses.release(vm.info_path, bridge_addresses.vm_ips(vm))
     from . import mem_snapshot
 
     mem_snapshot.remove_scope(mem_snapshot.VM, name)
@@ -2617,6 +2661,7 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
         passthrough_rebinds: dict[str, str] = {}
+        private_network = False
         try:
             vm = VMInfo.load(name)
             _require_manageable(vm, "destroy")
@@ -2624,6 +2669,7 @@ def cmd_destroy(args: argparse.Namespace) -> None:
             # Capture before kill so we still know what to rebind even
             # if the QMP socket is gone or kill_qemu raises partway.
             passthrough_rebinds = dict(vm.passthrough_drivers)
+            private_network = bool(vm.fork_ram)
             kill_qemu(vm)
         except VMNotFound:
             pass
@@ -2654,7 +2700,8 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         try:
             _destroy_vm_artifacts(name)
         finally:
-            unregister_ssh_name(name)
+            if not private_network:
+                unregister_ssh_name(name)
         if existed:
             vm_claim.forget(name)
         # Match cmd_stop's "{name} not found" wording so a typo like
@@ -2707,7 +2754,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
         # test harness falls back to loopback files in /tmp.
         try:
             configure_test_disks(
-                vm.ip,
+                vm.ssh_host,
                 vm.mdt_disks,
                 vm.ost_disks,
                 disk_size_bytes=vm.disk_size,
@@ -2715,7 +2762,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
                 pi_vm=vm if vm.ost_pi else None,
             )
             if uses_own_lnet(vm):
-                configure_single_lnet(vm.ip, os_family=os_family)
+                configure_single_lnet(vm.ssh_host, os_family=os_family)
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             print(f"error: {e}", file=sys.stderr)
             sys.exit(EXIT_ERROR)
@@ -2727,7 +2774,7 @@ def cmd_llmount(args: argparse.Namespace) -> None:
         )
 
     try:
-        r = run_ssh(vm.ip, command, timeout=timeout, stream=sys.stdout)
+        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=sys.stdout)
     except subprocess.TimeoutExpired:
         print(f"error: timeout after {timeout}s", file=sys.stderr)
         sys.exit(EXIT_TIMEOUT)
@@ -2735,13 +2782,13 @@ def cmd_llmount(args: argparse.Namespace) -> None:
         from . import nvme_pi
 
         try:
-            print(nvme_pi.verify_mount(vm.ip, libdir))
+            print(nvme_pi.verify_mount(vm.ssh_host, libdir))
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             die(str(e))
     if not cleanup and r.returncode == 0:
         from .deploy import drop_page_cache
 
-        drop_page_cache({name: vm.ip})
+        drop_page_cache({name: vm.ssh_host})
     sys.exit(r.returncode)
 
 
@@ -3412,7 +3459,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     try:
         # Text mode streams, so a long command shows progress as it runs.
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             command,
             timeout=args.timeout,
             stream=None if use_json else sys.stdout,
@@ -3509,7 +3556,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     if vm.arch != "x86_64":
         _wait_crash_kernel(vm)
         try:
-            r = run_ssh(vm.ip, "echo c > /proc/sysrq-trigger", timeout=5)
+            r = run_ssh(vm.ssh_host, "echo c > /proc/sysrq-trigger", timeout=5)
         except subprocess.TimeoutExpired:
             pass  # panic in flight -- ssh dying is the happy path
         else:
@@ -3531,7 +3578,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     err = ""
     try:
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             "sysctl -w " + " ".join(f"{k}=1" for k in _NMI_SYSCTLS),
             timeout=10,
         )
@@ -3607,7 +3654,7 @@ def _vm_kernel_build_id(vm: VMInfo) -> str | None:
     """
     try:
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             "od -An -v -tx1 /sys/kernel/notes 2>/dev/null | tr -d ' \\n'",
             timeout=15,
         )
@@ -3668,7 +3715,7 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         # unusual (kernel usually dies before ssh returns) but still
         # valid; fall through to the wait-for-reboot loop.
         try:
-            r = run_ssh(vm.ip, "echo c > /proc/sysrq-trigger", timeout=5)
+            r = run_ssh(vm.ssh_host, "echo c > /proc/sysrq-trigger", timeout=5)
         except subprocess.TimeoutExpired:
             pass  # panic in flight; proceed to wait-for-reboot
         else:
@@ -3697,7 +3744,7 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         for i in range(args.wait):
             try:
                 # The loop retries; run_ssh's backoff would stall it.
-                r = run_ssh(vm.ip, "true", timeout=3, retry_connect=False)
+                r = run_ssh(vm.ssh_host, "true", timeout=3, retry_connect=False)
                 if r.returncode == 0:
                     print(f" up after {i + 5}s")
                     break
@@ -3755,7 +3802,7 @@ def _fetch_guest_vmcore(
     # Ubuntu kdump-tools format (/var/crash/<ts>/dump.<ts>)
     try:
         r = run_ssh(
-            vm.ip,
+            vm.ssh_host,
             "find /var/crash -maxdepth 3 -type f"
             r" \( -name 'vmcore' -o -name 'dump.*' \)"
             " -exec ls -dt {} + 2>/dev/null | head -1",
@@ -3779,7 +3826,7 @@ def _fetch_guest_vmcore(
     if not vmcore_path:
         return _handler_error(args, "no vmcore found in /var/crash/")
 
-    r = run_ssh(vm.ip, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
+    r = run_ssh(vm.ssh_host, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
     print(f"found: {r.stdout.strip()}")
 
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -3789,7 +3836,7 @@ def _fetch_guest_vmcore(
     try:
         r = run(
             sshpass_scp_argv(
-                f"root@{vm.ip}:{vmcore_path}",
+                f"root@{vm.ssh_host}:{vmcore_path}",
                 str(local_vmcore),
             ),
             capture_output=False,

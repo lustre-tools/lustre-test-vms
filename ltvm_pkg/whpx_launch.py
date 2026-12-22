@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (
+    bridge_addresses,
     disk_floor,
     disk_reserve,
     host_dump,
@@ -187,6 +188,10 @@ def _start(
 ) -> None:
     from .vm_commands import qmp_execute
 
+    try:
+        bridge_addresses.verify_start(vm)
+    except bridge_addresses.AddressError as exc:
+        qemu_run.die(str(exc))
     shm_endpoints = plan.shm_endpoints
     mtu = f",host_mtu={whpx.GUEST_MTU}"
     backend = "memory-backend-win32-shared"

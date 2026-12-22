@@ -193,10 +193,14 @@ class Machine:
     ) -> list[tuple[Path, int, list[Path]]]:
         root, data = self.root, self.data
         capacity = self.capacity
-        if capacity is not None and (
-            not alive
-            or disk_floor.allocated(set(roots or ())) > root
-            or disk_floor.allocated(set(datas or ())) > data
+        if (
+            capacity is not None
+            and self.base is None
+            and (
+                not alive
+                or disk_floor.allocated(set(roots or ())) > root
+                or disk_floor.allocated(set(datas or ())) > data
+            )
         ):
             return [
                 (self.root_dir, max(root, capacity.root), roots or []),
@@ -220,6 +224,10 @@ class Machine:
             ),
         ):
             if claims is not None and estimate is not None:
+                if self.base is not None and files:
+                    held = disk_floor.allocated(set(files))
+                    if held > grow:
+                        estimate = disk_floor.fork_growth(estimate, held)
                 claims.append(
                     disk_floor.DiskClaim(
                         self.name, path, estimate, limit, files

@@ -218,6 +218,16 @@ class TestSettings:
         err = capsys.readouterr().err
         assert "max_jobs" in err and "reserve" in err
 
+    def test_a_non_utf8_byte_warns_and_defaults(
+        self, monkeypatch, tmp_path: Path, capsys
+    ) -> None:
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 8)
+        monkeypatch.setattr(bb, "_warned", set())
+        self._conf(tmp_path, "", monkeypatch)
+        (tmp_path / "ltvm.conf").write_bytes(b"[build]\n# caf\xe9\n")
+        assert bb.settings().max_jobs == 8
+        assert "ignoring [build]" in capsys.readouterr().err
+
     def test_env_moves_the_slots(self, monkeypatch, tmp_path: Path) -> None:
         self._conf(tmp_path, "[build]\nslots = /srv/x\n", monkeypatch)
         monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "mine"))
@@ -473,6 +483,24 @@ class TestOomRetry:
         run, seen = self._runner([bb.OOM_EXIT])
         self._slot(1).run(["podman", "run", "img"], run)
         assert len(seen) == 1
+
+    @pytest.mark.parametrize(
+        ("kind", "option"),
+        [
+            ("lustre", "--jobs"),
+            ("zfs", "--jobs"),
+            ("kernel", "LTVM_KERNEL_JOBS"),
+            ("mofed", None),
+        ],
+    )
+    def test_advice_names_what_the_build_has(
+        self, kind: str, option: str | None
+    ) -> None:
+        """`ltvm build kernel` and `build mofed-kmods` have no --jobs."""
+        text = bb.Slot(kind, 8, 5120, True).out_of_memory()
+        assert "job_mb" in text and "max_jobs_per_build" in text
+        found = [o for o in ("--jobs", "LTVM_KERNEL_JOBS") if o in text]
+        assert found == ([option] if option else [])
 
     def test_lustre_build_retries(self, tmp_path: Path) -> None:
         from ltvm_pkg import lustre_build as lb
