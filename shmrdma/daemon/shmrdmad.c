@@ -2747,22 +2747,6 @@ static void ctrl_process(struct vdev *d)
 		vq_signal(q);
 }
 
-static int vq_map(struct vdev *d, struct vq *q)
-{
-	bool ok = q->num && !(q->desc_ua & 15) && !(q->avail_ua & 1) &&
-		  !(q->used_ua & 3);
-
-	q->desc = ok ? uaddr_hva(d, q->desc_ua, 16ull * q->num) : NULL;
-	q->avail = ok ? uaddr_hva(d, q->avail_ua, 6 + 2ull * q->num) : NULL;
-	q->used = ok ? uaddr_hva(d, q->used_ua, 6 + 8ull * q->num) : NULL;
-	if (q->desc && q->avail && q->used)
-		return 0;
-	q->desc = NULL;
-	q->avail = NULL;
-	q->used = NULL;
-	return -1;
-}
-
 static int start_workers(void)
 {
 	g_workers = calloc(g_nworkers, sizeof(*g_workers));
@@ -2972,6 +2956,8 @@ static void dev_resume(struct vdev *d)
 	ctrl_process(d);
 }
 
+static int vq_map(struct vdev *d, struct vq *q);
+
 /* closes every fd it is given */
 static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfds)
 {
@@ -3073,7 +3059,26 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 	return rc;
 }
 
+#endif /* !_WIN32 */
+
 /* a vring that cannot be mapped whole is left with no pointers at all */
+static int vq_map(struct vdev *d, struct vq *q)
+{
+	bool ok = q->num && !(q->desc_ua & 15) && !(q->avail_ua & 1) &&
+		  !(q->used_ua & 3);
+
+	q->desc = ok ? uaddr_hva(d, q->desc_ua, 16ull * q->num) : NULL;
+	q->avail = ok ? uaddr_hva(d, q->avail_ua, 6 + 2ull * q->num) : NULL;
+	q->used = ok ? uaddr_hva(d, q->used_ua, 6 + 8ull * q->num) : NULL;
+	if (q->desc && q->avail && q->used)
+		return 0;
+	q->desc = NULL;
+	q->avail = NULL;
+	q->used = NULL;
+	return -1;
+}
+
+#ifndef _WIN32
 
 static int handle_msg(struct vdev *d)
 {
