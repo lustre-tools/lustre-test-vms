@@ -986,9 +986,9 @@ A `--timewarp` queue forks its jobs too, from templates of its own
 forking off.
 
 A queue uses ordinary VMs on hosts that fail the capability check
-and for jobs whose VMs a fork cannot stand in for: failover pairs, ZFS,
-NVMe or protection information disks, extra NICs, IPv6 and a shared
-network. Any suite can fork, those that format, mount or reboot nodes
+and for jobs whose VMs a fork cannot stand in for: ZFS, NVMe or
+protection information disks, IPv6, a shared network and extra NICs
+other than those of a cluster on ltvm's own shmrdmad. Any suite can fork, those that format, mount or reboot nodes
 for themselves included. The queue explains the fallback once. `--dry-run` shows
 which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
 queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
@@ -1017,6 +1017,15 @@ its uptime starts there. The wall clock is then set to the host's
 before the job starts, to within about a second. Where Lustre has a
 `ping_interval` parameter, the step waits about 2 seconds for client
 pings, so the server does not evict them for the time they were saved.
+
+A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+(through `--cluster-create-opt`) forks too. Each fork gets a `shmrdmad`
+of its own, which ends with it, because all forks of a template have the
+same addresses. The daemon needs RAM it can share with the guests, so
+each node starts with a full copy of the template's RAM instead of a
+private mapping of it, and counts at its whole `--mem`. In the guest the
+private segment is eth1, which `--shmrdma` uses in place of eth0, and
+the extra NICs start at eth2.
 
 KSM merges the memory a fork has written, unless the queue was given
 `--no-ksm`. Pages it has not written stay shared with the template.

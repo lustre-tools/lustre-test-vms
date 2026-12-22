@@ -69,6 +69,7 @@ def link_of(vm: VMInfo, nic: str) -> Link:
     idx = int(nic[3:])
     if idx == 0:
         # The bridge carries eth0; only the RDMA device on it is ours.
+        # A cluster fork's is on eth1, which has the same address.
         return Link(
             vm.name, nic, vm.ip if vm.shmrdma else "", "", "", bool(vm.shmrdma)
         )
@@ -76,8 +77,9 @@ def link_of(vm: VMInfo, nic: str) -> Link:
     if idx not in extras:
         raise LinkError(f"{vm.name} has no {nic}")
     spec, mac = extras[idx]
-    ip = vm.nic_ips[idx - 1] if idx - 1 < len(vm.nic_ips) else ""
-    ip6 = vm.nic_ip6s[idx - 1] if idx - 1 < len(vm.nic_ip6s) else ""
+    n = idx - vm.first_extra_nic
+    ip = vm.nic_ips[n] if n < len(vm.nic_ips) else ""
+    ip6 = vm.nic_ip6s[n] if n < len(vm.nic_ip6s) else ""
     return Link(
         vm.name,
         nic,

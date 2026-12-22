@@ -1718,7 +1718,13 @@ class Queue:
         try:
             with contextlib.ExitStack() as stack:
                 link = (
-                    stack.enter_context(fork_net.network())
+                    stack.enter_context(
+                        fork_net.network(
+                            shared=suite_fork.shared_ram(
+                                self.ops.create_argv("template", shape)
+                            )
+                        )
+                    )
                     if cluster_job
                     else None
                 )
@@ -7751,7 +7757,9 @@ def unmerged(cfg: dict[str, Any], kind: str) -> bool:
         or []
     )
     return bool(
-        cfg.get("no_ksm") or set(opts) & {"--no-ksm", "--shmnet", "--shmrdma"}
+        cfg.get("no_ksm")
+        or "--no-ksm" in opts
+        or suite_fork.shared_ram(list(opts))
     )
 
 

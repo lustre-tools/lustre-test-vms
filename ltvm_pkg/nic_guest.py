@@ -94,7 +94,7 @@ def _members(body: str) -> dict[str, set[str]]:
 def _check_networks(vm: VMInfo, deadline: float | None = None) -> None:
     """Reject an old image or saved config that ignored explicit LNet names."""
     wanted: dict[str, set[str]] = {}
-    for index, nic in enumerate(vm.nics, start=1):
+    for index, nic, _tap, _mac in vm.extra_nics():
         if nic.net:
             wanted.setdefault(nic.net, set()).add(f"eth{index}")
     if not wanted:

@@ -884,13 +884,18 @@ class VMInfo:
         or it is a fork's, whose measured budget has no slack to share."""
         return self.shared_ram or self.no_ksm or bool(self.fork_ram)
 
+    @property
+    def first_extra_nic(self) -> int:
+        return 2 if self.fork_network else 1
+
     def extra_nics(self) -> list[tuple[int, NicSpec, str, str]]:
         """Return ``(index, nic, tap_name, mac)`` tuples for extra NICs.
 
         The mgmt NIC (index 0, eth0, type 'tcp', stored in ``self.tap`` /
         ``self.mac``) is *not* included -- that one is wired by the
         existing single-NIC path.  Extra NICs start at index 1, the
-        first entry of ``self.nics``.
+        first entry of ``self.nics``, or at 2 in a cluster fork, whose
+        eth1 is its private segment.
 
         TAP names use the ``-<idx>`` suffix (tap-<vm>-1, tap-<vm>-2, ...)
         so destroy/doctor can find them with a prefix match against the
@@ -898,14 +903,16 @@ class VMInfo:
         """
         from .vm_net import extra_mac_for_name, extra_tap_for_name
 
+        # A fork's devices keep the MACs its guest was saved with.
+        mac_name = self.fork_hostname or self.name
         return [
             (
                 idx,
                 nic,
                 extra_tap_for_name(self.name, idx),
-                extra_mac_for_name(self.name, idx),
+                extra_mac_for_name(mac_name, idx),
             )
-            for idx, nic in enumerate(self.nics, start=1)
+            for idx, nic in enumerate(self.nics, start=self.first_extra_nic)
         ]
 
     def save(self) -> None:

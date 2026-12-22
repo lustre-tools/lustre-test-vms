@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import errno
 import fcntl
 import functools
@@ -36,6 +37,7 @@ from . import (
     vm_state,
     whpx_state,
 )
+from .nic_spec import NicSpec
 from .vm_net import _ip_alloc_lock
 from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
 from .vm_state import _atomic_write as atomic_write
@@ -48,6 +50,7 @@ ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
+MFD_CLOEXEC = 1
 _CLOCK = """
 import sys
 import time
@@ -613,7 +616,13 @@ class Template:
         return cls(
             path,
             [
-                VMInfo(**{**vm, "backend_state": whpx_state.State()})
+                VMInfo(
+                    **{
+                        **vm,
+                        "backend_state": whpx_state.State(),
+                        "nics": [NicSpec(**n) for n in vm["nics"]],
+                    }
+                )
                 for vm in saved["sources"]
             ],
             budgets,
@@ -625,7 +634,7 @@ class Template:
     def measure_workers(self, vms: list[VMInfo]) -> None:
         for i, vm in enumerate(vms):
             held = mem_packing.pss_mb(vm.pid)
-            if held:
+            if held and not vm.shared_ram:
                 # The first measured worker is mounted and idle. Allow it
                 # to double its working set as the suite faults in pages.
                 vm.fork_mb = min(vm.mem, 2 * held)
@@ -695,7 +704,12 @@ class Template:
             _check_layout(source)
         with contextlib.ExitStack() as stack:
             cluster = self.cluster
-            link = stack.enter_context(fork_net.network()) if cluster else None
+            shared = any(src.shared_ram for src in self.sources)
+            link = (
+                stack.enter_context(fork_net.network(shared=shared))
+                if cluster
+                else None
+            )
             names = {
                 src.name: name + src.name.removeprefix(cluster.name)
                 if cluster
@@ -769,7 +783,16 @@ class Template:
                     else:
                         _overlay(disk, backing / _disk(i), "raw")
 
+            ram = {
+                vm.name: stack.enter_context(_shared_ram(vm))
+                for vm in vms
+                if vm.shared_ram
+            }
+
             def load(vm: VMInfo) -> None:
+                if vm.name in ram:
+                    # Once it was admitted, and before anything uses it.
+                    _copy_disk(Path(vm.fork_ram), ram[vm.name], reflink="never")
                 _ignore_shared(vm)
                 mem_snapshot_qmp.load_ram(
                     vm,
@@ -783,7 +806,7 @@ class Template:
                 _parallel(vms, overlays)
             with _timed(stages, "launch"):
                 qemu_run.launch_together(
-                    vms, wait_seconds=wait, incoming=True, waits=waits
+                    vms, wait_seconds=wait, incoming=True, waits=waits, ram=ram
                 )
             stages["launch"] -= sum(waits.values())
             with _timed(stages, "load"):
@@ -796,6 +819,22 @@ class Template:
             with _timed(stages, "identify"):
                 _parallel(vms, _identify)
             return vms
+
+
+@contextlib.contextmanager
+def _shared_ram(vm: VMInfo) -> Iterator[Path]:
+    """An empty memory file for *vm*'s RAM.  QEMU opens it by this path and
+    keeps it, so nothing is left behind when the VM ends."""
+    # Some Python builds have no os.memfd_create.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.memfd_create(f"ltvm-{vm.name}".encode(), MFD_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "memfd_create failed")
+    try:
+        os.ftruncate(fd, vm.mem << 20)
+        yield Path(f"/proc/{os.getpid()}/fd/{fd}")
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -849,8 +888,11 @@ def freeze(
         _parallel(vms, quiesce)
         check_cancelled()
         mem_snapshot_qmp.pause_all(vms)
+        # A fork with shared RAM has a copy of it that KSM cannot merge.
         budgets = [
-            min(
+            vm.mem
+            if vm.shared_ram
+            else min(
                 vm.mem, math.ceil((mem_packing.pss_mb(vm.pid) or vm.mem) * 1.25)
             )
             for vm in vms
