@@ -203,11 +203,10 @@ def settings() -> Settings:
     A malformed setting warns once and takes its default.
     """
     # No interpolation: a reserve is written "10%".
-    parser = configparser.ConfigParser(interpolation=None)
     site = site_config.path()
     try:
-        parser.read(site)
-    except (configparser.Error, UnicodeDecodeError) as e:
+        parser = site_config.load(interpolation=False)
+    except configparser.Error as e:
         _warn(f"ignoring [build] in {site}: {e}")
         parser = configparser.ConfigParser(interpolation=None)
 

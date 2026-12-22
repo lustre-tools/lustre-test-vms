@@ -63,11 +63,10 @@ def slow_cpus() -> dict[Path, tuple[str, str]]:
 
 def left_alone() -> bool:
     """Whether /etc/ltvm.conf says ``[host] cpufreq = leave``."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.get("host", "cpufreq", fallback="").strip() == "leave"
-    except (configparser.Error, UnicodeDecodeError):
+    except configparser.Error:
         return False
 
 

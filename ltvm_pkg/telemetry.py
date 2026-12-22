@@ -322,12 +322,10 @@ def _site_disabled() -> bool:
     parsed may hold an opt-out, so it counts as one.
     """
     site = _site_config()
-    parser = configparser.ConfigParser()
     try:
         if not stat.S_ISREG(site.stat().st_mode):
             return False
-        # Not parser.read(), which skips a file it cannot open.
-        parser.read_string(site.read_text())
+        parser = site_config.load(strict=True)
         return not all(
             parser.getboolean(name, "enabled", fallback=True)
             for name in parser.sections()
@@ -344,11 +342,10 @@ def _site_disabled() -> bool:
 def _site_settings() -> dict[str, str]:
     """The [telemetry] section of /etc/ltvm.conf, or nothing."""
     site = _site_config()
-    parser = configparser.ConfigParser()
     try:
         if not site.is_file():
             return {}
-        parser.read(site)
+        parser = site_config.load()
         if not parser.has_section("telemetry"):
             return {}
         return dict(parser["telemetry"])

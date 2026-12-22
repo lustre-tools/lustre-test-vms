@@ -65,9 +65,8 @@ def seconds(default: int) -> int:
         _warn(f"ignoring {ENV}={raw!r}: not a whole number of seconds >= 0")
 
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         raw = parser.get("build", "timeout", fallback="").strip()
     except configparser.Error as e:
         _warn(f"ignoring [build] in {site}: {e}")

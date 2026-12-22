@@ -216,10 +216,8 @@ _site_config_warned: set[str] = set()
 
 def _memory_overcommit() -> float:
     """/etc/ltvm.conf's ``[memory] overcommit``, or 1.0 if unset or bad."""
-    site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         ratio = parser.getfloat("memory", "overcommit", fallback=1.0)
     except (configparser.Error, ValueError) as e:
         problem = str(e)
@@ -262,9 +260,8 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
             total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
         ),
     )
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         value = parser.get("memory", "reserve", raw=True, fallback=None)
     except configparser.Error as e:
         _warn_site_config(str(e))
@@ -1805,9 +1802,8 @@ def vhost_net_setting() -> str:
     ``[network] vhost_net``, else auto."""
     value = os.environ.get("LTVM_VHOST_NET")
     if value is None:
-        parser = configparser.ConfigParser()
         try:
-            parser.read(site_config.path())
+            parser = site_config.load()
             value = parser.get("network", "vhost_net", fallback="auto")
         except configparser.Error as e:
             _warn_site_config(str(e))
@@ -2086,9 +2082,8 @@ HOST_CLOCKSOURCE = Path(
 def _host_setting(key: str, settings: tuple[str, ...]) -> str:
     """``[host] key`` from /etc/ltvm.conf: one of *settings*, the first
     when the file does not say or says something else."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         setting = parser.get("host", key, fallback=settings[0]).strip()
     except configparser.Error as e:
         _warn_host_setting(key, str(e))

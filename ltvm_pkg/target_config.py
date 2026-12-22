@@ -598,9 +598,8 @@ def local_target_dirs() -> list[Path]:
 
     layers: list[tuple[str, str]] = []
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         layers.append(
             (
                 parser.get("targets", "local", fallback="").strip(),
