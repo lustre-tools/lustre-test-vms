@@ -212,6 +212,13 @@ class TestAllocIp:
 
         monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
         assert bridge_addresses._answers("192.168.100.77")
+        # The VM's own entry from before it stopped is not a conflict.
+        vm = VMInfo(name="a", ip="192.168.100.77", mac="AA:FC:00:00:00:01")
+        own = bridge_addresses._own_macs(vm)
+        assert not bridge_addresses._answers(vm.ip, own)
+        assert bridge_addresses._answers(
+            vm.ip, frozenset({"aa:fc:00:00:00:02"})
+        )
 
     def test_shared_bridge_lease_survives_until_destroy(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
@@ -221,7 +228,7 @@ class TestAllocIp:
         monkeypatch.setattr(bridge_addresses, "HOST_STATE", shared)
         monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
         monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
-        monkeypatch.setattr(bridge_addresses, "_answers", lambda ip: False)
+        monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
 
         with vm_net.alloc_ip("alice", explicit_ip="192.168.100.77") as ips:
             alice = VMInfo(name="alice", ip=ips[0])
@@ -252,7 +259,7 @@ class TestAllocIp:
         monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
         monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
         monkeypatch.setattr(
-            bridge_addresses, "_answers", lambda ip: ip == occupied
+            bridge_addresses, "_answers", lambda ip, _own: ip == occupied
         )
         with vm_net.alloc_ip("alice") as ips:
             assert ips != [occupied]

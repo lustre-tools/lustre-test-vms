@@ -95,7 +95,15 @@ def _legacy_addresses(info: Path) -> set[str]:
     return addresses
 
 
-def _answers(address: str) -> bool:
+def _own_macs(vm: VMInfo) -> frozenset[str]:
+    macs = [vm.mac, *(mac for _i, _nic, _tap, mac in vm.extra_nics())]
+    return frozenset(mac.lower() for mac in macs if mac)
+
+
+def _answers(address: str, own: frozenset[str] = frozenset()) -> bool:
+    """Whether another machine holds *address*.  *own* is the MACs of the
+    VM about to start: the host's neighbor table still lists them as
+    reachable for up to a minute after its last QEMU stopped."""
     if arping := _arping():
         cmd = [arping, "-D", "-q", "-c", "1", "-w", "1", "-I", BRIDGE, address]
         reply = 1
@@ -124,6 +132,7 @@ def _answers(address: str) -> bool:
         )
         return any(
             entry.get("lladdr")
+            and entry["lladdr"].lower() not in own
             and {"REACHABLE", "PERMANENT"}.intersection(entry["state"])
             for entry in json.loads(neighbors.stdout)
         )
@@ -185,8 +194,14 @@ def _locked() -> Iterator[Path]:
 
 
 class Reservation:
-    def __init__(self, root: Path | None, info: Path):
+    def __init__(
+        self,
+        root: Path | None,
+        info: Path,
+        own: frozenset[str] = frozenset(),
+    ):
         self.root = root
+        self.own = own
         self.info = info
         self.active = _legacy_addresses(info) if root is not None else set()
         self.created: list[Path] = []
@@ -219,7 +234,7 @@ class Reservation:
                 return False
             else:
                 return False
-        if address in self.active or _answers(address):
+        if address in self.active or _answers(address, self.own):
             return False
         if owner is None:
             lease.symlink_to(self.info)
@@ -228,12 +243,14 @@ class Reservation:
 
 
 @contextmanager
-def reserve(info: Path) -> Iterator[Reservation]:
+def reserve(
+    info: Path, own: frozenset[str] = frozenset()
+) -> Iterator[Reservation]:
     if not enabled():
         yield Reservation(None, info)
         return
     with _locked() as root:
-        reservation = Reservation(root, info.resolve())
+        reservation = Reservation(root, info.resolve(), own)
         try:
             yield reservation
         finally:
@@ -265,7 +282,7 @@ def release(info: Path, addresses: list[str]) -> None:
 def verify_start(vm: VMInfo) -> None:
     addresses = vm_ips(vm)
     if addresses:
-        with reserve(vm.info_path) as bridge:
+        with reserve(vm.info_path, _own_macs(vm)) as bridge:
             for address in addresses:
                 if address and not bridge.take(address):
                     raise AddressError(
