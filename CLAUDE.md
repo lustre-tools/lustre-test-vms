@@ -1034,12 +1034,12 @@ io-error state.  `tests/conftest.py` gives `disk_floor._statvfs` a
 petabyte free.  Admission is host wide
 ([ltvm_pkg/disk_reserve.py](ltvm_pkg/disk_reserve.py)): under one flock
 (`disk-admit.lock` in the queue registry) each admitter subtracts every
-live reservation on the host, each queue's and each create's, then
-writes its own (a `d-*.json` it holds locked while it lives).  `cluster
-create` reserves the whole cluster before any node, so each node's
-create finds its VM reserved and adds nothing.  A reservation outlives
-its owner while one of its VMs runs, and is removed once none of its
-VMs exist.  What a VM's files hold is subtracted from its reservation,
+live reservation on the filesystems its own disks go on, each queue's
+and each create's, then writes its own (a `d-*.json` it holds locked
+while it lives).  `cluster create` reserves the whole cluster before any
+node, so each node's create finds its VM reserved and adds nothing.  A
+reservation outlives its owner while one of its VMs runs, and is removed
+once none of its VMs exist.  What a VM's files hold is subtracted from its reservation,
 and a file or VM listed twice counts once.
 
 **Disks:** `--disk-size` sizes the MDT/OST scratch disks; `--root-size`
@@ -2775,7 +2775,8 @@ published as free at once (`DiskWatch.unreserve`).  A bisect round
 whose jobs all finished during a 4 minute disk wait used to make,
 deploy and destroy the second VM anyway.  The room is the host's:
 `admit` holds the host lock (`disk_reserve`), counts every other
-queue's and create's reservation, and publishes the queue's counted
+queue's and create's reservation on the filesystems the new machine
+uses, and publishes the queue's counted
 machines as its own; the tick refreshes it.  The floor is `--disk-floor`,
 else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
 assumes where the VM dir is.  The watcher's thread looks every 10 s

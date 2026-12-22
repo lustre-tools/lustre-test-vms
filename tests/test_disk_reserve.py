@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -547,6 +548,88 @@ class TestNoDoubleCount:
         finally:
             a.release()
             b.release()
+
+
+class TestOtherFilesystems:
+    """overlays/ has room; the disk another VM's --disk-dir is on is
+    full."""
+
+    @pytest.fixture
+    def dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[Path, Path]:
+        overlays, hdd = tmp_path / "overlays", tmp_path / "hdd"
+        overlays.mkdir()
+        hdd.mkdir()
+        monkeypatch.setattr(qd, "overlays_dir", lambda: overlays)
+
+        def device(path: Path) -> int:
+            return 2 if hdd in (path, *path.parents) else 1
+
+        monkeypatch.setattr(qd, "device_of", device)
+        monkeypatch.setattr(qd, "room", partial(qd.room, device=device))
+        return overlays, hdd
+
+    @staticmethod
+    def _free(hdd: Path) -> Any:
+        return lambda path: _statvfs(10 * G if path == str(hdd) else 40 * G)(
+            path
+        )
+
+    def test_a_create_checks_only_the_disks_it_uses(
+        self, dirs: tuple[Path, Path], rdir: Path
+    ) -> None:
+        overlays, hdd = dirs
+        st = self._free(hdd)
+        other = dr.Reservation(rdir, "other")
+        try:
+            other.set([dr.Machine("big", ("big",), overlays, G, hdd, 30 * G)])
+            short = qd.create_shortfall(
+                15 * G, hdd, 3 * G, G, st, nodes=["on-hdd"]
+            )
+            assert short is not None and str(hdd) in short
+            assert (
+                qd.create_shortfall(
+                    15 * G, overlays, 3 * G, G, st, nodes=["elsewhere"]
+                )
+                is None
+            )
+        finally:
+            other.release()
+
+    def test_a_queue_waits_only_for_the_disks_a_machine_uses(
+        self, tmp_path: Path, dirs: tuple[Path, Path], rdir: Path
+    ) -> None:
+        overlays, hdd = dirs
+        q = _queue(
+            tmp_path,
+            [],
+            HookOps({}),
+            cluster_create_opts=[f"--disk-dir={hdd}"],
+        )
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        assert q.disk.admit("tt-q1", "single").ok
+        held = q.disk.admit("tt-q-cl1", "cluster")
+        assert not held.ok and str(hdd) in held.reason
+        q.disk.tick()
+        assert q.disk.low
+        q.disk.stop()
+
+    def test_another_vms_full_disk_is_not_the_queues(
+        self, tmp_path: Path, dirs: tuple[Path, Path], rdir: Path
+    ) -> None:
+        overlays, hdd = dirs
+        q = _queue(tmp_path, [], HookOps({}))
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        other = dr.Reservation(rdir, "other")
+        try:
+            other.set([dr.Machine("big", ("big",), overlays, G, hdd, 30 * G)])
+            assert q.disk.admit("tt-q1", "single").ok
+            q.disk.tick()
+            assert not q.disk.low
+        finally:
+            other.release()
+            q.disk.stop()
 
 
 class TestCluster:
