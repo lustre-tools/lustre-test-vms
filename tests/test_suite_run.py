@@ -218,11 +218,62 @@ class TestRunScript:
         )
         first = (tmp_path / "out").read_text().splitlines()[0]
         assert first == (
+            f". {d}/exports.sh names {d}/exports.names; "
             f"setup_if_needed; . {d}/state.sh {d}/state.start; "
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi; "
             f". {d}/drop-cache.sh {d}/drop-cache; exit 0"
         )
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+
+    def test_a_run_on_a_kept_mount_inherits_what_setup_exported(
+        self, tmp_path: Path
+    ) -> None:
+        # conf-sanity 71a raced differently on a fork: with ost2_FSTRIM
+        # unset, the first start of ost2 trims it.
+        (tmp_path / "h").write_text(
+            suite_run.MOUNT_EXPORTS_HOOK.replace(
+                suite_run.MOUNT_EXPORTS, str(tmp_path / "saved")
+            )
+        )
+        setup = (
+            "set -e; export OLD=1 HOST=template; . ./h names n; "
+            "export ost1_FSTRIM=yes mds1_opt='-o a,b  c' EMPTY= HOST=x\n"
+            "export LINES2=$'a\\nb' svc=setup; declare -ax ARR=(1 2)\n"
+            ". ./h save n"
+        )
+        run = (
+            "set -e; export svc=own; plain=1; . ./h load; "
+            "bash -c 'for v in OLD HOST ost1_FSTRIM mds1_opt EMPTY LINES2 "
+            'svc ARR ltvm_name; do printf "%s=%q\\n" $v "${!v-unset}"; '
+            "done'"
+        )
+        env = {"PATH": "/usr/bin:/bin"}
+        subprocess.run(["bash", "-c", setup], cwd=tmp_path, env=env, check=True)
+        out = subprocess.run(
+            ["bash", "-c", run],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        assert out == [
+            "OLD=unset",
+            "HOST=unset",
+            "ost1_FSTRIM=yes",
+            r"mds1_opt=-o\ a\,b\ \ c",
+            "EMPTY=''",
+            r"LINES2=$'a\nb'",
+            "svc=own",
+            "ARR=unset",
+            "ltvm_name=unset",
+        ]
+
+    def test_a_mount_without_its_exports_is_not_reused(self) -> None:
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", reuse=True)
+        assert f"[[ -r {suite_run.MOUNT_EXPORTS} ]]" in s
 
     def test_fork_reuses_the_checked_mount(self) -> None:
         exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
@@ -426,8 +477,16 @@ class TestRunScript:
             "facet_device_alias() { echo $1; }\n"
             "facet_device() { echo /dev/raw-$1; }\n"
         )
+        exports = tmp_path / "exports"
+        exports.touch()
         r = subprocess.run(
-            ["bash", "-c", suite_run.REUSE_CHECK],
+            [
+                "bash",
+                "-c",
+                suite_run.REUSE_CHECK.replace(
+                    suite_run.MOUNT_EXPORTS, str(exports)
+                ),
+            ],
             cwd=tmp_path,
             capture_output=True,
             text=True,

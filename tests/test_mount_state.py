@@ -136,7 +136,10 @@ class TestGuest:
         d = suite_run.run_dir("R")
         assert (tmp_path / "out").read_text().splitlines() == [
             "init_test_env",
+            f". {d}/exports.sh names {d}/exports.names; "
             f"setup_if_needed; . {d}/state.sh {d}/{ms.START}; "
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi; "
             f". {d}/drop-cache.sh {d}/drop-cache",
             "run_suites",
             "if [[ $RC -eq 0 ]]; then",

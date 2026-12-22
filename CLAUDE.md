@@ -2499,6 +2499,10 @@ Jobs of every suite share a template when their shape, mount environment
 and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the
 template's mount is auster's own, made before any suite runs, and the
 suite's setup, `MOUNT_2` and SLOW come from the forked job.
+A run on a forked or kept mount also gets the variables auster's setup
+exported when it mounted (`suite_run.MOUNT_EXPORTS`), since a suite
+inherits them: without `ost2_FSTRIM` its first start of ost2 trims it,
+which hid a race in conf-sanity 71a.
 
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own

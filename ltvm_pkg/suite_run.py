@@ -273,16 +273,24 @@ def short_timeouts_run(dest: Path) -> bool:
         return False
 
 
+# Where the run that mounted Lustre leaves what its setup exported.  On
+# tmpfs, so that it goes with the mount when the node reboots.
+MOUNT_EXPORTS = "/run/ltvm-mount-exports"
+
 # Run in the guest before a suite that reuses the Lustre an earlier run of
 # it left mounted.  It fails unless the client is mounted and every
 # target answers, and prints the exports auster's own setup would have
 # left (export_dm_dev): each ldiskfs target's device is the dm-flakey
 # mapper it is mounted through, not the raw disk, which tests that read
 # the device behind Lustre's back need (sanity 39r).
-REUSE_CHECK = r"""
+REUSE_CHECK = (
+    r"""
 . ./test-framework.sh
 init_test_env >&2
 is_mounted $MOUNT || { echo "$MOUNT is not mounted" >&2; exit 1; }
+"""
+    + f'[[ -r {MOUNT_EXPORTS} ]] || {{ echo "no {MOUNT_EXPORTS}" >&2; exit 1; }}'
+    + r"""
 $LFS check servers >&2 || exit 1
 # start() names the raw device as a combined MGS's failover device
 combined_mgs_mds && mgs= || mgs=mgs
@@ -298,6 +306,37 @@ for facet in $(get_facets MDS OST | tr , ' ') $mgs; do
 		echo "export ${failover}_saved=$raw ${failover}=$dm"
 done
 exit 0
+"""
+)
+
+
+# Sourced by the run's copy of auster around setup_if_needed.  Setup
+# exports variables the suite inherits (ost1_FSTRIM, mds1_svc, mgs_dev),
+# but only when it mounts, so a run on a kept or forked mount would go
+# without them.  $1 is names (before setup), save (after a setup that
+# mounted) or load (after one that found Lustre mounted), $2 the file of
+# names.  load leaves what the run has set itself.  auster runs set -e.
+MOUNT_EXPORTS_HOOK = rf"""case $1 in
+names)
+	compgen -e > $2 || true
+	;;
+save)
+	for ltvm_name in $(compgen -e | grep -Fvx -f $2 || true); do
+		# an array does not reach a child process
+		[[ $(declare -p $ltvm_name) == "declare -"*([!\ ])[aA]* ]] ||
+			printf 'export %s=%q\n' $ltvm_name "${{!ltvm_name}}"
+	done > {MOUNT_EXPORTS}
+	;;
+load)
+	while IFS= read -r ltvm_line; do
+		ltvm_name=${{ltvm_line#export }}
+		ltvm_name=${{ltvm_name%%=*}}
+		[[ $(declare -p $ltvm_name 2>/dev/null) == "declare -"*([!\ ])x* ]] ||
+			eval "$ltvm_line"
+	done < {MOUNT_EXPORTS}
+	;;
+esac
+unset ltvm_name ltvm_line
 """
 
 
@@ -520,11 +559,23 @@ def run_script(
         DROP_CACHE_HOOK.rstrip("\n"),
         "LTVM_DROP",
     ]
+    before_setup = ""
+    if keep_mounted or reuse or fork_mount is not None:
+        lines += [
+            f"cat > {d}/exports.sh <<'LTVM_EXPORTS'",
+            MOUNT_EXPORTS_HOOK.rstrip("\n"),
+            "LTVM_EXPORTS",
+        ]
+        before_setup = f". {d}/exports.sh names {d}/exports.names; "
+        setup_hooks.append(
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi"
+        )
     setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
     if mount_only:
         setup_hooks.append("exit 0")
     lines.append(
-        "sed -E -e 's|^setup_if_needed[[:space:]]*$|&; "
+        f"sed -E -e 's|^setup_if_needed[[:space:]]*$|{before_setup}&; "
         + "; ".join(setup_hooks)
         + f"|'{cleanup_hook} auster > {d}/auster"
     )
