@@ -2745,7 +2745,8 @@ published as free at once (`DiskWatch.unreserve`).  A bisect round
 whose jobs all finished during a 4 minute disk wait used to make,
 deploy and destroy the second VM anyway.  The room is the host's:
 `admit` holds the host lock (`disk_reserve`), counts every other
-queue's and create's reservation, and publishes the queue's counted
+queue's and create's reservation on the filesystems the new machine
+uses, and publishes the queue's counted
 machines as its own; the tick refreshes it.  The floor is `--disk-floor`,
 else `[storage] vm_free_floor` in /etc/ltvm.conf, else 15G; nothing
 assumes where the VM dir is.  The watcher's thread looks every 10 s

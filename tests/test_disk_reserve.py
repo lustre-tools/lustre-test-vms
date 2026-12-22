@@ -597,6 +597,40 @@ class TestOtherFilesystems:
         finally:
             other.release()
 
+    def test_a_queue_waits_only_for_the_disks_a_machine_uses(
+        self, tmp_path: Path, dirs: tuple[Path, Path], rdir: Path
+    ) -> None:
+        overlays, hdd = dirs
+        q = _queue(
+            tmp_path,
+            [],
+            HookOps({}),
+            cluster_create_opts=[f"--disk-dir={hdd}"],
+        )
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        assert q.disk.admit("tt-q1", "single").ok
+        held = q.disk.admit("tt-q-cl1", "cluster")
+        assert not held.ok and str(hdd) in held.reason
+        q.disk.tick()
+        assert q.disk.low
+        q.disk.stop()
+
+    def test_another_vms_full_disk_is_not_the_queues(
+        self, tmp_path: Path, dirs: tuple[Path, Path], rdir: Path
+    ) -> None:
+        overlays, hdd = dirs
+        q = _queue(tmp_path, [], HookOps({}))
+        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        other = dr.Reservation(rdir, "other")
+        try:
+            other.set([dr.Machine("big", ("big",), overlays, G, hdd, 30 * G)])
+            assert q.disk.admit("tt-q1", "single").ok
+            q.disk.tick()
+            assert not q.disk.low
+        finally:
+            other.release()
+            q.disk.stop()
+
 
 class TestCluster:
     def test_admitted_as_a_unit(self, tmp_path: Path, rdir: Path) -> None:

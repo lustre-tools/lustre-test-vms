@@ -5264,15 +5264,15 @@ class DiskWatch:
             skip=self.reservation.path if self.reservation else None,
             seen_nodes=mine,
         )
-        running += other.running
-        evicting.update(other.evicting)
-        claims += other.claims
+        # A new machine waits only for the filesystems it uses.
+        watch = [] if candidates else self._watched()
+        other.running = running + other.running
+        other.claims = claims + other.claims
+        other.evicting |= evicting
+        other.keep_only([*watch, *(p for m in candidates for p in m.paths())])
+        running, claims = other.running, other.claims
+        evicting = other.evicting
         bases.update(other.bases)
-        watch = [self.root_dir, *self.data_dirs.values()]
-        if q.cfg.get("snapshots"):
-            from .mem_snapshot import root as snapshot_root
-
-            watch.append(snapshot_root())
         guard = (
             DISK_GUARD
             if self.floor
@@ -5296,6 +5296,15 @@ class DiskWatch:
         room.evicting = evicting
         room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
         return room
+
+    def _watched(self) -> list[Path]:
+        """Every directory the queue's machines can write in."""
+        paths = [self.root_dir, *self.data_dirs.values()]
+        if self.q.cfg.get("snapshots"):
+            from .mem_snapshot import root as snapshot_root
+
+            paths.append(snapshot_root())
+        return paths
 
     def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
         """Where machine *name*'s memory snapshot goes and the most it
