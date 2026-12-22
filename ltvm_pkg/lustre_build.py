@@ -1933,7 +1933,9 @@ def _build_in_container(
         # Remove stale .ko files from any previous build before
         # reconfiguring.  distclean only cleans dirs the current
         # Makefile knows about, so server .ko files survive a
-        # client-only reconfigure (and vice versa).
+        # client-only reconfigure (and vice versa).  .module-common.o
+        # holds the vermagic, and make keeps one newer than the next
+        # kernel's headers.
         #
         # Excluding .ltvm-staging is load-bearing: staging lives INSIDE
         # the Lustre tree, one directory per (target, arch, kernel), and
@@ -1946,8 +1948,9 @@ def _build_in_container(
         # -not -path rather than -prune: -delete turns on -depth, which
         # makes -prune a no-op.
         script_parts.append(
-            "find . -name '*.ko' -not -path './.ltvm-staging/*' "
-            "-delete 2>/dev/null || true"
+            "find . \\( -name '*.ko' -o -name '.module-common.o'"
+            " -o -name '..module-common.o.cmd' \\)"
+            " -not -path './.ltvm-staging/*' -delete 2>/dev/null || true"
         )
         # Remove configure residue that poisons re-runs: conftest dirs/files
         # and the parallel kconftest/lpb directories.  confdefs.h joins
