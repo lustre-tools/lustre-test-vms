@@ -35,15 +35,11 @@ BUILD=/build/kernel-src
 # shellcheck disable=SC1091
 source /input/staging/cross-compile-env.sh
 source /input/staging/kernel-config-overlay.sh
+source /input/staging/kernel-build-common.sh
 
-echo "=== kernel-build-inner-upstream.sh ==="
-echo "    Jobs: ${JOBS}"
-echo "    Target arch: ${TARGET_ARCH}"
-echo "    Upstream version: ${KERNEL_VERSION}"
-echo "    Tarball: ${KERNEL_TARBALL}"
-if [[ "$CROSSING" == "1" ]]; then
-	echo "    Cross-compiling: ${HOST_ARCH} -> ${TARGET_ARCH}"
-fi
+print_build_header kernel-build-inner-upstream.sh \
+	"Upstream version: ${KERNEL_VERSION}" \
+	"Tarball: ${KERNEL_TARBALL}"
 
 cross_ensure_toolchain
 
@@ -81,18 +77,9 @@ echo "    Source dir: $BUILD"
 echo "--- Configuring (defconfig + ltvm fragment)..."
 make "${MAKE_ARCH_FLAGS[@]}" defconfig 2>&1 | tail -3
 
-# Cross-built aarch64: defconfig turns on thousands of drivers that a
-# QEMU virt guest has no use for and that are the usual source of
-# cross-build breakage.  Same trim as the deb path.
-if [[ "$TARGET_ARCH" == "aarch64" && "$HOST_ARCH" != "aarch64" ]]; then
-	echo "    Trimming config for QEMU virt (cross-compile)..."
-	for opt in DRM SOUND MEDIA_SUPPORT WLAN WIRELESS NFC CAN BT \
-			INFINIBAND USB_GADGET PCI_ENDPOINT CORESIGHT \
-			HWTRACING MTD SPI I2C GPIO_SYSFS HWMON \
-			REGULATOR MFD_CORE IIO; do
-		scripts/config --disable "$opt"
-	done
-fi
+trim_config_for_virt DRM SOUND MEDIA_SUPPORT WLAN WIRELESS NFC CAN BT \
+	INFINIBAND USB_GADGET PCI_ENDPOINT CORESIGHT HWTRACING MTD SPI \
+	I2C GPIO_SYSFS HWMON REGULATOR MFD_CORE IIO
 
 # Rust is off in defconfig and the build containers ship no rustc or
 # bindgen; say so rather than let a fragment silently turn it on.
@@ -100,34 +87,15 @@ scripts/config --disable RUST || true
 
 overlay_apply
 
-if [[ -f scripts/kconfig/merge_config.sh ]]; then
-	KCONFIG_CONFIG=.config \
-		./scripts/kconfig/merge_config.sh \
-		-m .config /input/staging/config.fragment 2>&1 | tail -5
-else
-	cat /input/staging/config.fragment >> .config
-fi
+merge_config_fragment
 
 # merge_config is advisory: olddefconfig can still drop a symbol whose
 # dependencies are unmet.  Force each fragment line in, then verify
 # after olddefconfig and report what did not survive.
 echo "--- Force-applying config fragment overrides..."
-while IFS= read -r line; do
-	[[ "$line" =~ ^# ]] && continue
-	[[ -z "$line" ]] && continue
-	key="${line%%=*}"
-	if grep -q "^${key}=" .config; then
-		sed -i "s|^${key}=.*|${line}|" .config
-	elif grep -q "^# ${key} is not set" .config; then
-		sed -i "s|^# ${key} is not set|${line}|" .config
-	else
-		echo "${line}" >> .config
-	fi
-done < /input/staging/config.fragment
+force_config_fragment /input/staging/config.fragment
 
-echo "--- Running olddefconfig..."
-make "${MAKE_ARCH_FLAGS[@]}" olddefconfig 2>&1 | tail -3
-overlay_report
+run_olddefconfig
 
 echo "--- Verifying config overrides..."
 unmet=0
@@ -160,65 +128,12 @@ done
 # 3. Build
 # ------------------------------------------------------------------
 
-echo "=== Building ${MAKE_TARGETS} (j${JOBS}) ==="
-make "${MAKE_ARCH_FLAGS[@]}" -j"$JOBS" $MAKE_TARGETS 2>&1
-
-# Save vmlinux/vmlinuz before 'make modules', which can re-link vmlinux
-# and change its build-id out from under the vmlinuz just produced --
-# crash/drgn then pair a vmcore with a vmlinux that never booted.
-echo "--- Installing outputs to /output/..."
-cp vmlinux /output/vmlinux
-cp "$KERNEL_IMAGE" /output/vmlinuz
-
-echo "=== Building modules (j${JOBS}) ==="
-make "${MAKE_ARCH_FLAGS[@]}" -j"$JOBS" modules 2>&1
-
-echo "--- Running modules_prepare..."
-make "${MAKE_ARCH_FLAGS[@]}" modules_prepare 2>&1 | tail -3
-
-# ------------------------------------------------------------------
-# 4. Install
-# ------------------------------------------------------------------
-
-KVER=$(make "${MAKE_ARCH_FLAGS[@]}" -s kernelrelease)
-echo "    Kernel version: $KVER"
-
-BUILD_TREE=/output/build-tree
-rm -rf "$BUILD_TREE"
-mkdir -p "$BUILD_TREE"
-
-echo "--- Populating build tree (full source)..."
-rsync -a \
-	--exclude='*.o' \
-	--exclude='*.ko' \
-	--exclude='*.cmd' \
-	--exclude='.tmp_*' \
-	--exclude='vmlinux' \
-	--exclude='vmlinuz' \
-	--exclude='bzImage' \
-	--exclude='*.a' \
-	./ "$BUILD_TREE/"
-
-cp Module.symvers "$BUILD_TREE/"
-cp .config "$BUILD_TREE/"
-# The Lustre build mounts the vmlinux here, for its modules' BTF.
-ln -sfn /vmlinux "$BUILD_TREE/vmlinux"
-[[ -d scripts ]] && rsync -a scripts/ "$BUILD_TREE/scripts/"
-[[ -d tools/objtool ]] && rsync -a tools/objtool/ "$BUILD_TREE/tools/objtool/"
-echo "$KVER" > "$BUILD_TREE/kernel-version"
-
-echo "--- Installing modules..."
-MODULES_DIR=/output/modules
-rm -rf "$MODULES_DIR"
-make "${MAKE_ARCH_FLAGS[@]}" INSTALL_MOD_PATH="$MODULES_DIR" \
-	INSTALL_MOD_STRIP=1 \
-	CONFIG_MODULE_SIG_ALL= \
-	modules_install 2>&1 | tail -5
-# build/source symlinks point inside the container; they break scp -r
-# when the modules tree is copied to a VM.
-find "$MODULES_DIR" -maxdepth 3 \( -name build -o -name source \) \
-	-type l -exec rm -f {} +
-echo "    Modules: $(du -sh "$MODULES_DIR" | cut -f1)"
+build_image
+install_image
+build_modules
+prepare_modules
+populate_build_tree
+install_modules
 
 echo "=== Kernel build complete ==="
 echo "    version:    $KVER (upstream $KERNEL_VERSION)"

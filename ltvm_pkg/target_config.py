@@ -1480,7 +1480,11 @@ class TargetConfig:
             if common_frag.exists():
                 h.label("common/kernel-config.fragment")
                 h.update(common_frag.read_bytes())
-            for name in ("kernel-config.overlay", "kernel-config-overlay.sh"):
+            for name in (
+                "kernel-config.overlay",
+                "kernel-config-overlay.sh",
+                "kernel-build-common.sh",
+            ):
                 path = TARGETS_DIR / "common" / name
                 if path.exists():
                     h.label(f"common/{name}")
