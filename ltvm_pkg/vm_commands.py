@@ -3631,7 +3631,8 @@ def _vm_kernel_build_id(vm: VMInfo) -> str | None:
 # ── crash-collect ────────────────────────────────────────
 
 
-# How long `crash-collect --trigger` waits for the host to write a dump.
+# How long `crash-collect --trigger` waits for a dump to be written, by the
+# host or by the guest's kdump.
 HOST_DUMP_WAIT = 600
 
 
@@ -3687,13 +3688,17 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
             print("waiting for reboot...", end="", flush=True)
         else:
             print("waiting for kdump + reboot...", end="", flush=True)
+        wait = args.wait
+        if wait is None:
+            wait = 120 if host else HOST_DUMP_WAIT
+        began = time.monotonic()
         time.sleep(5)
-        for i in range(args.wait):
+        while time.monotonic() - began < wait + 5:
             try:
                 # The loop retries; run_ssh's backoff would stall it.
                 r = run_ssh(vm.ssh_host, "true", timeout=3, retry_connect=False)
                 if r.returncode == 0:
-                    print(f" up after {i + 5}s")
+                    print(f" up after {time.monotonic() - began:.0f}s")
                     break
             except subprocess.TimeoutExpired:
                 pass
@@ -3702,7 +3707,9 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
         else:
             return _handler_error(
                 args,
-                f"\nVM '{args.name}' did not come back after {args.wait + 5}s",
+                f"\nVM '{args.name}' did not come back after {wait + 5}s; "
+                "once it does, collect the dump with `ltvm vm crash-collect "
+                f"{args.name}`, without --trigger",
                 EXIT_TIMEOUT,
             )
 

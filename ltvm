@@ -2437,8 +2437,10 @@ def build_parser() -> argparse.ArgumentParser:
     vccp.add_argument(
         "--wait",
         type=int,
-        default=120,
-        help="Seconds to wait for VM to come back (default: 120)",
+        default=None,
+        help="Seconds to wait for the VM to come back after --trigger "
+        "(default: 120, or 600 when the guest writes the dump itself, with "
+        "kdump, before it reboots)",
     )
     vccp.add_argument(
         "--mod-dir",
