@@ -2979,6 +2979,15 @@ class TestKeptBlocks:
         assert body.count(deploy.OST_COUNT_BEGIN) == 1
         assert body.count(deploy.FSTYPE_BEGIN) == 1
 
+    def test_a_failed_read_does_not_lose_them(self) -> None:
+        """Taken as no blocks, a deploy would go on and drop them."""
+        r = subprocess.CompletedProcess([], 255, "", "No route to host")
+        with (
+            patch("ltvm_pkg.deploy.run_ssh", return_value=r),
+            pytest.raises(RuntimeError, match="No route to host"),
+        ):
+            deploy.read_kept_blocks(self.IP)
+
     def test_what_the_deploy_set_is_not_put_back(
         self, sandbox: _Sandbox
     ) -> None:
