@@ -3848,9 +3848,11 @@ Admission runs under `.admit` in the same directory.  A directory this
 user cannot use falls back, with a warning, to a per-user one in the
 cache dir.  A build registers as waiting, waits `SETTLE_SECONDS` so
 builds started together see each other, then asks `plan` for jobs: its
-fair share of `[build] max_jobs` (default the usable CPUs) among the
-builds running and waiting, at least `min_jobs` (4), at most
-`max_jobs_per_build` (default all) and the jobs free; and memory, where
+fair share of `[build] max_jobs` (default the usable CPUs, or in a slot
+`build release` pins, all its slots' CPUs together, which it passes in
+`LTVM_BUILD_RUN_CPUS`) among the builds running and waiting, at least
+`min_jobs` (4), at most `max_jobs_per_build` (default `max_jobs` when
+that is set, else the usable CPUs) and the jobs free; and memory, where
 MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
 N%) less the charges of the running builds must hold `base +
 jobs * job_mb` (`job_mb` 512; base 1 GiB, 3 GiB for a kernel).  Running

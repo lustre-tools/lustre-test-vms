@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 
 from . import artifact_lock, target_config
+from .build_budget import RUN_CPUS_ENV
 
 GIB = 1024**3
 # Measured on the #60 rebuild: about 5.4 GiB of artifacts per build,
@@ -930,7 +931,11 @@ class Runner:
         cpus = self.cpus[slot]
         if cpus is not None:
             cmd = ["taskset", "-c", format_cpulist(cpus)] + cmd
-        env = {**os.environ, "LTVM_NO_UPDATE": "1", **self.env}
+        env = {**os.environ, "LTVM_NO_UPDATE": "1"}
+        if cpus is not None:
+            union = {c for s in self.cpus for c in s or ()}
+            env[RUN_CPUS_ENV] = str(len(union))
+        env.update(self.env)
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "ab") as f:
             f.write(f"$ {' '.join(cmd)}\n".encode())

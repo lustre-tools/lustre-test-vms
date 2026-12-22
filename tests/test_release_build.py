@@ -499,6 +499,36 @@ class TestScheduler:
         ]
         assert log.read_text().startswith("$ taskset -c 0-2 ltvm build all")
 
+    @pytest.mark.parametrize(
+        ("cpus", "want"),
+        [
+            ([[0, 1, 2, 3], [4, 5, 6, 7]], "8"),
+            ([[0, 1, 2, 3], [0, 1, 2, 3]], "4"),
+            ([None], None),
+        ],
+    )
+    def test_runner_tells_builds_the_runs_cpus(
+        self, tmp_path: Path, cpus: list[list[int] | None], want: str | None
+    ) -> None:
+        runner = rb.Runner(
+            ltvm=["ltvm"], arch=None, cpus=cpus, say=lambda m: None
+        )
+        envs: list[dict[str, str]] = []
+
+        class FakeProc:
+            def __init__(self, cmd: list[str], **kw: Any) -> None:
+                envs.append(kw["env"])
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        with patch.object(rb.subprocess, "Popen", FakeProc):
+            runner.run(0, ["build"], tmp_path / "b.log")
+        assert envs[0].get("LTVM_BUILD_RUN_CPUS") == want
+
 
 class TestBuildAll:
     def _run(

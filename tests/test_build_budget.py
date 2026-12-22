@@ -179,6 +179,29 @@ class TestSettings:
         assert s.memory_limit
         assert s.slots == bb.DEFAULT_SLOTS
 
+    def test_pinned_release_slots_share_all_their_cpus(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Each slot sees 16 CPUs of the run's 64: with three builds
+        running, the fourth still gets its own 16."""
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 16)
+        monkeypatch.setenv("LTVM_BUILD_RUN_CPUS", "64")
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build) == (64, 16)
+        alone = bb.plan(s, base_mb=1024, avail_mb=None, others=[])
+        assert alone is not None and alone.jobs == 16
+        g = bb.plan(s, base_mb=1024, avail_mb=None, others=[_running(16)] * 3)
+        assert g is not None and g.jobs == 16
+
+    def test_explicit_max_jobs_wins_over_a_release_run(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 16)
+        monkeypatch.setenv("LTVM_BUILD_RUN_CPUS", "64")
+        self._conf(tmp_path, "[build]\nmax_jobs = 24\n", monkeypatch)
+        s = bb.settings()
+        assert (s.max_jobs, s.max_jobs_per_build) == (24, 24)
+
     def test_reserve_bounds(self, monkeypatch) -> None:
         monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 4000})
         assert bb.settings().reserve_mb == 1024

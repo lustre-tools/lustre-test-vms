@@ -17,9 +17,11 @@ directory, so two builds cannot both count the same free room.
 A build is granted a number of make jobs and a memory charge of
 ``base + jobs * job_mb``:
 
-- jobs: its fair share of ``max_jobs`` (default: the host's CPUs)
-  among the builds running and waiting, no more than the jobs free and
-  ``max_jobs_per_build``;
+- jobs: its fair share of ``max_jobs`` (default: the CPUs this process
+  may use, or under `ltvm build release` those of all its slots) among
+  the builds running and waiting, no more than the jobs free and
+  ``max_jobs_per_build`` (default: ``max_jobs`` when that is set, else
+  the CPUs this process may use);
 - memory: MemAvailable less ``reserve`` less the charges of the builds
   already running must hold the charge.  Running builds are counted at
   their whole charge even though some of it is already out of
@@ -63,6 +65,9 @@ from . import site_config
 SLOTS_ENV = "LTVM_BUILD_SLOTS"
 DEFAULT_SLOTS = Path("/var/tmp/ltvm-build-slots")
 ADMIT_LOCK = ".admit"
+# How many CPUs the pinned slots of a release run have between them;
+# each build in it sees only its own slot's.
+RUN_CPUS_ENV = "LTVM_BUILD_RUN_CPUS"
 
 # What one make job may peak at; a Lustre, ZFS or kernel compile job
 # takes a few hundred MB.
@@ -168,6 +173,14 @@ def _usable_cpus() -> int:
     return usable_cpus()
 
 
+def _run_cpus() -> int:
+    """RUN_CPUS_ENV, or 0 when no release run set it."""
+    try:
+        return max(0, int(os.environ.get(RUN_CPUS_ENV, "")))
+    except ValueError:
+        return 0
+
+
 def _positive(parser: configparser.ConfigParser, key: str) -> int | None:
     raw = parser.get("build", key, fallback="").strip()
     if not raw:
@@ -210,9 +223,12 @@ def settings() -> Settings:
         _warn(f"ignoring [build] in {site}: {e}")
         parser = configparser.ConfigParser(interpolation=None)
 
-    max_jobs = _positive(parser, "max_jobs") or _usable_cpus()
+    configured = _positive(parser, "max_jobs")
+    usable = _usable_cpus()
+    max_jobs = configured or max(usable, _run_cpus())
     per_build = min(
-        max_jobs, _positive(parser, "max_jobs_per_build") or max_jobs
+        max_jobs,
+        _positive(parser, "max_jobs_per_build") or configured or usable,
     )
     min_jobs = min(per_build, _positive(parser, "min_jobs") or MIN_JOBS)
     job_mb = _positive(parser, "job_mb") or JOB_MB
