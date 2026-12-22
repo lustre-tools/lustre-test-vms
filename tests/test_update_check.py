@@ -333,6 +333,64 @@ def test_prompt_answer_keeps_the_telemetry_opt_out(
     assert "rm ~" not in capsys.readouterr().err
 
 
+BROKEN_CONFIGS = [
+    b"",
+    b'{"telemetry": {"enabled": false',
+    b'{"telemetry": {"enabled": false}, "x": "\xe9"}',
+    b"[]",
+]
+
+
+@pytest.mark.parametrize("text", BROKEN_CONFIGS)
+def test_a_broken_config_is_replaced_with_telemetry_off(
+    _config_dir: Path, text: bytes
+) -> None:
+    """The file may have held a telemetry opt-out that is now lost."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    _config_dir.mkdir(parents=True)
+    uc._CONFIG_FILE.write_bytes(text)
+    cfg = uc._load_config()
+    cfg["update_check"]["mode"] = "never"
+    uc._save_config(cfg)
+    assert uc._load_config()["update_check"]["mode"] == "never"
+    assert telemetry._load_config()["enabled"] is False
+
+
+def test_a_new_config_leaves_telemetry_alone(_config_dir: Path) -> None:
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    uc._save_config(uc._load_config())
+    assert telemetry._load_config()["enabled"] is True
+
+
+@pytest.mark.parametrize("writer", ["update_check", "telemetry"])
+def test_config_is_never_seen_half_written(
+    _config_dir: Path, tmp_path: Path, writer: str
+) -> None:
+    """A reader that opened the old file still sees all of it, and a
+    config.json that is a link stays one."""
+    import ltvm_pkg.update_check as uc
+    from ltvm_pkg import telemetry
+
+    real = tmp_path / "dotfiles.json"
+    real.write_text('{"telemetry": {"enabled": false}}')
+    real.chmod(0o600)
+    _config_dir.mkdir(parents=True)
+    uc._CONFIG_FILE.symlink_to(real)
+    with real.open() as before:
+        if writer == "update_check":
+            uc._save_config(uc._load_config())
+        else:
+            telemetry._save_config(telemetry._load_config())
+        assert before.read() == '{"telemetry": {"enabled": false}}'
+    assert uc._CONFIG_FILE.is_symlink()
+    assert real.stat().st_mode & 0o777 == 0o600
+    assert telemetry._load_config()["enabled"] is False
+
+
 class TestApplyUpdateInterpreterPinning:
     """`_apply_update` must invoke the installer under the same Python
     that's currently running ltvm -- not via the script's shebang.
