@@ -85,6 +85,115 @@ def test_common_flags_survive_on_either_side_of_the_action(
     assert (args.arch, args.json, args.verbose) == ("aarch64", True, True)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        "suite queue --lustre-tree . sanity",
+        "suite flake --lustre-tree . sanity 1",
+        "suite run co1 sanity",
+        "suite status co1",
+        "suite timings",
+        "cluster deploy co1",
+        "cluster start co1",
+        "cluster llmount co1",
+        "cluster list",
+        "bisect status dir",
+        "deploy-lustre co1",
+        "start co1",
+        "vm start co1",
+        "vm nmi co1",
+        "list",
+        "doctor",
+        "host capacity",
+    ],
+)
+def test_arch_is_refused_where_nothing_reads_it(
+    argv: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`suite queue --arch aarch64` once planned the host's arch without
+    a word."""
+    parser = ltvm.build_parser()
+    ltvm.parse_cli(parser, argv.split())
+    with pytest.raises(SystemExit) as e:
+        ltvm.parse_cli(parser, [*argv.split(), "--arch", "aarch64"])
+    assert e.value.code == 2
+    assert "--arch" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "argv,about_vms",
+    [
+        ("suite queue --lustre-tree . sanity", False),
+        ("update", False),
+        ("install", False),
+        ("host capacity", False),
+        ("completion", False),
+        ("cluster stop co1", True),
+        ("vm start co1", True),
+        ("start co1", True),
+    ],
+)
+def test_arch_refusal_speaks_of_vms_only_for_them(
+    argv: str, about_vms: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        ltvm.parse_cli(
+            ltvm.build_parser(), [*argv.split(), "--arch", "aarch64"]
+        )
+    err = capsys.readouterr().err.rstrip()
+    assert err.endswith("does not take --arch") is not about_vms
+    assert ("a VM keeps" in err) is about_vms
+
+
+def test_arch_help_is_only_where_it_is_taken() -> None:
+    shown = {
+        path.removeprefix("ltvm ")
+        for path, p in _leaf_and_group_parsers(ltvm.build_parser())
+        if "--arch " in p.format_help()
+    }
+    assert {"build", "build lustre", "target list", "clean"} <= shown
+    assert {p for p in shown if p.split()[0] not in ("build", "target")} == {
+        "clean",
+        "create",
+        "doctor",
+        "vm",
+        "vm create",
+        "vm doctor",
+        "cluster",
+        "cluster create",
+    }
+
+
+def test_arch_is_refused_when_given_to_the_group() -> None:
+    with pytest.raises(SystemExit):
+        ltvm.parse_cli(
+            ltvm.build_parser(),
+            ["cluster", "--arch", "aarch64", "stop", "co1"],
+        )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        "build lustre rocky9",
+        "build status",
+        "target list",
+        "target archive rocky9",
+        "clean",
+        "create co1 rocky9",
+        "vm create co1 rocky9",
+        "cluster create co1 mgs+mds:co1-mds:1",
+        "doctor --shmrdma rocky9",
+        "vm doctor --shmrdma rocky9",
+    ],
+)
+def test_arch_is_taken_where_it_is_read(argv: str) -> None:
+    args = ltvm.parse_cli(
+        ltvm.build_parser(), [*argv.split(), "--arch", "aarch64"]
+    )
+    assert args.arch == "aarch64"
+
+
 def test_common_flags_default_when_not_given() -> None:
     args = ltvm.build_parser().parse_args(["build", "lustre", "rocky9"])
     assert (args.arch, args.json, args.verbose) == (None, False, False)

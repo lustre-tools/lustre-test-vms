@@ -558,6 +558,8 @@ _ARCH_HELP: dict[tuple[str, ...], str] = {
     "host's, and with --json or --all-arches every one)",
     ("target", "promote"): "Promote only releases for this CPU architecture "
     "(default: every one)",
+    ("doctor",): "With --shmrdma, the target's CPU architecture (default: "
+    "the one it declares, else this host's)",
     ("build", "status"): "CPU architecture to report on (default: this "
     "host's, whatever the target declares)",
     ("build", "release"): "CPU architecture to build (default: this host's, "
@@ -568,14 +570,17 @@ _ARCH_HELP: dict[tuple[str, ...], str] = {
 def _set_arch_help(
     parser: argparse.ArgumentParser, path: tuple[str, ...] = ()
 ) -> None:
-    """Give each command its own --arch help."""
-    text = _ARCH_HELP.get(path)
+    """Give each command its own --arch help, and leave it out of the
+    help of those that refuse it."""
+    text = _ARCH_HELP.get(path[1:] if path[:1] == ("vm",) else path)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for name, sub in action.choices.items():
                 _set_arch_help(sub, (*path, name))
             text = "Target CPU architecture for the action, whose own help "
             text += "gives the default"
+    if path and not _reads_arch(*path[:2]):
+        text = argparse.SUPPRESS
     arch = parser._option_string_actions.get("--arch")
     if arch is None or text is None:
         return
@@ -5576,6 +5581,36 @@ def _join_dash_valued_options(
     return out
 
 
+# The commands that read --arch, by subcommand action (None: every
+# action).  The rest refuse it: a VM keeps the arch it was created with.
+_ARCH_COMMANDS: dict[str, frozenset[str] | None] = {
+    "build": None,
+    "target": None,
+    "clean": None,
+    "create": None,
+    "doctor": None,
+    "vm": frozenset({"create", "doctor"}),
+    "cluster": frozenset({"create"}),
+}
+
+
+def _reads_arch(command: str, action: str | None = None) -> bool:
+    """Whether the command, or without *action* any of a group's, does."""
+    if command not in _ARCH_COMMANDS:
+        return False
+    actions = _ARCH_COMMANDS[command]
+    return actions is None or action is None or action in actions
+
+
+def _takes_arch(args: argparse.Namespace) -> bool:
+    action = getattr(args, f"{args.command}_action", None)
+    if not _reads_arch(args.command, action):
+        return False
+    if "doctor" in (args.command, action):
+        return bool(args.shmrdma)
+    return True
+
+
 def parse_cli(
     parser: argparse.ArgumentParser, argv: list[str]
 ) -> argparse.Namespace:
@@ -5602,6 +5637,17 @@ def parse_cli(
         _invoked_parser(parser, args).error(
             "unrecognized arguments: " + " ".join(extras)
         )
+    if args.command and args.arch and not _takes_arch(args):
+        if hasattr(args, "shmrdma"):
+            msg = "--arch is taken only with --shmrdma"
+        else:
+            msg = "this command does not take --arch"
+            if args.command in ("vm", "cluster", *_VM_ALIASES):
+                msg += (
+                    ": a VM keeps the architecture `ltvm create` or `ltvm "
+                    "cluster create` gave it"
+                )
+        _invoked_parser(parser, args).error(msg)
     return args
 
 
