@@ -1020,8 +1020,9 @@ under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 create`) is refused, or under `--wait` waited on, while the filesystem
 for its overlay or its data disks (`--disk-dir`) would keep less than
 the floor free once it has grown: 3 GiB of root overlay and half its
-data disks (`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`;
-a failover partner counts no data disks).  The floor is `--disk-floor
+data disks, or all of them with `--disk-prealloc`
+(`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`; a failover
+partner counts no data disks).  The floor is `--disk-floor
 SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
 /etc/ltvm.conf, else 15G.  It runs after the dry run and before
 anything is written, and the time it waits comes off the memory
