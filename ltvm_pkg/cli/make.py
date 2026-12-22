@@ -192,6 +192,12 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
         return err
     assert image is not None
 
+    # write_manifest reads it too, but only after the build.
+    try:
+        read_manifest()
+    except LocalInstallError as e:
+        return _error(str(e), use_json)
+
     if not use_json:
         print(f"  ltvm machine: {evidence}")
         print(f"  Lustre tree:  {lustre_tree}")
@@ -222,17 +228,19 @@ def _do_install(args: argparse.Namespace, use_json: bool) -> int:
         files, dirs = staging_contents(staging)
         if zfs_staging is not None:
             zfs_files, zfs_dirs = staging_contents(zfs_staging)
-            install_staging_into_root(zfs_staging)
             files = sorted(set(files) | set(zfs_files))
             dirs = sorted(
                 set(dirs) | set(zfs_dirs),
                 key=lambda p: (-p.count("/"), p),
             )
-        install_staging_into_root(staging)
-        run_depmod_ldconfig(kver or None)
+        # Before the first unpack, which can fail with files written.
         write_manifest(
             image, staging, Path(meta["lustre_tree"]), kver, files, dirs
         )
+        if zfs_staging is not None:
+            install_staging_into_root(zfs_staging)
+        install_staging_into_root(staging)
+        run_depmod_ldconfig(kver or None)
     except LocalInstallError as e:
         return _error(str(e), use_json)
 
