@@ -72,6 +72,103 @@ def test_user_opt_out(_home: Path) -> None:
     assert t.is_enabled() is True
 
 
+@pytest.mark.parametrize(
+    "text", [b"", b'{"telemetry": {"enabled": false', b"\xe9", b"[]"]
+)
+def test_a_broken_user_config_counts_as_an_opt_out(
+    _home: Path, text: bytes
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._config_dir().mkdir(parents=True)
+    t._config_file().write_bytes(text)
+    assert t.is_enabled() is False
+    # Whatever rewrites the file must not turn it back on.
+    t.preview()
+    assert json.loads(t._config_file().read_text())["telemetry"]["install_id"]
+    assert t.is_enabled() is False
+    t.set_enabled(True)
+    assert t.is_enabled() is True
+
+
+def _telemetry_cli(action: str) -> int:
+    from argparse import Namespace
+
+    from ltvm_pkg.cli.telemetry import cmd_telemetry
+
+    return cmd_telemetry(Namespace(telemetry_action=action, json=False))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes everywhere")
+def test_opt_out_in_a_directory_that_is_not_writable(_home: Path) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t.set_enabled(True)
+    t._config_dir().chmod(0o500)
+    try:
+        assert _telemetry_cli("off") == 0
+        assert t.is_enabled() is False
+    finally:
+        t._config_dir().chmod(0o700)
+
+
+def test_opt_out_in_a_config_that_is_a_mount_point(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container may bind mount the file: nothing can replace it."""
+    import errno
+
+    import ltvm_pkg.telemetry as t
+    from ltvm_pkg import priv
+
+    def busy(*_a: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    t.set_enabled(True)
+    monkeypatch.setattr(priv.os, "rename", busy)
+    assert _telemetry_cli("off") == 0
+    assert t.is_enabled() is False
+
+
+@pytest.mark.parametrize("env", [None, "0"])
+def test_an_opt_out_that_cannot_be_recorded_is_an_error(
+    _home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env: str | None,
+) -> None:
+    """On a full disk the old file stays whole, and off is not claimed,
+    not even when the environment turns telemetry off for this run."""
+    import errno
+
+    import ltvm_pkg.telemetry as t
+    from ltvm_pkg import priv
+
+    def full(*_a: object, **_k: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    t.set_enabled(True)
+    before = t._config_file().read_text()
+    monkeypatch.setattr(priv, "atomic_write", full)
+    if env is not None:
+        monkeypatch.setenv("LTVM_TELEMETRY", env)
+    assert _telemetry_cli("off") != 0
+    out = capsys.readouterr()
+    assert str(t._config_file()) in out.err
+    assert "telemetry off" not in out.out
+    assert t._config_file().read_text() == before
+
+
+def test_a_user_config_that_is_a_dangling_link_counts_as_an_opt_out(
+    _home: Path,
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._config_dir().mkdir(parents=True)
+    t._config_file().symlink_to(_home / "not-mounted" / "config.json")
+    assert t.is_enabled() is False
+
+
 def test_site_config_disables(_home: Path) -> None:
     import ltvm_pkg.telemetry as t
 

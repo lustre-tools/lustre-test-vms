@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -173,18 +174,68 @@ def _says_off(value: Any) -> bool:
     return not value
 
 
+def read_shared_config(path: Path) -> dict[str, Any] | None:
+    """What config.json holds: {} if there is none, None if it is there
+    but cannot be read as a JSON object."""
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, NotADirectoryError):
+        # A link to nothing may be to a file system not mounted yet.
+        return None if path.is_symlink() else {}
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_shared_config(path: Path, data: dict[str, Any]) -> None:
+    """Replace config.json in one step, so no reader sees half of it.
+
+    One that cannot be replaced, in a directory that is not writable or
+    itself a mount point, is written in place.  Raises OSError or
+    RuntimeError when it cannot be written.
+    """
+    from .priv import atomic_write, chown_to_invoking_user
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = path.resolve()  # the rename would replace a symlink
+    text = json.dumps(data, indent=2) + "\n"
+    try:
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    # atomic_write would go to sudo for a directory that is not writable.
+    replace = os.access(target.parent, os.W_OK)
+    if replace:
+        try:
+            atomic_write(target, text, mode, noninteractive=True)
+        except OSError as e:
+            # Not on a full disk: writing in place would empty the file.
+            if e.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM):
+                raise
+            replace = False
+    if not replace:
+        with target.open("r+") as fh:
+            fh.write(text)
+            fh.truncate()
+    chown_to_invoking_user(path.parent)
+    chown_to_invoking_user(target)
+
+
 def _load_config() -> dict[str, Any]:
-    """The telemetry block of ltvm's config, with defaults filled in."""
+    """The telemetry block of ltvm's config, with defaults filled in.
+
+    A config that cannot be read may hold an opt-out, so it is one.
+    """
     out: dict[str, Any] = {
         "enabled": True,
         "install_id": None,
         "notice_shown": False,
     }
-    try:
-        data = json.loads(_config_file().read_text())
-    except (OSError, json.JSONDecodeError):
+    data = read_shared_config(_config_file())
+    if data is None:
+        out["enabled"] = False
         return out
-    block = data.get("telemetry") if isinstance(data, dict) else None
+    block = data.get("telemetry")
     if isinstance(block, dict):
         out.update(block)
         out["enabled"] = not _says_off(out["enabled"])
@@ -200,22 +251,12 @@ def _save_config(block: dict[str, Any]) -> None:
     shared with update_check, and clobbering someone's `mode` to record
     an install ID would be a memorable bug.
     """
-    data: dict[str, Any] = {}
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        loaded = json.loads(_config_file().read_text())
-        if isinstance(loaded, dict):
-            data = loaded
+    data = read_shared_config(_config_file()) or {}
     data["telemetry"] = block
     try:
-        _config_dir().mkdir(parents=True, exist_ok=True)
-        _config_file().write_text(json.dumps(data, indent=2) + "\n")
-    except OSError as e:
+        write_shared_config(_config_file(), data)
+    except (OSError, RuntimeError) as e:
         log.debug("cannot write %s: %s", _config_file(), e)
-        return
-    from .priv import chown_to_invoking_user
-
-    chown_to_invoking_user(_config_dir())
-    chown_to_invoking_user(_config_file())
 
 
 def _load_state() -> dict[str, Any]:
@@ -907,6 +948,11 @@ def status() -> dict[str, Any]:
         "endpoint": ENDPOINT,
         "interval_days": SEND_INTERVAL.days,
     }
+
+
+def user_enabled() -> bool:
+    """The per-user setting alone, as config.json has it now."""
+    return bool(_load_config()["enabled"])
 
 
 def set_enabled(value: bool) -> None:

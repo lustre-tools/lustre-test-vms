@@ -113,7 +113,7 @@ def _load_config() -> dict[str, Any]:
         return _default_config()
     try:
         data = json.loads(_CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         log.warning(
             "ltvm config at %s is unreadable; using defaults", _CONFIG_FILE
         )
@@ -130,6 +130,8 @@ def _save_config(cfg: dict[str, Any]) -> None:
     """Merge *cfg* into config.json, keeping it owned by the human.
 
     telemetry keeps its own block, the opt-out included, in this file.
+    One that cannot be read may have held an opt-out, so what replaces
+    it does.
 
     maybe_check_for_updates() runs on invocations that need root
     (`sudo ltvm cluster create`).  On a distro that preserves HOME
@@ -141,22 +143,16 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
-    data: dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        loaded = json.loads(_CONFIG_FILE.read_text())
-        if isinstance(loaded, dict):
-            data = loaded
-    data.update(cfg)
-    _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        _CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n")
-    except PermissionError:
-        log.debug("cannot write %s (owned by another user?)", _CONFIG_FILE)
-        return
-    from .priv import chown_to_invoking_user
+    from .telemetry import read_shared_config, write_shared_config
 
-    chown_to_invoking_user(_CONFIG_DIR)
-    chown_to_invoking_user(_CONFIG_FILE)
+    data = read_shared_config(_CONFIG_FILE)
+    if data is None:
+        data = {"telemetry": {"enabled": False}}
+    data.update(cfg)
+    try:
+        write_shared_config(_CONFIG_FILE, data)
+    except (OSError, RuntimeError) as e:
+        log.debug("cannot write %s: %s", _CONFIG_FILE, e)
 
 
 # ---------------------------------------------------------------------------
