@@ -1525,6 +1525,57 @@ def machine_for(vm: VMInfo) -> str:
     return f"{vm.machine},{options}{hpet}"
 
 
+@dataclass(frozen=True)
+class Accel:
+    """How QEMU runs a guest: the accelerator's name, its arguments, the
+    -machine value before the options its RAM adds, and the -cpu model."""
+
+    name: str
+    args: list[str]
+    machine: str
+    cpu: str
+
+
+def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
+    """The accelerator *vm* starts with, and what it asks of QEMU."""
+    arch = vm.arch or "x86_64"
+    name = vm_state.accel_for(arch)
+    machine = machine_for(vm)
+    args = []
+    if name == "kvm":
+        # ksmtuned starts KSM only for processes whose command line
+        # starts with "qemu-system" and holds -enable-kvm.
+        args = ["-enable-kvm"]
+    elif name == "hvf" and arch == "aarch64":
+        macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
+        if macos_major < 15:
+            if qemu_supports_hvf_vgic(qemu_bin):
+                # Newer QEMU defaults to a GIC that needs macOS 15.
+                machine = machine.replace(",accel=hvf", "")
+                args = ["-accel", "hvf,kernel-irqchip=off"]
+        elif (
+            not vm.disable_nesting
+            and hvf_el2_supported()
+            and qemu_supports_hvf_vgic(qemu_bin)
+        ):
+            machine += ",virtualization=on"
+    # "-cpu host" is only valid with a hardware accelerator; TCG needs a
+    # real model.
+    #
+    # For x86_64 TCG we use Nehalem rather than the default qemu64.  Rocky
+    # 9 (and any EL9-derived userspace) ships glibc compiled for the
+    # x86-64-v2 microarchitecture level, which requires CMPXCHG16B, LAHF
+    # /SAHF, POPCNT, SSE3/SSSE3/SSE4.1/SSE4.2.  qemu64 exposes none of
+    # those, so /sbin/init aborts with "Fatal glibc error: CPU does not
+    # support x86-64-v2" and the kernel panics.  Nehalem (Intel 2008) is
+    # the baseline CPU model that satisfies v2 in full.
+    if name != "tcg":
+        cpu = "host"
+    else:
+        cpu = "cortex-a57" if arch == "aarch64" else "Nehalem"
+    return Accel(name, args, machine, cpu)
+
+
 def _settle_machine(vm: VMInfo, qemu_bin: str) -> None:
     """Move a cold-starting *vm* to a machine type *qemu_bin* has, after
     a change to an older QEMU or one that dropped the recorded type."""
@@ -2383,7 +2434,24 @@ def _boot_address(vm: VMInfo) -> tuple[str, str, str]:
     return vm.ip, vm.mac, "10.77.0.2" if vm.fork_ram else GATEWAY
 
 
-def _boot_args(vm: VMInfo) -> str:
+def _clock_args(vm: VMInfo) -> str:
+    """The guest kernel's tick and clock arguments under KVM."""
+    if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
+        return ""
+    args = KVM_TICK_ARGS if periodic_tick() else ""
+    if vm.fork_ram:
+        args += " clocksource=kvm-clock"
+    elif tsc_clock():
+        args += KVM_TSC_CLOCK_ARGS
+    return args
+
+
+def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
+    """The guest's kernel command line.
+
+    *clock* and *memory* are the arguments that depend on the host and
+    its accelerator, each empty or starting with a space.
+    """
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 
@@ -2463,13 +2531,7 @@ def _boot_args(vm: VMInfo) -> str:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if not vm.backend and "accel=kvm" in qemu_machine_for_arch("x86_64"):
-            if periodic_tick():
-                boot_args += KVM_TICK_ARGS
-            if vm.fork_ram:
-                boot_args += " clocksource=kvm-clock"
-            elif tsc_clock():
-                boot_args += KVM_TSC_CLOCK_ARGS
+    boot_args += clock
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
     # every create.  journald still forwards to the console, so a boot
@@ -2479,7 +2541,7 @@ def _boot_args(vm: VMInfo) -> str:
     # Lustre console messages during tests are logged as before.
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
-    boot_args += guest_reclaim.kernel_args(vm)
+    boot_args += memory
     if vm.backend:
         boot_args += " sysctl.net.ipv4.conf.all.arp_notify=1"
     # QEMU places the P2P BAR at the top of the 64-bit window, above the
@@ -2502,19 +2564,19 @@ def _boot_args(vm: VMInfo) -> str:
             f"guest kernel command line is {boot_size} bytes; "
             "the limit is 2047 bytes"
         )
-
     return boot_args
 
 
 def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
-    """Launch native QEMU under the launch lock once memory is admitted."""
+    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
     try:
         bridge_addresses.verify_start(vm)
     except bridge_addresses.AddressError as exc:
         die(str(exc))
-    boot_args = _boot_args(vm)
+    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
     boot_ip, boot_mac, gateway = _boot_address(vm)
     extra_nics = vm.extra_nics()
+
     # Every refusal comes before the TAPs below: nothing removes them
     # if launch dies before QEMU starts.
     if not vm.kernel:
@@ -2657,21 +2719,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     qemu_bin = qemu_binary_for_arch(arch)
     if not incoming:
         _settle_machine(vm, qemu_bin)
-    machine = machine_for(vm)
-    accel_args = []
-    if arch == "aarch64" and "accel=hvf" in machine:
-        macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
-        if macos_major < 15:
-            if qemu_supports_hvf_vgic(qemu_bin):
-                # Newer QEMU defaults to a GIC that needs macOS 15.
-                machine = machine.replace(",accel=hvf", "")
-                accel_args = ["-accel", "hvf,kernel-irqchip=off"]
-        elif (
-            not vm.disable_nesting
-            and hvf_el2_supported()
-            and qemu_supports_hvf_vgic(qemu_bin)
-        ):
-            machine += ",virtualization=on"
+    accel = accel_options(vm, qemu_bin)
+    machine = accel.machine
 
     # q35 (x86) and virt (aarch64) both have a PCI bus, so virtio
     # devices attach as virtio-*-pci.  Previously x86 used microvm and
@@ -2683,31 +2732,6 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     # The guest boots from -kernel, never from a NIC, and a boot ROM whose
     # size differs between QEMU builds stops a memory snapshot loading.
     nic_opts = ",romfile=" if vm.machine else ""
-
-    # KVM allows -cpu host; TCG (cross-arch emulation) needs a real model.
-    #
-    # For x86_64 TCG we use Nehalem rather than the default qemu64.  Rocky
-    # 9 (and any EL9-derived userspace) ships glibc compiled for the
-    # x86-64-v2 microarchitecture level, which requires CMPXCHG16B, LAHF
-    # /SAHF, POPCNT, SSE3/SSSE3/SSE4.1/SSE4.2.  qemu64 exposes none of
-    # those, so /sbin/init aborts with "Fatal glibc error: CPU does not
-    # support x86-64-v2" and the kernel panics.  Nehalem (Intel 2008) is
-    # the baseline CPU model that satisfies v2 in full.
-    host_arch = platform.machine()
-    import os as _os
-
-    _force_tcg = _os.environ.get("LTVM_FORCE_TCG") == "1"
-    if not _force_tcg and (
-        (arch == "x86_64" and host_arch in ("x86_64", "amd64"))
-        or (arch == "aarch64" and host_arch in ("aarch64", "arm64"))
-    ):
-        # "-cpu host" is only valid with a hardware accelerator; under
-        # TCG it must be a concrete model.
-        cpu_model = "host"
-    elif arch == "aarch64":
-        cpu_model = "cortex-a57"
-    else:
-        cpu_model = "Nehalem"
 
     bind_node = bound_node(vm, qemu_bin)
     if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
@@ -2722,10 +2746,6 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
 
-    if "accel=kvm" in machine:
-        # ksmtuned starts KSM only for processes whose command line
-        # starts with "qemu-system" and holds -enable-kvm.
-        accel_args = ["-enable-kvm", *accel_args]
     network_args = []
     if vm.fork_ram:
         subnet = "10.78.0.0" if vm.fork_network else "10.77.0.0"
@@ -2750,14 +2770,14 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     else:
         netdev = bridge_netdev("net0", vm.tap, helper, vhost)
     qemu_args = [
-        *ksmtuned_visible(qemu_bin, "accel=kvm" in machine),
+        *ksmtuned_visible(qemu_bin, accel.name == "kvm"),
         "-name",
         vm.name,
-        *accel_args,
+        *accel.args,
         "-machine",
         machine,
         "-cpu",
-        cpu_model,
+        accel.cpu,
         *smp_args(
             vm.vcpus,
             vm.mem,

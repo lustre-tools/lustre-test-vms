@@ -73,24 +73,24 @@ def test_mount_check_retries_before_ssh_login(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("machine", "patched", "migration", "problem"),
+    ("accel", "patched", "migration", "problem"),
     [
-        ("q35,accel=kvm", True, True, None),
-        ("q35,accel=kvm", False, True, "private page reporting patch"),
-        ("q35,accel=kvm", True, False, "migrate device state"),
-        ("q35,accel=hvf", True, True, "accelerator"),
-        ("q35,accel=whpx", True, True, "accelerator"),
+        ("kvm", True, True, None),
+        ("kvm", False, True, "private page reporting patch"),
+        ("kvm", True, False, "migrate device state"),
+        ("hvf", True, True, "accelerator"),
+        ("whpx", True, True, "accelerator"),
     ],
 )
 def test_host_probes_features(
-    tmp_path, monkeypatch, machine, patched, migration, problem
+    tmp_path, monkeypatch, accel, patched, migration, problem
 ):
     qemu = tmp_path / "qemu"
     qemu.write_bytes(
         b"QEMU_TEMPLATE_ANON_RECLAIM\0" if patched else b"ltvm-11.2.0-1"
     )
     monkeypatch.setattr(suite_fork, "qemu_binary_for_arch", lambda: str(qemu))
-    monkeypatch.setattr(suite_fork, "qemu_machine_for_arch", lambda: machine)
+    monkeypatch.setattr(suite_fork, "accel_for", lambda arch: accel)
     calls = []
 
     def probe(argv, **kwargs):
@@ -108,7 +108,7 @@ def test_host_probes_features(
         assert found is None
     else:
         assert found is not None and problem in found
-    assert len(calls) == int(patched and machine.endswith("kvm"))
+    assert len(calls) == int(patched and accel == "kvm")
 
 
 @pytest.mark.parametrize(

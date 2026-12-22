@@ -23,6 +23,7 @@ from ltvm_pkg import (
     mem_packing,
     mem_pool,
     qemu_run,
+    vm_state,
 )
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.qemu_run import NMI_PANIC_ARGS
@@ -329,10 +330,7 @@ class TestLaunchQemuCommand:
         ksmtuned's pgrep -f '^qemu-system.*-enable-kvm' finds the guest."""
         vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
         h = _LaunchHarness()
-        with patch(
-            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
-            return_value="q35,accel=kvm",
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         args = h.qemu_args
         assert args is not None
@@ -349,10 +347,7 @@ class TestLaunchQemuCommand:
     def test_tcg_launch_runs_the_binary_directly(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir, arch="x86_64", mem=2048)
         h = _LaunchHarness()
-        with patch(
-            "ltvm_pkg.qemu_run.qemu_machine_for_arch",
-            return_value="q35,accel=tcg",
-        ):
+        with patch.object(vm_state, "accel_for", return_value="tcg"):
             _run_launch(vm, h)
         assert h.qemu_args is not None
         assert "bash" not in h.qemu_args and "-enable-kvm" not in h.qemu_args
@@ -661,18 +656,14 @@ class TestLaunchQemuCommand:
         assert "sysctl.kernel.panic_on_unrecovered_nmi=1" in append
 
     @pytest.mark.parametrize(
-        "machine,ticks",
-        [
-            ("q35,accel=kvm", True),
-            ("q35,accel=tcg", False),
-            ("q35,accel=hvf", False),
-        ],
+        "accel,ticks",
+        [("kvm", True), ("tcg", False), ("hvf", False)],
     )
     def test_kvm_guest_boots_with_a_periodic_tick(
         self,
         tmp_vmdir: Path,
         monkeypatch: pytest.MonkeyPatch,
-        machine: str,
+        accel: str,
         ticks: bool,
     ) -> None:
         """tick = periodic gives nohz=off on x86 KVM only: measured
@@ -681,9 +672,7 @@ class TestLaunchQemuCommand:
         _site_tick(tmp_vmdir, monkeypatch, "periodic")
         vm = _make_vm(tmp_vmdir)
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value=machine
-        ):
+        with patch.object(vm_state, "accel_for", return_value=accel):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert (" nohz=off" in append) == ticks
@@ -711,9 +700,7 @@ class TestLaunchQemuCommand:
             _site_tick(tmp_vmdir, monkeypatch, setting)
         vm = _make_vm(tmp_vmdir)
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert (" nohz=off" in append) == ticks
@@ -742,9 +729,7 @@ class TestLaunchQemuCommand:
         vm = _make_vm(tmp_vmdir)
         vm.kernel_args = "nohz=on"
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert append.index(" nohz=off") < append.index(" nohz=on")
@@ -778,36 +763,28 @@ class TestLaunchQemuCommand:
         _site_clock(tmp_vmdir, monkeypatch, setting, host)
         vm = _make_vm(tmp_vmdir)
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert (" clocksource=tsc tsc=reliable" in append) == tsc
 
     @pytest.mark.parametrize(
-        "arch,machine",
-        [
-            ("x86_64", "q35,accel=tcg"),
-            ("x86_64", "q35,accel=hvf"),
-            ("aarch64", "virt,accel=kvm"),
-        ],
+        "arch,accel",
+        [("x86_64", "tcg"), ("x86_64", "hvf"), ("aarch64", "kvm")],
     )
     def test_tsc_clock_is_for_x86_kvm_guests(
         self,
         tmp_vmdir: Path,
         monkeypatch: pytest.MonkeyPatch,
         arch: str,
-        machine: str,
+        accel: str,
     ) -> None:
         """kvm-clock is what the TSC replaces, and only an x86 KVM
         guest has it."""
         _site_clock(tmp_vmdir, monkeypatch, "tsc", "tsc")
         vm = _make_vm(tmp_vmdir, arch=arch)
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value=machine
-        ):
+        with patch.object(vm_state, "accel_for", return_value=accel):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert "clocksource" not in append
@@ -821,9 +798,7 @@ class TestLaunchQemuCommand:
         vm = _make_vm(tmp_vmdir)
         vm.kernel_args = "clocksource=kvm-clock"
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value="q35,accel=kvm"
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert append.index(" clocksource=tsc") < append.index(
@@ -844,12 +819,20 @@ class TestLaunchQemuCommand:
         assert err.count("ignoring [host] clock") == 1
         assert "'fast'" in err
 
+    def test_host_arguments_come_before_the_users(
+        self, tmp_vmdir: Path
+    ) -> None:
+        vm = _make_vm(tmp_vmdir)
+        vm.kernel_args = "user=1"
+        args = qemu_run._boot_args(vm, " clock=1", " memory=1 other=1")
+        assert args.endswith(
+            f"{NMI_PANIC_ARGS} clock=1 quiet memory=1 other=1 user=1"
+        )
+
     def test_aarch64_gets_no_tick_args(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir, arch="aarch64")
         h = _LaunchHarness()
-        with patch.object(
-            qemu_run, "qemu_machine_for_arch", return_value="virt,accel=kvm"
-        ):
+        with patch.object(vm_state, "accel_for", return_value="kvm"):
             _run_launch(vm, h)
         append = h.qemu_args[h.qemu_args.index("-append") + 1]
         assert "nohz" not in append
@@ -1261,6 +1244,34 @@ class TestForceTcg:
     boot such a guest.
     """
 
+    @pytest.mark.parametrize(
+        "system,host,arch,want",
+        [
+            ("Linux", "x86_64", "x86_64", "kvm"),
+            ("Linux", "aarch64", "aarch64", "kvm"),
+            ("Darwin", "arm64", "aarch64", "hvf"),
+            ("Darwin", "x86_64", "x86_64", "hvf"),
+            ("Linux", "x86_64", "aarch64", "tcg"),
+            ("Darwin", "arm64", "x86_64", "tcg"),
+        ],
+    )
+    def test_accelerator(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        system: str,
+        host: str,
+        arch: str,
+        want: str,
+    ) -> None:
+        monkeypatch.delenv("LTVM_FORCE_TCG", raising=False)
+        with (
+            patch("platform.system", return_value=system),
+            patch("platform.machine", return_value=host),
+        ):
+            assert vm_state.accel_for(arch) == want
+            monkeypatch.setenv("LTVM_FORCE_TCG", "1")
+            assert vm_state.accel_for(arch) == "tcg"
+
     def test_machine_uses_tcg_when_forced(self, monkeypatch: Any) -> None:
         """qemu_machine_for_arch honours the override on both arches."""
         from ltvm_pkg.vm_state import qemu_machine_for_arch
@@ -1289,8 +1300,6 @@ class TestForceTcg:
         the ITS and the guest hangs in idle after init.
         """
         import platform
-
-        from ltvm_pkg import vm_state
 
         monkeypatch.delenv("LTVM_FORCE_TCG", raising=False)
         monkeypatch.setattr(platform, "system", lambda: "Linux")
@@ -3477,14 +3486,14 @@ class TestRecordedMachine:
         self._types(monkeypatch, text)
         assert self.newest(arch) == want
 
-    def _args(self, vm: VMInfo, base: str) -> list[str]:
+    def _args(self, vm: VMInfo, accel: str) -> list[str]:
         h = _LaunchHarness()
-        with patch.object(qemu_run, "qemu_machine_for_arch", return_value=base):
+        with patch.object(vm_state, "accel_for", return_value=accel):
             _run_launch(vm, h)
         return h.qemu_args
 
     def test_an_older_vm_keeps_its_command_line(self, tmp_vmdir: Path) -> None:
-        args = self._args(_make_vm(tmp_vmdir), "q35,accel=kvm")
+        args = self._args(_make_vm(tmp_vmdir), "kvm")
         assert args[args.index("-machine") + 1].startswith("q35,accel=kvm")
         assert "hpet" not in " ".join(args)
         assert "romfile" not in " ".join(args)
@@ -3495,7 +3504,7 @@ class TestRecordedMachine:
         self._types(monkeypatch, _MACHINE_HELP)
         vm = _make_vm(tmp_vmdir)
         vm.machine = "pc-q35-9.2"
-        args = self._args(vm, "q35,accel=kvm")
+        args = self._args(vm, "kvm")
         machine = args[args.index("-machine") + 1]
         assert machine.startswith("pc-q35-9.2,accel=kvm,hpet=off")
         nics = [a for a in args if a.startswith("virtio-net-pci,")]
