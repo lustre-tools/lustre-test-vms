@@ -4006,7 +4006,10 @@ def _record_host_setup() -> None:
     they were.  A failure costs a stale-host notice, not the install.
     """
     from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg.cli.setup import _bake_build_info
 
+    # A failed update left the old version there.
+    _bake_build_info(REPO_ROOT)
     try:
         hsv.write_record()
     except Exception as e:  # noqa: BLE001
