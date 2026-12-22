@@ -48,6 +48,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from . import site_config
@@ -96,6 +97,19 @@ def _read_int(name: str, default: int = 0) -> int:
 
 def _page_size() -> int:
     return os.sysconf("SC_PAGE_SIZE")
+
+
+# Runs a command with all its anonymous memory open to KSM, mapped now or
+# later (PR_SET_MEMORY_MERGE).  Page reporting maps a fork's freed RAM
+# anew, without the MADV_MERGEABLE its memory backend asked for.  Linux
+# before 6.7 drops the setting at the exec, or does not have it.
+MERGE_ALL = (
+    sys.executable,
+    "-ISc",
+    "import ctypes, os, sys\n"
+    "ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])",
+)
 
 
 def running() -> bool | None:

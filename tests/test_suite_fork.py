@@ -1131,6 +1131,18 @@ def test_single_worker_keeps_the_inherited_nid(tmp_path, monkeypatch):
     assert worker.name == "vf1"
 
 
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_worker_merges_unless_the_queue_said_no_ksm(tmp_path, asked):
+    # Every template source is made with --no-ksm.
+    source = VMInfo("vf1-source", "10.77.0.15", no_ksm=True)
+    (tmp_path / source.name).mkdir()
+    (tmp_path / source.name / vm_fork.ROOT).touch()
+    key = {"create": ["create", "x", *(["--no-ksm"] if asked else [])]}
+    template = vm_fork.Template(tmp_path, [source], [512], 2, key)
+
+    assert template._worker(source, "vf1", "q", None, 512).no_ksm is asked
+
+
 def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
     """A template whose launch() stops short of QEMU."""
     monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")

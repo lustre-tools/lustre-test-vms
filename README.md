@@ -1002,10 +1002,13 @@ before the job starts, to within about a second. Where Lustre has a
 `ping_interval` parameter, the step waits about 2 seconds for client
 pings, so the server does not evict them for the time they were saved.
 
+KSM merges the memory a fork has written, unless the queue was given
+`--no-ksm`. Pages it has not written stay shared with the template.
+
 One thing differs in a forked guest. It boots without `init_on_free=1`,
-which ordinary VMs get on a host with KSM, because KSM does not merge
-its memory. So a test that reads freed memory may see its old contents
-in a fork and zeroes in an ordinary VM.
+which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
+and saves little memory. So a test that reads freed memory may see its
+old contents in a fork and zeroes in an ordinary VM.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,

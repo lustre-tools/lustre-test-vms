@@ -614,6 +614,7 @@ class Template:
             last_boot=0,
             pin_cpus="",
             l3_cpus="",
+            no_ksm="--no-ksm" in self.key.get("create", []),
             fork_ram=str(self.path / source.name / RAM),
             fork_mb=budget,
             fork_network=str(link) if link else "",

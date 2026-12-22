@@ -2799,9 +2799,10 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             # Never the template's file, which a boot would write to.
             backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
         else:
+            merge = "on" if incoming and not vm.no_ksm else "off"
             backend = (
                 f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-                f"mem-path={vm.fork_ram.replace(',', ',,')},merge=off,"
+                f"mem-path={vm.fork_ram.replace(',', ',,')},merge={merge},"
             )
             backend += (
                 "share=off,readonly=on,rom=off" if incoming else "share=on"
@@ -2836,6 +2837,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
+    if vm.fork_ram and incoming and not vm.no_ksm:
+        qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     env = None
     if vm.fork_ram:

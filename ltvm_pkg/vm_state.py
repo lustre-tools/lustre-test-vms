@@ -875,8 +875,9 @@ class VMInfo:
 
     @property
     def unmerged_ram(self) -> bool:
-        """KSM cannot merge the guest's RAM, so overcommit does not cover it."""
-        return self.shared_ram or self.no_ksm
+        """Overcommit does not cover the guest's RAM: KSM cannot merge it,
+        or it is a fork's, whose measured budget has no slack to share."""
+        return self.shared_ram or self.no_ksm or bool(self.fork_ram)
 
     def extra_nics(self) -> list[tuple[int, NicSpec, str, str]]:
         """Return ``(index, nic, tap_name, mac)`` tuples for extra NICs.
