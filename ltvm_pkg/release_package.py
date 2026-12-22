@@ -432,9 +432,21 @@ _MARKERS = ("meta.json", ".ltvm-snapshot.json")
 REPLACED = ".replaced"
 
 
+# The directories below <target>/<arch> that assets go to.
+_TOPS = ("container", "images", "kernels")
+
+
 def staging_prefix(target: str, arch: str) -> str:
     """How the names of a fetch's temporary directories start."""
     return f".ltvm-fetch-{target}-{arch}."
+
+
+def remove_stale_staging(target: str, arch: str, arch_dir: Path) -> None:
+    """Remove what killed fetches of this target and arch left behind.
+    Only for a caller that holds the lock against running ones."""
+    for d in (arch_dir, *(arch_dir / t for t in _TOPS)):
+        for left in d.glob(f"{staging_prefix(target, arch)}*"):
+            shutil.rmtree(left, ignore_errors=True)
 
 
 def _staging_parent(arch_dir: Path, kind: str) -> Path:

@@ -406,3 +406,39 @@ def test_a_link_where_the_release_has_a_directory_is_replaced(
         assert (elsewhere / "meta.json").exists()
     lnet = root / "kernels" / KDIR[K7] / "modules/lib/lnet.ko"
     assert lnet.read_text() == "module b2"
+
+
+def test_a_fetch_removes_what_a_killed_one_left(
+    root: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only its own target's and arch's, even where they share a
+    directory."""
+    with monkeypatch.context() as m:
+        m.setattr(rp.shutil, "rmtree", lambda *a, **k: None)
+        with _dying_at(monkeypatch, "vmlinuz"):
+            releases.fetch(K7)
+            releases.fetch(K7, MOFED)
+    left = list(root.glob(".ltvm-fetch-*"))
+    assert left
+    other = [
+        d / left[0].name.replace("rocky9-x86_64", name)
+        for d in (root, root.parent / "aarch64", root / "kernels")
+        for name in ("rocky9-aarch64", "rocky9-64k-x86_64", "rocky8-x86_64")
+    ]
+    for d in other:
+        d.mkdir(parents=True)
+    assert releases.fetch(K7) == EXIT_OK
+    assert not any(d.exists() for d in left)
+    assert all(d.exists() for d in other)
+
+
+def test_without_the_lock_nothing_is_removed(
+    root: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "ltvm_pkg.lustre_build._open_staging_lock", lambda path: None
+    )
+    running = root / ".ltvm-fetch-rocky9-x86_64.abc"
+    running.mkdir(parents=True)
+    assert releases.fetch(K7) == EXIT_OK
+    assert running.exists()
