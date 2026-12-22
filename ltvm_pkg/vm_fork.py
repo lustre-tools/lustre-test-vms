@@ -58,10 +58,23 @@ ping = Path('/sys/fs/lustre/ping_interval')
 floor = Path('/sys/module/ptlrpc/parameters/ldlm_enqueue_min')
 
 
+def restart_stats():
+    # They print their age in wall time, which the step made longer than
+    # the guest's uptime.
+    for root in ('/sys/kernel/debug/lustre', '/proc/fs/lustre'):
+        for path in Path(root).rglob('*stats'):
+            try:
+                if 'elapsed_time' in path.read_text():
+                    path.write_text('clear')
+            except (OSError, UnicodeDecodeError):
+                pass
+
+
 def step():
     if behind_ns > 0:
         now = time.time_ns()
         time.clock_settime_ns(time.CLOCK_REALTIME, now + behind_ns)
+        restart_stats()
 
 
 if not ping_was:

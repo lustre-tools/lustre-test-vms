@@ -2492,11 +2492,12 @@ pending jobs. Timewarp jobs fork as well: the template is mounted in
 ordinary time and each worker loads its own clock module. The create
 options in the template key keep timewarp and ordinary templates apart.
 
-Only a job's VMs decide whether it can fork (`suite_fork.job_problem`),
-never its suite: in an ordinary run auster also mounts Lustre before
-the suite starts, and a suite that formats, reboots or power cycles
-nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's own
-disks, inside the same QEMU.
+A job's VMs decide whether it can fork (`suite_fork.job_problem`), not
+what its suite does: in an ordinary run auster also mounts Lustre
+before the suite starts, and a suite that formats, reboots or power
+cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
+own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
+that a fork's timing breaks, with why.
 
 Jobs of every suite share a template when their shape, mount environment
 and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the

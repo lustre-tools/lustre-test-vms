@@ -26,6 +26,13 @@ from .vm_state import (
     resolve_os_artifacts,
 )
 
+# Subtests that fail on a fork though Lustre does nothing wrong.
+_ORDINARY_TESTS = {
+    # It looks for an eviction with `lfs df`, which Lustre may answer from
+    # a statfs up to 2 s old.  A fork is about 0.2 s faster to get there,
+    # which is enough to do so on nearly every run.
+    ("replay-vbr", "5c"): "replay-vbr 5c races with the statfs cache",
+}
 _REMOTE_ENV = re.compile(
     r"^(?:R?CLIENTS?|(?:MDS|OSS|MGS|OST)(?:[0-9]+)?(?:_HOST|_NID)?|"
     r"NETTYPE|LNET_NETWORKS|PDSH|PDSH_RCMD_TYPE)=",
@@ -135,10 +142,10 @@ def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
 def job_problem(
     cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any]
 ) -> str | None:
-    """Why *job* needs an ordinary VM.  Its suite is never a reason: in
-    an ordinary run auster also mounts Lustre before the suite starts,
-    and a suite that formats or reboots does so on the fork's own
-    disks."""
+    """Why *job* needs an ordinary VM.  What its suite does to the mount
+    or the nodes is never a reason: in an ordinary run auster also mounts
+    Lustre before the suite starts, and a suite that formats or reboots
+    does so on the fork's own disks."""
     cluster = spec["kind"] == suite_shape.CLUSTER
     if spec.get("failover"):
         return "failover"
@@ -168,6 +175,10 @@ def job_problem(
         return "guest architecture"
     if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
+    tests = job.get("tests") or job.get("only")
+    for (suite, test), why in _ORDINARY_TESTS.items():
+        if job["suite"] == suite and (not tests or test in tests):
+            return why
     return None
 
 

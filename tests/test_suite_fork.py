@@ -253,6 +253,16 @@ def test_any_suite_can_fork(kind, suite, env):
 
 
 @pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize(
+    ("tests", "forks"), [(["5b"], True), (["5b", "5c"], False), (None, False)]
+)
+def test_a_subtest_that_fails_on_a_fork_keeps_its_job_ordinary(tests, forks):
+    job = {"suite": "replay-vbr", "tests": tests}
+    problem = suite_fork.job_problem({}, {"kind": "single"}, job)
+    assert (problem is None) == forks
+
+
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("env", ["mds_HOST=external", "OST1_HOST=external"])
 def test_shared_network_environment_is_ineligible(env):
     job = {"suite": "sanity", "tests": ["1"], "env": [env]}
@@ -882,6 +892,24 @@ def test_worker_clock_step_outlives_no_export_deadline(
     assert bool(slept) == bool(ping_was and not params)
     assert floor.read_text() == "100\n"
     assert ping.read_text() == (ping_was or "1")
+
+
+@pytest.mark.parametrize("behind_s", [86400, -3])
+def test_a_clock_step_restarts_statistics_with_an_age(
+    tmp_path, monkeypatch, behind_s
+):
+    # sanity 127a: elapsed_time is wall time since the statistics began,
+    # and must stay below the guest's uptime.
+    aged = tmp_path / "kernel/debug/lustre/osc/x/stats"
+    other = aged.with_name("unstable_stats")
+    aged.parent.mkdir(parents=True)
+    aged.write_text("snapshot_time 9.0 secs.nsecs\nelapsed_time 5.0 secs\n")
+    other.write_text("unstable_pages: 0\n")
+    monkeypatch.setattr(time, "clock_settime_ns", lambda clock, ns: None)
+    monkeypatch.setattr(sys, "argv", ["-", str(behind_s * 10**9), ""])
+    exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
+    assert (aged.read_text() == "clear") == (behind_s > 0)
+    assert other.read_text() == "unstable_pages: 0\n"
 
 
 def test_guest_script_is_valid_bash():
