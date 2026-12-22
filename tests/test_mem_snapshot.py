@@ -34,6 +34,7 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(tmp_path / "snaps"))
     monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
     monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr("ltvm_pkg.page_reporting.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.qemu_run._cluster_nodes", lambda: set())
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)

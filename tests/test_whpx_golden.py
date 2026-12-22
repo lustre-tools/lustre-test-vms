@@ -90,6 +90,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     sockets.mkdir()
     monkeypatch.setattr("ltvm_pkg.vm_state.VM_DIR", tmp_path)
     monkeypatch.setattr("ltvm_pkg.vm_state.SOCKETS", sockets)
+    monkeypatch.setattr(qemu_run, "GATEWAY", "192.168.100.1")
     monkeypatch.setenv("LTVM_WHPX_STORE", "/mnt/c/s")
     monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/qemu")
     for module in ("guest_reclaim", "page_reporting", "qemu_run"):
