@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import podman_run
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -1665,6 +1666,33 @@ class TestChildren:
         ops.cancel.set()
         assert ops._wait_child(p, 60) is None
         assert signal.SIGKILL not in kills
+
+    def test_the_grace_outlasts_a_build_stopping_its_container(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # podman_run's handler: podman exec at most _STOP_SECONDS + 5,
+        # podman rm at most 30, then _GRACE_SECONDS.
+        stop = podman_run._STOP_SECONDS + 5 + 30 + podman_run._GRACE_SECONDS
+        clock = [0.0]
+        sent: list[int] = []
+
+        def killpg(pgid: int, sig: int) -> None:
+            if clock[0] > stop:
+                raise ProcessLookupError
+            sent.append(sig)
+
+        monkeypatch.setattr(sq.os, "killpg", killpg)
+        monkeypatch.setattr(
+            sq,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock[0],
+                sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+            ),
+        )
+        sq.kill_group(4242)
+        assert clock[0] > stop
+        assert signal.SIGKILL not in sent
 
     def test_failover_clusters_get_two_waits(self) -> None:
         cfg = {**CFG, "create_wait": 100}
