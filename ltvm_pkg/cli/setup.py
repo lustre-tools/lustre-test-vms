@@ -462,10 +462,11 @@ def _repo_owner(repo: Path) -> tuple[int, int, str] | None:
     import pwd
 
     try:
-        home = pwd.getpwuid(st.st_uid).pw_dir
+        pw = pwd.getpwuid(st.st_uid)
     except KeyError:
         return None
-    return st.st_uid, st.st_gid, home
+    # Their own group: .git's can be root's.
+    return st.st_uid, pw.pw_gid, pw.pw_dir
 
 
 def _git(
