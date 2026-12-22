@@ -194,6 +194,40 @@ def test_dying_in_a_variants_kernel_leaves_the_base_whole(
     assert not list(root.parent.parent.rglob(".ltvm-fetch-*"))
 
 
+def test_nothing_is_installed_before_all_is_unpacked(
+    root: Path, releases: Releases, die_in: Callable[[str, str], None]
+) -> None:
+    """The kernel used to go in while the image was still coming, so a VM
+    created meanwhile got one release's kernel and another's image."""
+    assert releases.fetch(K7) == EXIT_OK
+    die_in("image", "base.ext4")
+    assert releases.fetch(K7, MOFED, build="b2") == EXIT_ERROR
+    assert (root / "kernels" / KDIR[K7] / "vmlinuz").read_text() == "vmlinuz b1"
+    assert not list(root.rglob(".ltvm-fetch-*"))
+
+
+@pytest.mark.parametrize("kind", ["container", "image"])
+def test_a_replace_that_fails_keeps_the_old_release(
+    root: Path,
+    releases: Releases,
+    die_in: Callable[[str, str], None],
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    assert releases.fetch(K7) == EXIT_OK
+    assert releases.fetch(K7, MOFED) == EXIT_OK
+    before = {p: p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+    die_in(kind, "image.tar" if kind == "container" else "base.ext4")
+    rc = releases.fetch(K7, build="b2", replace=True, force=True)
+    assert rc == EXIT_ERROR
+    after = {p: p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+    assert after == before
+
+    capsys.readouterr()
+    assert releases.fetch(K7) == EXIT_OK
+    assert "Already up to date" in capsys.readouterr().out
+
+
 @contextmanager
 def _dying_at(
     monkeypatch: pytest.MonkeyPatch, name: str, where: str = ""

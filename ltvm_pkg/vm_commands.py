@@ -2092,6 +2092,14 @@ def _rollback_launch_failure(vm: VMInfo) -> None:
 
 
 def cmd_create(args: argparse.Namespace) -> None:
+    with ExitStack() as held:
+        _cmd_create(args, held)
+
+
+def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
+    """cmd_create.  *held* gets the artifacts' lock, from the choice of
+    the kernel and image until the VM's record names them: a fetch
+    prunes what no record names."""
     name = args.name
     _validate_vm_name(name)
 
@@ -2179,6 +2187,17 @@ def cmd_create(args: argparse.Namespace) -> None:
     tap = tap_for_name(name)
     mac = mac_for_name(name)
 
+    if not dry_run:
+        from . import artifact_lock
+        from .cli.util import arch_for
+        from .target_config import ARTIFACTS_DIR
+
+        target = getattr(args, "target", "") or DEFAULT_TARGET
+        arch = arch_for(target, getattr(args, "arch", None))
+        artifacts = ARTIFACTS_DIR / target / arch
+        # Not for a mistyped target: it would leave a lock file.
+        if artifacts.is_dir():
+            held.enter_context(artifact_lock.using(artifacts))
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
@@ -2244,6 +2263,7 @@ def cmd_create(args: argparse.Namespace) -> None:
         disk_size,
         root_size,
     )
+    held.close()
     # If anything from launch_qemu through _seed_kdump_boot raises or
     # die()s, we want to leave the user with a clean slate (no
     # half-created VM, no leaked overlay/.info/IP/TAP).  Wrap the

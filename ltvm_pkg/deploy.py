@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
 
-from . import nvme_pi, staging_sources, vm_claim
+from . import artifact_lock, nvme_pi, staging_sources, vm_claim
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -477,7 +477,12 @@ def deploy_to_vm(
             "--ost-pi requires ldiskfs and the VM's configured OSTs"
         )
     try:
-        with fork_source_ssh(vm), vm_claim.deploy_lock(vm.name):
+        with (
+            artifact_lock.using(staging),
+            artifact_lock.using(zfs_staging or staging),
+            fork_source_ssh(vm),
+            vm_claim.deploy_lock(vm.name),
+        ):
             if not userspace_only:
                 _check_btf_base(vm, staging)
             _deploy_to_vm(

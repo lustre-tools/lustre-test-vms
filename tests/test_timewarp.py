@@ -364,6 +364,7 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
 ) -> None:
     tree = _tree(tmp_path, {"sanity.sh": "test_1() {\n\ttrue\n}\n"})
     monkeypatch.setattr(suite_queue.suite_fork, "host_problem", lambda: None)
+    monkeypatch.setattr(suite_queue.suite_fork, "arch_for", lambda *a: "x86_64")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
     artifact = tmp_path / "kernel"
     artifact.touch()

@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import host_setup as hs
+from ltvm_pkg import qemu_config
 
 FAKE_QEMU = """#!/bin/sh
 case "$*" in
@@ -358,6 +359,11 @@ def test_outdated_is_for_apple_silicon_only(
     monkeypatch.setattr(hs, "is_macos", lambda: True)
     monkeypatch.setattr(hs.platform, "machine", lambda: "x86_64")
     assert hs.qemu_macos_outdated() is None
+
+
+def test_macos_runs_the_qemu_version_linux_does() -> None:
+    linux = qemu_config.QEMU_VERSION.rpartition("-")[0]
+    assert hs.QEMU_MACOS_VERSION.rpartition("-")[0] == linux
 
 
 @pytest.mark.parametrize("newer", ["11.1.3-11", "99.0.0-1"])

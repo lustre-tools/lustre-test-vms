@@ -427,9 +427,11 @@ Two layers of config go on top of the base config:
   it to the kernel's own config.
 
 The four inner scripts share the overlay logic through
-`targets/common/kernel-config-overlay.sh`, staged beside them with
-`cross-compile-env.sh`.  The overlay, its helper and the whiteouts are
-all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
+`targets/common/kernel-config-overlay.sh`, and the build steps that are
+the same for every family (forcing the fragment, the make runs, filling
+`/output`) through `targets/common/kernel-build-common.sh`, both staged
+beside them with `cross-compile-env.sh`.  The overlay, these helpers and
+the whiteouts are all inputs to every kernel's hash.  SRPMs cache under `artifacts/<target>/<arch>/cache/`
 with a Rocky-vault fallback for older minors.
 
 The container's tar and `rsync -a` run as container root and keep a
@@ -3857,6 +3859,27 @@ without ZFS, which on a tree a ZFS queue shared reconfigured away the
 ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
 ZFS takes a staging built with it (it has ldiskfs too).
 
+What `ltvm target fetch` replaces has a lock of its own,
+`artifacts/.use-<target>-<arch>.lock` ([ltvm_pkg/artifact_lock.py](ltvm_pkg/artifact_lock.py),
+which also gives the order of all these locks).  Fetch downloads and
+unpacks everything and loads the container first, then holds it
+exclusive while it tags the container, renames aside what `--replace`
+replaces and installs the files, so until then the old release is whole.
+What it renamed aside it deletes after the lock; the next fetch removes
+what an interrupted delete left.  (An
+archive saved by name moves the tag as it loads, so that one loads under
+the lock, with a time limit.)  Whatever reads or builds into
+`artifacts/<target>/<arch>` holds it shared: the kernel, ZFS, MOFED,
+kfabric, Lustre, image and container builds (`build all` from its first
+step to its last, `build release` per target and kernel), `make
+install`, the timewarp module build, publish until it has packed,
+export, a deploy that streams a bundled Lustre or a ZFS, and `create`
+from choosing the kernel until the VM's record names it.  A new command that does either
+must take it (`using`, or `@uses_artifacts`).  Shared holders do not
+hold each other off, so it is no protection between two builds, nor
+between a build and `ltvm clean`.  A fetch can wait an hour for a
+kernel build; it names the holder and says so again every five minutes.
+
 Copying a staging tree into a VM only adds and replaces.  Beyond the
 modules and the wildcard-installed test files, each deploy records what
 it installed in the guest's `/var/lib/ltvm/deployed-files`
@@ -3867,8 +3890,9 @@ record yet has nothing removed by it.
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
 `ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
-artifacts dir, with no lock and nothing written there: on a shared host
-or in a Patch Watcher run that dir is read-only.  It used to look under
+artifacts dir, with nothing written there but the lock file below: on a
+shared host or in a Patch Watcher run that dir is read-only, and a
+deploy there goes on without the lock.  It used to look under
 the target's default kernel whatever the VM booted, and to mirror the
 snapshot into a staging dir beneath itself, which failed with EROFS.
 With no bundle for the VM's kernel it falls back to the current

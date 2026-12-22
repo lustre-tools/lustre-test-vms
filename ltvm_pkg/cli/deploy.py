@@ -758,13 +758,16 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
     # Shared from here to the end of the stream: other deploys of this
     # staging may stream alongside, but none may rebuild or refresh it.
-    # Nothing rewrites a bundled snapshot but `ltvm fetch`.
+    # What `ltvm fetch` replaces, a bundled snapshot and a built ZFS, is
+    # under artifact_lock instead.
+    from ltvm_pkg import artifact_lock
+
     stream_lock = (
-        contextlib.nullcontext()
+        artifact_lock.using(staging)
         if bundled_snapshot is not None
         else staging_lock(staging, exclusive=False)
     )
-    with stream_lock:
+    with stream_lock, contextlib.ExitStack() as held:
         # Which ZFS to ship is the staged build's decision, not the
         # command line's: osd_zfs.ko is linked against one specific ZFS
         # build, so shipping any other would produce a module that won't
@@ -783,6 +786,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 rebuild_flag,
             )
 
+            held.enter_context(artifact_lock.using(tc.output_dir))
             try:
                 zfs_staging = find_zfs_staging(
                     tc,

@@ -74,7 +74,7 @@ def _fetch(
     kver: str,
     variant: str = "base",
     *,
-    fails: bool = False,
+    fails: str = "",
     keyed: bool = False,
     **kw: Any,
 ) -> tuple[int, MagicMock]:
@@ -89,9 +89,12 @@ def _fetch(
         **kw,
     )
 
-    def download(*a: Any, **k: Any) -> Path:
-        if fails:
+    def download(*a: Any, clear: Any, **k: Any) -> Path:
+        if fails == "download":
             raise RuntimeError("Download failed")
+        clear()
+        if fails == "install":
+            raise RuntimeError("Install failed")
         _populate(root, kver, variant)
         return root
 
@@ -110,13 +113,23 @@ def test_complete_copy_is_up_to_date(root: Path) -> None:
 
 def test_failed_replace_is_not_up_to_date(root: Path) -> None:
     _fetched(root, K7)
-    rc, _ = _fetch(root, K7, fails=True, replace=True, force=True)
+    rc, _ = _fetch(root, K7, fails="install", replace=True, force=True)
     assert rc == EXIT_ERROR
     assert read_release_tag(root, "rocky9", "x86_64", K7) == ""
 
     rc, ft = _fetch(root, K7)
     assert rc == EXIT_OK
     assert ft.called
+
+
+def test_replace_that_did_not_download_changes_nothing(root: Path) -> None:
+    _fetched(root, K7)
+    rc, _ = _fetch(root, K7, fails="download", replace=True, force=True)
+    assert rc == EXIT_ERROR
+    assert (root / "container" / "image.tar").exists()
+    rc, ft = _fetch(root, K7)
+    assert rc == EXIT_OK
+    assert not ft.called
 
 
 def test_base_replace_forgets_the_variant_it_removes(root: Path) -> None:
@@ -135,7 +148,9 @@ def test_base_replace_forgets_the_variant_it_removes(root: Path) -> None:
 def test_variant_replace_keeps_the_base_tag(root: Path) -> None:
     _fetched(root, K7)
     _fetched(root, K7, "mofed-24")
-    rc, _ = _fetch(root, K7, "mofed-24", fails=True, replace=True, force=True)
+    rc, _ = _fetch(
+        root, K7, "mofed-24", fails="install", replace=True, force=True
+    )
     assert rc == EXIT_ERROR
     assert read_release_tag(root, "rocky9", "x86_64", K7, "mofed-24") == ""
     assert read_release_tag(root, "rocky9", "x86_64", K7) == _core(K7, "base")
@@ -146,7 +161,7 @@ def test_other_kernel_whose_container_went_is_fetched(root: Path) -> None:
     takes it from the others too."""
     _fetched(root, K7)
     _fetched(root, K5)
-    rc, _ = _fetch(root, K7, fails=True, replace=True, force=True)
+    rc, _ = _fetch(root, K7, fails="install", replace=True, force=True)
     assert rc == EXIT_ERROR
 
     rc, ft = _fetch(root, K5)
@@ -162,8 +177,9 @@ def test_other_kernel_whose_container_went_is_fetched(root: Path) -> None:
         "container/image.tar",
     ],
 )
+@pytest.mark.parametrize("replace", [False, True])
 def test_tag_without_its_files_is_not_up_to_date(
-    root: Path, gone: str, capsys: pytest.CaptureFixture[str]
+    root: Path, gone: str, replace: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _fetched(root, K7)
     (root / gone).unlink()
@@ -173,7 +189,7 @@ def test_tag_without_its_files_is_not_up_to_date(
     assert "up to date" not in capsys.readouterr().out
 
     # A retry that fails must not leave the tag to vouch for its files.
-    rc, _ = _fetch(root, K7, fails=True)
+    rc, _ = _fetch(root, K7, fails="download", replace=replace)
     assert rc == EXIT_ERROR
     _populate(root, K7)
     rc, ft = _fetch(root, K7)
@@ -311,7 +327,8 @@ def test_a_second_fetch_waits_for_the_first(
         target=lambda: rcs.append(cmd_fetch(_fetch_args(K7, variant)))
     )
 
-    def download(*a: Any, variant: str, **k: Any) -> Path:
+    def download(*a: Any, variant: str, clear: Any, **k: Any) -> Path:
+        clear()
         inside.append(variant)
         if len(inside) > 1:
             overlaps.append(list(inside))

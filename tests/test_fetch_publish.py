@@ -1056,6 +1056,7 @@ class TestCmdFetch:
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
 
         def _fake_fetch(target, url, base, **kw):  # type: ignore[no-untyped-def]
+            kw["clear"]()
             # Recreate the dir as fetch_target would after extraction.
             (Path(base) / target / kw["arch"]).mkdir(
                 parents=True, exist_ok=True
@@ -1217,6 +1218,7 @@ class TestCmdFetch:
         url = "https://x/releases/download/rocky9-x86_64-new/manifest.json"
 
         def _fake_fetch(target, url, base, **kw):  # type: ignore[no-untyped-def]
+            kw["clear"]()
             (Path(base) / target / kw["arch"]).mkdir(
                 parents=True, exist_ok=True
             )

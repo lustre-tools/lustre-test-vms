@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import build_budget, build_timeout
+from .artifact_lock import uses_artifacts
 from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
@@ -153,6 +154,7 @@ def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
     return not any(out_dir.glob("*.rpm"))
 
 
+@uses_artifacts("tc")
 def build_mofed_kmods(
     tc: TargetConfig,
     kernel: str | None = None,
