@@ -1071,6 +1071,9 @@ def build_image(
             )
             return current
 
+    target_config.note_build_inputs(
+        "image", kernel=kernel, extra_hash=combined_extra_hash
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()

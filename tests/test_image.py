@@ -1489,6 +1489,52 @@ class TestBuildImageCleansUp:
         prune.assert_called_once_with(out_dir)
 
 
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize(
+    "edited", ["rocky9/image.Dockerfile", "common/packages-base.txt"]
+)
+def test_input_edited_during_the_build_is_not_recorded(
+    tmp_targets: Path, monkeypatch: pytest.MonkeyPatch, edited: str
+) -> None:
+    """meta.json records the inputs podman was given, so the edit still
+    makes the image stale."""
+    import ltvm_pkg.image_build as image
+    import ltvm_pkg.target_config as cfg
+    from tests.conftest import _make_config, _make_kernel_outputs
+
+    monkeypatch.setattr(cfg, "TARGETS_DIR", tmp_targets / "targets")
+    tc = _make_config(tmp_targets)
+    kdir = _make_kernel_outputs(tc)
+    (kdir / "modules" / "lib" / "modules" / "5.14.0-foo").mkdir()
+    path = tmp_targets / "targets" / edited
+    assert path.is_file()
+    want = tc.input_hash("image")
+
+    def run(cmd: list[str], **_kw: object) -> MagicMock:
+        if cmd[:2] == ["podman", "build"]:
+            path.write_text("FROM edited\n")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    def export(tag: str, d: Path) -> Path:
+        f = d / "base-20260101T000000-abcdef.ext4"
+        f.write_bytes(b"img")
+        return f
+
+    with (
+        patch.object(image, "_check_mke2fs"),
+        patch.object(image, "_run", side_effect=run),
+        patch.object(image, "_export_to_ext4", side_effect=export),
+        patch.object(image, "_get_package_manifest", return_value=[]),
+        patch.object(image, "remove_tag"),
+        patch.object(image, "prune_superseded", return_value=0),
+    ):
+        image.build_image(tc, force=True)
+
+    meta = json.loads((tc.image_output_dir(None) / "meta.json").read_text())
+    assert meta["input_hash"] == want
+    assert tc.input_hash("image") != want
+
+
 class TestSkippedTestPackagesAreBuilt:
     """A test package a target cannot install is built by build-tools.sh,
     or the tests needing it skip: sanity 600a-d skipped on rocky10 for want
