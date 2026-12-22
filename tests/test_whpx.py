@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import fcntl
 import os
@@ -11,6 +12,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -30,6 +32,7 @@ from ltvm_pkg import (
     mem_snapshot,
     page_reporting,
     qemu_run,
+    qmp,
     vcpu_pin,
     vm_commands,
     whpx,
@@ -224,7 +227,9 @@ class TestQmpAddress:
         assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
             44180, vm.socket_path.parent / ".co1-single.qmp-test"
         )
-        assert host_dump._watch_address(vm) == whpx_qmp.Address(
+        assert whpx.qmp_address(
+            host_dump.watch_socket(vm.name)
+        ) == whpx_qmp.Address(
             44480, vm.socket_path.parent / ".co1-single.qmp-test"
         )
         assert (
@@ -2481,3 +2486,77 @@ class TestDoctor:
         out = capsys.readouterr().out
         assert "co9-gone-disk2.img (no VM 'co9-gone'" in out
         assert "co1-single" not in out
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="requires OpenSSL")
+def test_qmp_clients_over_tls(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(whpx_qmp, "wsl_unc_path", _returns("wsl"))
+    vm = _vm()
+    credentials = whpx_qmp.create_credentials(vm.socket_path)
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.verify_mode = ssl.CERT_REQUIRED
+    server_tls.load_verify_locations(str(credentials / "ca-cert.pem"))
+    server_tls.load_cert_chain(
+        str(credentials / "server-cert.pem"),
+        str(credentials / "server-key.pem"),
+    )
+    ok = b'{"return": {}}\n'
+    release = threading.Event()
+
+    def serve(server: socket.socket, replies: list[bytes]) -> None:
+        conn, _addr = server.accept()
+        with server_tls.wrap_socket(conn, server_side=True) as peer:
+            peer.settimeout(5)
+            peer.sendall(b'{"QMP": {}}\n')
+            for reply in replies:
+                peer.recv(4096)
+                peer.sendall(reply)
+            if len(replies) > 2:
+                release.wait(5)
+                peer.sendall(b'nt": "RESUME"}\n')
+                peer.recv(4096)
+
+    def listen(replies: list[bytes]) -> tuple[int, threading.Thread]:
+        server = socket.create_server(("127.0.0.1", 0))
+        server.settimeout(5)
+        thread = threading.Thread(
+            target=serve, args=(server, replies), daemon=True
+        )
+        thread.start()
+        return server.getsockname()[1], thread
+
+    def record(port: int) -> None:
+        vm.backend_state = dataclasses.replace(
+            vm.backend_state, qmp_port=port, qmp_tls=credentials.name
+        )
+        vm.save()
+
+    port, thread = listen([ok, b'{"return": {"status": "running"}}\n'])
+    record(port)
+    assert qmp.qmp_execute(vm.socket_path, "query-status") == {
+        "status": "running"
+    }
+    thread.join(5)
+
+    padding = b'{"event": "PAD", "data": "' + b"x" * 40000 + b'"}\n'
+    port, thread = listen([ok, ok + padding * 3, b'{"event": "STOP"}\n{"eve'])
+    record(port - whpx._WATCH_OFFSET)
+    monitor = host_dump._connect(host_dump.watch_socket(vm.name), wait=1)
+    assert monitor is not None
+    with contextlib.closing(monitor):
+        assert monitor.wait_events(0) == []
+        assert monitor.wait_events(0.05) == []
+        assert monitor.execute("stop") == {}
+        got: list[str] = []
+        deadline = time.monotonic() + 5
+        while len(got) < 3 and time.monotonic() < deadline:
+            got += [e["event"] for e in monitor.wait_events(1)]
+        assert got == ["PAD"] * 3
+        with pytest.raises(TimeoutError, match="did not answer"):
+            monitor.execute("cont", timeout=0.2)
+        assert [e["event"] for e in monitor.wait_events(0)] == ["STOP"]
+        release.set()
+        assert [e["event"] for e in monitor.wait_events(5)] == ["RESUME"]
+    thread.join(5)

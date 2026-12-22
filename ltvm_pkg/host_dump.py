@@ -31,18 +31,15 @@ import contextlib
 import json
 import os
 import re
-import select
 import shutil
-import socket
-import ssl
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
-from . import site_config, vm_state, whpx_qmp
+from . import site_config, vm_state
+from .qmp import Qmp, QmpClosed
 from .vm_state import VMInfo
 
 DEFAULT_KDUMP = False
@@ -103,16 +100,6 @@ def kdump_wanted(vm: VMInfo) -> bool:
 
 def watch_socket(name: str) -> Path:
     return vm_state.SOCKETS / f"{name}.watch.qmp"
-
-
-def _watch_address(vm: VMInfo) -> Path | whpx_qmp.Address:
-    """The watcher's QMP: a Unix socket, or a TCP port of a whpx VM's
-    Windows QEMU."""
-    if vm.backend:
-        from . import whpx
-
-        return whpx.monitor_address(vm, watch=True)
-    return watch_socket(vm.name)
 
 
 def _watch_arg(vm: VMInfo) -> str:
@@ -273,119 +260,6 @@ def watcher_pid(name: str) -> int | None:
         if b"ltvm_pkg.host_dump" in cmdline and name.encode() in cmdline:
             return pid
     return None
-
-
-# -- QMP ----------------------------------------------------------------
-
-
-class QmpClosed(RuntimeError):
-    pass
-
-
-class Qmp:
-    """One QMP connection that keeps the events it reads."""
-
-    def __init__(
-        self,
-        addr: Path | whpx_qmp.Address,
-        timeout: float = 10,
-    ) -> None:
-        if isinstance(addr, whpx_qmp.Address):
-            self.sock = addr.connect(timeout)
-        else:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(timeout)
-            self.sock.connect(str(addr))
-        self.buf = bytearray()
-        self.events: list[dict[str, Any]] = []
-        try:
-            greeting = self._read_frame(timeout)
-            if greeting is None or "QMP" not in greeting:
-                raise QmpClosed("QMP greeting missing")
-            self.execute("qmp_capabilities", timeout=timeout)
-        except BaseException:
-            self.sock.close()
-            raise
-
-    def close(self) -> None:
-        self.sock.close()
-
-    def _read_frame(self, timeout: float | None) -> dict[str, Any] | None:
-        """The next frame, or None when none came within *timeout*."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while b"\n" not in self.buf:
-            wait = None
-            if deadline is not None:
-                wait = max(0.0, deadline - time.monotonic())
-            pending = (
-                self.sock.pending()
-                if isinstance(self.sock, ssl.SSLSocket)
-                else 0
-            )
-            if not pending and not select.select([self.sock], [], [], wait)[0]:
-                return None
-            tls = isinstance(self.sock, ssl.SSLSocket)
-            previous = self.sock.gettimeout()
-            if tls:
-                self.sock.settimeout(wait)
-            try:
-                chunk = self.sock.recv(65536)
-            except (ssl.SSLWantReadError, TimeoutError):
-                return None
-            finally:
-                if tls:
-                    self.sock.settimeout(previous)
-            if not chunk:
-                raise QmpClosed("QMP socket closed")
-            self.buf.extend(chunk)
-        line, _, rest = bytes(self.buf).partition(b"\n")
-        self.buf = bytearray(rest)
-        return json.loads(line)  # type: ignore[no-any-return]
-
-    def execute(
-        self,
-        command: str,
-        arguments: dict[str, Any] | None = None,
-        fds: list[int] | None = None,
-        timeout: float = 60,
-    ) -> Any:
-        request: dict[str, Any] = {"execute": command}
-        if arguments:
-            request["arguments"] = arguments
-        data = json.dumps(request).encode() + b"\n"
-        if fds:
-            socket.send_fds(self.sock, [data], fds)
-        else:
-            self.sock.sendall(data)
-        deadline = time.monotonic() + timeout
-        while True:
-            frame = self._read_frame(max(0.0, deadline - time.monotonic()))
-            if frame is None:
-                raise TimeoutError(f"QMP {command} did not answer")
-            if "event" in frame:
-                self.events.append(frame)
-                continue
-            if "error" in frame:
-                raise RuntimeError(
-                    f"QMP {command}: "
-                    f"{frame['error'].get('desc', frame['error'])}"
-                )
-            return frame.get("return")
-
-    def wait_events(self, timeout: float) -> list[dict[str, Any]]:
-        """The events that arrived, waiting up to *timeout* for one."""
-        if not self.events:
-            frame = self._read_frame(timeout)
-            if frame is not None and "event" in frame:
-                self.events.append(frame)
-            while True:
-                frame = self._read_frame(0)
-                if frame is None:
-                    break
-                if "event" in frame:
-                    self.events.append(frame)
-        out, self.events = self.events, []
-        return out
 
 
 # -- writing a dump -----------------------------------------------------
@@ -562,7 +436,7 @@ def _log(msg: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
 
-def _connect(path: Path | whpx_qmp.Address, wait: float = 30) -> Qmp | None:
+def _connect(path: Path, wait: float = 30) -> Qmp | None:
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -624,9 +498,9 @@ def watch(name: str, log_offset: int) -> int:
     vm = VMInfo.load(name)
     root = writable_root(name)
     (root / "watch.pid").write_text(f"{os.getpid()}\n")
-    qmp = _connect(_watch_address(vm))
+    qmp = _connect(watch_socket(name))
     if qmp is None:
-        _log(f"{name}: no QMP at {_watch_address(vm)}; not watching")
+        _log(f"{name}: no QMP at {watch_socket(name)}; not watching")
         return 1
     console = Console(vm.log_path, log_offset)
     _log(f"{name}: watching QEMU pid {vm.pid}")

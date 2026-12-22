@@ -1934,7 +1934,7 @@ QEMU in use can do; gate on it, not on the version.  A VM's `.info` carries `BAC
 branches on `vm.backend`, never on the host, since native and whpx VMs
 share a host.  Its disks are in the store on a Windows drive
 (`VMInfo.overlay_path` and `disk_dir_path` answer for it), its QMP is
-TCP (`qmp_execute` resolves that from the path it is given), and its
+TCP (`qmp.connect` resolves that from the path it is given), and its
 NICs are ports on `ltvm-vswitch` with one uplink tap on the bridge.
 Tests: `tests/test_whpx.py`.
 

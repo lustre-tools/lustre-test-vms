@@ -802,10 +802,18 @@ def working_set_mb(vm: Any) -> int | None:
 
 
 def qmp_address(path: Path) -> whpx_qmp.Address | None:
-    """Resolve a WHPX monitor from the VM's .info beside its socket path."""
+    """Resolve a WHPX monitor, the VM's own or its crash dump watcher's,
+    from the .info beside its socket path."""
     if path.suffix != ".qmp":
         return None
+    offset = 0
     try:
+        if (
+            path.suffixes[-2:] == [".watch", ".qmp"]
+            and not path.with_suffix(".info").exists()
+        ):
+            path = path.with_suffix("").with_suffix(".qmp")
+            offset = _WATCH_OFFSET
         text = path.with_suffix(".info").read_text()
     except OSError:
         return None
@@ -815,9 +823,9 @@ def qmp_address(path: Path) -> whpx_qmp.Address | None:
     saved_port = vals.get("BACKEND_QMP_PORT", "")
     port = int(saved_port) if saved_port.isdecimal() else 0
     creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
-    if not 0 < port <= 65535 or creds is None:
+    if not 0 < port <= 65535 - offset or creds is None:
         raise old_network(f"Old WHPX launch record for {path.stem}")
-    return whpx_qmp.Address(port, creds)
+    return whpx_qmp.Address(port + offset, creds)
 
 
 def monitor_address(
