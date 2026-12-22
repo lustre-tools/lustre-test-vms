@@ -978,6 +978,16 @@ def test_interrupted_restore_copy_leaves_original_disk(
     assert list(tmp_path.iterdir()) == [disk]
 
 
+def test_a_qemu_that_does_not_run_has_no_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "qemu"
+    binary.write_text("#!/bin/sh\necho QEMU emulator version 9.2.2\nexit 3\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(ms, "qemu_binary_for_arch", lambda arch: str(binary))
+    assert ms.qemu_build("x86_64") == "unknown (exit status 3)"
+
+
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="GNU cp options"
 )

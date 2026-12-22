@@ -431,6 +431,8 @@ def qemu_build(arch: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"unknown ({e})"
+    if r.returncode != 0:
+        return f"unknown (exit status {r.returncode})"
     lines = (r.stdout or "").splitlines()
     return lines[0].strip() if lines else "unknown"
 
