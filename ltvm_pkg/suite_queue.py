@@ -327,7 +327,7 @@ class Ops:
                 return p.wait(timeout=min(0.25, left))
             except subprocess.TimeoutExpired:
                 continue
-        kill_group(p.pid, grace=2, child=p)
+        kill_group(p.pid, child=p)
         p.wait()
         return None
 

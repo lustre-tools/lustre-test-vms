@@ -1638,6 +1638,33 @@ class TestChildren:
         else:
             raise AssertionError("the per-node create outlived the timeout")
 
+    def test_a_cancelled_child_can_stop_its_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stopped = tmp_path / "stopped"
+        ready = tmp_path / "ready"
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm",
+            lambda: [
+                "bash",
+                "-c",
+                f"trap 'sleep 3; touch {stopped}; exit 1' TERM;"
+                f" touch {ready}; while :; do sleep 0.1; done",
+                "x",
+            ],
+        )
+        ops = sq.Ops({}, tmp_path)
+        ops.cancel = cancel = threading.Event()
+
+        def stop() -> None:
+            while not ready.exists():
+                time.sleep(0.05)
+            cancel.set()
+
+        threading.Thread(target=stop, daemon=True).start()
+        assert not ops._ltvm("tt-q-1", [], 60)
+        assert stopped.exists()
+
     def test_a_child_that_ends_on_sigterm_costs_no_grace(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
