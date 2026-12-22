@@ -407,6 +407,7 @@ def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
         vm_fork.freeze([vm], tmp_path, tmp_path, {}, "", 0, None, {})
 
 
+@pytest.mark.usefixtures("x86_host")
 def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path):
     scripts = tmp_path / "lustre" / "tests"
     scripts.mkdir(parents=True)

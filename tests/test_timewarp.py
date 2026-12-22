@@ -31,6 +31,7 @@ from ltvm_pkg import (
     vm_commands,
 )
 from ltvm_pkg.vm_state import VMInfo
+from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree, results_yml
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -359,6 +360,7 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
     )
 
 
+@pytest.mark.usefixtures("x86_host")
 def test_queue_forks_with_the_clock_and_keeps_templates_apart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
