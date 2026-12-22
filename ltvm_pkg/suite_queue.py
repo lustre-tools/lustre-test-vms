@@ -298,7 +298,7 @@ class Ops:
             except subprocess.TimeoutExpired:
                 # The whole group: a cluster create's per-node creates
                 # outlive their parent otherwise.
-                kill_group(p.pid)
+                kill_group(p.pid, child=p)
                 p.wait()
                 _note(f, f"(timed out after {timeout:.0f}s)\n")
                 return False
@@ -327,7 +327,7 @@ class Ops:
                 return p.wait(timeout=min(0.25, left))
             except subprocess.TimeoutExpired:
                 continue
-        kill_group(p.pid, grace=2)
+        kill_group(p.pid, grace=2, child=p)
         p.wait()
         return None
 
@@ -1092,15 +1092,22 @@ def proc_start(pid: int) -> str | None:
     return r.stdout.strip() or None
 
 
-def kill_group(pgid: int, grace: float = 30.0) -> None:
+def kill_group(
+    pgid: int,
+    grace: float = 30.0,
+    child: subprocess.Popen[Any] | None = None,
+) -> None:
     """SIGTERM process group *pgid*, then SIGKILL what is left of it
-    after *grace* seconds."""
+    after *grace* seconds.  *child* is its leader when that is this
+    process's child: until it is reaped the group still exists."""
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
     end = time.monotonic() + grace
     while time.monotonic() < end:
+        if child is not None:
+            child.poll()
         try:
             os.killpg(pgid, 0)
         except (ProcessLookupError, PermissionError):
