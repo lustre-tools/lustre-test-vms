@@ -15,12 +15,15 @@ signature helpers (``_kernel_release_signature``,
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -894,12 +897,19 @@ def _missing_fetched_files(
     fetch can take them and leave the tag."""
     from ltvm_pkg.image_store import current_image
     from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.release_package import _variant_paths
+    from ltvm_pkg.release_package import REPLACED, _variant_paths
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     root = ARTIFACTS_DIR / target / arch
-    archive = _variant_paths(root, "", variant)["container_dir"] / "image.tar"
-    missing = [] if archive.is_file() else [str(archive.relative_to(root))]
+    container = _variant_paths(root, "", variant)["container_dir"]
+    missing = []
+    if not (container / "image.tar").is_file():
+        missing.append(str((container / "image.tar").relative_to(root)))
+    # An install that died in the container; without its trace no
+    # meta.json is no reason to fetch, which might not bring one.
+    meta_file = container / "meta.json"
+    if not meta_file.exists() and (container / f"meta.json{REPLACED}").exists():
+        missing.append(str(meta_file.relative_to(root)))
     images: list[str] = []
     for meta_file in root.glob("kernels/*/meta.json"):
         meta = load_meta_safe(meta_file)
@@ -949,7 +959,56 @@ def _incomplete_copy_error(
     )
 
 
+@contextlib.contextmanager
+def _fetch_lock(target: str, arch: str) -> Iterator[None]:
+    """Hold off other fetches of this target and arch.
+
+    Its kernels and variants share directories, so one lock covers them
+    all.  Only fetch takes it: a build, a deploy or a publish that uses
+    the artifacts meanwhile is not held off.
+    """
+    from ltvm_pkg.lustre_build import _open_staging_lock
+    from ltvm_pkg.release_package import remove_stale_staging
+    from ltvm_pkg.target_config import ARTIFACTS_DIR
+
+    # Not under the target: a fetch may find no release for it, and
+    # delete removes it.
+    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    if fd is None:
+        # Not this user's tree to write: the fetch itself will say so.
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"  waiting for another fetch of {target} ({arch}) to "
+                f"finish...",
+                file=sys.stderr,
+                flush=True,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        remove_stale_staging(target, arch, ARTIFACTS_DIR / target / arch)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
+    target = getattr(args, "target", None)
+    if (
+        not target
+        or getattr(args, "list", False)
+        or getattr(args, "dry_run", False)
+        or target not in _cli_attr("list_targets")()
+    ):
+        return _fetch(args)
+    with _fetch_lock(target, resolve_arch(args, target) or _native_arch()):
+        return _fetch(args)
+
+
+def _fetch(args: argparse.Namespace) -> int:
     use_json = args.json
     url = getattr(args, "url", None)
     target = getattr(args, "target", None)
@@ -1455,6 +1514,40 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 
 
+# Seconds a `gh` call that moves no asset may take.
+_GH_TIMEOUT = 120.0
+_GH_TIMED_OUT = 124
+
+
+def _upload_timeout(asset: Path) -> float:
+    """Time for *asset* at 1 Mbit/s: a slow upload is not a stalled one."""
+    return 600 + asset.stat().st_size / (1_000_000 / 8)
+
+
+def _gh(
+    cmd: list[str], timeout: float | None = None, capture: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run a `gh` command; one that runs out of time is killed and
+    returned as failed with _GH_TIMED_OUT."""
+    limit = _GH_TIMEOUT if timeout is None else timeout
+    try:
+        return subprocess.run(
+            cmd, capture_output=capture, text=True, timeout=limit
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd,
+            _GH_TIMED_OUT,
+            "",
+            f"no answer from gh in {limit:.0f} s"
+            + (
+                ""
+                if cmd[2] in ("view", "list")
+                else ", and it may have taken effect on GitHub"
+            ),
+        )
+
+
 def _gh_release_info(tag: str) -> dict[str, Any] | None:
     """The release ``tag`` as the logged-in gh user sees it, drafts
     included: {"state": "absent" | "draft" | "published", "body": its
@@ -1462,7 +1555,7 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1473,8 +1566,6 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
                 "--json",
                 "isDraft,body,assets",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return None
@@ -1521,11 +1612,7 @@ def _gh_release_upload(
     import ltvm_pkg.cli as _cli
 
     def gh(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["gh", "release", *args, "--repo", _cli.GITHUB_REPO],
-            capture_output=True,
-            text=True,
-        )
+        return _gh(["gh", "release", *args, "--repo", _cli.GITHUB_REPO])
 
     def said(r: subprocess.CompletedProcess[str]) -> str:
         return ((r.stderr or "") + (r.stdout or "")).strip()
@@ -1560,7 +1647,11 @@ def _gh_release_upload(
                 return EXIT_ERROR, (
                     f"could not mark release {tag} incomplete before "
                     f"replacing its assets (rc={r.returncode}): {said(r)}; "
-                    f"nothing was changed"
+                    + (
+                        "no asset was changed, but it may be a draft now"
+                        if r.returncode == _GH_TIMED_OUT
+                        else "nothing was changed"
+                    )
                 )
     except FileNotFoundError:
         return EXIT_ERROR, "gh CLI not found (https://cli.github.com/)"
@@ -1569,7 +1660,7 @@ def _gh_release_upload(
         if not use_json:
             size_mb = a.stat().st_size / (1024 * 1024)
             print(f"  Uploading {a.name} ({size_mb:.0f} MB)...")
-        up = subprocess.run(
+        up = _gh(
             [
                 "gh",
                 "release",
@@ -1580,11 +1671,14 @@ def _gh_release_upload(
                 _cli.GITHUB_REPO,
                 "--clobber",
             ],
+            timeout=_upload_timeout(a),
+            capture=False,
         )
         if up.returncode != 0:
+            why = f": {up.stderr}" if up.stderr else ""
             return EXIT_ERROR, (
                 f"gh release upload failed (rc={up.returncode}) for "
-                f"{a.name}{left}"
+                f"{a.name}{why}{left}"
             )
     # The notes say what the release holds and who published it, which
     # fetch decides by: replaced with the assets, published with them.
@@ -1600,6 +1694,8 @@ def _gh_release_upload(
         "--draft=false" if public else "--draft=true",
     )
     if r.returncode != 0:
+        if r.returncode == _GH_TIMED_OUT:
+            left = f"; check release {tag} on GitHub, it may be finished"
         return EXIT_ERROR, (
             f"gh release edit failed (rc={r.returncode}) finishing {tag} "
             f"with its notes: {said(r)}{left}"
@@ -1612,7 +1708,7 @@ def _gh_release_delete(tag: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1623,8 +1719,6 @@ def _gh_release_delete(tag: str) -> str | None:
                 "--yes",
                 "--cleanup-tag",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1638,7 +1732,7 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1650,8 +1744,6 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
                 notes,
                 "--draft=false",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1668,7 +1760,7 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1680,8 +1772,6 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
                 "--json",
                 "tagName,isDraft,createdAt",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         raise RuntimeError("gh CLI not found (https://cli.github.com/)")
@@ -3125,7 +3215,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     if cleanup_tag:
         cmd.append("--cleanup-tag")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = _gh(cmd)
     except FileNotFoundError:
         return _error("gh CLI not found (https://cli.github.com/)", use_json)
     if r.returncode != 0:

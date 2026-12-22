@@ -35,6 +35,7 @@ from ltvm_pkg.cli.util import (
     _load_target_args,
     _output,
     _print_target_header,
+    _stdout_to_stderr,
     has_recorded_components,
     resolve_arch,
     staleness_reasons,
@@ -1263,9 +1264,10 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
             srv = "server+client" if enable_server else "client-only"
             print(f"  scope: {srv}")
 
-        zfs_src, zfs_version, zfs_err = _resolve_zfs(
-            tc, args, resolved_kernel, use_json
-        )
+        with _stdout_to_stderr(use_json):
+            zfs_src, zfs_version, zfs_err = _resolve_zfs(
+                tc, args, resolved_kernel, use_json
+            )
         if zfs_err is not None:
             return _error(zfs_err, use_json)
         if zfs_src is not None and not enable_server:
@@ -1275,30 +1277,34 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                 hint="Drop --disable-server, or drop --zfs",
             )
 
-        lnd_dirs, lnd_err = _resolve_lnds(tc, args, resolved_kernel, use_json)
+        with _stdout_to_stderr(use_json):
+            lnd_dirs, lnd_err = _resolve_lnds(
+                tc, args, resolved_kernel, use_json
+            )
         if lnd_err is not None:
             return _error(lnd_err, use_json)
 
         container_tag = tc.container_tag
 
         try:
-            meta = _cli_attr("build_lustre")(
-                lustre_tree,
-                build_tree,
-                container_tag=container_tag,
-                target=args.target,
-                enable_server=enable_server,
-                extra_configure=extra,
-                jobs=jobs,
-                force=getattr(args, "force", False),
-                arch=tc.arch,
-                kernel=resolved_kernel,
-                variant=tc.variant_name,
-                zfs_src=zfs_src,
-                zfs_version=zfs_version,
-                lnd_dirs=lnd_dirs,
-                compile_only=getattr(args, "compile_only", False),
-            )
+            with _stdout_to_stderr(use_json):
+                meta = _cli_attr("build_lustre")(
+                    lustre_tree,
+                    build_tree,
+                    container_tag=container_tag,
+                    target=args.target,
+                    enable_server=enable_server,
+                    extra_configure=extra,
+                    jobs=jobs,
+                    force=getattr(args, "force", False),
+                    arch=tc.arch,
+                    kernel=resolved_kernel,
+                    variant=tc.variant_name,
+                    zfs_src=zfs_src,
+                    zfs_version=zfs_version,
+                    lnd_dirs=lnd_dirs,
+                    compile_only=getattr(args, "compile_only", False),
+                )
         except Exception as e:
             return _error(f"Lustre build failed: {e}", use_json)
 

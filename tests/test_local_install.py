@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -30,7 +31,7 @@ def _exec_loader(loader: importlib.machinery.SourceFileLoader) -> Any:
 
 
 @pytest.fixture(autouse=True)
-def _no_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_sudo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Never reach sudo, which prompts or fails without a terminal.
 
     The tar pipeline unpacks into each test's own root, so it runs as
@@ -39,6 +40,7 @@ def _no_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     from ltvm_pkg import local_install
 
+    monkeypatch.setattr(local_install, "MANIFEST_PATH", tmp_path / "none.json")
     monkeypatch.setattr(local_install, "_sudo_argv", lambda cmd: cmd)
     monkeypatch.setattr(
         local_install,
@@ -634,6 +636,39 @@ class TestInstallIntoRoot:
             / "lustre"
             / "lustre.ko"
         ).is_file()
+
+    @pytest.mark.skipif(
+        not _has_gnu_tar(), reason="needs GNU tar (--no-overwrite-dir)"
+    )
+    def test_existing_dirs_keep_their_modes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A staging tree made under umask 0002 is group writable; / and
+        /usr must not become so."""
+        import ltvm_pkg.local_install as li
+
+        # tar run by root sets archive modes exactly, as -p does.
+        monkeypatch.setattr(li, "_sudo_argv", lambda cmd: [*cmd, "-p"])
+        staging = _make_staging(tmp_path)
+        root = tmp_path / "root"
+        (root / "usr" / "sbin").mkdir(parents=True)
+        old = root / "usr" / "sbin" / "mount.lustre"
+        old.write_text("old")
+        running = tmp_path / "running"
+        running.hardlink_to(old)
+        dirs = [root, root / "usr", root / "usr" / "sbin"]
+        for d in dirs:
+            d.chmod(0o755)
+        for d in (staging, staging / "usr", staging / "usr" / "sbin"):
+            d.chmod(0o775)
+
+        li.install_staging_into_root(staging, root)
+
+        assert [oct(d.stat().st_mode & 0o777) for d in dirs] == ["0o755"] * 3
+        # Files are still replaced, and not written in place: one may be
+        # a program that is running.
+        assert old.read_text() != "old"
+        assert running.read_text() == "old"
 
 
 # ======================================================================
@@ -1516,6 +1551,243 @@ class TestMakeInstallZfs:
         assert rc == 0
         assert [p.name for p in installed] == ["staging"]
         assert not any("zpool" in f for f in captured["files"])
+
+
+class TestMakeInstallTwice:
+    """make-uninstall removes what every make-install since the last
+    uninstall put on the machine, not only the newest one."""
+
+    def _staging(self, tmp_path: Path, name: str, *files: str) -> Path:
+        staging = tmp_path / name
+        for f in files:
+            p = staging / f
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(name)
+        return staging
+
+    def _install(self, tmp_path: Path, staging: Path, **patches: Any) -> int:
+        from contextlib import ExitStack
+
+        import ltvm_pkg.cli.make as mk
+
+        meta = {
+            "staging": str(staging),
+            "lustre_tree": str(tmp_path / "src"),
+            "kernel_version": "5.14.0-611.el9_lustre",
+        }
+        over = {
+            "_guard": MagicMock(return_value=(("stamp", tmp_path), None)),
+            "_resolve_machine": MagicMock(return_value=(_image(), None)),
+            "_build_lustre_locally": MagicMock(return_value=(meta, None)),
+            "install_staging_into_root": MagicMock(),
+            "check_kernel_match": MagicMock(return_value=None),
+            **patches,
+        }
+        with ExitStack() as st:
+            for name, value in over.items():
+                st.enter_context(patch.object(mk, name, value))
+            return mk._do_install(TestMakeCommandBehaviour()._args(), False)
+
+    @pytest.fixture(autouse=True)
+    def _manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import ltvm_pkg.local_install as li
+
+        monkeypatch.setattr(li, "MANIFEST_PATH", tmp_path / "manifest.json")
+
+    def test_first_install_is_not_forgotten(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import ltvm_pkg.local_install as li
+
+        a = self._staging(tmp_path, "a", "usr/sbin/both", "opt/a/deep/only_a")
+        b = self._staging(tmp_path, "b", "usr/sbin/both", "opt/b/only_b")
+        assert self._install(tmp_path, a) == 0
+        capsys.readouterr()
+        assert self._install(tmp_path, b) == 0
+        assert "Installed 2 files" in capsys.readouterr().out
+        got = li.read_manifest()
+        assert got is not None
+        assert got["files"] == [
+            "opt/a/deep/only_a",
+            "opt/b/only_b",
+            "usr/sbin/both",
+        ]
+        assert "opt/a/deep" in got["dirs"] and "opt/b" in got["dirs"]
+        depths = [d.count("/") for d in got["dirs"]]
+        assert depths == sorted(depths, reverse=True)
+        assert got["staging"] == str(b)
+
+    def test_failed_unpack_is_recorded(self, tmp_path: Path) -> None:
+        """tar may have written some files before it failed."""
+        import ltvm_pkg.local_install as li
+
+        a = self._staging(tmp_path, "a", "usr/sbin/one")
+        rc = self._install(
+            tmp_path,
+            a,
+            install_staging_into_root=MagicMock(
+                side_effect=li.LocalInstallError("disk full")
+            ),
+        )
+        assert rc != 0
+        got = li.read_manifest()
+        assert got is not None and got["files"] == ["usr/sbin/one"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "{",
+            "[]",
+            "null",
+            '{"schema": "ltvm-lustre-install/1", "files": null}',
+            '{"schema": "ltvm-lustre-install/1", "dirs": [1]}',
+            '{"schema": "other/9"}',
+        ],
+    )
+    def test_unreadable_manifest_stops_before_the_build(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str
+    ) -> None:
+        """Replacing it would lose what it lists; the error says how to
+        go on, for the other two commands as well."""
+        import ltvm_pkg.cli.make as mk
+        import ltvm_pkg.local_install as li
+
+        li.MANIFEST_PATH.write_text(text)
+        build = MagicMock()
+        a = self._staging(tmp_path, "a", "usr/sbin/one")
+        want = f"sudo mv {li.MANIFEST_PATH} {li.MANIFEST_PATH}.bad"
+        assert self._install(tmp_path, a, _build_lustre_locally=build) != 0
+        assert want in capsys.readouterr().err
+        args = TestMakeCommandBehaviour()._args()
+        with patch.object(
+            mk, "_guard", return_value=(("stamp", tmp_path), None)
+        ):
+            for cmd in (mk.cmd_make_uninstall, mk.cmd_make_reinstall):
+                assert cmd(args) != 0
+                assert want in capsys.readouterr().err
+        build.assert_not_called()
+        assert li.MANIFEST_PATH.read_text() == text
+        # The step the error names gets past it.
+        li.MANIFEST_PATH.rename(tmp_path / "manifest.json.bad")
+        assert self._install(tmp_path, a) == 0
+
+    @pytest.mark.parametrize(
+        "error", [RuntimeError("sudo refused"), OSError("disk full")]
+    )
+    def test_manifest_that_cannot_be_written(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        error: Exception,
+    ) -> None:
+        import ltvm_pkg.priv as priv
+
+        monkeypatch.setattr(priv, "atomic_write", MagicMock(side_effect=error))
+        unpack = MagicMock()
+        a = self._staging(tmp_path, "a", "usr/sbin/one")
+        rc = self._install(tmp_path, a, install_staging_into_root=unpack)
+        assert rc != 0
+        unpack.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Cannot write the install manifest" in err and str(error) in err
+
+
+class TestMakeJson:
+    """--json leaves one JSON document on stdout; what the build prints,
+    its child processes included, goes to stderr."""
+
+    def _patches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import ltvm_pkg.cli.make as mk
+        import ltvm_pkg.local_install as li
+
+        staging = tmp_path / "staging"
+        (staging / "usr" / "sbin").mkdir(parents=True)
+        (staging / "usr" / "sbin" / "ltvm-test-none").write_text("x")
+
+        def build(*a: Any, **kw: Any) -> tuple[dict, None]:
+            print("  Container: progress")
+            subprocess.run(["echo", "from the container"], check=True)
+            return {
+                "staging": str(staging),
+                "lustre_tree": str(tmp_path),
+                "kernel_version": "k",
+            }, None
+
+        monkeypatch.setattr(li, "MANIFEST_PATH", tmp_path / "manifest.json")
+        monkeypatch.setattr(mk, "MANIFEST_PATH", tmp_path / "manifest.json")
+        monkeypatch.setattr(
+            mk, "_guard", lambda *a: (("stamp", tmp_path), None)
+        )
+        monkeypatch.setattr(mk, "_resolve_machine", lambda *a: (_image(), None))
+        monkeypatch.setattr(mk, "_build_lustre_locally", build)
+        monkeypatch.setattr(mk, "install_staging_into_root", lambda p: None)
+        monkeypatch.setattr(mk, "check_kernel_match", lambda *a: None)
+        monkeypatch.setattr(mk, "loaded_lustre_modules", lambda: [])
+        monkeypatch.setattr(mk, "unload_lustre_modules", lambda: (True, "none"))
+
+    @pytest.mark.parametrize("cmd", ["cmd_make_install", "cmd_make_reinstall"])
+    @pytest.mark.parametrize("installed", [False, True])
+    def test_stdout_is_one_document(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+        cmd: str,
+        installed: bool,
+    ) -> None:
+        import ltvm_pkg.cli.make as mk
+
+        self._patches(tmp_path, monkeypatch)
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+        args = TestMakeCommandBehaviour()._args(tmp_path, json=True)
+        if installed:
+            assert mk.cmd_make_install(args) == 0
+            sys.stdout.flush()
+            capfd.readouterr()
+        assert getattr(mk, cmd)(args) == 0
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert json.loads(out)["action"] == "make-install"
+        assert "progress" in err and "from the container" in err
+
+    @pytest.mark.parametrize("installed", [False, True])
+    @pytest.mark.parametrize("exits", [False, True])
+    def test_failed_reinstall_says_the_old_one_is_gone(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        installed: bool,
+        exits: bool,
+    ) -> None:
+        """The version check ends the command with SystemExit."""
+        import ltvm_pkg.cli.make as mk
+
+        self._patches(tmp_path, monkeypatch)
+        args = TestMakeCommandBehaviour()._args(tmp_path, json=True)
+        if installed:
+            assert mk.cmd_make_install(args) == 0
+        capsys.readouterr()
+        monkeypatch.setattr(
+            mk,
+            "_build_lustre_locally",
+            MagicMock(
+                side_effect=SystemExit(1) if exits else None,
+                return_value=(None, 1),
+            ),
+        )
+        if exits:
+            with pytest.raises(SystemExit):
+                mk.cmd_make_reinstall(args)
+        else:
+            assert mk.cmd_make_reinstall(args) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert ("old Lustre was uninstalled" in err) is installed
 
 
 def _image():

@@ -12,7 +12,8 @@ The work is split three ways because each part has different rules:
     everyone else gets one line on stderr, at most daily while an
     update is pending.
   * **act** -- ``git pull`` + reinstall.  Only ever from an
-    interactive prompt, or an explicit ``sudo ltvm update``.
+    interactive prompt in the installed copy, or an explicit ``sudo
+    ltvm update``.
 
 Splitting them is what makes the check useful to non-TTY callers --
 scripts, CI, and agents driving ltvm through a subprocess.  Those
@@ -113,7 +114,7 @@ def _load_config() -> dict[str, Any]:
         return _default_config()
     try:
         data = json.loads(_CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         log.warning(
             "ltvm config at %s is unreadable; using defaults", _CONFIG_FILE
         )
@@ -130,6 +131,8 @@ def _save_config(cfg: dict[str, Any]) -> None:
     """Merge *cfg* into config.json, keeping it owned by the human.
 
     telemetry keeps its own block, the opt-out included, in this file.
+    One that cannot be read may have held an opt-out, so what replaces
+    it does.
 
     maybe_check_for_updates() runs on invocations that need root
     (`sudo ltvm cluster create`).  On a distro that preserves HOME
@@ -141,22 +144,16 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
-    data: dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        loaded = json.loads(_CONFIG_FILE.read_text())
-        if isinstance(loaded, dict):
-            data = loaded
-    data.update(cfg)
-    _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        _CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n")
-    except PermissionError:
-        log.debug("cannot write %s (owned by another user?)", _CONFIG_FILE)
-        return
-    from .priv import chown_to_invoking_user
+    from .telemetry import read_shared_config, write_shared_config
 
-    chown_to_invoking_user(_CONFIG_DIR)
-    chown_to_invoking_user(_CONFIG_FILE)
+    data = read_shared_config(_CONFIG_FILE)
+    if data is None:
+        data = {"telemetry": {"enabled": False}}
+    data.update(cfg)
+    try:
+        write_shared_config(_CONFIG_FILE, data)
+    except (OSError, RuntimeError) as e:
+        log.debug("cannot write %s: %s", _CONFIG_FILE, e)
 
 
 # ---------------------------------------------------------------------------
@@ -277,19 +274,20 @@ def _local_hash() -> str | None:
 
     Prefers the baked BUILD_HASH so we work even when the install
     isn't a git checkout.  Falls back to `git rev-parse` if the
-    baked file is missing.
+    baked file is missing, or in a checkout that is not the installed
+    one, where a pull is not followed by the install that bakes it.
     """
-    try:
-        # By name: the module is generated and gitignored, and mypy in a
-        # tree without it reports `from . import _build_info` as an error.
-        _build_info = importlib.import_module("ltvm_pkg._build_info")
-        h = getattr(_build_info, "BUILD_HASH", None)
-        if isinstance(h, str) and h:
-            return h
-    except ImportError:
-        pass
     repo = Path(__file__).resolve().parent.parent
-    if not (repo / ".git").exists():
+    has_git = (repo / ".git").exists()
+    if not (has_git and _is_second_copy()):
+        with contextlib.suppress(ImportError):
+            # By name: the module is generated and gitignored, and mypy in a
+            # tree without it reports `from . import _build_info` as an error.
+            _build_info = importlib.import_module("ltvm_pkg._build_info")
+            h = getattr(_build_info, "BUILD_HASH", None)
+            if isinstance(h, str) and h:
+                return h
+    if not has_git:
         return None
     try:
         r = subprocess.run(
@@ -475,15 +473,18 @@ def _apply_update() -> bool:
             file=sys.stderr,
         )
         return False
+    # As the checkout's owner under sudo, like `ltvm update`.
+    from .cli.setup import _git
+
     print(f"  Updating {repo}...")
     try:
-        subprocess.run(
-            ["git", "-C", str(repo), "pull", "--ff-only"],
-            check=True,
-        )
-    except subprocess.CalledProcessError:
-        print("  git pull failed; aborting update.", file=sys.stderr)
+        pull = _git(repo, "pull", "--ff-only")
+    except (subprocess.SubprocessError, OSError) as e:
+        why = (getattr(e, "stderr", None) or str(e)).strip()
+        print(f"  git pull failed; aborting update: {why}", file=sys.stderr)
         return False
+    if pull.stdout.strip():
+        print(pull.stdout.strip())
     if not run_install(repo):
         return False
     print("  ltvm updated.  Re-run your command.")
@@ -523,7 +524,44 @@ def _prompt_choice(local: str, remote: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-_NOTICE = "ltvm: update available ({local} -> {remote}).  Run: sudo ltvm update"
+_NOTICE = "ltvm: update available ({local} -> {remote}).  {advice}"
+
+
+def _is_second_copy() -> bool:
+    """Whether the ltvm on PATH runs some other checkout that is there.
+
+    `ltvm install` run from this one would point it here.
+    """
+    from . import host_setup_version as hsv
+
+    installed = hsv.installed_script()
+    if installed is None or installed == hsv.this_script():
+        return False
+    try:
+        installed.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass  # there, in a directory this user cannot search
+    return True
+
+
+def _pull_advice() -> str:
+    """How to update a checkout that is not the installed one."""
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--short", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        branch = r.stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        branch = ""
+    if branch == "master":
+        return f"Run: git -C {repo} pull --ff-only"
+    return f"{repo} is not on master."
 
 
 def _refresh_cache(state: dict[str, Any]) -> None:
@@ -558,7 +596,9 @@ def _pending_if_current(state: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(pending, dict):
         return None
     if _local_hash() != pending.get("local"):
-        _clear_pending(state)
+        # A second copy may be looking at the installed one's verdict.
+        if not _is_second_copy():
+            _clear_pending(state)
         return None
     return pending
 
@@ -573,9 +613,13 @@ def _emit_notice(state: dict[str, Any], pending: dict[str, Any]) -> None:
     so suppressing there would hide the notice from the audience that
     most needs it.
     """
+    # `ltvm update` would update the installed copy, not a second one.
+    advice = _pull_advice() if _is_second_copy() else "Run: sudo ltvm update"
     print(
         _NOTICE.format(
-            local=pending.get("local", "?"), remote=pending.get("remote", "?")
+            local=pending.get("local", "?"),
+            remote=pending.get("remote", "?"),
+            advice=advice,
         ),
         file=sys.stderr,
     )
@@ -655,8 +699,9 @@ def maybe_check_for_updates(
     if pending is None:
         return
 
-    if _is_interactive() and not use_json:
+    if _is_interactive() and not use_json and not _is_second_copy():
         _handle_interactive(cfg, state, mode, pending)
     elif force or _due_for_notice(state):
-        # No human on the far end: say it once and act on nothing.
+        # No human on the far end, or not the installed copy: say it
+        # once and act on nothing.
         _emit_notice(state, pending)

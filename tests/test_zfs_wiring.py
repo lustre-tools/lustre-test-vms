@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,6 +22,7 @@ import pytest
 from ltvm_pkg import deploy as dp
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg import vm_cluster as vc
+from tests.host_marks import x86_host  # noqa: F401
 
 # ── the configure line ───────────────────────────────────
 
@@ -656,32 +658,77 @@ class TestCliFlagSemantics:
     only means "build the OSD".  The asymmetry is deliberate, so pin it.
     """
 
-    def _resolve(self, **kw) -> tuple[bool, str | None]:
-        """Mirror of the resolution in cmd_deploy / cmd_cluster_deploy."""
-        args = SimpleNamespace(
-            **{"zfs": False, "zfs_version": None, "fstype": None, **kw}
+    @pytest.fixture
+    def deploy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[Callable[..., tuple]]:
+        """Run cmd_deploy with the build and the VM stubbed: whether it
+        had Lustre built with ZFS, and the fstype it deployed.  The
+        cluster's rule is in TestCmdClusterDeployFstype."""
+        from ltvm_pkg import cli
+        from tests import test_deploy as td
+
+        monkeypatch.delenv("SUDO_USER", raising=False)
+        tree = tmp_path / "lustre"
+        td._setup_lustre_tree(tree)
+        staging = lb.staging_path(
+            tree, "rocky9", arch="x86_64", kernel="5.14-rhel9.7"
         )
-        fstype = args.fstype
-        want = bool(args.zfs) or bool(args.zfs_version) or fstype == "zfs"
-        if want and fstype is None:
-            fstype = "zfs"
-        return want, fstype
+        built: list[list[str]] = []
 
-    def test_plain_deploy_untouched(self) -> None:
-        assert self._resolve() == (False, None)
+        def build(cmd: list[str], **kw: object) -> SimpleNamespace:
+            if cmd[0] != "ltvm":  # git, asked for the tree's version
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            built.append(cmd)
+            staging.mkdir(parents=True)
+            (staging / "lustre.ko").write_text("")
+            meta = {"zfs_version": "2.4.0" if "--zfs" in cmd else None}
+            (staging / ".ltvm-staging-meta.json").write_text(json.dumps(meta))
+            return SimpleNamespace(returncode=0)
 
-    def test_zfs_implies_fstype_zfs(self) -> None:
-        assert self._resolve(zfs=True) == (True, "zfs")
+        def run(**flags: object) -> tuple[bool, str | None]:
+            args = td._deploy_args(vm="co1-zfs", lustre_tree=str(tree))
+            vars(args).update(flags)
+            with patch.object(cli, "deploy_to_vm") as sent:
+                assert cli.cmd_deploy(args) == cli.EXIT_OK
+            (cmd,) = built
+            return "--zfs" in cmd, sent.call_args.kwargs["fstype"]
 
-    def test_zfs_version_implies_zfs(self) -> None:
-        assert self._resolve(zfs_version="2.2.7") == (True, "zfs")
+        with (
+            patch("ltvm_pkg.vm_state.SOCKETS", tmp_path),
+            patch.object(cli, "TargetConfig", return_value=td._stub_tc()),
+            patch.object(cli, "_gate_lustre_validation"),
+            patch("ltvm_pkg.cli.deploy.subprocess.run", side_effect=build),
+            patch(
+                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                return_value=None,
+            ),
+            patch("ltvm_pkg.zfs_build.find_zfs_staging"),
+            patch("ltvm_pkg.zfs_build.source_label", return_value="2.4.0"),
+        ):
+            vm = td._make_vm(name="co1-zfs", ip="10.0.0.9")
+            vm.os_id = "rocky9"
+            vm.save()
+            yield run
 
-    def test_fstype_zfs_implies_zfs(self) -> None:
-        assert self._resolve(fstype="zfs") == (True, "zfs")
+    def test_plain_deploy_untouched(self, deploy) -> None:
+        assert deploy() == (False, None)
 
-    def test_explicit_fstype_wins(self) -> None:
+    def test_zfs_implies_fstype_zfs(self, deploy) -> None:
+        assert deploy(zfs=True) == (True, "zfs")
+
+    def test_zfs_version_implies_zfs(self, deploy) -> None:
+        assert deploy(zfs_version="2.2.7") == (True, "zfs")
+
+    def test_zfs_source_implies_zfs(self, deploy) -> None:
+        assert deploy(zfs_source="/src/zfs") == (True, "zfs")
+
+    def test_fstype_zfs_implies_zfs(self, deploy) -> None:
+        assert deploy(fstype="zfs") == (True, "zfs")
+
+    def test_explicit_fstype_wins(self, deploy) -> None:
         """Staging ZFS on a VM you want to keep running ldiskfs."""
-        assert self._resolve(zfs=True, fstype="ldiskfs") == (True, "ldiskfs")
+        assert deploy(zfs=True, fstype="ldiskfs") == (True, "ldiskfs")
 
     def test_build_lustre_zfs_does_not_imply_an_fstype(self) -> None:
         from ltvm_pkg.cli.build import _resolve_zfs
@@ -704,15 +751,24 @@ class TestCliFlagSemantics:
         # ...and it points at the thing that does work.
         assert "ltvm build zfs" in err
 
-    def test_build_zfs_allows_client_targets(self) -> None:
+    @pytest.mark.usefixtures("x86_host")
+    def test_build_zfs_allows_client_targets(self, tmp_path: Path) -> None:
         """Building ZFS against a kernel is not server-specific.  Only
         `--with-zfs` on a Lustre build is, and that gate is separate --
         conflating them blocked `ltvm build zfs ubuntu2404` for no
         reason."""
-        src = Path("ltvm_pkg/cli/build.py").read_text()
-        body = src[src.index("def cmd_build_zfs") :]
-        body = body[: body.index("def cmd_build_mofed_kmods")]
-        assert "LustreMode.CLIENT" not in body
+        from ltvm_pkg.target_config import LustreMode
+        from tests.test_build_commands import _run_main
+
+        with patch(
+            "ltvm_pkg.zfs_build.build_zfs", return_value=tmp_path
+        ) as build:
+            rc = _run_main(
+                ["build", "zfs", "ubuntu2404", "--zfs-version", "2.4.0"]
+            )
+        assert rc == 0
+        build.assert_called_once()
+        assert build.call_args.args[0].lustre_mode is LustreMode.CLIENT
 
 
 class TestUserspaceOnlyGuard:

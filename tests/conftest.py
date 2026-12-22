@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -872,6 +873,16 @@ def _neutralize_podman_gc() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_orphan_builds() -> object:
+    """Keep Lustre builds from asking real podman for a killed build's
+    container.  tests/test_staging_stamp.py covers the real function."""
+    with patch(
+        "ltvm_pkg.lustre_build._remove_orphan_build", new=_returns(None)
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
@@ -909,6 +920,37 @@ def _neutralize_default_branch_check() -> object:
         ),
     ):
         yield
+
+
+def _no_real_github(event: str, args: tuple) -> None:
+    """Fail a test that starts a real `gh`, or fetches from GitHub.
+
+    An audit hook sees the process or the request itself, so it holds
+    whatever name the code under test calls it by.  pytest.fail is no
+    Exception, so the code cannot take it for a network error.
+    """
+    if event == "subprocess.Popen":
+        argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]
+        words = [os.fsdecode(a) for a in argv]
+        tool = Path(words[0]).name
+        if tool != "gh" and not (
+            tool == "curl" and any("github" in w for w in words)
+        ):
+            return
+        # A stand-in a test wrote under its own temporary directory.
+        found = shutil.which(words[0])
+        if found and Path(found).resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
+        ):
+            return
+    elif event == "urllib.Request" and "github" in args[0]:
+        words = [args[0]]
+    else:
+        return
+    pytest.fail(f"a unit test reached for the real GitHub: {words}")
+
+
+sys.addaudithook(_no_real_github)
 
 
 @pytest.fixture

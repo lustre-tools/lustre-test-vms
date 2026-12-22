@@ -908,8 +908,11 @@ class TestCmdFetch:
         capsys: pytest.CaptureFixture[str],
         tmp_targets: Path,
     ) -> None:
+        import ltvm_pkg.target_config as cfg
+
         with (
             patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
+            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
             patch.object(cli_mod, "_gh_api", return_value=[]),
         ):
             args = _ns(
