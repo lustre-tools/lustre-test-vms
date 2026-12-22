@@ -458,13 +458,13 @@ def _find_release_url(
     known_variants = _declared_variant_names(target, arch)
 
     from ltvm_pkg.release_tags import (
-        UPDATE_HINT,
         Publisher,
         manifest_names,
         pick_release,
         selectable,
         tag_is_for,
         this_ltvm_version,
+        update_hint,
     )
 
     # (tag, manifest stem, url, publishing ltvm) of each fitting
@@ -554,7 +554,7 @@ def _find_release_url(
         if pick.newer:
             print(
                 f"warning: {chosen[0]} was published by ltvm {pick.newer}, "
-                f"newer than this one ({mine}); {UPDATE_HINT}.",
+                f"newer than this one ({mine}); {update_hint()}.",
                 file=sys.stderr,
             )
         return chosen[2]

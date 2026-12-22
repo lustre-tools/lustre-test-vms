@@ -1735,14 +1735,14 @@ def fetch_target(
 
         m_schema = manifest.get("schema")
         if m_schema != _schema_id():
-            from .release_tags import UPDATE_HINT
+            from .release_tags import update_hint
 
             made_by = manifest.get("ltvm_version")
             by = f" (published by ltvm {made_by})" if made_by else ""
             raise RuntimeError(
                 f"unrecognized manifest schema in {manifest_url}: "
                 f"got {m_schema!r}, this ltvm understands {_schema_id()!r}.\n"
-                f"  The release{by} needs a newer ltvm: {UPDATE_HINT}.\n"
+                f"  The release{by} needs a newer ltvm: {update_hint()}.\n"
                 f"  (If this ltvm is current, the release is in a format "
                 f"no longer supported: publish a fresh one.)"
             )

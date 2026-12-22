@@ -137,7 +137,18 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 _SCHEMA_RE = re.compile(r"[a-z][a-z-]*/[0-9]+")
 
-UPDATE_HINT = "run `sudo ltvm update` (or pull the checkout) and fetch again"
+
+def update_hint() -> str:
+    """How to get a newer ltvm for a release this one is too old for."""
+    from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg.update_check import _is_second_copy
+
+    if _is_second_copy():
+        # `ltvm update` would update the installed copy, not this one.
+        return f"pull {hsv.this_script().parent} and fetch again"
+    # In full: sudo's own path may lack /usr/local/bin.
+    script = hsv.LAUNCHER if hsv.is_installed_copy() else hsv.this_script()
+    return f"run `sudo {script} update` (or pull the checkout) and fetch again"
 
 
 def _git_run(
