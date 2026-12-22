@@ -27,7 +27,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.40 fc_gw=192.168.100.1 fc_name=co1-vm unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.100.40 fc_gw=192.168.100.1 fc_name=co1-vm unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 quiet page_reporting.page_reporting_order=3 init_on_free=1
   -nodefaults
   -no-user-config
   -nographic

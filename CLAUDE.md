@@ -301,8 +301,10 @@ has no lock: a full scan offers it a day after its last write.
 
 A scan of every target also offers the dead ltvm podman
 images (`podman_gc.dead_tags`): an image build's `-final`
-stage, and tags no target, arch or variant in targets.yaml
-builds.  It lists VMs stopped and untouched for
+stage, tags no target, arch or variant in targets.yaml
+builds, and replaced images a build left for later (below),
+shown by id.  While a `podman build` of ltvm's runs in the
+same store it removes none of them and says so.  It lists VMs stopped and untouched for
 `--idle-days` (14) with the `ltvm destroy` / `ltvm cluster
 destroy` lines that would remove them, and never removes
 one itself.  A tag another ltvm checkout's targets.yaml
@@ -321,6 +323,29 @@ piles up between cleans:
   tags are per target, so two builds of one target for
   different kernels share them -- and is removed after the
   export and package manifest have read it.
+
+  Neither is removed while another ltvm runs `podman build` or
+  `podman load` in the same store
+  ([ltvm_pkg/podman_store.py](ltvm_pkg/podman_store.py)): podman
+  lists the images and then reads each one's top layer to find
+  cached ones, and an image removed in between fails that build
+  with "getting top layer info: layer not known", as parallel
+  slots of `build release` did.  Builds and loads hold a flock
+  shared, removals exclusive and without waiting; the file is
+  `~/.local/state/ltvm/podman/<hash of the graph root>.lock`,
+  so runs with storage of their own do not meet.  Processes
+  with different `HOME` or `XDG_STATE_HOME` do not share the
+  lock, even in one store.  When `podman info` fails, the graph
+  root it last gave in the same environment counts (`.root`
+  beside the lock); without one that process removes no images,
+  and says so.  The lock is taken per image, so a waiting build
+  gets in between two.  What could not be removed goes on the
+  `.pending` list beside it, which the next build to finish
+  works off; `ltvm uninstall` removes what is on it, or keeps
+  the list when the images stay.  Every `podman build` goes
+  through `podman_store.build`, which also runs it once more
+  when it fails with exactly that error, since other podman
+  commands take no lock.
 - **Superseded image files.**  After a build makes a new
   `base-*.ext4` current, the dir's other image files that no
   overlay is backed by go (`image_store.prune_superseded`;
@@ -4217,6 +4242,18 @@ at the price of keeping a copy in sync with the user's edits.
 suite -- otherwise a test that mocks only the build's own `podman run`,
 or runs clean or doctor, would create and list real volumes on a Mac.  `LTVM_PODMAN_AUTOSTOP=0` keeps the podman machine up for
 good; otherwise the first build after an idle stop pays ~12 s to start it.
+
+`ltvm install` gives the machine `build_budget.KERNEL_BUILD_MB` (8192
+MiB: what a kernel build is charged at -j4), or half of the Mac's memory
+if that is less (`host_setup.podman_machine_target_mib`).  It raises a
+smaller machine in place with `podman machine set --memory`, stopping and
+starting a running one, but only under the exclusive usage lock and with
+no container of the user's own running; otherwise it prints the commands.
+`ltvm doctor` reports a machine install would enlarge, and only notes one
+that is as large as a small Mac allows.  `build_budget.check_kernel_machine`
+runs before a kernel build, and before `build all` and `build release`
+start: under `PAHOLE_MB` (6144) the build is refused, unless `[build]
+memory_limit = off`, and between that and 8192 it warns.
 
 The stop is not immediate: a successful build starts a detached waiter,
 `python -m ltvm_pkg.podman_idle` (`host_setup.schedule_idle_stop`),

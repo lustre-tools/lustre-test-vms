@@ -29,7 +29,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=tpl unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=tpl unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -131,6 +131,11 @@ $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tp
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk6.raw @ROOT@/vms/overlays/wrk-disk6.img
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
+  @PYTHON@
+  -ISc
+  import ctypes, os, sys
+ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])
   bash
   -c
   exec -a "${0##*/}" "$0" "$@"
@@ -139,7 +144,7 @@ QEMU
   wrk
   -enable-kvm
   -machine
-  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram,mem-merge=off
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram
   -cpu
   host
   -smp
@@ -149,7 +154,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=wrk unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=wrk unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -209,7 +214,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
-  memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/template/tpl/guest.ram,merge=off,share=off,readonly=on,rom=off
+  memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/template/tpl/guest.ram,merge=on,share=off,readonly=on,rom=off
   -uuid
   00000000-0000-0000-0000-000000000004
   -device
@@ -231,4 +236,4 @@ qmp wrk migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl/devices.state"}
 qmp wrk query-status
 qmp wrk query-status
 qmp wrk cont
-identity wrk wrk 10.77.0.15 02:03:03:03:03:03 BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBg==
+identity wrk wrk 10.77.0.15 02:03:03:03:03:03 BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBg== 1700000000000000000

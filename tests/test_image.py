@@ -1507,7 +1507,7 @@ class TestBuildImageCleansUp:
             patch.object(image, "_export_to_ext4", side_effect=export),
             patch.object(image, "_get_package_manifest", return_value=[]),
             patch.object(image, "Superseded", return_value=superseded),
-            patch.object(image, "remove_tag") as rmi,
+            patch.object(image, "discard") as rmi,
             patch.object(image, "prune_superseded", return_value=0) as prune,
         ):
             image.build_image(tc, force=True)
@@ -1557,7 +1557,7 @@ def test_input_edited_during_the_build_is_not_recorded(
         patch.object(image, "_run", side_effect=run),
         patch.object(image, "_export_to_ext4", side_effect=export),
         patch.object(image, "_get_package_manifest", return_value=[]),
-        patch.object(image, "remove_tag"),
+        patch.object(image, "discard"),
         patch.object(image, "prune_superseded", return_value=0),
     ):
         image.build_image(tc, force=True)
@@ -1613,7 +1613,7 @@ class TestMofedKmodsRebuiltDuringTheImageBuild:
             patch.object(image, "_run", side_effect=run),
             patch.object(image, "_export_to_ext4", side_effect=export),
             patch.object(image, "_get_package_manifest", return_value=[]),
-            patch.object(image, "remove_tag"),
+            patch.object(image, "discard"),
             patch.object(image, "prune_superseded", return_value=0),
         ):
             image.build_image(tc)

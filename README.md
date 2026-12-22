@@ -70,6 +70,13 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   `LTVM_MACOS_BUILD_VOLUMES=0` goes back to bind mounts.  A kernel's
   volume goes with the kernel (`ltvm clean`, `ltvm target clean`), and
   `ltvm doctor` shows what they take inside the podman machine.
+- **The podman machine gets 8192 MiB of memory**, or half of the Mac's
+  if that is less, because a kernel build needs 8192.  `./ltvm install`
+  raises a smaller machine to that and keeps its images; it leaves one
+  that something is using alone and prints the commands.  `ltvm doctor`
+  reports a small machine, and a kernel build in one under 6144 MiB
+  stops before it starts.  On a Mac with less than 16 GB, use
+  `ltvm target fetch` for kernels.
 - **The podman machine stops once ltvm has left it idle** for 30
   minutes after a build, to give its memory back; the next build then
   pays ~12 s and the page cache to start it.  `LTVM_PODMAN_IDLE_STOP`
@@ -727,8 +734,8 @@ exceed the host's RAM less the reserve.
 On macOS the podman machine counts too, at its configured memory,
 whether it runs or not.  A build can start it after the guests are up.
 `ltvm list` shows its share.  A smaller machine leaves more for guests:
-`podman machine stop; podman machine set --memory 8192`.  ltvm does not
-make it smaller than 4096 MiB, which a kernel build needs.
+`podman machine stop; podman machine set --memory 8192`.  Below 8192 MiB
+a kernel build may not fit.
 
 A VM must also fit what the host has free now, because other programs
 use memory that ltvm does not count.  Some guest memory is not in use

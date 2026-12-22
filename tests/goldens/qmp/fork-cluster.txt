@@ -26,7 +26,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -114,7 +114,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -206,7 +206,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -282,7 +282,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -405,6 +405,11 @@ $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-c2/root.qcow2 @ROOT@/vms/overlays/wrk-c2.qcow2
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
+  @PYTHON@
+  -ISc
+  import ctypes, os, sys
+ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])
   bash
   -c
   exec -a "${0##*/}" "$0" "$@"
@@ -413,7 +418,7 @@ QEMU
   wrk-mds1
   -enable-kvm
   -machine
-  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram,mem-merge=off
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram
   -cpu
   host
   -smp
@@ -423,7 +428,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -471,7 +476,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
-  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-mds1/guest.ram,merge=off,share=off,readonly=on,rom=off
+  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-mds1/guest.ram,merge=on,share=off,readonly=on,rom=off
   -uuid
   00000000-0000-0000-0000-00000000000d
   -device
@@ -488,6 +493,11 @@ QEMU
 watcher wrk-mds1 0
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
+  @PYTHON@
+  -ISc
+  import ctypes, os, sys
+ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])
   bash
   -c
   exec -a "${0##*/}" "$0" "$@"
@@ -496,7 +506,7 @@ QEMU
   wrk-oss1
   -enable-kvm
   -machine
-  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram,mem-merge=off
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram
   -cpu
   host
   -smp
@@ -506,7 +516,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -562,7 +572,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
-  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-oss1/guest.ram,merge=off,share=off,readonly=on,rom=off
+  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-oss1/guest.ram,merge=on,share=off,readonly=on,rom=off
   -uuid
   00000000-0000-0000-0000-00000000000f
   -device
@@ -579,6 +589,11 @@ QEMU
 watcher wrk-oss1 0
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
+  @PYTHON@
+  -ISc
+  import ctypes, os, sys
+ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])
   bash
   -c
   exec -a "${0##*/}" "$0" "$@"
@@ -587,7 +602,7 @@ QEMU
   wrk-c1
   -enable-kvm
   -machine
-  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram,mem-merge=off
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram
   -cpu
   host
   -smp
@@ -597,7 +612,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -637,7 +652,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
-  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c1/guest.ram,merge=off,share=off,readonly=on,rom=off
+  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c1/guest.ram,merge=on,share=off,readonly=on,rom=off
   -uuid
   00000000-0000-0000-0000-000000000011
   -device
@@ -654,6 +669,11 @@ QEMU
 watcher wrk-c1 0
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
+  @PYTHON@
+  -ISc
+  import ctypes, os, sys
+ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])
   bash
   -c
   exec -a "${0##*/}" "$0" "$@"
@@ -662,7 +682,7 @@ QEMU
   wrk-c2
   -enable-kvm
   -machine
-  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram,mem-merge=off
+  pc-q35-11.2,accel=kvm,hpet=off,memory-backend=pc.ram
   -cpu
   host
   -smp
@@ -672,7 +692,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
+  console=ttyS0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 unknown_nmi_panic sysctl.kernel.panic_on_unrecovered_nmi=1 sysctl.kernel.panic_on_io_nmi=1 clocksource=kvm-clock quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -712,7 +732,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
-  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c2/guest.ram,merge=off,share=off,readonly=on,rom=off
+  memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c2/guest.ram,merge=on,share=off,readonly=on,rom=off
   -uuid
   00000000-0000-0000-0000-000000000013
   -device
@@ -755,8 +775,8 @@ qmp wrk-mds1 cont
 qmp wrk-oss1 cont
 qmp wrk-c1 cont
 qmp wrk-c2 cont
-identity wrk-mds1 - 10.77.0.100 AA:FC:00:c3:f5:86 FRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ==
-identity wrk-oss1 - 10.77.0.101 AA:FC:00:82:bf:59 FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFg==
-identity wrk-c1 - 10.77.0.102 AA:FC:00:45:1a:64 FxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw==
-identity wrk-c2 - 10.77.0.103 AA:FC:00:37:03:2a GBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGA==
+identity wrk-mds1 - 10.77.0.100 AA:FC:00:c3:f5:86 FRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ== 1700000000000000000
+identity wrk-oss1 - 10.77.0.101 AA:FC:00:82:bf:59 FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFg== 1700000000000000000
+identity wrk-c1 - 10.77.0.102 AA:FC:00:45:1a:64 FxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw== 1700000000000000000
+identity wrk-c2 - 10.77.0.103 AA:FC:00:37:03:2a GBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGA== 1700000000000000000
 fork network released by the launcher

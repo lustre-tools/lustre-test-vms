@@ -21,6 +21,6 @@ qmp co2-mds cont
 qmp co2-oss cont
 qmp co2-c1 cont
 qmp co2-mds-fo cont
-! error: could not pause every node:
+! error: snapshot failed: could not pause every node:
 ! co2-oss: refused
 exit 1

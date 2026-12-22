@@ -23,9 +23,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import build_budget
 from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
@@ -78,7 +80,8 @@ def check_podman_machine_macos() -> None:
             "Install it with:\n"
             "  brew install podman\n"
             "Then run:\n"
-            "  podman machine init      # first time only\n"
+            "  podman machine init --memory "
+            f"{podman_machine_target_mib()}      # first time only\n"
             "  podman machine start"
         )
 
@@ -105,7 +108,7 @@ def check_podman_machine_macos() -> None:
         raise PodmanMachineError(
             "no podman machine configured.\n"
             "Run:\n"
-            "  podman machine init\n"
+            f"  podman machine init --memory {podman_machine_target_mib()}\n"
             "Then retry."
         )
 
@@ -1544,15 +1547,88 @@ def _podman_machine_list_macos() -> list[dict[str, Any]]:
     return parsed
 
 
-PODMAN_MACHINE_MEMORY_MIB = 4096
-"""Floor for podman machine memory (MiB).
+def _mac_memory_mib() -> int:
+    """The Mac's own memory, or 0 when it cannot be read."""
+    from .qemu_run import _read_meminfo_mb
 
-Cross-compiling a RHEL kernel with module BTF runs pahole on every .ko
-in parallel; peak RSS easily clears 3 GB on the largest modules
-(amdgpu.ko in particular).  At podman's 2 GB default the OOM killer
-takes out the BTF step and the build fails with cryptic Error 137.
-4 GB has headroom for parallel pahole + ld + cc1 without thrashing.
-"""
+    return _read_meminfo_mb("MemTotal")
+
+
+def podman_machine_target_mib() -> int:
+    """The memory `ltvm install` gives a podman machine, at least.
+
+    What a kernel build is charged (build_budget), whose pahole alone
+    passes 5 GiB on some kernels, but no more than half of the Mac's
+    memory.
+    """
+    total = _mac_memory_mib()
+    want = build_budget.KERNEL_BUILD_MB
+    return min(want, total // 2) if total else want
+
+
+@dataclass(frozen=True)
+class SmallMachine:
+    """A podman machine with less memory than a kernel build needs."""
+
+    name: str
+    memory: int  # MiB, as are the others
+    target: int  # what `ltvm install` would give it on this Mac
+
+    def problem(self) -> str:
+        return (
+            f"podman machine '{self.name}' has {self.memory} MiB of memory "
+            f"and a kernel build needs {build_budget.KERNEL_BUILD_MB} MiB"
+        )
+
+    def advice(self) -> str:
+        lines = []
+        if self.memory < self.target:
+            lines.append(
+                f"Enlarge it (it keeps its images; nothing may be building "
+                f"in it):\n"
+                f"  podman machine stop {self.name}\n"
+                f"  podman machine set --memory {self.target} {self.name}\n"
+                f"or run `ltvm install`, which does the same."
+            )
+        if self.target < build_budget.KERNEL_BUILD_MB:
+            lines.append(
+                f"This Mac has {_mac_memory_mib()} MiB, so ltvm gives the "
+                f"machine {self.target} MiB at most.  `ltvm target fetch` "
+                f"gets kernels already built."
+            )
+        return "\n".join(lines)
+
+
+def small_podman_machine() -> SmallMachine | None:
+    """The podman machine builds run in, when it is too small for a
+    kernel build.  None off macOS, and when podman does not say.  Never
+    starts the machine."""
+    if not is_macos():
+        return None
+    machines = _podman_machine_list_macos()
+    m = _default_or_first(
+        [m for m in machines if m.get("VMType") != "libkrun"]
+    ) or _default_or_first(machines)
+    if m is None:
+        return None
+    name = m.get("Name") or "podman-machine-default"
+    memory = _podman_machine_memory(name)
+    if memory is None or memory >= build_budget.KERNEL_BUILD_MB:
+        return None
+    return SmallMachine(name, memory, podman_machine_target_mib())
+
+
+def podman_machine_report() -> tuple[list[str], list[str]]:
+    """(issues, notes) about the podman machine's memory, for doctor."""
+    small = small_podman_machine()
+    if small is None:
+        return [], []
+    text = f"{small.problem()}\n" + "\n".join(
+        f"  {line}" for line in small.advice().splitlines()
+    )
+    if small.memory < small.target:
+        return [text], []
+    return [], [f"note: {text}"]
 
 
 def _podman_machine_memory(name: str) -> int | None:
@@ -1651,11 +1727,12 @@ def _podman_provider_env(
 
 
 def _podman_machine_init_applehv() -> None:
+    memory = podman_machine_target_mib()
     log.info(
         "Initializing podman machine on the %s backend "
         "(podman machine init --memory=%s)...",
         LTVM_PODMAN_PROVIDER,
-        PODMAN_MACHINE_MEMORY_MIB,
+        memory,
     )
     _run(
         [
@@ -1663,10 +1740,65 @@ def _podman_machine_init_applehv() -> None:
             "machine",
             "init",
             "--memory",
-            str(PODMAN_MACHINE_MEMORY_MIB),
+            str(memory),
         ],
         env=_podman_provider_env(),
     )
+    if memory < build_budget.KERNEL_BUILD_MB:
+        log.warning(
+            "This Mac has %d MiB of memory, so the podman machine got %d "
+            "MiB, and a kernel build needs %d.  `ltvm target fetch` gets "
+            "kernels already built.",
+            _mac_memory_mib(),
+            memory,
+            build_budget.KERNEL_BUILD_MB,
+        )
+
+
+def _enlarge_podman_machine(m: dict[str, Any]) -> None:
+    """Give machine *m* the memory a kernel build needs, in place.
+
+    A running one is stopped for it and started again, unless something
+    is using it: then the user is told how to.
+    """
+    name = m.get("Name") or "podman-machine-default"
+    mem = _podman_machine_memory(name)
+    if mem is None or mem >= build_budget.KERNEL_BUILD_MB:
+        return
+    small = SmallMachine(name, mem, podman_machine_target_mib())
+    if mem >= small.target:
+        log.warning("%s\n%s", small.problem(), small.advice())
+        return
+    env = _podman_provider_env()
+    resize = [
+        "podman",
+        "machine",
+        "set",
+        name,
+        "--memory",
+        str(small.target),
+    ]
+    log.info(
+        "Raising podman machine %s's memory from %d to %d MiB, for kernel "
+        "builds",
+        name,
+        mem,
+        small.target,
+    )
+    if not m.get("Running"):
+        _run(resize, env=env)
+        return
+    with podman_idle_lock() as idle:
+        if not idle or not should_stop_podman_machine_macos():
+            log.warning(
+                "Not now: something is using it.\n%s\n%s",
+                small.problem(),
+                small.advice(),
+            )
+            return
+        _run(["podman", "machine", "stop", name], env=env)
+        _run(resize, env=env)
+        _run(["podman", "machine", "start", name], env=env)
 
 
 def _default_or_first(
@@ -1734,39 +1866,8 @@ def install_podman_macos(force: bool = False) -> bool:
         machines = _podman_machine_list_macos()
         usable = [m for m in machines if m.get("VMType") != "libkrun"]
     else:
-        # Bump under-provisioned machines so cross kernel builds don't OOM.
         for m in usable:
-            name = m.get("Name") or "podman-machine-default"
-            mem = _podman_machine_memory(name)
-            if mem is None or mem >= PODMAN_MACHINE_MEMORY_MIB:
-                continue
-            log.info(
-                f"Bumping {name} memory: {mem} -> "
-                f"{PODMAN_MACHINE_MEMORY_MIB} MiB (kernel BTF needs headroom)"
-            )
-            running = bool(m.get("Running"))
-            if running:
-                _run(
-                    ["podman", "machine", "stop", name],
-                    env=_podman_provider_env(),
-                )
-            _run(
-                [
-                    "podman",
-                    "machine",
-                    "set",
-                    name,
-                    "--memory",
-                    str(PODMAN_MACHINE_MEMORY_MIB),
-                ],
-                env=_podman_provider_env(),
-            )
-            if running:
-                _run(
-                    ["podman", "machine", "start", name],
-                    env=_podman_provider_env(),
-                )
-                m["Running"] = True
+            _enlarge_podman_machine(m)
 
     target = _default_or_first(usable)
     if target is not None and target.get("Running"):

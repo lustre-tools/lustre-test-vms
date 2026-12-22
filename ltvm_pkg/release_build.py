@@ -416,11 +416,12 @@ def _platform() -> str:
 # ------------------------------------------------------------------
 
 
-def podman_store() -> Path | None:
+def ask_podman_store() -> Path | None:
     """Where podman keeps images and build layers for this user.
     CONTAINERS_STORAGE_CONF can move it off the home filesystem.  None
     when it is not on this host's filesystems: on macOS, inside the
-    podman machine, and with a remote podman service."""
+    podman machine, and with a remote podman service.  RuntimeError when
+    podman does not say."""
     if _platform() == "darwin":
         return None
     try:
@@ -435,14 +436,25 @@ def podman_store() -> Path | None:
             text=True,
             timeout=60,
         )
-        remote, _, root = r.stdout.strip().partition(" ")
-        if r.returncode == 0 and remote == "true":
-            return None
-        if r.returncode == 0 and root:
-            return Path(root)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return Path.home() / ".local/share/containers"
+    except OSError as e:
+        raise RuntimeError(f"cannot run podman info ({e.strerror})") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("podman info did not answer in 60 s") from e
+    remote, _, root = r.stdout.strip().partition(" ")
+    if r.returncode == 0 and remote == "true":
+        return None
+    if r.returncode == 0 and root:
+        return Path(root)
+    raise RuntimeError(f"podman info failed (exit status {r.returncode})")
+
+
+def podman_store() -> Path | None:
+    """:func:`ask_podman_store`, or the usual place when podman does not
+    say: good enough for a look at the free space."""
+    try:
+        return ask_podman_store()
+    except RuntimeError:
+        return Path.home() / ".local/share/containers"
 
 
 def _existing(p: Path) -> Path:

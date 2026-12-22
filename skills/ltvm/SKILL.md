@@ -34,6 +34,10 @@ Apple Silicon (M3 or later), macOS 15+, and QEMU 11.1+. A Linux guest
 with KVM enabled gets `/dev/kvm` and can run its own accelerated VMs.
 Older setups boot with ordinary HVF. Pass `--disable-nesting` to
 `ltvm create` or `ltvm cluster create` to save a per-VM opt-out.
+A kernel build on a Mac needs a podman machine with 8192 MiB of memory.
+`ltvm doctor` reports a smaller one with the commands that enlarge it, and
+`./ltvm install` does it when nothing is using the machine.
+
 On a capable Mac, `ltvm doctor` flags an older QEMU. Run
 `ltvm doctor --fix` to install the current bundle from GitHub.
 Use `ltvm vm exec <vm> -- ls -l /dev/kvm` to check the guest.
@@ -1562,7 +1566,9 @@ Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each. A build warns when the disk is nearly full;
 `ltvm clean` then previews what can go (superseded kernels and images,
 dead ltvm podman images) and lists VMs idle for two weeks, and
-`ltvm clean --apply` removes all but the VMs.
+`ltvm clean --apply` removes all but the VMs.  It leaves podman images
+alone while another ltvm builds, loads or removes some, and says so: run
+it again after.
 
 ## Sharing VMs with other sessions
 

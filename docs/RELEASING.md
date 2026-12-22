@@ -66,6 +66,14 @@ unless that one can no longer be downloaded, when the newest available
 one stands in; mainline's series names take the newest point release.
 So a rebuild can move to a newer kernel.
 
+The slots share podman's storage, where a build that looks for a cached
+layer fails ("layer not known") if an image is removed meanwhile.  So a
+slot removes the images it replaced only when no other is in `podman
+build`, and otherwise leaves them to the next one to finish; `ltvm
+clean` lists what a stopped run left.  Processes with different `HOME`
+or `XDG_STATE_HOME` do not hold each other off this way.  Do not run `podman rmi` or
+`podman image prune` by hand during a run.
+
 Podman's cached package layers are not rebuilt by either.  Targets
 with the same image Dockerfile share them, so to refresh them remove
 every `ltvm-image-*` image (`podman images`), not just one target's.
@@ -81,9 +89,10 @@ one per user runs at all (see below for why); a second is refused.
 
 - **x86_64** on a large Linux host.  One with 128 threads in 8 NUMA
   nodes runs four slots, each on two nodes.
-- **aarch64** on an Apple Silicon Mac, one slot.  Give its podman
-  machine at least 8 GiB of memory, and more if the Mac has it to
-  spare: BTF generation (pahole) for the SLES 6.4 and Ubuntu 6.8
+- **aarch64** on an Apple Silicon Mac, one slot.  Its podman machine
+  needs at least 8 GiB of memory, which `ltvm install` gives it on a Mac
+  with 16 GiB or more; give it more if the Mac has it to spare
+  (`podman machine set --memory`): BTF generation (pahole) for the SLES 6.4 and Ubuntu 6.8
   kernels needs more than 5 GiB in one process, and was killed at a
   5120 MB limit.  A kernel build's limit at -j4 is 8192 MB.
   The run holds the Mac out of idle sleep with `caffeinate` while it

@@ -40,7 +40,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import artifact_lock, kernel_store
+from . import artifact_lock, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .meta_schema import require_kernel_meta
 from .paths import load_meta_safe
@@ -758,12 +758,14 @@ def _names_its_image(archive: Path) -> bool:
 def _podman_load(archive: Path) -> str:
     """Load *archive*; the image it held.  Raises RuntimeError."""
     try:
-        load = subprocess.run(
-            ["podman", "load", "-i", str(archive)],
-            capture_output=True,
-            text=True,
-            timeout=_load_timeout(archive),
-        )
+        # A load reuses layers the store has already.
+        with podman_store.building():
+            load = subprocess.run(
+                ["podman", "load", "-i", str(archive)],
+                capture_output=True,
+                text=True,
+                timeout=_load_timeout(archive),
+            )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
             f"podman load of {archive.name} timed out after {e.timeout:.0f}s"

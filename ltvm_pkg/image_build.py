@@ -22,11 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import priv
+from . import podman_store, priv
 from .artifact_lock import uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
-from .podman_gc import Superseded, final_image_tag, remove_tag
+from .podman_gc import Superseded, discard, final_image_tag
 from .podman_run import run_podman_with_cleanup
 from .target_config import TARGETS_DIR
 
@@ -245,7 +245,7 @@ def _prebuild_tools_native(
                 f"KERNEL_DEB_SOURCE={target_config.kernel_deb_source}",
             ]
         cmd += ["-f", str(build_dockerfile), str(TARGETS_DIR)]
-        subprocess.run(cmd, check=True)
+        podman_store.build(subprocess.run, cmd, check=True)
 
     log.info(
         "Pre-building tools natively for %s (cross-compile in %s)...",
@@ -889,7 +889,8 @@ def _build_base_layers(
 
     log.info("Building container image %s ...", tag)
     superseded.note(tag)
-    _run(
+    podman_store.build(
+        _run,
         [
             "podman",
             "build",
@@ -946,7 +947,7 @@ def _build_base_layers(
         v_cmd += ["--build-arg", f"MOFED_ARCH={target_config.arch}"]
         v_cmd += ["-f", str(v.image_overlay), str(TARGETS_DIR)]
         superseded.note(overlay_tag)
-        _run(v_cmd, capture_output=False)
+        podman_store.build(_run, v_cmd, capture_output=False)
         tag = overlay_tag  # downstream stages layer on top of the overlay
     return tag
 
@@ -1286,7 +1287,8 @@ def build_image(
             # kernel or artifacts dir, shares every other tag.
             final_tag = final_image_tag(tag)
             log.info("Building final image with kernel modules...")
-            _run(
+            podman_store.build(
+                _run,
                 [
                     "podman",
                     "build",
@@ -1313,10 +1315,7 @@ def build_image(
         image_path = _export_to_ext4(final_tag, out_dir)
     except BaseException:
         if final_tag != tag:
-            subprocess.run(
-                ["podman", "rmi", "-f", final_tag],
-                capture_output=True,
-            )
+            discard(final_tag)
         raise
 
     elapsed = time.monotonic() - t0
@@ -1382,7 +1381,7 @@ def build_image(
     )
 
     if final_tag != tag:
-        remove_tag(final_tag)
+        discard(final_tag)
     superseded.drop()
     freed = prune_superseded(out_dir)
     if freed:

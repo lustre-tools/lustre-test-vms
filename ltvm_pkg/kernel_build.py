@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from . import build_budget, kernel_store
+from . import build_budget, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .cross_compile import host_podman_platform
 from .lustre_build import elf_build_id
@@ -934,7 +934,7 @@ def _ensure_container_image(
     ]
     superseded = Superseded()
     superseded.note(base_tag)
-    subprocess.run(cmd, check=True)
+    podman_store.build(subprocess.run, cmd, check=True)
 
     if variant == DEFAULT_VARIANT:
         superseded.drop()
@@ -980,7 +980,7 @@ def _ensure_container_image(
     v_cmd += ["--build-arg", f"MOFED_ARCH={target_config.arch}"]
     v_cmd += ["-f", str(overlay), str(TARGETS_DIR)]
     superseded.note(variant_tag)
-    subprocess.run(v_cmd, check=True)
+    podman_store.build(subprocess.run, v_cmd, check=True)
     superseded.drop()
 
     return variant_tag
@@ -1274,6 +1274,7 @@ def _build_kernel_upstream(
     ):
         log.info("Kernel is up to date (use force=True to rebuild)")
         return kernel_status(target_config, kernel=spec, extra_hash=extra_hash)
+    build_budget.check_kernel_machine()
 
     # <spec>-<version>, matching the <short>-<full> convention the rest
     # of ltvm resolves against, so `latest` and `6.18` keep separate
@@ -1379,6 +1380,7 @@ def _build_kernel_deb(
     if not force and not target_config.is_stale("kernel", kernel=lustre_target):
         log.info("Kernel is up to date (use force=True to rebuild)")
         return kernel_status(target_config, kernel=kernel)
+    build_budget.check_kernel_machine()
 
     # For deb targets, output dir is just the target name (no SRPM version)
     full_name = lustre_target
@@ -1662,6 +1664,7 @@ def _build_kernel_suse(
         return kernel_status(
             target_config, kernel=kernel, extra_hash=extra_hash
         )
+    build_budget.check_kernel_machine()
 
     full_name = f"{lustre_target}-{info['version']}-{info['release']}"
     log.info("Kernel output directory: kernels/%s", full_name)
@@ -1817,6 +1820,7 @@ def _build_kernel_srpm(
         return kernel_status(
             target_config, kernel=kernel, extra_hash=extra_hash
         )
+    build_budget.check_kernel_machine()
 
     # Compute the full output directory name: <lustre_target>-<lnxmaj>-<lnxrel>
     # e.g. 5.14-rhel9.7-5.14.0-611.13.1.el9_7_lustre

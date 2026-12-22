@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg import build_budget
 from ltvm_pkg.artifact_lock import uses_artifacts, using
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
@@ -454,6 +455,13 @@ def _cmd_build_all_body(
             if reply and reply not in ("y", "yes"):
                 print("aborted")
                 return EXIT_ERROR
+
+    # The kernel step checks too, but the container build comes first.
+    if args.force or not tc.outputs_complete("kernel", kernel=resolved_kernel):
+        try:
+            build_budget.check_kernel_machine()
+        except build_budget.MachineTooSmall as e:
+            return _error(str(e), use_json)
 
     # Across the steps, not in each: a fetch between two of them would
     # pair one kernel's Lustre with another's image.

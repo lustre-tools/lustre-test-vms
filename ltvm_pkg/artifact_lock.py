@@ -7,9 +7,11 @@ Whatever reads or builds into that directory holds it shared
 hold each other off.  Fetch holds it exclusive (:func:`replacing`) while
 it removes or installs files, not while it downloads.
 
-Order.  The exclusive holder takes no other ltvm lock and waits for no
-other ltvm process.  That rule is what keeps this lock out of every
-cycle, wherever a shared holder takes it.  Take it first all the same:
+Order.  The exclusive holder takes no other ltvm lock but podman_store's,
+as a fetch that loads its container does, and waits for no other ltvm
+process.  That rule is what keeps this lock out of every cycle, wherever
+a shared holder takes it: a holder of podman_store's lock waits for no
+ltvm process either.  Take it first all the same:
 
     fetch lock (cli.fetch) or build_turn (lustre_build)
     podman usage lock (host_setup)
@@ -17,6 +19,7 @@ cycle, wherever a shared holder takes it.  Take it first all the same:
     tree lock, staging_lock (lustre_build)
     the ZFS, MOFED, kfabric and shmrdma directory locks
     a build slot (build_budget), the address lock of create (vm_net)
+    the podman store lock (podman_store), around single podman commands
 
 Never hold it while a VM runs or while waiting for the user.
 """
@@ -63,7 +66,10 @@ def lock_path(path: Path) -> Path | None:
     return None
 
 
-def _open(path: Path) -> int | None:
+def open_lock(path: Path, risk: str, shared: bool = True) -> int | None:
+    """Open the lock file *path*, or None when it cannot be.  *risk* is
+    what going on without it means, for the warning.  *shared*: it is in
+    a tree that this user may only be able to read."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         return os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
@@ -76,21 +82,21 @@ def _open(path: Path) -> int | None:
         pass
     # Silent on a shared tree this user only reads: there is nothing to
     # put right, and every command would say it.
-    if why.errno not in (
-        errno.EACCES,
-        errno.EPERM,
-        errno.EROFS,
-    ) or os.access(path.parent, os.W_OK):
-        _warn(path, why)
+    if (
+        not shared
+        or why.errno not in (errno.EACCES, errno.EPERM, errno.EROFS)
+        or os.access(path.parent, os.W_OK)
+    ):
+        warn(path, why, risk)
     return None
 
 
-def _warn(path: Path, e: OSError) -> None:
+def warn(path: Path, e: OSError, risk: str) -> None:
     if path not in _warned:
         _warned.add(path)
         print(
             f"warning: cannot lock {path} ({e.strerror}); going on without, "
-            f"so do not fetch this target meanwhile",
+            f"so {risk} meanwhile",
             file=sys.stderr,
         )
 
@@ -123,7 +129,7 @@ def _holders(st: os.stat_result) -> list[str]:
     return sorted(set(out))
 
 
-def _acquire(fd: int, op: int, waiting: str) -> None:
+def acquire(fd: int, op: int, waiting: str) -> None:
     """flock *fd*, saying while it waits what for and who holds it."""
     try:
         fcntl.flock(fd, op | fcntl.LOCK_NB)
@@ -171,16 +177,17 @@ def _hold(path: Path, op: int) -> Iterator[None]:
         return
     if lock in held:
         raise RuntimeError(f"{lock} is already held by this thread")
-    fd = _open(lock)
+    risk = "do not fetch this target"
+    fd = open_lock(lock, risk)
     if fd is None:
         yield
         return
     try:
         try:
-            _acquire(fd, op, waiting)
+            acquire(fd, op, waiting)
         except OSError as e:
             # A file system without flock.
-            _warn(lock, e)
+            warn(lock, e, risk)
         held.add(lock)
         try:
             yield
