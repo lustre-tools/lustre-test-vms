@@ -1606,7 +1606,7 @@ def _network_guests(port: int) -> tuple[list[str], list[str]]:
         except OSError:
             unknown.append(name)
             continue
-        ports = re.findall(rb"/switch-(\d+)/s", argv)
+        ports = whpx_state.SWITCH_SOCKET.findall(argv)
         if not ports or (
             str(port).encode() in ports and not vm.backend_state.qmp_tls
         ):

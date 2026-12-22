@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    bridge_addresses,
     guest_reclaim,
     host_dump,
     l3_bind,
@@ -1233,6 +1234,50 @@ class TestPruneStore:
         os.utime(old, (now - 7200, now - 7200))
         assert whpx.prune_store(now) == []
         assert whpx.bundled_qemu_dir().exists()
+
+
+class TestBridgeNics:
+    """A WHPX guest's NICs are on the VM bridge, through its switch."""
+
+    def _run(self, launcher: list[str], socket: str) -> None:
+        argv = [
+            *launcher,
+            "-name",
+            "theirs",
+            "-append",
+            "console=ttyS0 fc_ip=192.168.100.50 fc_nic_ips=10.0.0.5",
+            "-netdev",
+            whpx.netdev("net0", socket),
+            "-device",
+            "virtio-net-pci,netdev=net0,mac=AA:FC:00:01:02:03,romfile=",
+            "-netdev",
+            whpx.netdev("net1", socket),
+            "-device",
+            "virtio-net-pci,netdev=net1,mac=AA:FC:00:01:02:04,romfile=",
+        ]
+        pid = bridge_addresses.PROC / "100"
+        pid.mkdir()
+        (pid / "cmdline").write_text("\0".join(argv) + "\0")
+
+    def test_a_running_guest_of_another_directory_is_seen(
+        self, store: Path
+    ) -> None:
+        exe = whpx.qemu_binary()
+        self._run(["/init", exe, exe], "C:/store/bin/switch-44900/s")
+        assert bridge_addresses.running_nics() == {
+            "aa:fc:00:01:02:03": "theirs",
+            "aa:fc:00:01:02:04": "theirs",
+        }
+        assert bridge_addresses._booting_addresses(bridge_addresses.PROC) == {
+            "192.168.100.50",
+            "10.0.0.5",
+        }
+        with pytest.raises(bridge_addresses.AddressError, match="'theirs'"):
+            bridge_addresses.refuse_running("MAC", ["aa:fc:00:01:02:03"])
+
+    def test_a_native_fork_is_not_on_the_bridge(self, store: Path) -> None:
+        self._run(["/usr/bin/qemu-system-x86_64"], "/run/user/1/fork/lan")
+        assert bridge_addresses.running_nics() == {}
 
 
 class TestBackendChoice:

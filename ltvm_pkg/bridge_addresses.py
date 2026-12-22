@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+from . import whpx_state
 from .vm_state import BRIDGE, VMInfo, VMNotFound
 
 log = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ def _bridge_qemus(proc: Path) -> Iterator[tuple[list[bytes], set[bytes]]]:
     the ids of the netdevs it has there."""
     for cmdline in proc.glob("[0-9]*/cmdline"):
         try:
-            argv = cmdline.read_bytes().split(b"\0")
+            argv = whpx_state.qemu_argv(cmdline.read_bytes().split(b"\0"))
         except OSError:
             continue
         if b"qemu-system-" not in argv[0]:
@@ -99,7 +100,11 @@ def _bridge_qemus(proc: Path) -> Iterator[tuple[list[bytes], set[bytes]]]:
         bridge_ids = {
             item[3:]
             for flag, netdev in zip(argv, argv[1:])
-            if flag == b"-netdev" and netdev.startswith((b"tap,", b"bridge,"))
+            if flag == b"-netdev"
+            and (
+                netdev.startswith((b"tap,", b"bridge,"))
+                or whpx_state.SWITCH_SOCKET.search(netdev)
+            )
             for item in netdev.split(b",")
             if item.startswith(b"id=")
         }

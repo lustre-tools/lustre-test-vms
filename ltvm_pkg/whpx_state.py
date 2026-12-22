@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .vm_state import VMInfo
+
+
+# Where a guest NIC dials its Windows switch, which is on the VM bridge.
+SWITCH_SOCKET = re.compile(rb"/switch-(\d+)/s")
+
+
+def qemu_argv(argv: list[bytes]) -> list[bytes]:
+    """The arguments of a Windows QEMU, without the WSL launcher that
+    its Linux process shows first: ``/init PATH ARGV0 ...``."""
+    return argv[2:] if argv[0] == b"/init" and len(argv) > 2 else argv
 
 
 @dataclass(frozen=True)
