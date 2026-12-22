@@ -20,6 +20,7 @@ import sys
 from collections import namedtuple
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -399,6 +400,24 @@ class TestDoctorClean:
         assert rc == 0
         assert "no issues found" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("fix", [False, True])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+        fix: bool,
+    ) -> None:
+        """--json printed the same plain text as without it."""
+        (tmp_vmdir / "sockets" / "gone.pid").write_text("1\n")
+        args = _make_args(fix=fix)
+        args.json = True
+        rc = vm_commands.cmd_doctor(args)
+        got = json.loads(capsys.readouterr().out)
+        assert rc == (0 if fix else 1)
+        assert (got["issues"], got["fix"], got["fix_failures"]) == (1, fix, 0)
+        assert "orphan pid: gone.pid" in got["report"]
+
 
 # ── stale PID ─────────────────────────────────────────────
 
@@ -584,6 +603,28 @@ class TestDoctorStaleHosts:
             vm_commands.cmd_doctor(_make_args(fix=True))
         mock_unreg.assert_called_with("dead2")
 
+    @pytest.mark.parametrize("where", ["hosts", "ssh config"])
+    def test_a_running_vm_of_another_directory_keeps_its_entry(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+        where: str,
+    ) -> None:
+        """Regression: --fix removed it, as this directory has no such
+        VM."""
+        running_qemu("theirs", "bridge,id=net0,br=fcbr0")
+        files = {
+            "hosts": doctor_env["hosts"],
+            "ssh config": doctor_env["ssh_dir"] / "config",
+        }
+        files[where].write_text(f"10.0.0.99 theirs {MARKER}:theirs\n")
+        with patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg:
+            vm_commands.cmd_doctor(_make_args(fix=True))
+        mock_unreg.assert_not_called()
+        assert "theirs" not in capsys.readouterr().out
+
 
 # ── stale ssh config ──────────────────────────────────────
 
@@ -700,6 +741,34 @@ class TestDoctorOrphanTaps:
         # --fix would `ip link del` (not tested here: we use fix=False).
         # All run calls here are `ip -o link show` probes.
         assert mock_run.called
+
+    def test_a_running_vm_of_another_directory_keeps_its_tap(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Regression: --fix deleted it and cut that VM off."""
+        running_qemu("theirs")
+        doctor_env["run"].return_value = MagicMock(
+            returncode=0,
+            stdout="3: tap-theirs: <BROADCAST>\n4: tap-gone: <BROADCAST>\n",
+            stderr="",
+        )
+        ok = MagicMock(returncode=0)
+        with (
+            patch("ltvm_pkg.vm_commands.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_commands.sudo_run", return_value=ok) as sudo,
+        ):
+            vm_commands.cmd_doctor(_make_args(fix=True))
+        deleted = [
+            c.args[0][3]
+            for c in sudo.call_args_list
+            if c.args[0][:3] == ["ip", "link", "del"]
+        ]
+        assert deleted == ["tap-gone"]
+        assert "tap-theirs" not in capsys.readouterr().out
 
 
 # ── missing export tools ──────────────────────────────────

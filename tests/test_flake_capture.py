@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import flake_capture as fc
+from ltvm_pkg import host_dump
 from ltvm_pkg.suite_run import Unreachable
 from ltvm_pkg.vm_state import VMInfo, VMNotFound
 
@@ -211,6 +212,83 @@ class TestCaptureNode:
         assert r["errors"] == {}
         assert r["files"]["crash-dmesg.txt"] > 0
         assert r["files"]["crash"] == len("core")
+
+    def test_a_dump_the_host_wrote_is_saved(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        d = host_dump.new_dump_dir("n1")
+        (d / host_dump.VMCORE).write_text("host core")
+        (d / host_dump.DMESG).write_text("Kernel panic - not syncing\n")
+        down = Unreachable("n1: no answer in 60s")
+        r, _ = _capture(monkeypatch, tmp_path, dict.fromkeys(GOOD, down))
+        cap = tmp_path / "cap"
+        saved = cap / "crash" / d.name
+        assert (saved / host_dump.VMCORE).read_text() == "host core"
+        assert "panic" in (cap / "crash-dmesg.txt").read_text()
+        assert r["files"]["crash"] == len("host core") + len(
+            "Kernel panic - not syncing\n"
+        )
+        assert "host_dump" not in r["errors"]
+
+    def test_a_dump_from_before_the_farm_is_not_this_crash(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def dump(text: str, when: float) -> Path:
+            d = host_dump.new_dump_dir("n1")
+            (d / host_dump.VMCORE).write_text(text)
+            (d / host_dump.DMESG).write_text(text)
+            os.utime(d / host_dump.VMCORE, (when, when))
+            return d
+
+        old = dump("old panic", 1000)
+        g = FakeGuest(GOOD)
+        monkeypatch.setattr(fc, "_ssh_to_file", g.ssh_to_file)
+        r = fc.capture_node("n1", tmp_path / "a", since=2000)
+        assert "crash" not in r["files"]
+        assert "crash-dmesg.txt" not in r["files"]
+        assert not (tmp_path / "a" / "crash").exists()
+        new = dump("new panic", 3000)
+        r = fc.capture_node("n1", tmp_path / "b", since=2000)
+        assert (tmp_path / "b/crash-dmesg.txt").read_text() == "new panic"
+        assert (tmp_path / "b/crash" / new.name).is_dir()
+        assert not (tmp_path / "b/crash" / old.name).exists()
+
+    @pytest.mark.parametrize("where", ["root", "dump"])
+    def test_a_dump_directory_that_cannot_be_read_is_an_error(
+        self,
+        vms: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        where: str,
+    ) -> None:
+        d = host_dump.new_dump_dir("n1")
+        (d / host_dump.VMCORE).write_text("host core")
+        for _ in range(3):
+            host_dump.new_dump_dir("n1")  # no vmcore: a dump that failed
+        locked = d if where == "dump" else d.parent
+        locked.chmod(0)
+        try:
+            if os.access(locked, os.R_OK):
+                pytest.skip("root reads any directory")
+            err = fc.save_host_dumps("n1", tmp_path / "x")
+            r, _ = _capture(monkeypatch, tmp_path, GOOD)
+        finally:
+            locked.chmod(0o755)
+        assert err is not None and str(locked) in err
+        assert str(locked) in r["errors"]["host_dump"]
+
+    def test_a_host_dump_that_cannot_be_copied_is_an_error(
+        self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        d = host_dump.new_dump_dir("n1")
+        (d / host_dump.VMCORE).write_text("host core")
+
+        def full(src: Path, dest: Path) -> None:
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(host_dump, "copy_dump", full)
+        r, _ = _capture(monkeypatch, tmp_path, GOOD)
+        assert "No space left" in r["errors"]["host_dump"]
 
     def test_crash_copy_failure_keeps_the_dmesg_tail(
         self, vms: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

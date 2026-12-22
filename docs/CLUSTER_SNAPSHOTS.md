@@ -140,14 +140,14 @@ boot whatever mix is on disk.
 
 ### Clocks
 
-QMP `stop` freezes the guest's kvmclock, and the migration stream
-carries it, so a restored guest's monotonic and wall clocks continue
-from the instant of the snapshot, on every node alike (checked: a
-guest's uptime goes on from its value at the snapshot, and the nodes
-agree).  The nodes' clocks differ from each other only by the spread of
-the `stop` and `cont` calls, so Lustre's timers (pings, lock callbacks,
-obd timeouts, the server's ping evictor) see no time pass.  A restored
-cluster kept its mounts and showed no eviction, reconnection or
+QMP `stop` saves the guest's clock, and the migration stream carries it,
+so a restored guest's monotonic and wall clocks continue from the
+instant of the snapshot, on every node alike (checked: a guest's uptime
+goes on from its value at the snapshot, and the nodes agree).  The
+nodes' clocks differ from each other only by the spread of the `stop`
+and `cont` calls, so in a restored cluster Lustre's timers (pings, lock
+callbacks, obd timeouts, the server's ping evictor) see no time pass.  A
+restored cluster kept its mounts and showed no eviction, reconnection or
 recovery, through two restores, a sanity subset and several idle
 minutes.
 
@@ -156,10 +156,19 @@ age.  ltvm does not step it.  Lustre compares wall clock times for
 export deadlines and the ping evictor, so a large forward step on a
 server can expire requests and evict clients.  The rocky9 images run no
 NTP daemon, so nothing steps it behind ltvm's back.  Tests that compare
-a guest's time with the host's will see the lag.  This holds for x86
-guests on kvm-clock, the default; another clocksource (for example
-`clocksource=tsc` in `--kernel-args`) sees the pause, and is not
-qualified.
+a guest's time with the host's will see the lag.  This holds for x86_64
+KVM guests on the TSC, the default when the host's own clock is the TSC,
+and on kvm-clock, the default otherwise (`[host] clock` in
+/etc/ltvm.conf overrides it): a guest restored on either came back
+behind the host (docs/VM_EXIT_OVERHEAD.md).  That measurement was of a
+single VM, not of a cluster.
+
+The cluster that goes on running after a snapshot is different.  On
+`cont` QEMU sets kvm-clock back to its value at the `stop`, so guests
+on it do not see the pause.  It does not set the TSC back, so the
+clocks of a guest on the TSC jump forward by the length of the pause,
+and Lustre's timers see that time pass.  This is from the QEMU 11.2.0
+source and was not tried on a guest.
 
 ### Network
 

@@ -68,8 +68,12 @@ def record_path() -> Path:
 
 
 def install_command() -> str:
-    """What to tell the user to run: install refuses root on macOS."""
-    return "ltvm install" if _is_macos() else "sudo ltvm install"
+    """What to tell the user to run: install refuses root on macOS.
+
+    The full path under sudo, whose own path may lack /usr/local/bin
+    until install has run.
+    """
+    return "ltvm install" if _is_macos() else f"sudo {LAUNCHER} install"
 
 
 def installed_script() -> Path | None:
@@ -121,14 +125,14 @@ def write_record() -> None:
     as the user, and priv.atomic_write sudos for the write alone.  The
     file is outside the VM directory, so it stays root's either way.
     """
-    from ltvm_pkg import __version__
+    from ltvm_pkg import _compute_version
     from ltvm_pkg.priv import atomic_write
 
     text = (
         json.dumps(
             {
                 "version": HOST_SETUP_VERSION,
-                "ltvm_version": __version__,
+                "ltvm_version": _compute_version(refresh=True),
                 "installed_iso": datetime.now(timezone.utc).isoformat(),
             },
             indent=2,

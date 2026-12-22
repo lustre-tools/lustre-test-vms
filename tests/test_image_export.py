@@ -1278,8 +1278,7 @@ class TestGceCliWiring:
     def test_gce_default_output_name_and_hints(
         self, tmp_path: Path, capsys
     ) -> None:
-        """gce assets get their own stem so `target publish --image`,
-        which looks for bootable-<kernel>.qcow2, can't pick one up."""
+        """gce assets get their own stem."""
         import argparse
 
         import ltvm_pkg.image_export as ie

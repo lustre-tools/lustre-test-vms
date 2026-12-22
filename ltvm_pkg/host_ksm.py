@@ -44,7 +44,6 @@ how an admin says how much KSM saves (see ``qemu_run.memory_budget``).
 
 from __future__ import annotations
 
-import configparser
 import math
 import os
 import shutil
@@ -310,14 +309,9 @@ def ksmtuned_active() -> bool:
     return r.returncode == 0
 
 
-def left_alone() -> bool:
-    """Whether /etc/ltvm.conf says ``[host] ksm = leave``."""
-    parser = configparser.ConfigParser()
-    try:
-        parser.read(site_config.path())
-        return parser.get("host", "ksm", fallback="").strip() == "leave"
-    except (configparser.Error, UnicodeDecodeError):
-        return False
+def left_alone() -> str | None:
+    """Why /etc/ltvm.conf keeps ltvm from changing KSM, or None."""
+    return site_config.leave_reason("ksm")
 
 
 def _settings(values: dict[str, str]) -> str:
@@ -339,8 +333,8 @@ def ksmtuned_note() -> str | None:
 
 
 def wanted() -> bool:
-    """Whether install should change KSM here."""
-    if running() is None or left_alone() or ksmtuned_active():
+    """Whether KSM here is not as install would set it."""
+    if running() is None or ksmtuned_active():
         return False
     want = desired()
     return bool(live_gaps(want) or boot_gaps(want))
@@ -483,15 +477,8 @@ def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
             "identical pages"
         ]
         hint = "turns it on"
-    if left_alone():
-        return (
-            [],
-            [
-                f"note: {line}; left as is ([host] ksm = leave)"
-                for line in found
-            ],
-            0,
-        )
+    if why := left_alone():
+        return [], [f"note: {line}; left as is ({why})" for line in found], 0
     if not fix:
         return [f"{line}; --fix {hint}" for line in found], _tuned_note(), 0
     ok, done = apply()

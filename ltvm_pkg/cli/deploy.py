@@ -400,19 +400,26 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         return _error(
             f"Unknown target '{target}' for VM '{args.vm}': {e}",
             use_json,
-            hint="Check `ltvm status` for valid targets.",
+            hint="Check `ltvm target list` for valid targets.",
         )
-    resolved_kernel = tc.resolve_kernel(kernel)
     os_family = tc.os_family
 
     # The kernel the VM boots, falling back to the target's default:
     # both the staging and a bundled snapshot are per kernel, and modules
     # built for any other kernel will not load.
-    deploy_kernel = resolved_kernel
-    if vm.kernel:
-        vm_kernel_name = Path(vm.kernel).parent.name
-        if vm_kernel_name:
-            deploy_kernel = tc.resolve_kernel(vm_kernel_name)
+    vm_kernel_name = Path(vm.kernel).parent.name if vm.kernel else ""
+    deploy_kernel = tc.resolve_kernel(vm_kernel_name or kernel)
+    if (
+        vm_kernel_name
+        and kernel
+        and not f"{deploy_kernel}-".startswith(f"{kernel}-")
+    ):
+        return _error(
+            f"VM '{args.vm}' boots kernel {deploy_kernel}, not {kernel}: "
+            f"modules for another kernel would not load",
+            use_json,
+            hint="Drop --kernel, or create a VM with that kernel",
+        )
 
     # Resolve build path:
     #   1. Explicit --lustre-tree PATH wins (including --lustre-tree .)
@@ -648,6 +655,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
                     / "build-tree",
                     kernel=deploy_kernel,
+                    use_json=use_json,
                 )
                 build_cmd = [
                     "ltvm",

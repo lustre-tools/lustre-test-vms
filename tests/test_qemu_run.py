@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import fcntl
 import itertools
+import os
 import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import launch_waits, qemu_run
+from ltvm_pkg import (
+    host_ksm,
+    launch_waits,
+    mem_packing,
+    mem_pool,
+    qemu_run,
+)
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.qemu_run import NMI_PANIC_ARGS
 from ltvm_pkg.vm_state import VMInfo
@@ -22,6 +29,7 @@ from ltvm_pkg.vm_state import VMInfo
 # tests/conftest.py stubs both for every test; these are the real ones.
 _real_podman_machine_memory = qemu_run.podman_machine_memory
 _real_live_memory = qemu_run.live_memory
+_real_guest_memory_budget = qemu_run.guest_memory_budget
 
 
 @pytest.fixture(autouse=True)
@@ -1613,6 +1621,7 @@ class TestLiveMemory:
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=7000),
+            patch("ltvm_pkg.qemu_run._cgroup_limits", return_value=()),
         ):
             assert _real_live_memory() == qemu_run.LiveMemory(7000)
 
@@ -1622,6 +1631,353 @@ class TestLiveMemory:
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=0),
         ):
             assert _real_live_memory() is None
+
+
+GIB = 1 << 30
+MODES = ["pooled", "measured", "reserved"]
+
+
+class TestAdmissionInALimitedCgroup:
+    """The live check counts what the cgroup the guests run in may still
+    use, beside what the host has: past memory.max the kernel kills a
+    guest."""
+
+    USER = "/user.slice/user-1000.slice"
+    MANAGER = f"{USER}/user@1000.service"
+    GUESTS = f"{MANAGER}/ltvm.slice/ltvm-guests.slice"
+
+    @pytest.fixture
+    def host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[Callable[..., None]]:
+        """A host of 256 GiB with 200 available and no KSM, whose guests
+        get a scope in GUESTS.  Called with the packing mode; limit()
+        and guest() add a cgroup limit and a running guest."""
+        self.root = tmp_path / "cgroup"
+        self.root.mkdir()
+        self.proc = tmp_path / "proc"
+        self.proc.mkdir()
+        self.running: list[VMInfo] = []
+        site = tmp_path / "ltvm.conf"
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+        monkeypatch.setattr(qemu_run, "_CGROUP_ROOT", self.root)
+        monkeypatch.setattr(mem_pool, "CGROUP", self.root)
+        monkeypatch.setattr(mem_pool, "PROC", self.proc)
+        monkeypatch.setattr(qemu_run, "live_memory", _real_live_memory)
+        monkeypatch.setattr(
+            qemu_run,
+            "_read_meminfo_mb",
+            {"MemTotal": 256 << 10, "MemAvailable": 200 << 10}.__getitem__,
+        )
+        monkeypatch.setattr(
+            qemu_run, "_running_vms", lambda skip="": self.running
+        )
+        monkeypatch.setattr(qemu_run, "resident_mb", mem_pool.rss_mb)
+        monkeypatch.setattr(mem_packing, "pss_mb", mem_pool.rss_mb)
+        monkeypatch.setattr(mem_packing, "psi_some_avg10", lambda *a: 0.0)
+        monkeypatch.setattr(mem_pool, "ksm_counters", lambda: {"run": 0})
+        # The host these tests describe, whatever they run on.
+        monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
+        monkeypatch.setattr(host_ksm, "running", lambda: True)
+
+        def mode(packing: str) -> None:
+            site.write_text(f"[memory]\npacking = {packing}\n")
+            got = mem_packing.settings()
+            assert (got.mode if got else "reserved") == packing
+
+        with TestGuestCgroup()._own_scope():
+            yield mode
+
+    def _limit(
+        self,
+        where: str,
+        limit: int | str,
+        used: int = 0,
+        active: int = 0,
+        inactive: int = 0,
+        slab: int = 0,
+    ) -> None:
+        d = self.root / where.lstrip("/")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "memory.max").write_text(f"{limit}\n")
+        (d / "memory.current").write_text(f"{used}\n")
+        (d / "memory.stat").write_text(
+            f"anon {used}\ninactive_file {inactive}\n"
+            f"active_file {active}\nslab_reclaimable {slab}\n"
+        )
+
+    def _guest(self, where: str, mem: int, held: int) -> None:
+        pid = 900000 + len(self.running)
+        d = self.proc / str(pid)
+        d.mkdir()
+        (d / "cgroup").write_text(f"0::{where}/ltvm-x-{pid}.scope\n")
+        pages = (held << 20) // os.sysconf("SC_PAGE_SIZE")
+        (d / "statm").write_text(f"{pages} {pages} 0\n")
+        self.running.append(
+            VMInfo(name=f"vm{pid}", ip="", mem=mem, pid=pid, fork_mb=0)
+        )
+
+    @staticmethod
+    def _fits(mem: int = 4096) -> bool:
+        verdict = qemu_run.live_admits([mem], False)
+        assert verdict is not None
+        return verdict[0]
+
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("where", [GUESTS, MANAGER, "/"])
+    def test_a_full_cgroup_or_parent_refuses(
+        self, host: Callable[..., None], mode: str, where: str
+    ) -> None:
+        host(mode)
+        assert self._fits()
+        self._limit(where, 32 * GIB, 31 * GIB)
+        assert not self._fits()
+        self._limit(where, 32 * GIB, 8 * GIB)
+        assert self._fits()
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_a_limit_beside_the_guests_does_not_count(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        host(mode)
+        self._limit(f"{self.MANAGER}/app.slice", 16 * GIB, 16 * GIB)
+        assert self._fits()
+
+    @pytest.mark.parametrize("limit", ["max", 256 * GIB, 300 * GIB])
+    def test_no_limit_leaves_the_hosts_figures(
+        self, host: Callable[..., None], limit: int | str
+    ) -> None:
+        self._limit(self.GUESTS, limit, 255 * GIB)
+        assert qemu_run.live_memory() == qemu_run.LiveMemory(200 << 10)
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_page_cache_is_not_in_use(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        """Active as well as inactive, and reclaimable slab: the kernel
+        drops them at the limit."""
+        host(mode)
+        self._limit(
+            self.GUESTS,
+            32 * GIB,
+            32 * GIB,
+            active=20 * GIB,
+            inactive=2 * GIB,
+            slab=1 * GIB,
+        )
+        assert self._fits()
+        live = qemu_run.live_memory()
+        assert live is not None
+        assert [x.room_mb for x in live.limits] == [23 << 10]
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_only_guests_inside_grow_into_it(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        host(mode)
+        other = self.GUESTS.replace("1000", "1001")
+        for _ in range(8):
+            self._guest(other, 8192, 1000)
+        self._limit(self.GUESTS, 32 * GIB, 0)
+        assert self._fits()
+        for _ in range(8):
+            self._guest(self.GUESTS, 8192, 1000)
+        self._limit(self.GUESTS, 32 * GIB, 8 * 1000 << 20)
+        assert not self._fits()
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_it_fills_to_the_limit(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        """No reserve is held back in the cgroup, which is the host's,
+        but what QEMU uses beside the guest's RAM is."""
+        host(mode)
+        verdict = qemu_run.live_admits([4096], False)
+        assert verdict is not None
+        need = verdict[1] + mem_pool.QEMU_EXTRA_MB
+        self._limit(self.GUESTS, 16 * GIB, 16 * GIB - (need << 20))
+        assert self._fits()
+        self._limit(self.GUESTS, 16 * GIB, 16 * GIB - (need - 1 << 20))
+        assert not self._fits()
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_full_guests_and_their_qemus_fit(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        """What a running QEMU uses beside its guest's RAM is charged
+        once: as growth, then in memory.current."""
+        host(mode)
+        extra = mem_pool.QEMU_EXTRA_MB
+        held = [2048 + extra, 2048 + extra // 2, 100]
+        for mb in held:
+            self._guest(self.GUESTS, 2048, mb)
+        used = sum(held)
+        verdict = qemu_run.live_admits([2048], False)
+        assert verdict is not None
+        expected = verdict[1]  # of a guest of 2048, in this mode
+        still = sum(max(0, expected + extra - mb) for mb in [*held, 0])
+        self._limit(self.GUESTS, (used + still) << 20, used << 20)
+        assert self._fits(2048)
+        self._limit(self.GUESTS, (used + still - 1) << 20, used << 20)
+        assert not self._fits(2048)
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_each_new_guest_has_a_qemu(
+        self, host: Callable[..., None], mode: str
+    ) -> None:
+        host(mode)
+        verdict = qemu_run.live_admits([2048] * 3, False)
+        assert verdict is not None
+        room = verdict[1] + 3 * mem_pool.QEMU_EXTRA_MB
+        self._limit(self.GUESTS, room << 20)
+        verdict = qemu_run.live_admits([2048] * 3, False)
+        assert verdict is not None and verdict[0]
+        self._limit(self.GUESTS, (room - 1) << 20)
+        verdict = qemu_run.live_admits([2048] * 3, False)
+        assert verdict is not None and not verdict[0]
+
+    def test_a_guest_in_ltvms_own_cgroup(
+        self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A container: the limit is at its root, and so are the guests."""
+        host("pooled")
+        monkeypatch.setenv("LTVM_GUEST_SCOPE", "0")
+        monkeypatch.setattr(
+            qemu_run, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
+        )
+        (self.proc / "self-cgroup").write_text("0::/\n")
+        self._limit("/", 32 * GIB, 0)
+        assert self._fits()
+        for _ in range(4):
+            self._guest("", 8192, 0)
+        assert not self._fits()
+
+    def test_pressure_keeps_the_limit(
+        self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        host("pooled")
+        monkeypatch.setattr(mem_packing, "psi_some_avg10", lambda: 99.0)
+        self._limit(self.GUESTS, 32 * GIB)
+        verdict = qemu_run.live_admits([1024], False)
+        assert verdict is not None and not verdict[0]
+        assert verdict[3].pressure and verdict[3].limits
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_a_refusal_names_the_limit(
+        self, host: Callable[..., None], mode: str, tmp_vmdir: Path
+    ) -> None:
+        host(mode)
+        self._limit(self.GUESTS, 32 * GIB, 31 * GIB)
+        shortfall = qemu_run._live_shortfall(_make_vm(tmp_vmdir, mem=4096))
+        assert shortfall is not None
+        assert (
+            f"1024 MiB left of memory.max 32768 MiB in {self.GUESTS}"
+            in shortfall.message
+        )
+
+    def test_the_limit_is_that_of_the_guest_asked_about(
+        self,
+        host: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_vmdir: Path,
+    ) -> None:
+        """A guest with a passthrough NIC runs as root, in the caller's
+        cgroup."""
+        host("pooled")
+        monkeypatch.setattr(
+            qemu_run, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
+        )
+        (self.proc / "self-cgroup").write_text("0::/caller\n")
+        self._limit("/caller", 32 * GIB, 31 * GIB)
+        vm = _make_vm(tmp_vmdir, mem=4096)
+        assert qemu_run._live_shortfall(vm) is None
+        vm.nics = [NicSpec(type="passthrough", bdf="0000:01:00.0")]
+        shortfall = qemu_run._live_shortfall(vm)
+        assert shortfall is not None
+        assert "32768 MiB in /caller" in shortfall.message
+
+    @pytest.mark.parametrize("inside", [True, False])
+    def test_other_qemus_and_builds_inside_grow_into_it(
+        self, host: Callable[..., None], inside: bool
+    ) -> None:
+        host("pooled")
+        where = self.GUESTS if inside else self.GUESTS.replace("1000", "1001")
+        self._limit(self.GUESTS, 32 * GIB)
+        before = qemu_run.live_headroom()
+        d = self.proc / "800000"
+        d.mkdir()
+        (d / "cgroup").write_text(f"0::{where}/other.scope\n")
+        (d / "statm").write_text("0 0 0\n")
+        (d / "cmdline").write_text("qemu-system-x86_64\0-m\x008192")
+        after = qemu_run.live_headroom()
+        assert before is not None and after is not None
+        assert before[0] - after[0] == (2048 if inside else 0)
+
+        manager = self.MANAGER if inside else "/user.slice/user-1001.slice"
+        scope = self.root / f"{manager}/user.slice/libpod-{'a' * 12}.scope"[1:]
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("1\n")
+        (self.proc / "1").mkdir()
+        (self.proc / "1/comm").write_text("make\n")
+        (scope / "memory.current").write_text("0\n")
+        (scope / "memory.max").write_text(f"{6 * GIB}\n")
+        self._limit(self.MANAGER, 32 * GIB)
+        built = qemu_run.live_headroom()
+        assert built is not None
+        assert after[0] - built[0] == (6144 if inside else 0)
+
+    def test_the_queue_plans_and_reports_within_it(
+        self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import host_capacity, suite_schedule
+
+        host("pooled")
+        monkeypatch.setattr(mem_packing, "cpu_busy", lambda *a, **k: None)
+        monkeypatch.setattr(
+            qemu_run, "guest_memory_budget", _real_guest_memory_budget
+        )
+        self._limit(self.GUESTS, 32 * GIB, 12 * GIB)
+        assert suite_schedule.host(100, None, {}, {}).mem == 20 << 10
+        report = host_capacity.report(mem=4096)
+        assert report["memory"]["free_to_admit_mb"] == 20 << 10
+        assert report["admit_now"]["single"] == 4  # with their QEMUs
+
+    def test_the_queue_plans_with_what_its_own_guests_hold(
+        self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import suite_schedule
+
+        host("pooled")
+        monkeypatch.setattr(mem_packing, "cpu_busy", lambda *a, **k: None)
+        monkeypatch.setattr(
+            qemu_run, "guest_memory_budget", _real_guest_memory_budget
+        )
+        self._guest(self.GUESTS, 4096, 4096)
+        self._guest(self.GUESTS.replace("1000", "1001"), 4096, 4096)
+        for vm in self.running:
+            vm.owner_id = "suite-queue:/q"
+        self._limit(self.GUESTS, 32 * GIB, 12 * GIB)
+        got = suite_schedule.host(100, "suite-queue:/q", {}, {})
+        assert got.mem == 24 << 10
+
+    def test_a_new_guests_spread_counts_in_the_limit(self) -> None:
+        packing = mem_packing.Packing(0.5, 4.0, 10.0, mode="pooled")
+        limit = mem_pool.Limit("/a", 16384, 16384)
+        new = [(2048, mem_pool.SINGLE, False, True)]
+        room = mem_pool.plan(
+            200 << 10, 0, [], [], new, packing, True, limits=(limit,)
+        )
+        assert room.margin > 0
+        assert room.room == 16384 - room.margin - mem_pool.QEMU_EXTRA_MB
+
+    def test_what_a_limit_holds(self) -> None:
+        root = mem_pool.Limit("/", 1, 1)
+        assert root.holds("/") and root.holds("/a/b")
+        # Outside the cgroup namespace, whose root is "/".
+        assert not root.holds("/../a")
+        a = mem_pool.Limit("/a", 1, 1)
+        assert a.holds("/a") and a.holds("/a/b")
+        assert not a.holds("/ab") and not a.holds("")
 
 
 class TestMemoryBudgetCheck:
@@ -1648,9 +2004,9 @@ class TestMemoryBudgetCheck:
         self, tmp_vmdir: Path
     ) -> None:
         """A caller in a capped transient scope does not cap a guest that
-        systemd-run moves out of it: the limit read is the app.slice's."""
+        systemd-run moves out of it: the limit read is the guest slice's."""
         vm = _make_vm(tmp_vmdir, mem=2048)
-        slice_path = "/user.slice/user-1000.slice/user@1000.service/app.slice"
+        slice_path = "/user.slice/user-1000.slice/user@1000.service/x.slice"
         with (
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=16384),
             patch("ltvm_pkg.qemu_run._guest_cgroup", return_value=slice_path),
@@ -2831,19 +3187,83 @@ class TestGuestScope:
 class TestGuestCgroup:
     """_guest_cgroup names where a launched QEMU's memory is bounded."""
 
-    def test_own_scope_means_the_user_app_slice(self, tmp_vmdir: Path) -> None:
-        vm = _make_vm(tmp_vmdir)
-        ready = MagicMock(ok=True)
+    MANAGER = "/user.slice/user-1000.slice/user@1000.service"
+
+    @contextmanager
+    def _own_scope(self) -> Iterator[None]:
+        """A user whose guests get a scope, with the real _guest_scope."""
         with (
             patch("os.geteuid", return_value=1000),
+            patch("ltvm_pkg.qemu_run.sys.platform", "linux"),
             patch(
-                "ltvm_pkg.qemu_run._guest_scope", return_value=["systemd-run"]
+                "ltvm_pkg.qemu_run.shutil.which",
+                return_value="/usr/bin/systemd-run",
             ),
-            patch("ltvm_pkg.rootless.readiness", return_value=ready),
+            patch(
+                "ltvm_pkg.qemu_run._manager_outlives_login", return_value=True
+            ),
+            patch.dict(
+                "os.environ",
+                {"XDG_RUNTIME_DIR": "/run/user/1000", "LTVM_GUEST_SCOPE": "1"},
+            ),
+            patch(
+                "ltvm_pkg.rootless.readiness",
+                return_value=MagicMock(ok=True),
+            ),
         ):
-            assert qemu_run._guest_cgroup(vm) == (
-                "/user.slice/user-1000.slice/user@1000.service/app.slice"
-            )
+            yield
+
+    @pytest.mark.parametrize(
+        ("name", "nested"),
+        [
+            (qemu_run.GUEST_SLICE, "ltvm.slice/ltvm-guests.slice"),
+            ("a-b-c.slice", "a.slice/a-b.slice/a-b-c.slice"),
+            ("vms.slice", "vms.slice"),
+        ],
+    )
+    def test_it_is_the_slice_the_scope_is_started_in(
+        self, tmp_vmdir: Path, name: str, nested: str
+    ) -> None:
+        """systemd nests a slice under one for each dash in its name."""
+        vm = _make_vm(tmp_vmdir)
+        with (
+            self._own_scope(),
+            patch("ltvm_pkg.qemu_run.GUEST_SLICE", name),
+        ):
+            assert f"--slice={name}" in qemu_run._guest_scope(vm)
+            assert qemu_run._guest_cgroup(vm) == f"{self.MANAGER}/{nested}"
+
+    def test_the_budget_reads_the_guests_slice(
+        self, tmp_vmdir: Path, tmp_path: Path
+    ) -> None:
+        """A limit on the guests' slice bounds them; one on app.slice
+        does not.  Before the first guest there is no such slice, and
+        its parents' limits count."""
+        root = tmp_path / "cgroup"
+        manager = root / self.MANAGER.lstrip("/")
+        (manager / "app.slice").mkdir(parents=True)
+        (manager / "app.slice/memory.max").write_text(f"{4 << 30}\n")
+        limit = qemu_run._cgroup_memory_limit_mb
+
+        def read(relative: str | None = None) -> int:
+            return limit(root=root, relative=relative)
+
+        vm = _make_vm(tmp_vmdir)
+        with (
+            self._own_scope(),
+            patch("ltvm_pkg.qemu_run._cgroup_memory_limit_mb", read),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
+        ):
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 65536
+            (manager / "memory.max").write_text(f"{32 << 30}\n")
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 32768
+            guests = manager / "ltvm.slice/ltvm-guests.slice"
+            guests.mkdir(parents=True)
+            (guests / "memory.max").write_text(f"{16 << 30}\n")
+            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            assert budget is not None and budget.total_mb == 16384
 
     def test_no_scope_means_the_callers(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
@@ -2874,16 +3294,16 @@ virt-10.1            QEMU 10.1 ARM Virtual Machine
 class TestRecordedMachine:
     """The versioned machine type create records, and what it changes."""
 
-    # conftest stubs newest_machine; these test the real one.
+    # conftest stubs these; the tests here want the real ones.
     newest = staticmethod(qemu_run.newest_machine)
+    types = staticmethod(qemu_run.machine_types.__wrapped__)
 
     def _types(self, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
         def run(cmd: list[str], **_kw: Any) -> Any:
             return subprocess.CompletedProcess(cmd, 0, text, "")
 
-        types = qemu_run.machine_types.__wrapped__
         with patch.object(qemu_run.subprocess, "run", run):
-            got = types("qemu")
+            got = self.types("qemu")
         monkeypatch.setattr(qemu_run, "machine_types", lambda _bin: got)
 
     @pytest.mark.parametrize(

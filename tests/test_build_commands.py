@@ -1652,6 +1652,84 @@ class TestCmdStatusInvalidTarget:
         assert "configure_arg" in out
 
 
+@pytest.mark.parametrize(
+    ("argv", "ran"),
+    [
+        (
+            ["all", "--yes", "--lustre-tree", "TREE"],
+            ["machine", "container", "kernel", "zfs", "lustre", "snapshot"]
+            + ["image"],
+        ),
+        (["container"], ["machine", "container"]),
+        (["kernel", "--lustre-tree", "TREE"], ["machine", "kernel"]),
+        (["image", "--no-lustre"], ["machine", "image"]),
+        (["image", "--base-only"], ["machine", "base"]),
+        (["zfs", "--zfs-version", "2.3.4"], ["machine", "zfs"]),
+        (["mofed-kmods", "--variant", "mofed-24"], ["machine", "mofed"]),
+    ],
+    ids=lambda v: v[0] if v[0] != "machine" else "",
+)
+def test_json_is_all_of_stdout_of_every_build(
+    argv: list[str],
+    ran: list[str],
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_targets: Path,
+    lustre_tree: Path,
+) -> None:
+    """What a build and its containers print goes to stderr."""
+    from ltvm_pkg import cli as cli_mod
+    from ltvm_pkg import mofed_kmod_build, zfs_build
+    from ltvm_pkg.cli import build as build_mod
+
+    tc = _make_tc(tmp_targets)
+    if argv[0] == "mofed-kmods":
+        tc.variant_name = "mofed-24"
+        monkeypatch.setattr(tc, "resolve_kernel", lambda k=None: "k")
+
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+    def says(what: str, result: object) -> Any:
+        def build(*a: object, **kw: object) -> object:
+            print(f"{what} progress")
+            sys.stdout.flush()
+            os.write(1, f"{what} container\n".encode())
+            return result
+
+        return build
+
+    for where, name, what, result in (
+        (build_mod, "check_podman_machine_macos", "machine", None),
+        (cli_mod, "_do_build_container", "container", "tag"),
+        (cli_mod, "build_kernel", "kernel", {"ok": True}),
+        (cli_mod, "build_lustre", "lustre", {"ok": True}),
+        (cli_mod, "snapshot_lustre", "snapshot", None),
+        (cli_mod, "build_image", "image", tmp_targets / "i"),
+        (cli_mod, "build_image_base", "base", "tag"),
+        (zfs_build, "build_zfs", "zfs", tmp_targets / "z"),
+        (mofed_kmod_build, "build_mofed_kmods", "mofed", tmp_targets / "m"),
+    ):
+        monkeypatch.setattr(where, name, says(what, result))
+    if argv[0] == "all":
+        monkeypatch.setattr(
+            build_mod, "_resolve_zfs", says("zfs", (None, None, None))
+        )
+    monkeypatch.setattr(build_mod, "_warn_low_disk", lambda check_store: None)
+    monkeypatch.setattr(build_mod, "_preflight_container", lambda *a: None)
+    monkeypatch.setattr(cli_mod, "_gate_lustre_validation", MagicMock())
+    monkeypatch.setattr(cli_mod, "TargetConfig", lambda *a, **kw: tc)
+
+    argv = [str(lustre_tree) if a == "TREE" else a for a in argv]
+    rc = _run_main(["build", argv[0], "rocky9", *argv[1:], "--json"])
+    sys.stdout.flush()
+    out, err = capfd.readouterr()
+    assert rc == EXIT_OK, err
+    json.loads(out)
+    for what in ran:
+        assert f"{what} progress" in err and f"{what} container" in err
+
+
 # ---------------------------------------------------------------------------
 # Build step timing
 # ---------------------------------------------------------------------------

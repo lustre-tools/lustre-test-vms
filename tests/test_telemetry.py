@@ -91,6 +91,88 @@ def test_a_broken_user_config_counts_as_an_opt_out(
     assert t.is_enabled() is True
 
 
+def test_an_opt_out_survives_a_write_from_before_it(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another ltvm read the config, and saves its own keys afterwards."""
+    import ltvm_pkg.telemetry as t
+
+    cfg = t._load_config()
+    t.set_enabled(False)
+    t._maybe_show_notice({**cfg, "notice_shown": False})
+    assert t.is_enabled() is False
+
+    t._config_file().unlink()
+    real = t.uuid.uuid4
+
+    def opted_out_meanwhile() -> object:
+        t.set_enabled(False)
+        return real()
+
+    monkeypatch.setattr(t.uuid, "uuid4", opted_out_meanwhile)
+    uid = t.install_id()
+    assert t.is_enabled() is False
+    assert t.install_id() == uid
+
+
+def test_two_first_runs_agree_on_the_install_id(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    real = t.uuid.uuid4
+    other: list[str] = []
+
+    def the_other_was_first() -> object:
+        monkeypatch.setattr(t.uuid, "uuid4", real)
+        other.append(t.install_id())
+        return real()
+
+    monkeypatch.setattr(t.uuid, "uuid4", the_other_was_first)
+    assert t.install_id() == other[0] == t.install_id()
+
+
+def test_two_writers_of_the_config_both_count(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """update_check saves its answer while telemetry has read the file and
+    not written it yet."""
+    import importlib
+    import threading
+
+    import ltvm_pkg.telemetry as t
+    import ltvm_pkg.update_check as uc
+
+    importlib.reload(uc)
+    other = threading.Thread(
+        target=uc._save_config, args=({"update_check": {"mode": "never"}},)
+    )
+    real = t.write_shared_config
+
+    def write(path: Path, data: dict[str, object]) -> None:
+        if threading.current_thread() is not other:
+            other.start()
+            other.join(0.5)
+        real(path, data)
+
+    monkeypatch.setattr(t, "write_shared_config", write)
+    t.set_enabled(False)
+    other.join(10)
+    assert uc._load_config()["update_check"]["mode"] == "never"
+    assert t.is_enabled() is False
+
+
+def test_a_stuck_holder_of_the_lock_does_not_stop_ltvm(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    monkeypatch.setattr(t, "CONFIG_LOCK_TIMEOUT", 0.1)
+    with t.shared_config_lock(t._config_file()):
+        t.set_enabled(False)
+    assert t.is_enabled() is False
+
+
 def _telemetry_cli(action: str) -> int:
     from argparse import Namespace
 

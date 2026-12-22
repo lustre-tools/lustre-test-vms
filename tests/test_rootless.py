@@ -568,6 +568,88 @@ class TestMacosLaunch:
         assert h.qemu_args[0] == "sudo"
 
 
+class TestAnotherDirectorysTap:
+    """Regression: a VM refused for the TAP of a running VM in another VM
+    directory deleted that TAP when it was rolled back or destroyed."""
+
+    @pytest.fixture(params=["sudo", "helper"])
+    def deleted(
+        self, request: pytest.FixtureRequest, tmp_vmdir: Path
+    ) -> Iterator[list[str]]:
+        taps: list[str] = []
+
+        def sudo(argv: list[str], **kw: Any) -> MagicMock:
+            if argv[:3] == ["ip", "link", "del"]:
+                taps.append(argv[3])
+            return MagicMock(returncode=0)
+
+        real_exists = Path.exists
+        ready = _ready() if request.param == "helper" else _not_ready()
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.qemu_run.sudo_run", side_effect=sudo),
+            patch.object(rootless, "readiness", return_value=ready),
+            patch.object(
+                Path,
+                "exists",
+                lambda p: (
+                    str(p).startswith("/sys/class/net/") or real_exists(p)
+                ),
+            ),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name"),
+            patch("ltvm_pkg.vm_commands.SOCKETS", tmp_vmdir / "sockets"),
+            patch("ltvm_pkg.vm_commands.OVERLAYS", tmp_vmdir / "overlays"),
+        ):
+            yield taps
+
+    def _vm(self, tmp_vmdir: Path, running_qemu: Any) -> Any:
+        vm = _make_vm(tmp_vmdir)
+        vm.nics = [NicSpec("tcp")]
+        vm.pid = 0
+        vm.save()
+        running_qemu("other", f"tap,id=net0,ifname={vm.tap},script=")
+        return vm
+
+    def test_create_rollback(
+        self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        vm_commands._rollback_launch_failure(vm)
+        assert not vm.info_path.exists()
+        # The extra NIC's TAP is nobody else's.
+        assert deleted == [vm.extra_nics()[0][2]]
+
+    def test_destroy(
+        self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        vm_commands.cmd_destroy(argparse.Namespace(names=[vm.name]))
+        assert not vm.info_path.exists()
+        assert deleted == [vm.extra_nics()[0][2]]
+
+    def test_start_is_refused_only_where_ltvm_makes_the_taps(
+        self,
+        tmp_vmdir: Path,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch.object(rootless, "readiness", return_value=_ready()),
+        ):
+            _run_launch(vm, h := _LaunchHarness())
+        assert h.qemu_args is not None
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch.object(rootless, "readiness", return_value=_not_ready()),
+            pytest.raises(SystemExit),
+        ):
+            _run_launch(vm, h := _LaunchHarness())
+        assert not any(c[:3] == ["ip", "link", "del"] for c in h.run_calls)
+        assert f"TAP device {vm.tap}" in capsys.readouterr().err
+
+
 class TestHelperStop:
     def _kill(self, vm: Any, sys_taps: set[str]) -> MagicMock:
         real_exists = Path.exists
@@ -670,6 +752,17 @@ class TestSharedRegistration:
             vm_net.register_ssh_name("co1-a", "192.168.100.7")
         assert f"{MARKER}:co1-a" in paths["etc"].read_text()
         paths["reload"].assert_called_once()
+
+    def test_unregister_leaves_another_address_alone(
+        self, paths: dict, hosts_dir: Path
+    ) -> None:
+        vm_net.register_ssh_name("co1-a", "192.168.100.7")
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.8")
+        assert (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" in paths["etc"].read_text()
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.7")
+        assert not (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" not in paths["etc"].read_text()
 
     def test_unregister_removes_the_entry(
         self, paths: dict, hosts_dir: Path

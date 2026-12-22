@@ -1554,6 +1554,11 @@ def _ensure_layout(
         f"grep -qF {shlex.quote(CLUSTER_BLOCK_BEGIN)} {cfg}",
         timeout=30,
     )
+    if r.returncode == 255:
+        die(
+            f"{t.exec_node} is unreachable: {r.stderr.strip()}",
+            EXIT_UNREACHABLE,
+        )
     if r.returncode != 0:
         die(
             f"{t.exec_node}'s {cfg} has no cluster block, so the suite "

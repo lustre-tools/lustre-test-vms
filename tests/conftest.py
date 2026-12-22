@@ -254,8 +254,10 @@ def _block_guest_launches(
 
 @pytest.fixture(autouse=True)
 def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
-    """create records the installed QEMU's machine type: no test may
-    depend on which QEMU the machine it runs on has."""
+    """create records the installed QEMU's machine type, and a launch
+    asks which types it has: no test may depend on which QEMU the
+    machine it runs on has, or on an earlier test having asked."""
+    monkeypatch.setattr("ltvm_pkg.qemu_run.machine_types", _returns({}))
     monkeypatch.setattr("ltvm_pkg.qemu_run.newest_machine", _returns(""))
     monkeypatch.setattr("ltvm_pkg.vm_commands.newest_machine", _returns(""))
 
@@ -399,6 +401,8 @@ def _isolate_user_state(
         f'{{"version": {host_setup_version.HOST_SETUP_VERSION}}}\n'
     )
     monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(record))
+    # Nor this host's launcher, which may run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", root / "launcher")
     monkeypatch.setattr(
         "ltvm_pkg.update_check.run_install", lambda *a, **kw: True
     )
@@ -422,6 +426,37 @@ def _isolate_user_state(
         "ltvm_pkg.update_check.maybe_check_for_updates", new=_returns(None)
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def running_qemu(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> object:
+    """Hide the host's QEMUs from the bridge checks, and return a function
+    that adds one of another VM directory: ``add(name, netdev, mac)``."""
+    proc = tmp_path_factory.mktemp("proc")
+    monkeypatch.setattr("ltvm_pkg.bridge_addresses.PROC", proc)
+
+    def add(
+        name: str, netdev: str = "", mac: str = "AA:FC:00:FF:FF:FF"
+    ) -> None:
+        netdev = netdev or f"tap,id=net0,ifname=tap-{name},script="
+        argv = [
+            "/usr/bin/qemu-system-x86_64",
+            "-name",
+            name,
+            "-append",
+            "fc_ip=192.168.100.78",
+            "-netdev",
+            netdev,
+            "-device",
+            f"virtio-net-pci,netdev=net0,mac={mac},romfile=",
+        ]
+        pid = proc / str(100 + len(list(proc.iterdir())))
+        pid.mkdir()
+        (pid / "cmdline").write_text("\0".join(argv))
+
+    return add
 
 
 @pytest.fixture(autouse=True)

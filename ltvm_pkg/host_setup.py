@@ -3775,6 +3775,16 @@ def _write_sudoers_fragment(path: Path, lines: list[str]) -> bool:
     return True
 
 
+def _fragment_secure_path(path: Path) -> str | None:
+    """The secure_path an earlier install wrote to ``path``, or None."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = re.search(r'^Defaults\S* secure_path="([^"]+)"$', text, re.M)
+    return m.group(1) if m else None
+
+
 def _install_sudoers_fragment(path: Path) -> None:
     """Make `sudo ltvm` work without clobbering the distro's secure_path.
 
@@ -3798,19 +3808,27 @@ def _install_sudoers_fragment(path: Path) -> None:
         'Defaults env_keep += "LTVM_OWNER_ID LTVM_OWNER_PID'
         ' CLAUDE_CODE_SESSION_ID CLAUDE_PID"'
     ]
-    # Must precede the query: a secure_path line left by an earlier
-    # install would otherwise be read back as the host's own.
-    if not _write_sudoers_fragment(path, lines):
-        return
+    # A secure_path line left by an earlier install would be read back as
+    # the host's own.  Lift it for root alone, which is who asks: were it
+    # removed, an install killed here would leave `sudo ltvm` not found.
+    ours = _fragment_secure_path(path)
+    if ours:
+        scoped = f'Defaults:ALL,!root secure_path="{ours}"'
+        _write_sudoers_fragment(path, [scoped, *lines])
 
     wanted = ["/usr/local/sbin", "/usr/local/bin"]
     current = _current_secure_path()
-    missing = [d for d in wanted if d not in current]
-    if missing:
+    if ours and current == ours.split(":"):
+        # Still ours, so it does not tell whether the host needs it.
+        missing = [d for d in wanted if d in current]
+        merged = ours
+    else:
+        missing = [d for d in wanted if d not in current]
         merged = ":".join(current + missing)
+    if missing:
         lines.insert(0, f'Defaults secure_path="{merged}"')
-        if not _write_sudoers_fragment(path, lines):
-            return
+    if not _write_sudoers_fragment(path, lines):
+        return
 
     if missing:
         log.info(
@@ -3988,7 +4006,10 @@ def _record_host_setup() -> None:
     they were.  A failure costs a stale-host notice, not the install.
     """
     from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg.cli.setup import _bake_build_info
 
+    # A failed update left the old version there.
+    _bake_build_info(REPO_ROOT)
     try:
         hsv.write_record()
     except Exception as e:  # noqa: BLE001
@@ -4073,7 +4094,9 @@ def run_setup(
 
     from ltvm_pkg import host_cpufreq, site_config
 
-    if host_cpufreq.slow_cpus() and not host_cpufreq.left_alone():
+    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
+        log.info("cpufreq governor: left as is (%s)", why)
+    elif host_cpufreq.wanted():
         ok, done = host_cpufreq.apply()
         if ok:
             log.info(
@@ -4086,7 +4109,9 @@ def run_setup(
 
     from ltvm_pkg import host_ksm
 
-    if host_ksm.wanted():
+    if host_ksm.wanted() and (why := host_ksm.left_alone()):
+        log.info("KSM: left as is (%s)", why)
+    elif host_ksm.wanted():
         ok, done = host_ksm.apply()
         if ok:
             log.info(

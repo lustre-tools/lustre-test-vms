@@ -3426,3 +3426,35 @@ class TestCheckShmrdmaNics:
         with patch.object(vm_commands, "run_ssh") as ssh:
             vm_commands._check_shmrdma_nics(vm)
         ssh.assert_not_called()
+
+
+def test_the_qemu_fix_names_a_command_that_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg import shmrdma_req
+
+    monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr(hsv, "_is_macos", lambda: False)
+    monkeypatch.setattr(hsv, "LAUNCHER", Path("/usr/local/bin/ltvm"))
+    caps = dict.fromkeys(shmrdma_req._CAPS, False)
+    with patch("ltvm_pkg.shmrdma_req._qemu_caps", return_value=caps):
+        reqs = shmrdma_req.host_checks()
+    how = next(r.how for r in reqs if r.name == "QEMU vhost-user-fs-pci")
+    assert "`sudo /usr/local/bin/ltvm install --qemu --force`" in how
+
+
+def test_a_fetched_image_is_not_said_to_lack_the_module(
+    tmp_path: Path,
+) -> None:
+    from ltvm_pkg import shmrdma_req
+
+    target = shmrdma_req.Target(
+        "rocky9",
+        image=tmp_path / "base.ext4",
+        kernel_dir=tmp_path,
+        has_kmod=False,
+    )
+    how = shmrdma_req.target_checks(target)[0].how
+    assert "fetched image predates" not in how
+    assert "fetch a newer one" in how

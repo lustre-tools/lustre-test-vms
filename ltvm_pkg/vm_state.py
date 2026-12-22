@@ -183,9 +183,8 @@ def default_disk_cache() -> str:
     from . import site_config
 
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         mode = parser.get(
             DISK_CACHE_SITE_SECTION, DISK_CACHE_SITE_KEY, fallback=""
         ).strip()

@@ -23,7 +23,6 @@ import pytest
 import ltvm_pkg.release_package as release_package
 from ltvm_pkg.release_package import (
     DEFAULT_VARIANT,
-    _bootable_asset_name,
     _container_asset_name,
     _image_asset_name,
     _kernel_asset_name,
@@ -32,7 +31,6 @@ from ltvm_pkg.release_package import (
     _resolve_kernel,
     _sha256,
     _variant_suffix,
-    package_bootable,
     package_target,
     snapshot_lustre,
 )
@@ -115,13 +113,6 @@ class TestAssetNames:
         assert (
             _lustre_asset_name("rocky9", "x86_64", kv, "mofed")
             == f"lustre-rocky9-x86_64-{kv}-mofed.tar.zst"
-        )
-
-    def test_bootable_default_ext(self) -> None:
-        kv = "5.14.0-611"
-        assert (
-            _bootable_asset_name("rocky9", "x86_64", kv, "base")
-            == f"bootable-rocky9-x86_64-{kv}.qcow2.zst"
         )
 
     def test_manifest(self) -> None:
@@ -472,40 +463,6 @@ class TestPackageTarget:
                     kernel="5.14-rhel9.7",
                     dest_dir=tmp_path / "release",
                 )
-
-
-class TestPackageBootable:
-    @needs_host_tools
-    def test_compresses_single_file(self, tmp_path: Path) -> None:
-        out = _make_fake_output(tmp_path)
-        qcow2 = out / "images" / "5.14-rhel9.7" / "bootable-5.14-rhel9.7.qcow2"
-        qcow2.write_bytes(b"QCOW2\x00" * 4096)
-
-        dest = tmp_path / "release"
-        result = package_bootable(
-            "rocky9",
-            out,
-            kernel="5.14-rhel9.7",
-            dest_dir=dest,
-            arch="x86_64",
-            variant=DEFAULT_VARIANT,
-            qcow2_path=qcow2,
-        )
-        assert result.exists()
-        assert result.name.startswith("bootable-rocky9-x86_64-5.14.0-611")
-        assert result.name.endswith(".qcow2.zst")
-
-    def test_missing_qcow2_raises(
-        self, tmp_path: Path, no_zstd_preflight: None
-    ) -> None:
-        out = _make_fake_output(tmp_path)
-        with pytest.raises(FileNotFoundError, match="bootable qcow2 not found"):
-            package_bootable(
-                "rocky9",
-                out,
-                kernel="5.14-rhel9.7",
-                dest_dir=tmp_path / "release",
-            )
 
 
 @needs_host_tools

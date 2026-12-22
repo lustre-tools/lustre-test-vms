@@ -24,9 +24,9 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import host_dump, suite_run
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run
 from ltvm_pkg.flake_stats import Tally
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
 from tests.test_suite_plan import results_yml
@@ -745,7 +745,7 @@ class Guest:
 
     # flake_capture
     def capture_node(
-        self, node: str, dest: Path, timeout: int = 300
+        self, node: str, dest: Path, timeout: int = 300, since: float = 0
     ) -> dict[str, Any]:
         with self.lock:
             self.captures.append((node, dest))
@@ -1710,6 +1710,91 @@ class TestReleaseAndThaw:
         assert "own1: destroy failed" in capsys.readouterr().out
         after = json.loads((fdir / sf.STATE).read_text())["workers"]
         assert after["own1"]["state"] == sf.FROZEN
+
+    def _host_dump(self, vm: str) -> Path:
+        d = host_dump.new_dump_dir(vm)
+        (d / host_dump.VMCORE).write_text("host core")
+        return d
+
+    def test_release_saves_a_host_dump_the_capture_did_not(
+        self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fdir, st = self._write(tmp_path)
+        d = self._host_dump("own1")
+        ops = FakeOps(st["config"], fdir, guest)
+        ops.vms = {"own1"}
+        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        assert sf.cmd_release(str(fdir), False) == sf.EXIT_OK
+        assert ops.did("destroy", "own1") == 1
+        saved = fdir / "frozen" / "own1" / "own1" / "crash" / d.name
+        assert (saved / host_dump.VMCORE).read_text() == "host core"
+
+    def test_release_keeps_a_vm_whose_dump_cannot_be_saved(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fdir, st = self._write(tmp_path)
+        self._host_dump("own1")
+        ops = FakeOps(st["config"], fdir, guest)
+        ops.vms = {"own1"}
+        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+
+        def full(src: Path, dest: Path) -> None:
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(host_dump, "copy_dump", full)
+        assert sf.cmd_release(str(fdir), False) == sf.EXIT_ERROR
+        assert ops.did("destroy", "own1") == 0
+        out = capsys.readouterr().out
+        assert "own1: crash dump not saved" in out
+        assert "No space left" in out
+        after = json.loads((fdir / sf.STATE).read_text())["workers"]
+        assert after["own1"]["state"] == sf.FROZEN
+
+    def test_release_keeps_a_vm_whose_dumps_cannot_be_listed(
+        self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fdir, st = self._write(tmp_path)
+        locked = self._host_dump("own1").parent
+        ops = FakeOps(st["config"], fdir, guest)
+        ops.vms = {"own1"}
+        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        locked.chmod(0)
+        try:
+            if os.access(locked, os.R_OK):
+                pytest.skip("root reads any directory")
+            assert sf.cmd_release(str(fdir), False) == sf.EXIT_ERROR
+        finally:
+            locked.chmod(0o755)
+        assert ops.did("destroy", "own1") == 0
+
+    def test_the_capture_takes_dumps_since_the_farm_began(
+        self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        farm, _ = _farm(tmp_path, guest, names=["w1"])
+        seen: list[float] = []
+
+        def capture(node: str, dest: Path, since: float = 0) -> dict[str, Any]:
+            seen.append(since)
+            return {"files": {}, "errors": {}}
+
+        monkeypatch.setattr(sf.flake_capture, "capture_node", capture)
+        farm.freeze("w1", {"kind": "failure"})
+        assert seen and set(seen) == {farm.state["started"]}
+
+    def test_a_lost_machines_dump_is_saved_before_it_is_destroyed(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        farm, ops = _farm(tmp_path, guest, names=["w1"])
+        ops.vms = {"w1"}
+        d = self._host_dump("w1")
+        assert farm.destroy("w1")
+        assert ops.did("destroy", "w1") == 1
+        saved = farm.fdir / "workers" / "w1" / "w1" / "crash" / d.name
+        assert (saved / host_dump.VMCORE).read_text() == "host core"
 
     def test_thaw_leaves_a_vm_that_is_not_the_frozen_one(
         self,

@@ -213,10 +213,8 @@ moves every release key, and no input hash.
 Releases published before keys existed are tagged
 `<target>-<arch>-<kver>[-<variant>]`.  Fetch reads both kinds, and
 those old releases are never pruned or replaced: they are what an ltvm
-older than keyed tags fetches.  An ecosystem release's tag is always
-derived from its kernel and key; `--tag` names `--image` releases
-only, and must start with `bootable-` and name no release holding an
-ecosystem manifest.  A tag given by hand could carry a key the
+older than keyed tags fetches.  A release's tag is always derived from
+its kernel and key.  A tag given by hand could carry a key the
 artifacts were not built with, or be an unprefixed one, which older
 ltvm would fetch and could not load the container archive of.
 
@@ -284,8 +282,7 @@ Publish refuses:
 `--dry-run` shows the tag, runs these checks, including that the
 Lustre snapshot, or the `--lustre-tree` staging, is there, and says
 whether the release would be public or a draft, and what a public one would prune,
-without packaging, uploading or deleting anything; with `--image` it
-shows the bootable release's tag.
+without packaging, uploading or deleting anything.
 
 Before publish changes any asset of a release, new or existing, draft
 or public, it rewrites the release's notes without their last line,
@@ -389,9 +386,9 @@ whose version moved (a new minor update of the same declared kernel)
 is the same declared kernel.  Drafts are never pruned, nor are
 old-scheme releases, releases whose notes do not name their contents
 or that hold more than one manifest, or anything outside the target's
-releases (bootable images, QEMU builds).  Each release is listed as
-deleted or kept, with the reason.  A failed upload prunes nothing, and
-a failed delete is a warning.  `--no-prune` skips it.
+releases (QEMU builds).  Each release is listed as deleted or kept,
+with the reason.  A failed upload prunes nothing, and a failed delete
+is a warning.  `--no-prune` skips it.
 
 A checkout further back on the default branch may still publish and
 promote, but does not prune, and says so: its releases are not what
@@ -436,3 +433,29 @@ needed by older ltvm versions, which check against them.
 Bump the package revision (the `-1` in `11.2.0-1`) for changes to the
 Linux patches or build options. The private RAM page reporting patch is
 Linux specific and is enabled only for forked suite workers.
+
+## Rebuilding the macOS QEMU Package
+
+On an Apple Silicon Mac, setup installs ltvm's own
+`qemu-system-aarch64` as well as Homebrew's QEMU.  It is released
+separately from the Linux packages, with its own version.  Build it on
+an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
+the Homebrew packages the build needs.
+
+1. Set `QEMU_MACOS_VERSION` in `ltvm_pkg/qemu_config.py`, which the
+   script reads.  Bump its revision (the `-2` in `11.1.3-2`) for changes
+   to the patches or configure flags.
+2. Create an output directory and run
+   `shmrdma/macos/build-qemu.sh <output directory>`.  It clones and
+   builds QEMU in the current directory; `QEMU_SRC` names an existing
+   source tree instead.
+3. Set `_QEMU_MACOS_SHA256` in `ltvm_pkg/host_setup.py` to the digest of
+   the archive built.  The installer refuses a download that does not
+   match it.
+4. Before shipping the ltvm update, upload to the
+   `qemu-macos-<version>` GitHub release:
+   - the archive and its `.sha256`;
+   - the QEMU source tarball and the two patches in `shmrdma/macos/`;
+   - the source of each LGPL library in the archive (glib, gettext),
+     with Homebrew's patch and formula for it.  The notes of release
+     `qemu-macos-11.1.3-1` show how.

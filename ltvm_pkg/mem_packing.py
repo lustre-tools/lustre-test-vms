@@ -184,9 +184,8 @@ def settings() -> Packing | None:
     count."""
     if is_macos():
         return None
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         mode = parser.get("memory", "packing", fallback=DEFAULT_MODE).strip()
     except configparser.Error as e:
         _warn(str(e))

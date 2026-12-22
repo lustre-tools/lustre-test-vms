@@ -4,7 +4,8 @@ The flake farm calls these when a run fails, so the evidence is taken
 while the node still holds it:
 
 - capture_node saves the Lustre debug buffer, the kernel log, uptime and
-  boot id, and any kdump vmcore a crash left in /var/crash.  Each step
+  boot id, the dumps the host wrote of the node (host_dump) and any
+  kdump vmcore a crash left in /var/crash.  Each step
   stands alone, so an unreachable node or a missing lctl costs only the
   steps that need it;
 - freeze and thaw stop and continue the guest through QMP, which pauses
@@ -25,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import suite_run
+from . import host_dump, suite_run
 from .priv import invoking_user, sudo_run
 from .suite_run import Unreachable
 from .vm_commands import qmp_execute, run_state
@@ -130,14 +131,47 @@ def _copy_crash(node: str, dest: Path, timeout: float) -> str | None:
     return None
 
 
-def capture_node(node: str, dest: Path, timeout: int = 300) -> dict[str, Any]:
+def _host_dumps(node: str, since: float) -> list[Path]:
+    """The dumps the host wrote of *node* at or after *since*."""
+    return [
+        d
+        for d in host_dump.dumps(node)
+        if (d / host_dump.VMCORE).stat().st_mtime >= since
+    ]
+
+
+def save_host_dumps(node: str, dest: Path, since: float = 0) -> str | None:
+    """Copy the dumps the host wrote of *node* at or after *since* to
+    dest/crash/, but for those already there: destroying the VM deletes
+    them.  None when all are saved, else why not."""
+    for src in _host_dumps(node, since):
+        to = dest / "crash" / src.name
+        try:
+            if all(
+                (to / f.name).is_file()
+                and (to / f.name).stat().st_size == f.stat().st_size
+                for f in src.iterdir()
+                if f.is_file()
+            ):
+                continue
+            host_dump.copy_dump(src, to)
+        except OSError as e:
+            return f"{src}: {e}"
+    return host_dump.unreadable(node)
+
+
+def capture_node(
+    node: str, dest: Path, timeout: int = 300, since: float = 0
+) -> dict[str, Any]:
     """Save a running node's logs and state into *dest*.
 
     Writes lctl-dk.log (and lctl-params.txt), dmesg.txt,
-    uptime-boot.txt, and, when the node crashed into kdump during the
-    run, crash/ and crash-dmesg.txt.  /var/crash is copied whenever it
-    holds a crash dir, with or without its vmcore-dmesg.txt.  Every
-    step runs whatever the others did.  *timeout* bounds the whole capture.
+    uptime-boot.txt, and, when the node crashed, crash/ and
+    crash-dmesg.txt, from the host's dumps of it written at or after
+    *since* (epoch seconds) or its /var/crash.
+    /var/crash is copied whenever it holds a crash dir, with or without
+    its vmcore-dmesg.txt.  Every step runs whatever the others did.
+    *timeout* bounds the whole capture but the copy of the host's dumps.
 
     Returns {"node", "dest", "files": {name: bytes}, "errors": {step:
     message}, "bytes", "seconds"}.  A failed step's file is kept and
@@ -194,14 +228,26 @@ def capture_node(node: str, dest: Path, timeout: int = 300) -> dict[str, Any]:
         crash_out.unlink(missing_ok=True)
     if crashed:
         cerr = _copy_crash(node, dest, left())
-        if cerr is None:
-            files["crash"] = sum(
-                p.stat().st_size
-                for p in (dest / "crash").rglob("*")
-                if p.is_file()
-            )
-        else:
+        if cerr is not None:
             errors["crash"] = cerr
+    herr = save_host_dumps(node, dest, since)
+    if herr is not None:
+        errors["host_dump"] = herr
+    host_dumps = _host_dumps(node, since)
+    if host_dumps:
+        try:
+            text = (host_dumps[-1] / host_dump.DMESG).read_text(
+                errors="replace"
+            )
+            lines = text.splitlines(keepends=True)[-CRASH_DMESG_LINES:]
+            crash_out.write_text("".join(lines))
+            files[crash_out.name] = crash_out.stat().st_size
+        except OSError as e:
+            errors["crash_dmesg"] = str(e)
+    if (crashed and "crash" not in errors) or host_dumps:
+        files["crash"] = sum(
+            p.stat().st_size for p in (dest / "crash").rglob("*") if p.is_file()
+        )
     # A failed lctl params is noise when lctl dk says the same thing.
     if "lctl_dk" in errors:
         errors.pop("lctl_params", None)

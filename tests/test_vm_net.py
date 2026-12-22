@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import bridge_addresses, vm_net, vm_state
+from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 
 # ── deterministic name → tap / mac ───────────────────────
@@ -121,6 +122,21 @@ class TestMacForName:
 
     def test_distinct_names_distinct_macs(self) -> None:
         assert vm_net.mac_for_name("a") != vm_net.mac_for_name("b")
+
+    def test_a_private_vm_directory_has_its_own(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Regression: VMs of one name in two VM directories shared a MAC
+        on the one bridge.  The shared directory's MACs do not change."""
+        monkeypatch.setattr(vm_net, "VM_DIR", bridge_addresses.HOST_STATE)
+        shared = vm_net.mac_for_name("co1-mds")
+        assert shared == "AA:FC:00:e0:bd:22"
+        macs = {shared}
+        for user in ("alice", "bob"):
+            monkeypatch.setattr(vm_net, "VM_DIR", tmp_path / user)
+            macs.add(vm_net.mac_for_name("co1-mds"))
+        assert len(macs) == 3
+        assert all(m.startswith("AA:FC:00:") for m in macs)
 
 
 # ── alloc_ip ─────────────────────────────────────────────
@@ -320,6 +336,58 @@ class TestAllocIp:
         vm.fork_ram = "private"
         assert not bridge_addresses.vm_ips(vm)
         bridge_addresses.verify_start(vm)
+
+    @pytest.mark.parametrize(
+        ("netdev", "clash"),
+        [
+            ("bridge,id=net0,br=fcbr0", True),
+            ("tap,id=net0,helper=/h,br=fcbr0,vhost=on", True),
+            # A guest that is not on the bridge.
+            ("user,id=net0,ipv6=off", False),
+        ],
+    )
+    @pytest.mark.parametrize("nic", [0, 1])
+    def test_start_refuses_the_mac_of_a_running_vm(
+        self,
+        bridge_host: Path,
+        running_qemu: Any,
+        netdev: str,
+        clash: bool,
+        nic: int,
+    ) -> None:
+        """Regression: a VM of the same name in another VM directory got
+        its own address, but the same MAC on one bridge."""
+        vm = VMInfo(
+            name="alice",
+            ip="192.168.100.77",
+            mac="AA:FC:00:00:00:01",
+            nics=[NicSpec("tcp")],
+            nic_ips=["172.16.100.77"],
+        )
+        mac = [vm.mac, vm_net.extra_mac_for_name("alice", 1)][nic]
+        running_qemu("alice", netdev, mac)
+        if not clash:
+            bridge_addresses.verify_start(vm)
+            return
+        with pytest.raises(
+            bridge_addresses.AddressError, match=f"MAC {mac.lower()}"
+        ):
+            bridge_addresses.verify_start(vm)
+
+    def test_start_ignores_a_tap_of_the_same_name(
+        self, bridge_host: Path, running_qemu: Any
+    ) -> None:
+        """Only a start that makes its own TAPs minds those; the bridge
+        helper lets the kernel name them."""
+        running_qemu("alice", mac="AA:FC:00:00:00:02")
+        bridge_addresses.verify_start(
+            VMInfo(
+                name="alice",
+                ip="192.168.100.77",
+                tap="tap-alice",
+                mac="AA:FC:00:00:00:01",
+            )
+        )
 
     @pytest.fixture
     def bridge_host(
@@ -692,6 +760,18 @@ class TestSshRegistry:
     def test_unregister_missing_is_noop(self, fake_paths) -> None:
         """Unregistering a VM that was never registered is a no-op."""
         vm_net.unregister_ssh_name("never-existed")  # must not raise
+
+    def test_unregister_leaves_another_address_alone(self, fake_paths) -> None:
+        """A VM of the same name in another VM directory took the entry."""
+        fake_hosts, fake_ssh = fake_paths
+        vm_net.register_ssh_name("co1", "10.0.0.10")
+        before = fake_hosts.read_text(), (fake_ssh / "config").read_text()
+        vm_net.unregister_ssh_name("co1", "10.0.0.1")
+        after = fake_hosts.read_text(), (fake_ssh / "config").read_text()
+        assert after == before
+        vm_net.unregister_ssh_name("co1", "10.0.0.10")
+        assert "co1" not in fake_hosts.read_text()
+        assert "co1" not in (fake_ssh / "config").read_text()
 
     def test_register_two_vms_keeps_both(self, fake_paths) -> None:
         """Two distinct VMs get two distinct ssh config blocks."""

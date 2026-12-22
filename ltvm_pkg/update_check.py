@@ -144,16 +144,21 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
-    from .telemetry import read_shared_config, write_shared_config
+    from .telemetry import (
+        read_shared_config,
+        shared_config_lock,
+        write_shared_config,
+    )
 
-    data = read_shared_config(_CONFIG_FILE)
-    if data is None:
-        data = {"telemetry": {"enabled": False}}
-    data.update(cfg)
-    try:
-        write_shared_config(_CONFIG_FILE, data)
-    except (OSError, RuntimeError) as e:
-        log.debug("cannot write %s: %s", _CONFIG_FILE, e)
+    with shared_config_lock(_CONFIG_FILE):
+        data = read_shared_config(_CONFIG_FILE)
+        if data is None:
+            data = {"telemetry": {"enabled": False}}
+        data.update(cfg)
+        try:
+            write_shared_config(_CONFIG_FILE, data)
+        except (OSError, RuntimeError) as e:
+            log.debug("cannot write %s: %s", _CONFIG_FILE, e)
 
 
 # ---------------------------------------------------------------------------
@@ -461,9 +466,10 @@ def run_install(
     return True
 
 
-def _apply_update() -> bool:
+def _apply_update() -> bool | None:
     """Attempt `git pull` + `sudo ./ltvm install` in the checkout
-    this package was loaded from.  Returns True on success.
+    this package was loaded from.  Returns True on success, None when
+    there was nothing to pull and so this process runs the current code.
     """
     repo = Path(__file__).resolve().parent.parent
     if not (repo / ".git").exists():
@@ -474,19 +480,40 @@ def _apply_update() -> bool:
         )
         return False
     # As the checkout's owner under sudo, like `ltvm update`.
-    from .cli.setup import _git
+    from . import host_setup_version
+    from .cli.setup import _bake_build_info, _git
 
     print(f"  Updating {repo}...")
     try:
+        before = _git(repo, "rev-parse", "HEAD").stdout
         pull = _git(repo, "pull", "--ff-only")
+        head = _git(repo, "rev-parse", "HEAD").stdout
     except (subprocess.SubprocessError, OSError) as e:
         why = (getattr(e, "stderr", None) or str(e)).strip()
         print(f"  git pull failed; aborting update: {why}", file=sys.stderr)
         return False
     if pull.stdout.strip():
         print(pull.stdout.strip())
-    if not run_install(repo):
+    pulled = head != before
+    # The baked hash is old after a plain `git pull` or a failed install.
+    needed = (
+        pulled
+        or host_setup_version.is_stale()
+        or not head.startswith(_local_hash() or "")
+    )
+    if needed and not run_install(repo):
         return False
+    # Only now: the baked hash is what offers a failed install again.
+    _bake_build_info(repo)
+    if not pulled:
+        names = _git(
+            repo, "rev-parse", "--abbrev-ref", "HEAD", "@{u}", check=False
+        ).stdout.split()
+        if len(names) == 2:
+            print(f"  Nothing to pull: {names[0]} has all of {names[1]}.")
+        else:
+            print("  Nothing to pull.")
+        return None
     print("  ltvm updated.  Re-run your command.")
     return True
 
@@ -505,6 +532,16 @@ def _exit_after_update() -> None:
     message already says "Re-run your command"; make that true.
     """
     raise SystemExit(0)
+
+
+def _update_now(state: dict[str, Any]) -> None:
+    """Update; return only if this process can go on with its command."""
+    updated = _apply_update()
+    if updated is False:
+        return
+    _clear_pending(state)
+    if updated:
+        _exit_after_update()
 
 
 def _prompt_choice(local: str, remote: str) -> str:
@@ -613,8 +650,15 @@ def _emit_notice(state: dict[str, Any], pending: dict[str, Any]) -> None:
     so suppressing there would hide the notice from the audience that
     most needs it.
     """
-    # `ltvm update` would update the installed copy, not a second one.
-    advice = _pull_advice() if _is_second_copy() else "Run: sudo ltvm update"
+    from . import host_setup_version as hsv
+
+    if _is_second_copy():
+        # `ltvm update` would update the installed copy, not this one.
+        advice = _pull_advice()
+    else:
+        # In full: sudo's own path may lack /usr/local/bin.
+        script = hsv.LAUNCHER if hsv.is_installed_copy() else hsv.this_script()
+        advice = f"Run: sudo {script} update"
     print(
         _NOTICE.format(
             local=pending.get("local", "?"),
@@ -639,23 +683,17 @@ def _handle_interactive(
     if mode == "auto":
         _mark_noticed(state)
         print(f"ltvm: auto-updating ({local} -> {remote})...", file=sys.stderr)
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
         return
 
     choice = _prompt_choice(local, remote)
     _mark_noticed(state)  # always: we DID tell them, regardless of answer
     if choice == "y":
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
     elif choice == "a":
         cfg["update_check"]["mode"] = "auto"
         _save_config(cfg)
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
     elif choice == "x":
         cfg["update_check"]["mode"] = "never"
         _save_config(cfg)

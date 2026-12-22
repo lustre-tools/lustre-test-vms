@@ -337,8 +337,9 @@ them.
 `wall_ns` divides the run's wall time by why the guest did not jump:
 `busy` (a vCPU was not idle), `runnable`, `iowait`, `block` (block I/O
 in flight), `socket` or `connecting` (an outside TCP connection),
-`packet` (network traffic since the last grant), `lease` (the host has
-not renewed the grant), `interrupt`, `refresh` and `stale` (a CPU's
+`packet` (network traffic since the last grant), `lease` (the guest
+supervisor has not renewed the grant), `interrupt`, `refresh` and
+`stale` (a CPU's
 deadline was out of date), `no_event` and `short` (no timer far enough
 ahead), `overflow`, `budget` (the runaway guard), and
 `jump_to_idle_hook` (the jump itself, until a CPU next enters idle).
