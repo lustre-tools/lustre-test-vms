@@ -18,6 +18,7 @@ from . import (
     suite_run,
     suite_shape,
     vm_fork,
+    whpx_create,
 )
 from .cli.util import arch_for
 from .lustre_build import staging_path
@@ -196,10 +197,18 @@ def _test_problem(tree: str, job: dict[str, Any]) -> str | None:
     return None
 
 
+def _create_opts(cfg: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    cluster = spec["kind"] == suite_shape.CLUSTER
+    return cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+
+
 def job_problem(
     cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any], tree: str
 ) -> str | None:
     cluster = spec["kind"] == suite_shape.CLUSTER
+    opts = _create_opts(cfg, spec)
+    if problem := whpx_create.fork_problem(opts):
+        return problem
     if spec.get("failover"):
         return "failover"
     if cluster and (cfg.get("interop") or spec.get("selinux")):
@@ -216,9 +225,7 @@ def job_problem(
         or suite_shape.nic_args(spec)
     ):
         return "extra network or storage devices"
-    for opt in (
-        cfg.get("cluster_create_opts" if cluster else "create_opts") or []
-    ):
+    for opt in opts:
         if opt not in _LOCAL_CREATE_OPTS:
             return f"create option {opt}"
     if cfg.get("cluster_deploy_opts" if cluster else "deploy_opts"):
@@ -299,6 +306,8 @@ def inputs(
     """What decides a template's content.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
+    if problem := whpx_create.fork_problem(_create_opts(cfg, spec)):
+        raise RuntimeError(problem)
     target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None

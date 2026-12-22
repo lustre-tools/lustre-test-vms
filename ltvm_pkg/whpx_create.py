@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import replace
@@ -21,6 +22,10 @@ from .vm_state import DEFAULT_TARGET, QEMU_IMG, ClusterNode, VMInfo
 # -- the backend ---------------------------------------------------------
 
 
+# Set by a suite queue for the create of a fork template.
+_FORK_SOURCE = ("LTVM_FORK_SOURCE_RAM", "LTVM_FORK_SOURCE_NODES")
+
+
 def _choose(asked: str | None) -> str:
     if asked is None:
         return whpx.BACKEND if whpx.site_default() else ""
@@ -29,12 +34,21 @@ def _choose(asked: str | None) -> str:
 
 def backend_for(args: argparse.Namespace) -> str:
     """The backend a new VM gets: --backend, else the site's default."""
-    return _choose(getattr(args, "backend", None))
+    backend = _choose(getattr(args, "backend", None))
+    if backend and any(name in os.environ for name in _FORK_SOURCE):
+        qemu_run.die("a WHPX VM cannot be the source of forks")
+    return backend
 
 
 def backend_of_opts(opts: Iterable[str]) -> str:
     """The same, for the create options of a queue."""
     return _choose(_option(opts, "--backend"))
+
+
+def fork_problem(opts: Iterable[str]) -> str | None:
+    """Why VMs made with *opts* cannot be forks. The fork checks of the
+    host look at the QEMU in WSL, not at the one these VMs run."""
+    return "the WHPX backend" if backend_of_opts(opts) else None
 
 
 def _option(opts: Iterable[str], name: str) -> str | None:

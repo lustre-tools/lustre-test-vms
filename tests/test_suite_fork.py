@@ -21,6 +21,7 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    suite_shape,
     vm_claim,
     vm_commands,
     vm_fork,
@@ -305,6 +306,97 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     assert suite_fork.job_problem(
         {"create_opts": opts}, {"kind": "single", **spec}, job, ""
     )
+
+
+@pytest.fixture
+def whpx_plan(tmp_path, monkeypatch):
+    """Plans one job of a kind for a site default backend, on a host whose
+    own QEMU can fork."""
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text("test_1() { true; }\n")
+    monkeypatch.delenv("LTVM_FORK_SOURCE_NODES", raising=False)
+    monkeypatch.delenv("LTVM_FORK_SOURCE_RAM", raising=False)
+
+    def plan(kind, backend, **cfg):
+        monkeypatch.setenv("LTVM_BACKEND", backend)
+        shape = suite_shape.parse(kind, {})
+        cfg = {
+            "fork": True,
+            "lustre_tree": str(tmp_path),
+            "shapes": {kind: shape},
+            **cfg,
+        }
+        job = {
+            "id": "1",
+            "suite": "sanity",
+            "tests": ["1"],
+            "state": "pending",
+            "est": 1,
+            "shape": kind,
+        }
+        note = suite_queue.plan_forks([job], cfg, check=lambda: None)
+        return cfg, job, note
+
+    return plan
+
+
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize("kind", ["single", "cluster"])
+def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind):
+    _cfg, job, note = whpx_plan(kind, "")
+    assert "fork_group" in job and note is None
+
+    _cfg, job, note = whpx_plan(kind, "whpx")
+    assert "fork_group" not in job
+    assert job["fork_reason"] == "the WHPX backend"
+    assert "the WHPX backend" in note
+
+    key = "cluster_create_opts" if kind == "cluster" else "create_opts"
+    for opts in (["--backend", "whpx"], ["--backend=whpx"]):
+        _cfg, job, _note = whpx_plan(kind, "", **{key: opts})
+        assert job["fork_reason"] == "the WHPX backend"
+
+
+@pytest.mark.usefixtures("x86_host")
+@pytest.mark.parametrize("kind", ["single", "cluster"])
+def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
+    tmp_path, monkeypatch, whpx_plan, kind
+):
+    from tests.test_suite_queue import FakeOps, _queue
+
+    cfg, job, _note = whpx_plan(kind, "")
+    group = job["fork_group"]
+    monkeypatch.setenv("LTVM_BACKEND", "whpx")
+
+    q = _queue(tmp_path, [job], FakeOps({}), **cfg)
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    with pytest.raises(RuntimeError, match="the WHPX backend"):
+        q._template_inputs(job)
+
+    # A template made while the default was native is still ready.
+    key = {"shape": kind}
+    digest = vm_fork.template_id(key)
+    template = vm_fork.Template(tmp_path / "t", [], [512], 1, key)
+    monkeypatch.setattr(
+        template, "launch", lambda *a, **kw: pytest.fail("launched a fork")
+    )
+    q.fork_ready[group] = digest
+    q.templates[digest] = template
+    q.fork_leases[digest] = open(os.devnull)
+    monkeypatch.setattr(q, "gate", lambda *args: None)
+    monkeypatch.setattr(q, "tear_down", lambda *args: True)
+    assert q.bring_up_fork("tt-1", 1, job) is False
+
+    assert q.fork_plan() == []
+    assert "fork_group" not in job and job["fork_fallback"]
+
+
+def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
+    vm = VMInfo("vf1", "10.77.0.15", backend="whpx")
+    template = vm_fork.Template(tmp_path, [vm], [512], 1, {})
+    with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
+        template.launch("vf1", "suite-queue:/q", 1)
 
 
 def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):

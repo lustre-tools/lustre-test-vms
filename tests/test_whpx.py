@@ -1249,6 +1249,24 @@ class TestBackendChoice:
         assert whpx_create.backend_for(args) == "whpx"
 
     @pytest.mark.parametrize(
+        "name", ["LTVM_FORK_SOURCE_RAM", "LTVM_FORK_SOURCE_NODES"]
+    )
+    def test_a_fork_template_is_never_whpx(
+        self,
+        store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        name: str,
+    ) -> None:
+        monkeypatch.setenv(name, "/x")
+        monkeypatch.setenv("LTVM_BACKEND", "whpx")
+        native = argparse.Namespace(backend="native")
+        assert whpx_create.backend_for(native) == ""
+        with pytest.raises(SystemExit):
+            whpx_create.backend_for(argparse.Namespace())
+        assert "cannot be the source of forks" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
         ("opts", "site", "backend"),
         [
             ([], "whpx", "whpx"),

@@ -483,7 +483,10 @@ and Ubuntu 26.04 server.
 - Host PCI assignment needs QEMU VPCI support and an assignable device.
   The nested VFIO test uses an emulated VF inside the outer guest.
 - Memory snapshot migration excludes shmnet, shmrdma and `--ost-pi`.
-  The shared-memory daemon owns device state outside QEMU. Windows WHPX snapshots also require the WHP capabilities above.
+  The shared-memory daemon owns device state outside QEMU. Windows WHPX
+  snapshots also require the WHP capabilities above.
+- Suite queues do not fork WHPX machines from a template. They use
+  ordinary VMs, also when the QEMU in WSL could fork.
 - Windows shared RAM supports up to 24 guest NUMA nodes. External
   shmrdma daemons use Windows named pipes.
 - The Windows backend lacks KSM-style guest page sharing. Live ballooning

@@ -418,6 +418,8 @@ def _copy_disk(source: Path, dest: Path, *, reflink: str) -> None:
 
 
 def _check_layout(vm: VMInfo) -> None:
+    if vm.backend:
+        raise ValueError(f"{vm.name}: a WHPX VM cannot be forked")
     if vm.ost_pi or vm.nvme_paths():
         raise ValueError(f"{vm.name}: NVMe disks cannot be forked")
 
