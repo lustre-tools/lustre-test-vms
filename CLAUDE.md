@@ -96,7 +96,8 @@ Application Support/ltvm/`; `LTVM_HOST_SETUP_RECORD` moves it, and
 1 (vhost-net for the ltvm group, #63).  Every command the update check
 runs for (same exclusions and `--no-update`), less `update` and
 `doctor`, then prints "ltvm: host setup is older than this ltvm (N <
-M). Run: sudo ltvm install" on stderr, with or without a TTY, at most
+M). Run: sudo /usr/local/bin/ltvm install" (the full path, since sudo's
+own may lack that directory until install has run) on stderr, with or without a TTY, at most
 once a day per user (`last_host_setup_notice_iso` in the update
 check's state file).  This is what reaches a host updated by a plain
 `git pull`.  `ltvm doctor` reports both versions and counts a stale

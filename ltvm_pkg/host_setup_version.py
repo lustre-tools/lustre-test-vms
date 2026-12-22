@@ -68,8 +68,12 @@ def record_path() -> Path:
 
 
 def install_command() -> str:
-    """What to tell the user to run: install refuses root on macOS."""
-    return "ltvm install" if _is_macos() else "sudo ltvm install"
+    """What to tell the user to run: install refuses root on macOS.
+
+    The full path under sudo, whose own path may lack /usr/local/bin
+    until install has run.
+    """
+    return "ltvm install" if _is_macos() else f"sudo {LAUNCHER} install"
 
 
 def installed_script() -> Path | None:
