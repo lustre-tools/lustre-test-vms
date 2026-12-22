@@ -32,6 +32,7 @@ from . import (
     mem_snapshot_qmp,
     qemu_run,
     suite_run,
+    vm_claim,
     vm_state,
 )
 from .vm_net import _ip_alloc_lock
@@ -562,6 +563,16 @@ class Template:
                         raise FileExistsError(
                             f"VM artifacts already exist for {vm.name}"
                         )
+                # An ordinary worker is claimed by its deploy, which a
+                # fork does not have.
+                argv = [a for cmd in self.key.get("deploy", []) for a in cmd]
+                tree = (
+                    argv[argv.index("--lustre-tree") + 1]
+                    if "--lustre-tree" in argv
+                    else None
+                )
+                for vm in vms:
+                    vm_claim.auto_claim(vm.name, tree, owner=owner)
                 # The usual destroy path finds any partially created disks.
                 if record is not None:
                     record.save()

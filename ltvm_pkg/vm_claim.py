@@ -699,7 +699,9 @@ def require_all(vms: list[str], verb: str) -> None:
         require(vm, verb)
 
 
-def auto_claim(vm: str, tree: str | None = None) -> Claim | None:
+def auto_claim(
+    vm: str, tree: str | None = None, *, owner: str | None = None
+) -> Claim | None:
     """Claim *vm* for an agent session before changing what runs on it.
 
     People without a session ID are not claimed for, so a deploy by
@@ -707,7 +709,7 @@ def auto_claim(vm: str, tree: str | None = None) -> Claim | None:
     directory only gets a warning, but a VM another session claimed
     since the caller's check() raises ClaimHeld.
     """
-    owner = current_owner()
+    owner = current_owner(owner)
     if not is_session_owner(owner):
         return None
     try:

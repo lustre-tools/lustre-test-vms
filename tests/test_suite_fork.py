@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import platform
@@ -20,6 +21,7 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    vm_claim,
     vm_commands,
     vm_fork,
     vm_state,
@@ -1005,6 +1007,71 @@ def test_single_worker_keeps_the_inherited_nid(tmp_path, monkeypatch):
     assert worker.ip == source.ip
     assert worker.mac != source.mac
     assert worker.name == "vf1"
+
+
+def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
+    """A template whose launch() stops short of QEMU."""
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
+    monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path / "overlays")
+    for name in ("sockets", "overlays"):
+        (tmp_path / name).mkdir()
+    for source in sources:
+        (tmp_path / source.name).mkdir()
+        (tmp_path / source.name / vm_fork.ROOT).touch()
+    monkeypatch.setattr(vm_fork, "_ip_alloc_lock", contextlib.nullcontext)
+    monkeypatch.setattr(
+        vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
+    )
+    monkeypatch.setattr(vm_fork, "_parallel", lambda vms, work: None)
+    monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "resume_all", lambda vms: 0)
+    return vm_fork.Template(
+        tmp_path, sources, [512] * len(sources), 2, key or {}, cluster
+    )
+
+
+def test_a_fork_is_claimed_for_its_queue(tmp_path, monkeypatch):
+    source = VMInfo("vf1-source", "10.77.0.15")
+    key = {
+        "deploy": [["deploy-lustre", "vf1-source", "--lustre-tree", "/src/t"]],
+        "staging": ["/src/t/.ltvm-staging/rocky9", "id"],
+    }
+    template = _launchable(tmp_path, monkeypatch, [source], key=key)
+    template.launch("vf1", "suite-queue:/q", 1)
+
+    claim = vm_claim.all_claims()["vf1"]
+    assert (claim.owner, claim.tree) == ("suite-queue:/q", "/src/t")
+    monkeypatch.setenv("LTVM_OWNER_ID", "claude:other")
+    with pytest.raises(vm_claim.ClaimHeld, match="suite-queue:/q"):
+        vm_claim.check("vf1", "deploy to")
+
+
+def test_every_node_of_a_cluster_fork_is_claimed(tmp_path, monkeypatch):
+    sources = [
+        VMInfo("t1-srv", "10.77.0.100"),
+        VMInfo("t1-c1", "10.77.0.101"),
+    ]
+    cluster = ClusterInfo(
+        "t1", nodes=[{"name": s.name, "roles": ["client"]} for s in sources]
+    )
+    template = _launchable(tmp_path, monkeypatch, sources, cluster)
+    template.launch("vf1", "suite-queue:/q", 1)
+
+    owners = {n: c.owner for n, c in vm_claim.all_claims().items()}
+    assert owners == {
+        "vf1-srv": "suite-queue:/q",
+        "vf1-c1": "suite-queue:/q",
+    }
+
+
+def test_a_fork_does_not_take_a_name_another_session_claimed(
+    tmp_path, monkeypatch
+):
+    source = VMInfo("vf1-source", "10.77.0.15")
+    template = _launchable(tmp_path, monkeypatch, [source])
+    vm_claim.claim("vf1", owner="claude:other")
+    with pytest.raises(vm_claim.ClaimHeld, match="claude:other"):
+        template.launch("vf1", "suite-queue:/q", 1)
+    assert not list((tmp_path / "sockets").iterdir())
 
 
 def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
