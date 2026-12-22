@@ -155,6 +155,7 @@ WAIT_LABELS = {
     "share": "fair share",
     "stagger": "create stagger",
     "cluster_lock": "another cluster's create",
+    "launch_lock": "another machine's start",
     "create": "making the VM",
     "unknown": "not broken down",
 }
@@ -1248,7 +1249,8 @@ class Queue:
         # Machines being made, per shape.
         self.creating: dict[str, int] = {}
         # One cluster create at a time: two that each got some of their
-        # nodes would wait on each other for memory.
+        # nodes would wait on each other for memory.  A fork starts all of
+        # its nodes or none (qemu_run.launch_together) and needs no turn.
         self.cluster_create = threading.Lock()
         ops.on_child = self.note_child
         for rec in state.get("vms") or []:
@@ -2080,13 +2082,17 @@ class Queue:
             started = time.monotonic()
             spec = self.ops.spec(shape)
             based = bool(job.get("fork_base"))
+            waits: dict[str, float] = {}
+            stages: dict[str, float] = {}
             workers = template.launch(
                 vm,
                 self.ops.owner,
                 int(self.cfg.get("create_wait", 1800)),
-                start_nodes=self.cluster_create if template.cluster else None,
                 layout=suite_fork.layout(spec) if based else None,
+                waits=waits,
+                stages=stages,
             )
+            launched = time.monotonic()
             mounted = {}
             if not based:
                 env = suite_fork.mount_env(spec, job)
@@ -2098,7 +2104,11 @@ class Queue:
                     ),
                     "mounted": run_key(job),
                 }
+                stages["mount"] = time.monotonic() - launched
+            took = time.monotonic() - started - sum(waits.values())
             with self.lock:
+                for reason, secs in waits.items():
+                    self._add_wait(rec, reason, secs)
                 if not based and not template.measured:
                     template.measure_workers(workers)
                     self.log(
@@ -2130,12 +2140,17 @@ class Queue:
                 vcpus=sum(w.vcpus for w in workers),
                 mem=sum(w.mem for w in workers),
                 nodes=len(workers),
-                fork_startup_s=round(time.monotonic() - started, 3),
+                fork_startup_s=round(took, 3),
+                fork_stages={k: round(s, 3) for k, s in stages.items()},
                 fork_working_mb=template.working_mb,
                 **mounted,
             )
             self.save()
-        self.log(f"{vm}: fork ready in {rec['fork_startup_s']:.2f}s")
+        waited = sum(waits.values())
+        self.log(
+            f"{vm}: fork ready in {took:.2f}s"
+            + (f" after waiting {waited:.2f}s" if waited >= 0.01 else "")
+        )
         return True
 
     def check_fork_mount(

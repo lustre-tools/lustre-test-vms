@@ -1406,7 +1406,10 @@ the time left).  With no DIR it lists every queue in the registry.
 `held` lists the machines not yet booted and why (`reason`, `label`,
 `since`, `held_s`): `disk`, `memory` (the watcher, or create's own
 memory check), `cpu`, `share` (fair share), `stagger`, `cluster_lock`
-(another cluster's create), or `create` (making the VM).  The queue's
+(another ordinary cluster's create), or `create` (making the VM).  A
+fork's `waits` also has `launch_lock` (another machine's start), and
+its `fork_startup_s` leaves all of its waits out; `fork_stages` splits
+that time.  The queue's
 gates set `waiting` in the machine's record (`Queue.held`) and add the
 time to its `waits`; inside `ltvm create`, `launch_qemu` appends each
 change of reason to `vms/<name>.waits`, named by `LTVM_LAUNCH_WAITS`
@@ -2533,6 +2536,13 @@ ordinary VM. The rest are the fork's `spare_disks`; a shape with bigger
 disks grows them all. Each job writes its own `cfg/local.sh` and
 mounts, as on a new VM, which takes about 20 s longer than a mounted
 fork, where a mounted template takes about a minute to build.
+
+The nodes of a cluster fork start under one hold of the launch lock,
+all of them or none (`qemu_run.launch_together`), so clusters come up
+side by side and none waits for memory with half of its nodes up.
+Admission wants the PSS of every running fork, about 30 ms each on a
+busy host, so `launch_together` reads them before it takes the lock
+(`mem_packing.recent_pss_mb`).
 
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own

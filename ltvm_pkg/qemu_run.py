@@ -19,9 +19,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -578,7 +579,7 @@ def _running_vms(skip: str = "") -> list[VMInfo]:
 def working_mb(vm: VMInfo) -> int:
     if not vm.fork_mb:
         return vm.mem
-    held = mem_packing.pss_mb(vm.pid) or 0
+    held = mem_packing.recent_pss_mb(vm.pid) or 0
     return max(vm.fork_mb, held)
 
 
@@ -861,7 +862,7 @@ def pooled_inputs(
             if evict
             else None
         )
-        pss = mem_packing.pss_mb(o.pid) if o.fork_mb else None
+        pss = mem_packing.recent_pss_mb(o.pid) if o.fork_mb else None
         held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
@@ -963,7 +964,10 @@ def _cluster_started(vm: VMInfo) -> bool:
 
 
 def _share_shortfall(
-    vm: VMInfo, busy: float | None, evictable: bool
+    vm: VMInfo,
+    busy: float | None,
+    evictable: bool,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Under pooled packing, hold a suite queue's guest while another
     queue waiting for room is further below its fair share and the room
@@ -979,7 +983,7 @@ def _share_shortfall(
         return None
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
     view = share_view(
-        [vm.fork_mb or vm.mem],
+        [v.fork_mb or v.mem for v in (vm, *others)],
         kind,
         vm.owner_id,
         vm.name,
@@ -994,7 +998,7 @@ def _share_shortfall(
         view.cap,
         me,
         view.pool.need,
-        mem_pool.CPU_PRIORS[kind],
+        mem_pool.CPU_PRIORS[kind] * (1 + len(others)),
         view.pool.room,
         view.room_cpus,
         queues,
@@ -1045,7 +1049,7 @@ def admitted_mb(mem: int, unmerged: bool) -> int:
     return mem_packing.expected_mb(mem, unmerged, packing)
 
 
-def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
+def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     """Why the host has no room for ``vm`` now, whatever ltvm counts.
 
     The committed count sees only ltvm's guests and podman machine.  A
@@ -1055,8 +1059,10 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     the available figure.
     """
     reclaim = guest_reclaim.expected(vm)
+    mems = [v.fork_mb or v.mem for v in (vm, *others)]
+    asked = sum(v.mem for v in (vm, *others))
     verdict = live_admits(
-        [vm.fork_mb or vm.mem],
+        mems,
         vm.unmerged_ram,
         skip=vm.name,
         owner=vm.owner_id,
@@ -1071,11 +1077,11 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     lines = [f"not enough free host memory to start VM '{vm.name}' now"]
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
-    lines.append(f"  requested:    {vm.mem} MiB")
+    lines.append(f"  requested:    {asked} MiB")
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         pool, _ = pooled_room(
-            [vm.fork_mb or vm.mem],
+            mems,
             vm.unmerged_ram,
             vm.name,
             packing,
@@ -1084,7 +1090,7 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
             reclaim=reclaim,
         )
         lines += pool.describe()
-    elif need != vm.mem:
+    elif need != asked:
         lines.append(
             f"  expected:     {need} MiB at its peak ([memory] packing = "
             "measured)"
@@ -1106,8 +1112,9 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     return _Shortfall("\n".join(lines), True)
 
 
-def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
-    """Why the host can't accommodate ``vm``'s RAM now, or None if it can.
+def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
+    """Why the host can't accommodate ``vm``'s RAM now, with that of the
+    *others* that must start beside it, or None if it can.
 
     /proc/meminfo's MemAvailable alone is not a safe signal: QEMU
     allocates guest RAM lazily, so a 4 GiB VM that just booted may
@@ -1124,7 +1131,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     VMs together commit that multiple of the budget; a single VM must
     still fit the budget itself.
     """
-    needed_mb = vm.fork_mb or vm.mem
+    needed_mb = sum(v.fork_mb or v.mem for v in (vm, *others))
     budget = memory_budget(_guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -1138,7 +1145,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     committed_mb = sum(m for _, m in running)
     charged = charged_mb(needed_mb, vm.unmerged_ram, overcommit)
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
-        return _live_shortfall(vm)
+        return _live_shortfall(vm, *others)
 
     shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
     # Stopping VMs does not shrink the podman machine's count.
@@ -1203,7 +1210,10 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
 
 
 def _cpu_shortfall(
-    vm: VMInfo, busy: float | None = None, evictable: bool | None = None
+    vm: VMInfo,
+    busy: float | None = None,
+    evictable: bool | None = None,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Why the host has no CPU for ``vm`` now, under ``[memory] packing
     = measured`` or ``pooled``; None in the reserved mode, which leaves
@@ -1221,13 +1231,14 @@ def _cpu_shortfall(
     if packing.pooled:
         if evictable is None:
             evictable = mem_watch.evictable(vm.owner_id, vm.name)
-        return _pooled_cpu_shortfall(vm, packing, busy, evictable)
+        return _pooled_cpu_shortfall(vm, packing, busy, evictable, others)
     cpus = mem_packing.host_cpus()
+    vcpus = sum(v.vcpus for v in (vm, *others))
     limit = int(cpus * packing.vcpu_ratio)
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
     psi = mem_packing.cpu_psi_some_avg10()
     busy = psi is not None and psi > packing.cpu_psi
-    if used + vm.vcpus <= limit and not busy:
+    if used + vcpus <= limit and not busy:
         return None
     lines = [f"not enough host CPU to start VM '{vm.name}' now"]
     if busy:
@@ -1236,13 +1247,13 @@ def _cpu_shortfall(
             f"(packing_cpu_psi {packing.cpu_psi:g}%)"
         )
     lines += [
-        f"  requested:    {vm.vcpus} vCPUs",
+        f"  requested:    {vcpus} vCPUs",
         f"  running VMs:  {used} vCPUs of {limit} "
         f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
         "",
         "stop VMs, or --wait SECONDS",
     ]
-    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+    return _Shortfall("\n".join(lines), vcpus <= limit)
 
 
 def _pooled_cpu_shortfall(
@@ -1250,6 +1261,7 @@ def _pooled_cpu_shortfall(
     packing: mem_packing.Packing,
     busy: float | None,
     evictable: bool = True,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Under pooled packing, CPU is what the host burns: for a guest a
     suite queue may evict, its busy share (*busy*, read before the
@@ -1269,6 +1281,10 @@ def _pooled_cpu_shortfall(
         if cpu is not None
         else mem_pool.CPU_PRIORS[kind]
     )
+    vcpus = sum(v.vcpus for v in (vm, *others))
+    # A host too small for all of a cluster's nodes takes them when idle.
+    if expect * (1 + len(others)) <= packing.cpu_target * cpus:
+        expect *= 1 + len(others)
     burned = None if busy is None or not evictable else busy * cpus
     over_busy = (
         burned is not None and burned + expect > packing.cpu_target * cpus
@@ -1277,7 +1293,7 @@ def _pooled_cpu_shortfall(
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
     psi = mem_packing.cpu_psi_some_avg10() if evictable else None
     pressed = psi is not None and psi > packing.cpu_psi
-    if not over_busy and not pressed and used + vm.vcpus <= limit:
+    if not over_busy and not pressed and used + vcpus <= limit:
         return None
     lines = [f"not enough host CPU to start VM '{vm.name}' now"]
     if burned is not None:
@@ -1297,7 +1313,7 @@ def _pooled_cpu_shortfall(
         "",
         "stop VMs, or --wait SECONDS",
     ]
-    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+    return _Shortfall("\n".join(lines), vcpus <= limit)
 
 
 @contextmanager
@@ -2022,9 +2038,14 @@ def launch_qemu(
     starts it paused, waiting for a memory snapshot to be loaded
     (mem_snapshot).
     """
+    launch_together([vm], wait_seconds=wait_seconds, incoming=incoming)
+
+
+def _launchable(vm: VMInfo, incoming: bool) -> bool:
+    """Check *vm* before the launch lock; False when it already runs."""
     if is_running(vm):
         print(f"VM '{vm.name}' is already running", file=sys.stderr)
-        return
+        return False
 
     if not vm.overlay_path.exists():
         die(f"overlay missing for '{vm.name}'")
@@ -2052,6 +2073,32 @@ def launch_qemu(
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
     _shmrdma_preflight(vm)
+    return True
+
+
+def _read_working_sets() -> None:
+    """Read what every fork holds before the launch lock is taken, for
+    the memory check under it."""
+    for vm in _running_vms():
+        working_mb(vm)
+
+
+def launch_together(
+    vms: Sequence[VMInfo],
+    *,
+    wait_seconds: int = 0,
+    incoming: bool = False,
+    waits: dict[str, float] | None = None,
+) -> None:
+    """launch_qemu for all of *vms* or, while the host has no room for
+    all of them, none: clusters that each held some of their nodes would
+    wait on each other for the rest.  Adds the seconds spent waiting to
+    *waits*, by reason."""
+    vms = [vm for vm in vms if _launchable(vm, incoming)]
+    if not vms:
+        return
+    vm, *others = vms
+    waits = {} if waits is None else waits
 
     deadline = time.monotonic() + wait_seconds
     waited = False
@@ -2059,34 +2106,47 @@ def launch_qemu(
     held_for: str | None = None
     try:
         while True:
+            since = time.monotonic()
             # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
             # only a guest a suite queue may evict is held to it.
             packing = mem_packing.settings()
             evict = (
                 packing is not None
                 and packing.pooled
-                and mem_watch.evictable(vm.owner_id, vm.name)
+                and all(mem_watch.evictable(v.owner_id, v.name) for v in vms)
             )
-            busy = mem_packing.cpu_busy() if evict else None
+            busy = None
+            if evict:
+                reader = threading.Thread(target=_read_working_sets)
+                reader.start()
+                busy = mem_packing.cpu_busy()
+                reader.join()
+            else:
+                _read_working_sets()
+            asked = time.monotonic()
+            if held_for:
+                _add_wait(waits, held_for, asked - since)
             with _launch_lock():
+                _add_wait(waits, "launch_lock", time.monotonic() - asked)
                 reason = "memory"
-                shortfall = _memory_shortfall(vm)
+                shortfall = _memory_shortfall(vm, *others)
                 if shortfall is None:
                     reason = "cpu"
-                    shortfall = _cpu_shortfall(vm, busy, evict)
+                    shortfall = _cpu_shortfall(vm, busy, evict, others)
                 if shortfall is None:
                     reason = "share"
-                    shortfall = _share_shortfall(vm, busy, evict)
+                    shortfall = _share_shortfall(vm, busy, evict, others)
                 if shortfall is None:
                     if held_for:
                         launch_waits.note(vm.name, None)
                         held_for = None
-                    with (
-                        fork_net.rejoin(Path(vm.fork_network))
-                        if vm.fork_network and vm.fork_mb and not incoming
-                        else contextlib.nullcontext()
-                    ):
-                        _start_qemu(vm, incoming=incoming)
+                    for v in vms:
+                        with (
+                            fork_net.rejoin(Path(v.fork_network))
+                            if v.fork_network and v.fork_mb and not incoming
+                            else contextlib.nullcontext()
+                        ):
+                            _start_qemu(v, incoming=incoming)
                     return
             if reason != held_for:
                 launch_waits.note(vm.name, reason)
@@ -2099,19 +2159,28 @@ def launch_qemu(
                     if vm.name in _cluster_nodes()
                     else mem_pool.SINGLE
                 )
-                want_mb, want_cpus = queue_want(
-                    vm.fork_mb or vm.mem, kind, vm.unmerged_ram
-                )
+                wants = [
+                    queue_want(v.fork_mb or v.mem, kind, v.unmerged_ram)
+                    for v in vms
+                ]
                 marker = queue_share.wait_marker(
-                    vm.owner_id, want_mb, want_cpus
+                    vm.owner_id,
+                    sum(mb for mb, _ in wants),
+                    sum(cpus for _, cpus in wants),
                 )
+            since = time.monotonic()
             _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
+            _add_wait(waits, reason, time.monotonic() - since)
             waited = True
     finally:
         if held_for:
             launch_waits.note(vm.name, None)
         if marker is not None:
             marker.close()
+
+
+def _add_wait(waits: dict[str, float], reason: str, seconds: float) -> None:
+    waits[reason] = waits.get(reason, 0.0) + seconds
 
 
 def _launch_wait(

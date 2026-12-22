@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1192,6 +1193,7 @@ def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
         vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
     )
     monkeypatch.setattr(vm_fork, "_parallel", lambda vms, work: None)
+    monkeypatch.setattr(qemu_run, "launch_together", lambda vms, **kw: None)
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "resume_all", lambda vms: 0)
     return vm_fork.Template(
         tmp_path, sources, [512] * len(sources), 2, key or {}, cluster
@@ -1230,6 +1232,74 @@ def test_every_node_of_a_cluster_fork_is_claimed(tmp_path, monkeypatch):
         "vf1-srv": "suite-queue:/q",
         "vf1-c1": "suite-queue:/q",
     }
+
+
+def test_a_cluster_fork_starts_its_nodes_together(tmp_path, monkeypatch):
+    sources = [
+        VMInfo("t1-srv", "10.77.0.100"),
+        VMInfo("t1-c1", "10.77.0.101"),
+    ]
+    cluster = ClusterInfo(
+        "t1", nodes=[{"name": s.name, "roles": ["client"]} for s in sources]
+    )
+    template = _launchable(tmp_path, monkeypatch, sources, cluster)
+    started = []
+
+    def launch_together(vms, *, wait_seconds, incoming, waits):
+        started.append([vm.name for vm in vms])
+        assert (wait_seconds, incoming) == (7, True)
+        waits["launch_lock"] = 3.0
+
+    monkeypatch.setattr(qemu_run, "launch_together", launch_together)
+    waits: dict[str, float] = {}
+    stages: dict[str, float] = {}
+    template.launch("vf1", "suite-queue:/q", 7, waits=waits, stages=stages)
+    assert started == [["vf1-srv", "vf1-c1"]]
+    assert waits == {"launch_lock": 3.0}
+    assert set(stages) == {"overlays", "launch", "load", "identify"}
+
+
+def test_a_cluster_fork_does_not_wait_for_another_cluster(
+    tmp_path, monkeypatch
+):
+    from tests.test_suite_queue import FakeOps, _job, _queue
+
+    job = _job("sanity", ["1"], 50)
+    job.update(shape="cluster", fork_group="shared", fork_base=True)
+    q = _queue(tmp_path, [job], FakeOps({}), fork=True, resource_target=85)
+    template = vm_fork.Template(
+        tmp_path, [], [512, 512], 1, {}, ClusterInfo("t1", nodes=[])
+    )
+    digest = vm_fork.template_id({})
+    q.fork_ready["shared"] = digest
+    q.templates[digest] = template
+    q.fork_leases[digest] = contextlib.nullcontext()
+    monkeypatch.setattr(q, "_template_inputs", lambda job: {})
+    monkeypatch.setattr(suite_fork, "layout", lambda spec: None)
+    held = []
+
+    def launch(self, name, owner, wait, *, layout, waits, stages):
+        held.append(q.cluster_create.locked())
+        waits["launch_lock"] = 40.0
+        stages["load"] = 0.5
+        return [VMInfo(f"{name}-{n}", "", last_boot=5) for n in ("a", "b")]
+
+    monkeypatch.setattr(vm_fork.Template, "launch", launch)
+    clock = iter([100.0, 145.0, 146.0])
+    monkeypatch.setattr(suite_queue, "time", MagicMock(wraps=time))
+    monkeypatch.setattr(suite_queue.time, "monotonic", lambda: next(clock))
+    with q.cluster_create:
+        worker = threading.Thread(
+            target=q.bring_up_fork, args=("tt-cl1", 1, job), daemon=True
+        )
+        worker.start()
+        worker.join(5)
+        assert held == [True]
+    rec = q.live_record("tt-cl1")
+    assert rec is not None and rec["up"]
+    assert rec["waits"] == {"launch_lock": 40.0}
+    assert rec["fork_startup_s"] == 6.0
+    assert rec["fork_stages"] == {"load": 0.5}
 
 
 def test_a_fork_does_not_take_a_name_another_session_claimed(

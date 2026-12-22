@@ -396,6 +396,13 @@ fork network up
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-mds1/root.qcow2 @ROOT@/vms/overlays/wrk-mds1.qcow2
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-mds1/disk1.raw @ROOT@/vms/overlays/wrk-mds1-disk1.img
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-mds1/disk2.raw @ROOT@/vms/overlays/wrk-mds1-disk2.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-oss1/root.qcow2 @ROOT@/vms/overlays/wrk-oss1.qcow2
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk1.raw @ROOT@/vms/overlays/wrk-oss1-disk1.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk2.raw @ROOT@/vms/overlays/wrk-oss1-disk2.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk3.raw @ROOT@/vms/overlays/wrk-oss1-disk3.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk4.raw @ROOT@/vms/overlays/wrk-oss1-disk4.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-c1/root.qcow2 @ROOT@/vms/overlays/wrk-c1.qcow2
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-c2/root.qcow2 @ROOT@/vms/overlays/wrk-c2.qcow2
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
   bash
@@ -479,17 +486,6 @@ QEMU
   -incoming
   defer
 watcher wrk-mds1 0
-qmp wrk-mds1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
-qmp wrk-mds1 query-migrate-capabilities
-qmp wrk-mds1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
-qmp wrk-mds1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-mds1/devices.state"}
-qmp wrk-mds1 query-status
-qmp wrk-mds1 query-status
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-oss1/root.qcow2 @ROOT@/vms/overlays/wrk-oss1.qcow2
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk1.raw @ROOT@/vms/overlays/wrk-oss1-disk1.img
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk2.raw @ROOT@/vms/overlays/wrk-oss1-disk2.img
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk3.raw @ROOT@/vms/overlays/wrk-oss1-disk3.img
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl-oss1/disk4.raw @ROOT@/vms/overlays/wrk-oss1-disk4.img
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
   bash
@@ -581,13 +577,6 @@ QEMU
   -incoming
   defer
 watcher wrk-oss1 0
-qmp wrk-oss1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
-qmp wrk-oss1 query-migrate-capabilities
-qmp wrk-oss1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
-qmp wrk-oss1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-oss1/devices.state"}
-qmp wrk-oss1 query-status
-qmp wrk-oss1 query-status
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-c1/root.qcow2 @ROOT@/vms/overlays/wrk-c1.qcow2
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
   bash
@@ -663,13 +652,6 @@ QEMU
   -incoming
   defer
 watcher wrk-c1 0
-qmp wrk-c1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
-qmp wrk-c1 query-migrate-capabilities
-qmp wrk-c1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
-qmp wrk-c1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-c1/devices.state"}
-qmp wrk-c1 query-status
-qmp wrk-c1 query-status
-$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-c2/root.qcow2 @ROOT@/vms/overlays/wrk-c2.qcow2
 env QEMU_TEMPLATE_ANON_RECLAIM=1
 QEMU
   bash
@@ -745,6 +727,24 @@ QEMU
   -incoming
   defer
 watcher wrk-c2 0
+qmp wrk-mds1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
+qmp wrk-mds1 query-migrate-capabilities
+qmp wrk-mds1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
+qmp wrk-mds1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-mds1/devices.state"}
+qmp wrk-mds1 query-status
+qmp wrk-mds1 query-status
+qmp wrk-oss1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
+qmp wrk-oss1 query-migrate-capabilities
+qmp wrk-oss1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
+qmp wrk-oss1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-oss1/devices.state"}
+qmp wrk-oss1 query-status
+qmp wrk-oss1 query-status
+qmp wrk-c1 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
+qmp wrk-c1 query-migrate-capabilities
+qmp wrk-c1 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
+qmp wrk-c1 migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl-c1/devices.state"}
+qmp wrk-c1 query-status
+qmp wrk-c1 query-status
 qmp wrk-c2 migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
 qmp wrk-c2 query-migrate-capabilities
 qmp wrk-c2 migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}

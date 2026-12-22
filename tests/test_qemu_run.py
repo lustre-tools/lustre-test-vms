@@ -9,6 +9,7 @@ import re
 import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -2684,6 +2685,115 @@ class TestLaunchWaitsForMemory:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with open(path) as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class TestLaunchTogether:
+    """A cluster fork's nodes start under one hold of the launch lock."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.events: list[str] = []
+        self.running: list[VMInfo] = []
+
+        @contextmanager
+        def lock() -> Iterator[None]:
+            self.events.append("lock")
+            yield
+            self.events.append("unlock")
+
+        def start(vm: VMInfo, **_kw: object) -> None:
+            self.events.append(vm.name)
+
+        monkeypatch.setattr(qemu_run, "_launch_lock", lock)
+        monkeypatch.setattr(qemu_run, "_start_qemu", start)
+        monkeypatch.setattr(qemu_run, "is_running", lambda vm: False)
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(
+            qemu_run, "_running_vms", lambda skip="": self.running
+        )
+        monkeypatch.setattr(qemu_run, "_cpu_shortfall", lambda *a: None)
+
+    def _nodes(self, tmp_vmdir: Path, n: int = 2) -> list[VMInfo]:
+        nodes = []
+        for i in range(n):
+            vm = replace(_make_vm(tmp_vmdir), name=f"cl1-n{i}", mem=1500)
+            vm.fork_mb = 1000
+            vm.overlay_path.touch()
+            nodes.append(vm)
+        return nodes
+
+    def _budget(self, monkeypatch: pytest.MonkeyPatch, mb: int) -> None:
+        budget = qemu_run.MemoryBudget(mb, "MemTotal", 0, 1.0)
+        monkeypatch.setattr(qemu_run, "memory_budget", lambda *a: budget)
+
+    def test_a_host_with_room_for_one_node_starts_none(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nodes = self._nodes(tmp_vmdir)
+        self._budget(monkeypatch, 1500)
+        with pytest.raises(SystemExit):
+            qemu_run.launch_together(nodes, incoming=True)
+        assert self.events == ["lock", "unlock"]
+
+        self._budget(monkeypatch, 2000)
+        qemu_run.launch_together(nodes, incoming=True)
+        assert self.events[2:] == ["lock", "cl1-n0", "cl1-n1", "unlock"]
+
+    def test_the_live_count_takes_every_node(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked = []
+
+        def admits(mems: list[int], *a: object, **kw: object) -> None:
+            asked.append(mems)
+
+        monkeypatch.setattr(qemu_run, "live_admits", admits)
+        self._budget(monkeypatch, 9000)
+        qemu_run.launch_together(self._nodes(tmp_vmdir, 3), incoming=True)
+        assert asked == [[1000, 1000, 1000]]
+
+    def test_working_sets_are_read_before_the_lock(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fork = replace(_make_vm(tmp_vmdir), name="other", pid=77, fork_mb=600)
+        self.running = [fork]
+        self._budget(monkeypatch, 9000)
+        monkeypatch.setattr(
+            mem_packing, "pss_mb", lambda pid: self.events.append("pss") or 700
+        )
+        qemu_run.launch_together(self._nodes(tmp_vmdir), incoming=True)
+        assert self.events == ["pss", "lock", "cl1-n0", "cl1-n1", "unlock"]
+        assert qemu_run.working_mb(fork) == 700
+
+    def test_waits_are_split_by_reason(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = [100.0]
+
+        @contextmanager
+        def lock() -> Iterator[None]:
+            clock[0] += 3
+            yield
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        full = TestLaunchWaitsForMemory.FULL
+        answers = iter([full, None])
+        monkeypatch.setattr(qemu_run, "_launch_lock", lock)
+        monkeypatch.setattr(
+            qemu_run, "_memory_shortfall", lambda *vms: next(answers)
+        )
+        fake = MagicMock(monotonic=lambda: clock[0], sleep=sleep)
+        monkeypatch.setattr(qemu_run, "time", fake)
+        waits: dict[str, float] = {}
+        qemu_run.launch_together(
+            self._nodes(tmp_vmdir), wait_seconds=60, incoming=True, waits=waits
+        )
+        assert waits == {
+            "launch_lock": 6.0,
+            "memory": qemu_run._MEMORY_POLL_SECONDS,
+        }
 
 
 # ── kill_qemu ────────────────────────────────────────────

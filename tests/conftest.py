@@ -873,6 +873,7 @@ def _neutralize_live_host_memory() -> object:
         patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
         patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
         patch("ltvm_pkg.mem_packing.cpu_busy", new=_returns(None)),
+        patch.dict("ltvm_pkg.mem_packing._pss", clear=True),
     ):
         yield
 

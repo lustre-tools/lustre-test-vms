@@ -354,6 +354,48 @@ class TestAdmission:
                 vm_cluster._require_cluster_memory(nodes, 2560, {}, None, 0)
 
 
+def test_a_recent_pss_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    held = iter([500, 650])
+    monkeypatch.setattr(mem_packing.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: next(held))
+    assert mem_packing.recent_pss_mb(7) == 500
+    clock[0] += mem_packing.PSS_AGE_S
+    assert mem_packing.recent_pss_mb(7) == 500
+    clock[0] += 1
+    assert mem_packing.recent_pss_mb(7) == 650
+
+
+@pytest.mark.parametrize(
+    "cpus, busy, fits",
+    [
+        (8, 0.45, True),
+        (8, 0.6, False),
+        # Too small for all four nodes at once: they start when it is idle.
+        (2, 0.0, True),
+        (2, 0.6, False),
+    ],
+)
+def test_cpu_admission_counts_every_node(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, busy: float, fits: bool
+) -> None:
+    packing = mem_packing.Packing(
+        0.5, 4.0, 5.0, vcpu_ratio=8, mode="pooled", cpu_target=0.85
+    )
+    monkeypatch.setattr(mem_packing, "settings", lambda: packing)
+    monkeypatch.setattr(mem_packing, "host_cpus", lambda: cpus)
+    monkeypatch.setattr(mem_packing, "cpu_psi_some_avg10", lambda: 0.0)
+    nodes = [VMInfo(f"cl1-n{i}", "", vcpus=4) for i in range(4)]
+    monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [])
+    monkeypatch.setattr(
+        qemu_run, "_cluster_nodes", lambda: {n.name for n in nodes}
+    )
+    got = qemu_run._cpu_shortfall(nodes[0], busy, True, nodes[1:])
+    assert (got is None) == fits
+
+
 class TestCpu:
     def _check(
         self,
