@@ -24,6 +24,7 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _error,
+    _json_errors,
     _qemu_ns,
 )
 from ltvm_pkg.vm_state import ClusterNotFound
@@ -49,7 +50,8 @@ def _call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
     # The handlers read args.json, which _qemu_ns does not carry over.
     ns.json = use_json
     try:
-        fn(ns)
+        with _json_errors(use_json):
+            fn(ns)
         return EXIT_OK
     except SystemExit as e:
         return int(e.code) if e.code is not None else EXIT_ERROR
