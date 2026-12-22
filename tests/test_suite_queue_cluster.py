@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -1616,7 +1617,9 @@ class TestChildren:
                 "x",
             ],
         )
-        monkeypatch.setattr(sq, "kill_group", lambda pg: sq.os.killpg(pg, 9))
+        monkeypatch.setattr(
+            sq, "kill_group", lambda pg, child: sq.os.killpg(pg, 9)
+        )
         seen: list[Any] = []
         ops = sq.Ops({}, tmp_path)
         ops.on_child = lambda name, child: seen.append(child)
@@ -1633,6 +1636,35 @@ class TestChildren:
             time.sleep(0.1)
         else:
             raise AssertionError("the per-node create outlived the timeout")
+
+    def test_a_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm", lambda: ["sleep", "300"]
+        )
+        ops = sq.Ops({}, tmp_path)
+        t0 = time.monotonic()
+        assert not ops._ltvm("tt-q-1", [], 0.1)
+        assert time.monotonic() - t0 < 10
+
+    def test_a_cancelled_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kills: list[int] = []
+        killpg = os.killpg
+
+        def spy(pgid: int, sig: int) -> None:
+            kills.append(sig)
+            killpg(pgid, sig)
+
+        monkeypatch.setattr(sq.os, "killpg", spy)
+        p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        ops = sq.Ops({}, tmp_path)
+        ops.cancel = threading.Event()
+        ops.cancel.set()
+        assert ops._wait_child(p, 60) is None
+        assert signal.SIGKILL not in kills
 
     def test_failover_clusters_get_two_waits(self) -> None:
         cfg = {**CFG, "create_wait": 100}
