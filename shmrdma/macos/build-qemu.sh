@@ -33,8 +33,9 @@
 #       -R lustre-tools/lustre-test-vms <tarball> <tarball>.sha256
 #
 # The version is QEMU_MACOS_VERSION in ltvm_pkg/qemu_config.py, the
-# same source version as Linux.  Bump its revision when the patches or configure flags change. Set
-# _QEMU_MACOS_SHA256 in ltvm_pkg/host_setup.py to the built digest.
+# same source version as Linux.  Bump its revision when the patches or
+# configure flags change.  Set _QEMU_MACOS_SHA256 in
+# ltvm_pkg/host_setup.py to the built digest.
 #
 # Needs: Xcode command line tools, and from Homebrew ninja, pkg-config,
 # glib, pixman, libslirp and zstd (at build time only).

@@ -438,8 +438,8 @@ Linux specific and is enabled only for forked suite workers.
 
 On an Apple Silicon Mac, setup installs ltvm's own
 `qemu-system-aarch64` as well as Homebrew's QEMU.  It is released
-separately from the Linux packages, from the same QEMU version.  Build it on
-an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
+separately from the Linux packages, from the same QEMU version.  Build
+it on an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
 the Homebrew packages the build needs.
 
 1. `QEMU_MACOS_VERSION` in `ltvm_pkg/qemu_config.py`, which the script
