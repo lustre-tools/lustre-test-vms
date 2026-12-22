@@ -2421,6 +2421,11 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         die(f"--image-lustre builds and installs nothing; drop {given[0]}")
     if getattr(args, "fstype", None) == "zfs":
         die("--image-lustre runs on ldiskfs: the published images have no ZFS")
+    if getattr(args, "zfs_arc_max", None) is not None:
+        die(
+            "--image-lustre runs on ldiskfs: the published images have no "
+            "ZFS; drop --zfs-arc-max"
+        )
     cluster = ClusterInfo.load(args.name)
     nodes = cluster.get_nodes()
     names = [n.name for n in nodes]
