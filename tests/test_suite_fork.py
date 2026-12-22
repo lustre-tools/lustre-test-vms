@@ -295,6 +295,9 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     )
 
 
+_FAILOVER = "cluster:mgs=separate,failover=mds"
+
+
 @pytest.fixture
 def whpx_plan(tmp_path, monkeypatch):
     """Plans one job of a kind for a site default backend, on a host whose
@@ -326,7 +329,7 @@ def whpx_plan(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize("kind", ["single", "cluster"])
+@pytest.mark.parametrize("kind", ["single", "cluster", _FAILOVER])
 @pytest.mark.parametrize("timewarp", [False, True])
 def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
     _cfg, job, note = whpx_plan(kind, "", timewarp=timewarp)
@@ -337,7 +340,7 @@ def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
     assert job["fork_reason"] == "the WHPX backend"
     assert "the WHPX backend" in note
 
-    key = "cluster_create_opts" if kind == "cluster" else "create_opts"
+    key = "create_opts" if kind == "single" else "cluster_create_opts"
     for opts in (["--backend", "whpx"], ["--backend=whpx"]):
         _cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp, **{key: opts})
         assert job["fork_reason"] == "the WHPX backend"
@@ -352,6 +355,7 @@ def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
         ("single", True, False),
         ("cluster", False, False),
         ("cluster", True, False),
+        (_FAILOVER, False, False),
     ],
 )
 def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
