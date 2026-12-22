@@ -4475,6 +4475,8 @@ gh issue list / view <n> / create --title ... --body ...
   shape for Autotest's review-dne-ipv6.
 - [docs/RELEASING.md](docs/RELEASING.md) -- rebuilding the
   pre-built QEMU tarballs.
+- [docs/UPSTREAMING.md](docs/UPSTREAMING.md) -- which of
+  ltvm's QEMU patches could go upstream, and in what order.
 - [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md)
   -- running ltvm under a nested hypervisor.
 - [docs/SOFTROCE_SETUP.md](docs/SOFTROCE_SETUP.md) -- LNet

@@ -465,6 +465,8 @@ The loader requires the following feature markers.
 packaged Windows storage optimizations.
 
 The downstream patch series follows the same order as the build.
+[UPSTREAMING.md](UPSTREAMING.md) says which of them could go to QEMU
+upstream.
 
 | Patch | What it does |
 |---|---|

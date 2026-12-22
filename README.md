@@ -1503,6 +1503,10 @@ See [CLAUDE.md](CLAUDE.md) for the full developer reference. Agents get
 what they need from the `ltvm` skill above, which `ltvm install` links
 into their skill directories.
 
+ltvm carries patches to QEMU.
+[docs/UPSTREAMING.md](docs/UPSTREAMING.md) lists the ones that could
+go upstream.
+
 ## License
 
 BSD 3-Clause.  See [LICENSE](LICENSE).
