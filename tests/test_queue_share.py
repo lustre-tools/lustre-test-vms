@@ -3,10 +3,12 @@ queues, its registry, and the hold it puts on a queue's launch."""
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -302,6 +304,56 @@ class TestRegistry:
         assert held is not None
         assert [q.owner for q in queue_share.running()] == ["suite-queue:/a"]
         held.close()
+        assert list(queue_share.registry_dir().iterdir()) == []
+
+    def test_an_entry_is_whole_once_it_is_listed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A reader right after the rename sees the queue's share."""
+        real = Path.rename
+        seen: list[list[str]] = []
+
+        def rename(self: Path, target: Path) -> Path:
+            out = real(self, target)
+            seen.append([q.owner for q in queue_share.running()])
+            return out
+
+        monkeypatch.setattr(Path, "rename", rename)
+        held = queue_share.register("suite-queue:/a", tmp_path / "a", 1)
+        assert held is not None
+        held.close()
+        assert seen == [["suite-queue:/a"]]
+
+    def test_a_file_left_before_the_rename_is_removed(self) -> None:
+        """Its process was killed there.  A new or locked one may be a
+        queue about to be listed."""
+        d = queue_share.registry_dir()
+        old = time.time() - 3600
+        left = [d / ".q-x-1-1-1.json", d / ".w-x-1-1-2.json"]
+        locked, new, other = (
+            d / ".q-x-1-1-3.json",
+            d / ".q-x-1-1-4.json",
+            d / ".other.json",
+        )
+        fd = self._locked(locked, "")
+        for p in (*left, new, other):
+            p.write_text("")
+        for p in (*left, locked, other):
+            os.utime(p, (old, old))
+        try:
+            assert queue_share.running() == []
+            assert sorted(d.iterdir()) == sorted([locked, new, other])
+        finally:
+            os.close(fd)
+
+    def test_a_failed_register_leaves_no_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def full(*_a: object) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(queue_share.os, "pwrite", full)
+        assert queue_share.register("suite-queue:/a", tmp_path, 1) is None
         assert list(queue_share.registry_dir().iterdir()) == []
 
     @staticmethod
