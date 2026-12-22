@@ -18,6 +18,7 @@ from ltvm_pkg import mem_snapshot_qmp as qmp
 from ltvm_pkg import vm_state, whpx_snapshot
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.conftest import _returns
 
 GB = 1024**3
 
@@ -515,13 +516,17 @@ class TestRestore:
         }
         for vm in vms:
             vm.backend = "whpx"
-        monkeypatch.setattr(ms.whpx, "overlays", lambda: vm_state.OVERLAYS)
-        monkeypatch.setattr(ms, "restore_problems", lambda *a, **kw: [])
-        monkeypatch.setattr(whpx_snapshot, "restore_ready", lambda: None)
+            manifest["nodes"][vm.name]["config"]["backend"] = "whpx"
+        for name, value in {
+            "overlays": vm_state.OVERLAYS,
+            "file_ram_dir": None,
+            "host_problem": None,
+            "ensure_qemu": None,
+            "qemu_tls_problem": None,
+        }.items():
+            monkeypatch.setattr(ms.whpx, name, _returns(value))
+        monkeypatch.setattr(ms.whpx, "win_path", str)
         monkeypatch.setattr(whpx_snapshot, "_prepare_launches", lambda _: plans)
-        monkeypatch.setattr(
-            whpx_snapshot, "_needs_staging", lambda vm, path: False
-        )
         probes = []
 
         def usage(path: Path) -> Any:

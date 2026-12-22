@@ -60,7 +60,7 @@ _VOLATILE = frozenset(
     {
         "pid",
         "backend_state",
-        *whpx_state.OLD_LAUNCH_FIELDS,
+        *whpx_state.LAUNCH_FIELDS,
         "last_boot",
         "last_deploy",
         "build_path",
@@ -141,8 +141,7 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
         if f.name == "nics":
             value = [str(n) for n in value]
         out[f.name] = value
-    if vm.backend:
-        out["backend_store"] = vm.backend_state.store
+    out["backend_store"] = vm.backend_state.store
     return out
 
 

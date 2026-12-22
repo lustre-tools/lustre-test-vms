@@ -803,12 +803,9 @@ def qmp_address(path: Path) -> whpx_qmp.Address | None:
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if vals.get("BACKEND") != BACKEND:
         return None
-    try:
-        state = whpx_state.load(vals)
-    except ValueError:
-        state = whpx_state.State()
-    port = state.qmp_port
-    creds = whpx_qmp.credentials_path(path, state.qmp_tls)
+    saved_port = vals.get("BACKEND_QMP_PORT", "")
+    port = int(saved_port) if saved_port.isdecimal() else 0
+    creds = whpx_qmp.credentials_path(path, vals.get("BACKEND_QMP_TLS", ""))
     if not 0 < port <= 65535 or creds is None:
         raise old_network(f"Old WHPX launch record for {path.stem}")
     return whpx_qmp.Address(port, creds)

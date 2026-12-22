@@ -968,7 +968,7 @@ class VMInfo:
             f"OST_PI={self.ost_pi}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
             f"BACKEND={self.backend}\n"
-            f"{whpx_state.KEY}={whpx_state.dump(self.backend_state)}\n"
+            f"{whpx_state.dump(self.backend_state)}"
         )
         _atomic_write(self.info_path, text)
 

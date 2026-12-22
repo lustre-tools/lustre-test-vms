@@ -663,8 +663,6 @@ def refusal(
         return None
     arch = arch or (t.arch if t is not None else None)
     native = backend != "whpx"
-    if not native:
-        feats = feats - {HOST_NODE, P2PMEM}
     reqs = host_checks(arch) if native else []
     if t is not None:
         reqs += target_checks(t)

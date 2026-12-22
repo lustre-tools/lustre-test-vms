@@ -1264,75 +1264,97 @@ class TestState:
         shm_pipe=r"\\.\pipe\rdma",
     )
 
-    def _old_record(self, vm: VMInfo) -> None:
-        """Write *vm* as an ltvm from before BACKEND_STATE did."""
-        s = self.STATE
-        vm.save()
-        lines = [
-            line
-            for line in vm.info_path.read_text().splitlines()
-            if not line.startswith("BACKEND_STATE=")
-        ]
-        lines += [
-            f"BACKEND_STORE={s.store}",
-            f"BACKEND_QMP_PORT={s.qmp_port}",
-            f"BACKEND_PID={s.windows_pid}",
-            f"BACKEND_QMP_TLS={s.qmp_tls}",
-            f"WHPX_SHM_CLIENT={s.shm_client}",
-            f"WHPX_SHM_PIPE={s.shm_pipe}",
-        ]
-        vm.info_path.write_text("\n".join(lines) + "\n")
+    # What every ltvm with this backend reads and writes.
+    LINES = (
+        "BACKEND=whpx\n"
+        "BACKEND_STORE=/mnt/d/ltvm\n"
+        "BACKEND_QMP_PORT=44123\n"
+        "BACKEND_PID=27608\n"
+        "BACKEND_QMP_TLS=.co1-single.qmp-test\n"
+        "WHPX_SHM_CLIENT=/mnt/c/q/shmrdmad.exe\n"
+        "WHPX_SHM_PIPE=\\\\.\\pipe\\rdma\n"
+    )
 
-    def test_one_line_holds_everything(self, store: Path) -> None:
+    def test_a_saved_record(self, store: Path) -> None:
         vm = _vm(**dataclasses.asdict(self.STATE))
         vm.save()
-        assert VMInfo.load(vm.name).backend_state == self.STATE
         text = vm.info_path.read_text()
-        assert text.count("BACKEND_") == 1
-        assert "WHPX_SHM" not in text
+        assert text[text.index("BACKEND=") :] == self.LINES
+        assert VMInfo.load(vm.name).backend_state == self.STATE
 
-    def test_a_native_record_holds_none(self, store: Path) -> None:
+    def test_a_native_record(self, store: Path) -> None:
         vm = _vm(backend="")
         vm.save()
-        assert "BACKEND_STATE=\n" in vm.info_path.read_text()
+        text = vm.info_path.read_text()
+        assert text[text.index("BACKEND=") :] == (
+            "BACKEND=\n"
+            "BACKEND_STORE=\n"
+            "BACKEND_QMP_PORT=\n"
+            "BACKEND_PID=0\n"
+            "BACKEND_QMP_TLS=\n"
+            "WHPX_SHM_CLIENT=\n"
+            "WHPX_SHM_PIPE=\n"
+        )
         assert VMInfo.load(vm.name).backend_state == State()
 
-    def test_an_old_record_loads_until_the_next_start(
-        self, store: Path
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            (
+                f"PID=1\nLAST_BOOT=2\n{LINES}",
+                "PID=8\n"
+                "LAST_BOOT=9\n"
+                "BACKEND=whpx\n"
+                "BACKEND_STORE=/mnt/d/ltvm\n"
+                "BACKEND_QMP_PORT=44124\n"
+                "BACKEND_PID=10\n"
+                "BACKEND_QMP_TLS=.co1-single.qmp-test\n"
+                "WHPX_SHM_CLIENT=\n"
+                "WHPX_SHM_PIPE=\n",
+            ),
+            (
+                "PID=1\nBACKEND=whpx\n",
+                "PID=8\n"
+                "BACKEND=whpx\n"
+                "BACKEND_PID=10\n"
+                "LAST_BOOT=9\n"
+                "BACKEND_STORE=/mnt/d/ltvm\n"
+                "BACKEND_QMP_PORT=44124\n"
+                "BACKEND_QMP_TLS=.co1-single.qmp-test\n"
+                "WHPX_SHM_CLIENT=\n"
+                "WHPX_SHM_PIPE=\n",
+            ),
+        ],
+    )
+    def test_a_launch_updates_the_record(
+        self, store: Path, before: str, after: str
     ) -> None:
-        self._old_record(_vm())
-        vm = VMInfo.load("co1-single")
-        assert vm.backend_state == self.STATE
-        assert vm.overlay_path.parent == Path("/mnt/d/ltvm/overlays")
-
-        vm.update_pid(7)
-        assert "BACKEND_STATE" not in vm.info_path.read_text()
-        assert VMInfo.load(vm.name).backend_state == self.STATE
-
+        vm = _vm(**dataclasses.asdict(self.STATE))
+        vm.info_path.write_text(before)
         whpx_state.record_launch(vm, 8, 9, windows_pid=10, qmp_port=44124)
+        assert vm.info_path.read_text() == after
         saved = VMInfo.load(vm.name)
-        assert (saved.pid, saved.last_boot) == (8, 9)
-        assert saved.backend_state == dataclasses.replace(
-            self.STATE,
-            windows_pid=10,
-            qmp_port=44124,
-            shm_client="",
-            shm_pipe="",
-        )
+        assert (saved.pid, saved.last_boot) == (vm.pid, vm.last_boot) == (8, 9)
+        assert saved.backend_state == vm.backend_state
         assert whpx.qmp_address(vm.socket_path) == whpx_qmp.Address(
             44124, vm.socket_path.parent / self.STATE.qmp_tls
         )
 
-    @pytest.mark.parametrize("text", ["{", "[1]", '{"qmp_port": "x"}'])
-    def test_a_damaged_line_is_an_unreadable_record(
-        self, store: Path, text: str
+    @pytest.mark.parametrize(
+        ("key", "monitor"), [("BACKEND_PID", True), ("BACKEND_QMP_PORT", False)]
+    )
+    def test_a_damaged_number(
+        self, store: Path, key: str, monitor: bool
     ) -> None:
         vm = _vm()
-        vm.info_path.write_text(f"BACKEND=whpx\nBACKEND_STATE={text}\n")
+        vm.info_path.write_text(f"{self.LINES}{key}=x\n")
         with pytest.raises(ValueError):
             VMInfo.load(vm.name)
-        with pytest.raises(whpx.WhpxError, match="Old WHPX launch record"):
-            whpx.qmp_address(vm.socket_path)
+        if monitor:
+            assert whpx.qmp_address(vm.socket_path) is not None
+        else:
+            with pytest.raises(whpx.WhpxError, match="Old WHPX launch record"):
+                whpx.qmp_address(vm.socket_path)
 
     @pytest.mark.parametrize(
         ("backend", "saved", "changed"),
@@ -1362,6 +1384,23 @@ class TestState:
         if changed:
             assert changes == [f"backend_store: {saved!r} -> '/mnt/d/ltvm'"]
         assert mem_snapshot.config_changes(mem_snapshot.config_of(vm), vm) == []
+
+    def test_a_native_manifest_without_the_store_compares_equal(
+        self, store: Path
+    ) -> None:
+        vm = _vm(backend="")
+        saved = mem_snapshot.config_of(vm)
+        assert saved.pop("backend_store") == ""
+        assert mem_snapshot.config_changes(saved, vm) == []
+
+    def test_a_store_lost_since_the_snapshot_is_named(
+        self, store: Path
+    ) -> None:
+        saved = mem_snapshot.config_of(_vm(store="/mnt/d/ltvm"))
+        assert mem_snapshot.config_changes(saved, _vm(backend="")) == [
+            "backend: 'whpx' -> ''",
+            "backend_store: '/mnt/d/ltvm' -> ''",
+        ]
 
 
 class TestFeatureGates:

@@ -1,21 +1,13 @@
-"""What a WHPX VM's record holds beyond a native one's.
-
-One line of the .info file, BACKEND_STATE, as JSON. A record from
-before that line has one key per field, which load() still reads; the
-next start writes the line, and it wins from then on.
-"""
+"""What a WHPX VM's record holds beyond a native one's."""
 
 from __future__ import annotations
 
-import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .vm_state import VMInfo
-
-KEY = "BACKEND_STATE"
 
 
 @dataclass(frozen=True)
@@ -30,43 +22,41 @@ class State:
     shm_pipe: str = ""
 
 
-_OLD_KEYS = {
-    "store": "BACKEND_STORE",
-    "qmp_port": "BACKEND_QMP_PORT",
-    "windows_pid": "BACKEND_PID",
-    "qmp_tls": "BACKEND_QMP_TLS",
-    "shm_client": "WHPX_SHM_CLIENT",
-    "shm_pipe": "WHPX_SHM_PIPE",
-}
-
-# Launch state that memory snapshots of older ltvms may name.
-OLD_LAUNCH_FIELDS = frozenset(
-    key.lower() for key in _OLD_KEYS.values() if key != "BACKEND_STORE"
+# The launch state by its .info keys in lower case, as the manifests of
+# older memory snapshots name it. The store is not launch state.
+LAUNCH_FIELDS = frozenset(
+    {
+        "backend_qmp_port",
+        "backend_pid",
+        "backend_qmp_tls",
+        "whpx_shm_client",
+        "whpx_shm_pipe",
+    }
 )
 
 
 def load(vals: dict[str, str]) -> State:
-    """The state in a record's keys. ValueError when it is damaged."""
-    text = vals.get(KEY, "")
-    saved: Any = (
-        json.loads(text)
-        if text
-        else {name: vals.get(key, "") for name, key in _OLD_KEYS.items()}
-    )
-    if not isinstance(saved, dict):
-        raise ValueError(f"{KEY} is not a JSON object")
+    """The state in a record's keys. ValueError when one is damaged."""
     return State(
-        store=str(saved.get("store", "")),
-        qmp_port=int(saved.get("qmp_port", 0) or 0),
-        windows_pid=int(saved.get("windows_pid", 0) or 0),
-        qmp_tls=str(saved.get("qmp_tls", "")),
-        shm_client=str(saved.get("shm_client", "")),
-        shm_pipe=str(saved.get("shm_pipe", "")),
+        store=vals.get("BACKEND_STORE", ""),
+        qmp_port=int(vals.get("BACKEND_QMP_PORT", "") or 0),
+        windows_pid=int(vals.get("BACKEND_PID", "") or 0),
+        qmp_tls=vals.get("BACKEND_QMP_TLS", ""),
+        shm_client=vals.get("WHPX_SHM_CLIENT", ""),
+        shm_pipe=vals.get("WHPX_SHM_PIPE", ""),
     )
 
 
 def dump(state: State) -> str:
-    return "" if state == State() else json.dumps(asdict(state))
+    """The lines of a saved record."""
+    return (
+        f"BACKEND_STORE={state.store}\n"
+        f"BACKEND_QMP_PORT={state.qmp_port or ''}\n"
+        f"BACKEND_PID={state.windows_pid}\n"
+        f"BACKEND_QMP_TLS={state.qmp_tls}\n"
+        f"WHPX_SHM_CLIENT={state.shm_client}\n"
+        f"WHPX_SHM_PIPE={state.shm_pipe}\n"
+    )
 
 
 def overlays_of(vm: VMInfo) -> Path:
@@ -96,7 +86,18 @@ def record_launch(
         shm_client=shm_client,
         shm_pipe=shm_pipe,
     )
-    vm._update_fields({"PID": pid, "LAST_BOOT": epoch, KEY: dump(state)})
+    vm._update_fields(
+        {
+            "PID": pid,
+            "BACKEND_PID": windows_pid,
+            "LAST_BOOT": epoch,
+            "BACKEND_STORE": state.store,
+            "BACKEND_QMP_PORT": qmp_port,
+            "BACKEND_QMP_TLS": state.qmp_tls,
+            "WHPX_SHM_CLIENT": shm_client,
+            "WHPX_SHM_PIPE": shm_pipe,
+        }
+    )
     vm.pid = pid
     vm.last_boot = epoch
     vm.backend_state = state

@@ -1508,6 +1508,9 @@ def _resolve_os_and_kernel(
         getattr(args, "host_node", -1),
         getattr(args, "p2pmem", "") or "",
     )
+    backend = whpx_create.backend_for(args)
+    if backend:
+        feats -= {shmrdma_req.HOST_NODE, shmrdma_req.P2PMEM}
     if feats:
         target = shmrdma_req.Target(
             os_target,
@@ -1516,9 +1519,7 @@ def _resolve_os_and_kernel(
             kernel_dir=Path(kernel).parent,
             arch=arch,
         )
-        why = shmrdma_req.refusal(
-            feats, target, backend=whpx_create.backend_for(args)
-        )
+        why = shmrdma_req.refusal(feats, target, backend=backend)
         if why:
             die(why)
     if getattr(args, "p2pmem", "") and shmrdma.image_has_p2pmem(image) is False:

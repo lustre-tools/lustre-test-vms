@@ -1859,8 +1859,8 @@ on metadata.  Code specific to it goes in the `ltvm_pkg/whpx*.py`
 files, and shared code calls them in one line where the two backends
 differ: `whpx.py` (the Windows host, the store, QMP and the switch),
 `whpx_launch.py` (start), `whpx_create.py` (create, set and admission),
-`whpx_snapshot.py`, `whpx_state.py` (the `BACKEND_STATE` line of the
-`.info`), `whpx_report.py` (list, doctor, prune), `whpx_failover.py`,
+`whpx_snapshot.py`, `whpx_state.py` (its keys in the `.info`),
+`whpx_report.py` (list, doctor, prune), `whpx_failover.py`,
 `whpx_shm.py` and `whpx_placement.py` (Windows CPUs).
 [docs/WHPX.md](docs/WHPX.md) describes setup, snapshot support and
 limits.
