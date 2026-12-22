@@ -144,16 +144,21 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
-    from .telemetry import read_shared_config, write_shared_config
+    from .telemetry import (
+        read_shared_config,
+        shared_config_lock,
+        write_shared_config,
+    )
 
-    data = read_shared_config(_CONFIG_FILE)
-    if data is None:
-        data = {"telemetry": {"enabled": False}}
-    data.update(cfg)
-    try:
-        write_shared_config(_CONFIG_FILE, data)
-    except (OSError, RuntimeError) as e:
-        log.debug("cannot write %s: %s", _CONFIG_FILE, e)
+    with shared_config_lock(_CONFIG_FILE):
+        data = read_shared_config(_CONFIG_FILE)
+        if data is None:
+            data = {"telemetry": {"enabled": False}}
+        data.update(cfg)
+        try:
+            write_shared_config(_CONFIG_FILE, data)
+        except (OSError, RuntimeError) as e:
+            log.debug("cannot write %s: %s", _CONFIG_FILE, e)
 
 
 # ---------------------------------------------------------------------------
