@@ -608,7 +608,10 @@ class TestRestore:
         vms, _m, host = self._setup(fake, monkeypatch)
         fake.fail["load"] = qmp.SnapshotQmpError({"co1-b": "QEMU exited"})
         manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
-        with pytest.raises(ms.SnapshotError, match="nodes are stopped"):
+        with pytest.raises(
+            ms.SnapshotError,
+            match="after applying snapshot disks, the nodes are stopped",
+        ):
             ms.restore(manifest, vms)
         kills = [c for c in host.calls if c[0] == "kill"]
         assert len(kills) == 4
