@@ -34,6 +34,10 @@ _SETTING_HEADERS = {
     "mgs": "mgs",
     "ost_pi": "devices",
 }
+_FSTYPES = ("fstype", "mds1_fstype", "ost1_fstype")
+# What Lustre calls the PI devices, and what it called them before
+# change 73133.
+_PI = ("t10pi", "pi")
 _PLACEMENT_FIELDS = {
     *_COUNTS,
     *_SIZE_KEYS,
@@ -42,7 +46,7 @@ _PLACEMENT_FIELDS = {
     "nics",
     "devices",
     "mgs",
-    "fstype",
+    *_FSTYPES,
 }
 
 
@@ -92,6 +96,8 @@ class Needs:
     mgs: str = ""
     fstype: list[str] = field(default_factory=list)
     fills: list[str] = field(default_factory=list)
+    # The header's approximate run time, 0 when it gives none.
+    duration: float = 0.0
     fields: frozenset[str] = frozenset()
 
     @property
@@ -115,6 +121,17 @@ def _list(key: str, value: object) -> list[str]:
     raise ValueError(f"bad {key}: {value!r}")
 
 
+def _fstypes(req: dict[str, Any]) -> list[str]:
+    """The backends every fstype field allows: a machine has one."""
+    lists = [_list(key, req[key]) for key in _FSTYPES if key in req]
+    if not lists:
+        return []
+    out = [fs for fs in lists[0] if all(fs in other for other in lists)]
+    if not out:
+        raise ValueError("mds1_fstype and ost1_fstype have none in common")
+    return out
+
+
 def _mapping(key: str, value: object) -> dict[str, Any]:
     if value == "":
         return {}
@@ -133,10 +150,14 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
             if key in req
         },
         devices=_list("devices", req.get("devices", [])),
-        fstype=_list("fstype", req.get("fstype", [])),
+        fstype=_fstypes(req),
         fills=_list("fills", own.get("fills", defaults.get("fills", []))),
         fields=frozenset(_PLACEMENT_FIELDS.intersection(req)),
     )
+    out.devices = ["pi" if d in _PI else d for d in out.devices]
+    duration = str(own.get("duration", defaults.get("duration", "")))
+    if duration.isdigit():
+        out.duration = float(duration)
     if "remote_client" in req:
         if req["remote_client"] not in ("true", "false"):
             raise ValueError("remote_client expects true or false")
@@ -230,6 +251,19 @@ def read(tree: Path, suite: str) -> dict[str, Needs]:
     return out
 
 
+def durations(tree: Path, suite: str) -> dict[str, float]:
+    """The run times in the headers of *suite*, by subtest."""
+    return {t: n.duration for t, n in read(tree, suite).items() if n.duration}
+
+
+def wants_zfs(suite: str, test: str, needs: Needs | None) -> bool:
+    """Does the subtest run only on ZFS targets?"""
+    if needs and needs.fstype:
+        return "ldiskfs" not in needs.fstype
+    need = shape.SUBTEST_NEEDS.get(suite, {}).get(test, "")
+    return any(key == shape.ZFS for key, _, _ in shape.parse_need(need))
+
+
 def _disk_fields(needs: Needs) -> tuple[str, ...]:
     """The stated fields that jointly replace a uniform disk bound."""
     if "target_size" in needs.fields:
@@ -246,6 +280,8 @@ def _cluster_settings(value: str) -> dict[str, str]:
 def _placement_fields(key: str, needs: Needs) -> tuple[str, ...]:
     if key == "disk":
         return _disk_fields(needs)
+    if key == shape.ZFS:
+        return tuple(f for f in _FSTYPES if f in needs.fields)
     field = _SETTING_HEADERS.get(key, "")
     return (field,) if field in needs.fields else ()
 
@@ -283,7 +319,9 @@ def _bound_difference(
     fields = _placement_fields(key, needs)
     if not fields:
         return None
-    if key == "disk":
+    if key == shape.ZFS:
+        differs = needs.fstype != ["zfs"]
+    elif key == "disk":
         differs = op != ">=" or max(needs.sizes.values()) != shape._disk_bytes(
             value
         )
@@ -372,6 +410,30 @@ def _fit_count(
     raise shape.ShapeError(f"cannot satisfy {hosts} and {disks} counts")
 
 
+# The most a header can ask ltvm for.  Lustre's own header tests ask for
+# 1000 servers or a petabyte to see the framework skip them.
+_CEILINGS = {
+    "mds": 8,
+    "oss": 8,
+    "clients": 8,
+    "mdts": 16,
+    "osts": 32,
+    "nics": 8,
+    "mem": 16 << 10,
+}
+_DISK_CEILING = 64 << 30
+
+
+def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
+    for key, most in _CEILINGS.items():
+        if int(want.get(key) or 0) > max(most, int(base.get(key) or 0)):
+            raise shape.ShapeError(f"{key}={want[key]} is over {most}")
+    if shape._disk_bytes(want["disk"]) > max(
+        _DISK_CEILING, shape._disk_bytes(base["disk"])
+    ):
+        raise shape.ShapeError(f"disk={want['disk']} is over 64G")
+
+
 def fit(
     suite: str,
     name: str,
@@ -405,8 +467,9 @@ def fit(
             "selinux",
             "target",
             "ost_pi",
+            shape.ZFS,
         ):
-            want[key] = base[key]
+            want[key] = base.get(key, 0)
         if base["disk"]:
             want["disk"] = base["disk"]
         if base["mgs"]:
@@ -441,6 +504,12 @@ def fit(
             if want["kind"] == shape.SINGLE
             else needs.mgs
         )
+    if (
+        needs.fstype
+        and "ldiskfs" not in needs.fstype
+        and not shape.on_zfs(cfg, want)
+    ):
+        shape.set_zfs(want)
     if suite_memory:
         want["mem"] = max(want["mem"], suite_memory)
     if needs.memory:
@@ -463,7 +532,7 @@ def fit(
             raise shape.ShapeError(
                 "PI devices exclude fs2, failover and timewarp"
             )
-        if cfg.get("zfs"):
+        if shape.on_zfs(cfg, want):
             raise shape.ShapeError("PI devices require ldiskfs")
         want["ost_pi"] = want["ost_pi"] or (
             "mixed" if want["osts"] >= 2 else "512"
@@ -473,4 +542,5 @@ def fit(
             raise suite_plan.PlanError(f"{suite} shape {name}: {problem}")
     if want == base:
         return None
+    _check_ceilings(want, base)
     return shape.register_shape(shapes, f"{name}-ltsh", want)

@@ -196,7 +196,9 @@ def job_problem(
     if cluster and (cfg.get("interop") or spec.get("selinux")):
         return "mixed node builds"
     env = mount_env(spec, job)
-    if cfg.get("zfs") or any(item == "FSTYPE=zfs" for item in env):
+    if suite_shape.on_zfs(cfg, spec) or any(
+        item == "FSTYPE=zfs" for item in env
+    ):
         return "ZFS mounts"
     if cfg.get("snapshots"):
         return "per-VM snapshots"
@@ -350,7 +352,7 @@ def inputs(
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None
     if tree and not cfg.get("image_lustre"):
-        zfs = bool(cfg.get("zfs"))
+        zfs = suite_shape.on_zfs(cfg, spec)
         which = (tree, target, str(arts.kernel), variant, zfs)
         checked = {} if checked is None else checked
         if which not in checked:
