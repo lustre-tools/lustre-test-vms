@@ -2655,8 +2655,17 @@ wins over SUBTEST_NEEDS for each field it states
 (`ltvm_pkg/suite_needs.py`): mdtcount, ostcount, mdsnodes, ossnodes,
 clientcount, remote_client, memory, nics, devices, mgs and the target
 sizes under `requires:` all place the subtest.  A header whose `fstype`
-leaves out the queue's backend places nothing: the subtest stays put
-and the framework reports the skip.  The `mdt4` preset
+(or `mds1_fstype`, `ost1_fstype`) allows only ZFS puts the subtest of an
+ldiskfs queue on a copy of its shape with `zfs=1`, and so does `zfs` in
+SUBTEST_NEEDS.  That machine is deployed with `--zfs` and is never a
+fork.  It takes a Lustre build that has ZFS already
+(`suite_queue.zfs_shape_problem`), since a deploy would otherwise
+rebuild the tree in the middle of the queue.  Without one, and for a
+ZFS queue's ldiskfs-only subtests, nothing is placed: the framework
+reports the skip, and the queue names the ZFS-only ones when it plans.
+A header's `duration` is the estimate for a subtest that has neither a
+local time nor one from CI.  `docs/SKIPPED_TESTS.md` lists what a review
+still skips.  The `mdt4` preset
 is the same VM, so `replay-single@mdt4` runs a whole suite there and
 shares its timings; with `--subtests-key split`, cluster-subsets.json
 redefines `mdt4` with a separate MGT (`single:mgs=1,mdts=4`).  With `--image-lustre` the scripts are the

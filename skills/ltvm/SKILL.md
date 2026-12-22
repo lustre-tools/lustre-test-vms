@@ -1076,7 +1076,11 @@ VM gets 1792 MiB (2048 with `--zfs`), 2 MDTs and 4 OSTs unless `--mem`, `--mdt-d
 `--ost-disks` or a shape's settings change them.  The subtests that
 need more (4 MDTs, 8 OSTs, 2.5 GiB, bigger disks, a client on its own
 node, MDTs on two hosts) or one MDT run together in jobs of their own
-on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  Which subtests
+on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  ZFS-only
+subtests of an ldiskfs queue get a VM with ZFS targets when the Lustre
+build has ZFS (`ltvm build lustre --zfs`); without it the queue names
+them as it plans.  `docs/SKIPPED_TESTS.md` lists what a review still
+skips and what each needs.  Which subtests
 need 3 or 4 MDTs the queue reads from the tree's scripts (an MDSCOUNT
 guard in the subtest, or `requires: mdtcount` in an `.ltsh` header),
 and only those go to a 4-MDT VM; replay-single's 112a to 112n, 117 and

@@ -460,7 +460,7 @@ class Ops:
         if self.is_cluster(shape):
             layout = suite_shape.deploy_args(self.spec(shape))
             opts = list(c.get("cluster_deploy_opts") or [])
-            zfs = ["--zfs"] if c.get("zfs") else []
+            zfs = ["--zfs"] if suite_shape.on_zfs(c, self.spec(shape)) else []
 
             def argv(tree: str) -> list[str]:
                 return ["cluster", "deploy", name, "--lustre-tree", tree]
@@ -473,7 +473,7 @@ class Ops:
                 ]
             return [argv(tree) + layout + zfs + opts]
         single = ["deploy-lustre", name, "--lustre-tree", tree]
-        if c.get("zfs"):
+        if suite_shape.on_zfs(c, self.spec(shape)):
             single.append("--zfs")
         return [single + list(c.get("deploy_opts") or [])]
 
@@ -3330,10 +3330,14 @@ class Queue:
             retry_exclusions(job, att.get("only"))
         )
         if verdict == "done" and not crashed and not requested and dest:
+            spec = self.ops.spec(job_shape(job))
+            # The plan looks under the queue's backend; a shape with its
+            # own has zfs=1 in its tag.
+            fstype = "ldiskfs" if spec.get("zfs") else None
             suite_run.learn(
                 dest,
-                "zfs" if self.cfg.get("zfs") else None,
-                suite_shape.tag(self.ops.spec(job_shape(job)), self.cfg),
+                "zfs" if self.cfg.get("zfs") else fstype,
+                suite_shape.tag(spec, self.cfg),
                 skip=omitted,
                 timewarp=False,
             )
@@ -4051,7 +4055,7 @@ class Queue:
 
     def timewarp_key(self, job: dict[str, Any], vcpus: int) -> str:
         spec = self.ops.spec(job_shape(job))
-        fs = "zfs" if self.cfg.get("zfs") else "ldiskfs"
+        fs = "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
         warp = job_shape(job) in self.cfg.get("timewarp_shapes", ()) or (
             self.cfg.get("timewarp") and "timewarp_shapes" not in self.cfg
         )
@@ -7089,6 +7093,30 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
     cfg["timewarp_shapes"] = eligible
 
 
+def zfs_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """Why this queue cannot give a machine like *spec* ZFS targets.  The
+    build must have ZFS already, or a deploy would rebuild it mid-queue."""
+    from .lustre_build import read_staging_meta, staging_path
+
+    if cfg.get("interop") or cfg.get("image_lustre"):
+        return "the queue does not deploy one build of its own"
+    try:
+        target, variant, arts = suite_fork.artifacts(cfg, spec)
+        staging = staging_path(
+            Path(cfg["lustre_tree"]),
+            target,
+            arch=arts.arch,
+            kernel=arts.kernel.parent.name,
+            variant=variant,
+        )
+        meta = read_staging_meta(staging)
+    except (OSError, RuntimeError, ValueError) as e:
+        return str(e)
+    if not isinstance(meta, dict) or not meta.get("zfs_version"):
+        return "the Lustre build has no ZFS (ltvm build lustre --zfs)"
+    return None
+
+
 def _legacy_subtest_shape(
     suite: str,
     test: str,
@@ -7117,7 +7145,17 @@ def _legacy_subtest_shape(
 
         tree = scripts_tree(cfg)
         mdts = mdt_needs(Path(tree), suite).get(test, 0) if tree else 0
-    items = suite_needs.legacy_items(suite, test, needs) if needs else None
+    items = (
+        suite_needs.legacy_items(suite, test, needs)
+        if needs
+        else suite_shape.parse_need(
+            suite_shape.SUBTEST_NEEDS.get(suite, {}).get(test, "")
+        )
+    )
+    if any(k == suite_shape.ZFS for k, _, _ in items) and (
+        cfg.get("zfs") or cfg.get("zfs_problem")
+    ):
+        items = [i for i in items if i[0] != suite_shape.ZFS]
     return suite_shape.subtest_shape(
         suite, test, name, shapes, items=items, mdts=mdts
     )
@@ -7143,9 +7181,17 @@ def subtest_shape(
         ),
         "zfs" if cfg.get("zfs") else "ldiskfs",
     )
-    # The queue builds and mounts one backend. Let the framework
-    # report the skip when a header only allows another backend.
-    if needs.fstype and fstype not in needs.fstype:
+    # Let the framework report the skip when no machine of this queue
+    # can have the backend a header asks for.
+    if (
+        needs.fstype
+        and fstype not in needs.fstype
+        and (
+            "zfs" not in needs.fstype
+            or cfg.get("zfs_problem")
+            or any(v.startswith("FSTYPE=") for v in spec.env)
+        )
+    ):
         return None
 
     base = suite_shape.fit(
@@ -8185,6 +8231,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     tree = Path(str(scripts_tree(cfg)))
     headers: dict[str, dict[str, suite_needs.Needs]] = {}
     original_shapes: dict[str, str] = {}
+    no_zfs: dict[str, None] = {}
     reported_overrides: set[tuple[str, str]] = set()
     reported_errors: set[tuple[str, str, str | None]] = set()
 
@@ -8193,6 +8240,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     ) -> tuple[str, str] | None:
         shapes = cfg["shapes"]
         needs = headers.get(spec.suite, {}).get(test)
+        if cfg.get("zfs_problem") and suite_needs.wants_zfs(
+            spec.suite, test, needs
+        ):
+            no_zfs.setdefault(f"{spec.suite} {test}")
         if needs is None or not needs.fields:
             name = subtest_shape(spec, test, cfg)
         else:
@@ -8234,6 +8285,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         specs, selections = selections_from_args(args, cfg)
         for suite in dict.fromkeys(s.suite for s in specs):
             headers[suite] = suite_needs.read(tree, suite)
+        if not cfg.get("zfs"):
+            cfg["zfs_problem"] = zfs_shape_problem(
+                cfg, cfg["shapes"][suite_shape.SINGLE]
+            )
         fitted = fit_shapes(specs, cfg)
         original_shapes = {
             fit.tag: spec.shape or cfg["default_shape"]
@@ -8267,6 +8322,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             ]
             return float(statistics.median(values)) if values else 1.0
 
+        def known_seconds(suite: str) -> dict[str, float]:
+            """CI's times, and a header's for a subtest CI's lack."""
+            ci = {} if args.no_ci else suite_plan.ci_means(suite)
+            return {**suite_needs.durations(tree, suite), **ci}
+
         fork_note = None
         fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
 
@@ -8281,7 +8341,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 store=store,
                 fstype="zfs" if cfg["zfs"] else "ldiskfs",
                 selections=selections,
-                ci=None if args.no_ci else suite_plan.ci_means,
+                ci=known_seconds,
                 shape_tags={
                     n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
                 },
@@ -8320,7 +8380,9 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if cfg["shapes"][shape].get("ost_pi"):
             if problem := nvme_pi.suite_problem(j["suite"]):
                 die(problem)
-            if cfg.get("zfs") or "FSTYPE=zfs" in j.get("env", []):
+            if suite_shape.on_zfs(
+                cfg, cfg["shapes"][shape]
+            ) or "FSTYPE=zfs" in j.get("env", []):
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
     if cfg.get("interop"):
         lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
@@ -8337,6 +8399,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         print(
             f"note: {tag}: {len(left)} subtests in no list of "
             f"{args.subtests_file}, run on the cluster: {' '.join(left)}",
+            file=sys.stderr,
+        )
+    if no_zfs:
+        print(
+            f"note: {len(no_zfs)} ZFS-only subtests will skip, "
+            f"{cfg['zfs_problem']}: {', '.join(no_zfs)}",
             file=sys.stderr,
         )
     needed = must_run.record if must_run else None

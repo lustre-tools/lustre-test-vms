@@ -23,6 +23,7 @@ SPEC is the kind, then settings:
                               file system
     cluster:slow=1            SLOW=yes
     cluster:ipv6=1            LNet on IPv6 NIDs
+    single:zfs=1              ZFS targets, in a queue without --zfs
     cluster:selinux=1,ssk=1   SELinux-enforcing clients, SHARED_KEY=true
     cluster:servers=combined,clients=1
                               2 VMs: one server with the MGS, MDTs and
@@ -32,7 +33,7 @@ Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
 extra disk the job names as MGSDEV), fs2 (1: three more disks, one
 MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
-fs3ost_DEV), nics, slow, selinux, target.  Cluster settings: mds, oss,
+fs3ost_DEV), nics, slow, selinux, zfs, target.  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
 vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
 on the first OSS host, with its own disk; separate: a node of its own),
@@ -41,7 +42,7 @@ mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
 deploy --mdt-placement`), servers (separate, or combined: the MDS and
 OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
 and one OSS, the MGS combined or separate, no failover), nics, slow,
-ipv6, selinux, ssk, target.
+ipv6, selinux, ssk, zfs, target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -136,6 +137,8 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     # the queue's config, never by a SPEC: it keys the timings.
     "interop": "",
     "ost_pi": "",
+    # ZFS targets in a queue whose other machines have ldiskfs (on_zfs).
+    "zfs": 0,
 }
 # The smallest cluster: one server with every target, and one client.
 REMOTE_SPEC = "cluster:servers=combined,clients=1"
@@ -188,6 +191,7 @@ _LAYOUT = {
         "selinux",
         "target",
         "ost_pi",
+        "zfs",
     ),
     CLUSTER: (
         "mds",
@@ -207,6 +211,7 @@ _LAYOUT = {
         "target",
         "interop",
         "ost_pi",
+        "zfs",
     ),
 }
 _INT = {
@@ -223,9 +228,10 @@ _INT = {
     "ipv6",
     "selinux",
     "ssk",
+    "zfs",
 }
 # Settings that are 0 or 1.
-_FLAG = {"fs2", "slow", "ipv6", "selinux", "ssk"}
+_FLAG = {"fs2", "slow", "ipv6", "selinux", "ssk", "zfs"}
 _KEYS = {
     SINGLE: {
         "vcpus",
@@ -240,6 +246,7 @@ _KEYS = {
         "selinux",
         "target",
         "ost_pi",
+        "zfs",
     },
     CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
@@ -250,13 +257,15 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Autotest's DNE groups run it with 8.
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
 REMOTE = "remote"
+ZFS = "zfs"
 # MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
 MDS2 = "cluster:mds=2,clients=1"
 # What single-VM subtests need beyond the queue's single VM: a comma
 # list of mem>=MIB, mdts>=N, osts>=N, disk>=SIZE (or <= of any), each
 # set on a copy of the job's shape; or a cluster SPEC, whose unnamed
 # settings, MDTs and OSTs per host among them, come from the single VM;
-# remote, alone or with bounds, is a combined server and one client.  The entries are subtests
+# remote, alone or with bounds, is a combined server and one client; zfs is
+# ZFS targets, where the Lustre build has them.  The entries are subtests
 # Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
 # DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  One
 # that needs a bigger disk gets 5G, so each group shares a VM.  A
@@ -281,7 +290,20 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "300ui": "mdts<=1",
         "398c": "mem>=2560",
         # No floor for 857: after 51f it hits LU-21428's LBUG every time.
+        "104c": ZFS,
+        "119l": ZFS,
+        "154k": ZFS,
+        "312": ZFS,
+        "805a": ZFS,
     },
+    "conf-sanity": {
+        "108a": ZFS,
+        "108d": ZFS,
+        "141": ZFS,
+        "166": ZFS,
+        "802a": ZFS,
+    },
+    "sanity-lfsck": {"34a": ZFS},
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
     "sanity-quota": {"96": "disk>=5G"},
@@ -367,10 +389,24 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "selinux": 0,
         "target": "",
         "ost_pi": "",
+        "zfs": 0,
         "disk": str(cfg["disk_size"]).strip().upper()
         if cfg.get("disk_size")
         else "",
     }
+
+
+def on_zfs(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
+    """Are the targets of a machine of shape *spec* ZFS, from the
+    queue's --zfs or the shape's own zfs=1?"""
+    return bool(cfg.get("zfs") or spec.get("zfs"))
+
+
+def set_zfs(spec: dict[str, Any]) -> None:
+    """Give shape *spec* ZFS targets, and the memory they need."""
+    spec["zfs"] = 1
+    if spec["kind"] == SINGLE:
+        spec["mem"] = max(int(spec["mem"]), SINGLE_MEM_ZFS + kdump_mem())
 
 
 def kdump_mem() -> int:
@@ -432,6 +468,10 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             raise ShapeError(
                 f"shape {spec!r}: ost_pi excludes failover and fs2"
             )
+        if out["zfs"]:
+            raise ShapeError(f"shape {spec!r}: ost_pi needs ldiskfs targets")
+    if kind == SINGLE and out["zfs"] and "mem=" not in rest:
+        set_zfs(out)
     if out["target"] and not _TARGET_RE.match(str(out["target"])):
         raise ShapeError(f"shape {spec!r}: target wants a target name")
     if kind == SINGLE:
@@ -553,11 +593,14 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
         if item == REMOTE:
             out.append((CLUSTER, "=", REMOTE_SPEC.partition(":")[2]))
             continue
+        if item == ZFS:
+            out.append((ZFS, "=", "1"))
+            continue
         m = _NEED_RE.match(item)
         if not m or (m.group(1) == "disk") == m.group(3).isdigit():
             raise ShapeError(
                 f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, "
-                f"disk>=SIZE (or <= for any of them), remote or a "
+                f"disk>=SIZE (or <= for any of them), remote, zfs or a "
                 f"cluster SPEC"
             )
         out.append((m.group(1), m.group(2), m.group(3)))
@@ -621,6 +664,11 @@ def fit_need(
     for key, op, value in need:
         if key == CLUSTER:
             continue
+        if key == ZFS:
+            if not want.get(ZFS):
+                set_zfs(want)
+                parts.append(ZFS)
+            continue
         have = _need_value(key, want[key])
         bound = _need_value(key, value)
         if key == "mem":
@@ -639,7 +687,7 @@ def fit_need(
         # MDTs and OSTs go on each MDS and OSS host.
         named = {w.partition("=")[0] for w in settings.split(",") if w}
         cluster = parse(f"{CLUSTER}:{settings}", {})
-        for k in ("vcpus", "mdts", "osts", "nics", "target", "disk"):
+        for k in ("vcpus", "mdts", "osts", "nics", "target", "disk", ZFS):
             if k not in named and (k != "disk" or want.get("disk")):
                 cluster[k] = want[k]
         want = cluster

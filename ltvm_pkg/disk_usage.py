@@ -28,7 +28,7 @@ def queue_memory(
     nodes, _, memory = suite_shape.size(spec)
     if (
         not 1536 <= memory / nodes <= 2560
-        or cfg.get("zfs")
+        or suite_shape.on_zfs(cfg, spec)
         or cfg.get("no_ksm")
         or cfg.get("cluster_create_opts" if cluster else "create_opts")
         or suite_shape.uses_snapshots(cfg, spec)
@@ -55,7 +55,7 @@ def queue_prior(
         opts
         or cfg.get("disk_size")
         or cfg.get("root_size")
-        or cfg.get("zfs")
+        or suite_shape.on_zfs(cfg, spec)
         or spec.get("nvme")
         or size > 5 * disk_floor.GIB
         or suite_shape.uses_snapshots(cfg, spec)
@@ -98,6 +98,9 @@ def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
 def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
     """Use the actual shape settings so two queue defaults do not mix."""
     shape = {k: v for k, v in spec.items() if k != "lustre_tree"}
+    # Left out when 0: profiles recorded before the setting have none.
+    if not shape.get("zfs"):
+        shape.pop("zfs", None)
     if suite_shape.uses_snapshots(cfg, spec):
         shape["snapshots"] = True
     cluster = shape["kind"] == suite_shape.CLUSTER
