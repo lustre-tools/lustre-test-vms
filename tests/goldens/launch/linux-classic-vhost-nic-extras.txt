@@ -32,7 +32,7 @@ QEMU
   co1-vm
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -61,26 +61,26 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co1-vm,script=no,downscript=no,vhost=on
+  tap,id=net0,ifname=tap-co1-vm,script=,downscript=,vhost=on
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co1-vm.pid
   -qmp
   unix:@ROOT@/vms/sockets/co1-vm.qmp,server,nowait
   -netdev
-  tap,id=net1,ifname=tap-co1-vm-1,script=no,downscript=no,vhost=on
+  tap,id=net1,ifname=tap-co1-vm-1,script=,downscript=,vhost=on
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,speed=25000,duplex=full
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,romfile=,speed=25000,duplex=full
   -netdev
-  tap,id=net2,ifname=tap-co1-vm-2,script=no,downscript=no,vhost=on
+  tap,id=net2,ifname=tap-co1-vm-2,script=,downscript=,vhost=on
   -device
-  virtio-net-pci,netdev=net2,mac=AA:FC:00:08:71:91,speed=100000,duplex=full
+  virtio-net-pci,netdev=net2,mac=AA:FC:00:08:71:91,romfile=,speed=100000,duplex=full
   -netdev
-  tap,id=net3,ifname=tap-co1-vm-3,script=no,downscript=no,vhost=on
+  tap,id=net3,ifname=tap-co1-vm-3,script=,downscript=,vhost=on
   -device
-  virtio-net-pci,netdev=net3,mac=AA:FC:00:1a:fa:18
+  virtio-net-pci,netdev=net3,mac=AA:FC:00:1a:fa:18,romfile=
   -qmp
   unix:@ROOT@/vms/sockets/co1-vm.watch.qmp,server=on,wait=off
   -action

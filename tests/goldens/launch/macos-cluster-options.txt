@@ -11,7 +11,7 @@ QEMU
   -name
   co3-srv
   -machine
-  virt,accel=hvf,gic-version=max,virtualization=on
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
   -cpu
   host
   -smp
@@ -42,7 +42,7 @@ QEMU
   -netdev
   stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:ee:e3:42,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ee:e3:42,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co3-srv.pid
@@ -51,7 +51,7 @@ QEMU
   -netdev
   stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:0e:fe:74,speed=100000,duplex=full
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:0e:fe:74,romfile=,speed=100000,duplex=full
   -qmp
   unix:@ROOT@/vms/sockets/co3-srv.watch.qmp,server=on,wait=off
   -action
@@ -83,7 +83,7 @@ QEMU
   -name
   co3-c1
   -machine
-  virt,accel=hvf,gic-version=max,virtualization=on
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
   -cpu
   host
   -smp
@@ -114,7 +114,7 @@ QEMU
   -netdev
   stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:59:3e:4d,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:59:3e:4d,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co3-c1.pid
@@ -123,7 +123,7 @@ QEMU
   -netdev
   stream,id=net1,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:0d:50:5b,speed=100000,duplex=full
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:0d:50:5b,romfile=,speed=100000,duplex=full
   -qmp
   unix:@ROOT@/vms/sockets/co3-c1.watch.qmp,server=on,wait=off
   -action

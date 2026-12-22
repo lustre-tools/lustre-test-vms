@@ -11,7 +11,7 @@ QEMU
   -name
   co1-vm
   -machine
-  virt,accel=tcg,gic-version=max
+  virt-11.2,accel=tcg,gic-version=max
   -cpu
   cortex-a57
   -smp
@@ -42,7 +42,7 @@ QEMU
   -netdev
   stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co1-vm.pid

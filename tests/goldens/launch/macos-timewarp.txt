@@ -1,4 +1,4 @@
 # host: macos (Darwin arm64)
 > ltvm create co1-vm rocky9 --owner golden --timewarp
-! error: --timewarp requires an x86_64 Rocky 9 or 10 KVM guest
+! error: --timewarp requires an x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04 server KVM guest
 exit 1

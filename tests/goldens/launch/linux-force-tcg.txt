@@ -11,7 +11,7 @@ QEMU
   -name
   co1-vm
   -machine
-  q35,accel=tcg
+  pc-q35-11.2,accel=tcg,hpet=off
   -cpu
   Nehalem
   -smp
@@ -42,7 +42,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co1-vm.pid

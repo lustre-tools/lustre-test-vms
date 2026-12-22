@@ -15,7 +15,7 @@ QEMU
   co3-srv
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -46,7 +46,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:ee:e3:42,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ee:e3:42,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co3-srv.pid
@@ -55,7 +55,7 @@ QEMU
   -netdev
   bridge,id=net1,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:0e:fe:74,speed=100000,duplex=full
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:0e:fe:74,romfile=,speed=100000,duplex=full
   -qmp
   unix:@ROOT@/vms/sockets/co3-srv.watch.qmp,server=on,wait=off
   -action
@@ -95,7 +95,7 @@ QEMU
   co3-c1
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -126,7 +126,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:59:3e:4d,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:59:3e:4d,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co3-c1.pid
@@ -135,7 +135,7 @@ QEMU
   -netdev
   bridge,id=net1,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:0d:50:5b,speed=100000,duplex=full
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:0d:50:5b,romfile=,speed=100000,duplex=full
   -qmp
   unix:@ROOT@/vms/sockets/co3-c1.watch.qmp,server=on,wait=off
   -action

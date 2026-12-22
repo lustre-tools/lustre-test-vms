@@ -26,7 +26,7 @@ QEMU
   co2-mds
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -57,7 +57,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-mds.pid
@@ -88,7 +88,7 @@ QEMU
   co2-oss
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -119,7 +119,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-oss.pid
@@ -154,7 +154,7 @@ QEMU
   co2-c1
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -185,7 +185,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-c1.pid
@@ -212,7 +212,7 @@ QEMU
   co2-mds-fo
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -243,7 +243,7 @@ QEMU
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-mds-fo.pid

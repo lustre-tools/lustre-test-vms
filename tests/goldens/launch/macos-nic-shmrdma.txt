@@ -10,7 +10,7 @@ QEMU
   -name
   co1-vm
   -machine
-  virt,accel=hvf,gic-version=max,virtualization=on,memory-backend=ram0
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on,memory-backend=ram0
   -cpu
   host
   -smp
@@ -43,7 +43,7 @@ QEMU
   -netdev
   stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co1-vm.pid
@@ -54,7 +54,7 @@ QEMU
   -netdev
   vhost-user,id=net1,chardev=charnet1
   -device
-  virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,mrg_rxbuf=on
+  virtio-net-pci,netdev=net1,mac=AA:FC:00:d7:69:df,mrg_rxbuf=on,romfile=
   -chardev
   socket,id=shmrdma1,path=@ROOT@/shmrdma/rdma.sock
   -device

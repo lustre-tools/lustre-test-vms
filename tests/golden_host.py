@@ -40,6 +40,8 @@ from typing import Any
 
 import pytest
 
+# The conftest stubs create's machine type; bound here, before any test.
+from ltvm_pkg.qemu_run import newest_machine
 from tests.conftest import _returns, fake_ext4
 
 REPO = Path(__file__).resolve().parent.parent
@@ -56,7 +58,28 @@ BRIDGE_HELPER = Path("/usr/lib/qemu/qemu-bridge-helper")
 # Homebrew's prefix for the package, from which ltvm derives the socket.
 VMNET_PREFIX = Path("/opt/homebrew/opt/socket_vmnet")
 KVER = "5.14.0-611.13.1.el9_7_lustre"
-QEMU_VERSION = (10, 1, 0)
+QEMU_VERSION = (11, 2, 0)
+# `-machine help`: a create takes the newest versioned type that is not
+# deprecated, whatever QEMU the machine running the tests has.
+MACHINE_TYPES = {
+    "x86_64": """\
+Supported machines are:
+microvm              microvm (i386)
+pc-q35-noble         Ubuntu 24.04 PC (Q35 + ICH9, 2009)
+q35                  Standard PC (Q35 + ICH9, 2009) (alias of pc-q35-11.2)
+pc-q35-11.2          Standard PC (Q35 + ICH9, 2009)
+pc-q35-10.1          Standard PC (Q35 + ICH9, 2009)
+pc-q35-4.2           Standard PC (Q35 + ICH9, 2009) (deprecated)
+none                 empty machine
+""",
+    "aarch64": """\
+Supported machines are:
+virt                 QEMU 11.2 ARM Virtual Machine (alias of virt-11.2)
+virt-11.2            QEMU 11.2 ARM Virtual Machine
+virt-10.1            QEMU 10.1 ARM Virtual Machine
+none                 empty machine
+""",
+}
 
 # Two host NUMA nodes of eight CPUs, SMT pairs (n, n + 8), and on an
 # ``l3`` host four L3 groups of two cores.
@@ -511,6 +534,9 @@ class Host:
         if bare[1:] == ["--version"] and "qemu-system-" in bare[0]:
             version = ".".join(map(str, QEMU_VERSION))
             return _completed(argv, out=f"QEMU emulator version {version}\n")
+        if bare[1:] == ["-machine", "help"] and "qemu-system-" in bare[0]:
+            arch = bare[0].rpartition("qemu-system-")[2]
+            return _completed(argv, out=MACHINE_TYPES[arch])
         if bare[:2] == ["ps", "-p"]:
             # How is_running asks on macOS.
             proc = self.procs.get(int(bare[2]))
@@ -843,6 +869,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         "memory-backend-shm" if kind.macos else "memory-backend-memfd",
     )
     mp.setattr(vm_state, "_nested_kvm_on_apple", _returns(kind.nested_apple))
+    _everywhere(mp, "newest_machine", newest_machine)
     mp.setattr(qemu_run, "hvf_el2_supported", _returns(kind.hvf_el2))
     mp.setattr(qemu_run, "qemu_supports_hvf_vgic", _returns(True))
     mp.setattr(
@@ -886,7 +913,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     # -- host state the launch reads --
     _fake_kernel_files(host)
     confined = _confined(host.rootfs)
-    for mod in (qemu_run, host_dump, vm_commands):
+    for mod in (qemu_run, host_dump, vm_commands, mem_snapshot):
         mp.setattr(mod, "Path", confined)
     system = host.rootfs / "sys" / "devices" / "system"
     for mod in (vcpu_pin, l3_bind):

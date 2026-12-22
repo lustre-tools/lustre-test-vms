@@ -20,7 +20,7 @@ QEMU
   co2-mds
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -49,9 +49,9 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co2-mds,script=no,downscript=no
+  tap,id=net0,ifname=tap-co2-mds,script=,downscript=
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-mds.pid
@@ -92,7 +92,7 @@ QEMU
   co2-oss
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -121,9 +121,9 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co2-oss,script=no,downscript=no
+  tap,id=net0,ifname=tap-co2-oss,script=,downscript=
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-oss.pid
@@ -166,7 +166,7 @@ QEMU
   co2-c1
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -195,9 +195,9 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co2-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co2-c1,script=no,downscript=no
+  tap,id=net0,ifname=tap-co2-c1,script=,downscript=
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-c1.pid
@@ -232,7 +232,7 @@ QEMU
   co2-mds-fo
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -261,9 +261,9 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co2-mds-fo,script=no,downscript=no
+  tap,id=net0,ifname=tap-co2-mds-fo,script=,downscript=
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co2-mds-fo.pid

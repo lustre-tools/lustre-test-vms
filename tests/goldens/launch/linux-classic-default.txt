@@ -20,7 +20,7 @@ QEMU
   co1-vm
   -enable-kvm
   -machine
-  q35,accel=kvm
+  pc-q35-11.2,accel=kvm,hpet=off
   -cpu
   host
   -smp
@@ -49,9 +49,9 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  tap,id=net0,ifname=tap-co1-vm,script=no,downscript=no
+  tap,id=net0,ifname=tap-co1-vm,script=,downscript=
   -device
-  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,speed=100000,duplex=full
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:fe:9a:af,romfile=,speed=100000,duplex=full
   -daemonize
   -pidfile
   @ROOT@/vms/sockets/co1-vm.pid
