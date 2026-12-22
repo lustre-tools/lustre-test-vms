@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import io
-import itertools
 import json
 import os
 import re
@@ -58,6 +57,7 @@ from .qemu_run import (
     qemu_supports_hvf_vgic,
     run,
 )
+from .qmp import qmp_execute
 from .vm_net import (
     HOSTS_FILE,
     _ip_alloc_lock,
@@ -3290,93 +3290,6 @@ def _rotated(path: Path, fh: Any, anchor: bytes = b"") -> bool:
 def _qmp_nmi(qmp_path: Path) -> None:
     """Send inject-nmi via QMP Unix socket."""
     qmp_execute(qmp_path, "inject-nmi")
-
-
-_QMP_IDS = itertools.count(1)
-
-
-def qmp_execute(
-    qmp_path: Path,
-    command: str,
-    arguments: dict[str, Any] | None = None,
-    timeout: float = 5,
-) -> Any:
-    """Run one QMP command over the VM's Unix socket; return its result."""
-    import socket as _socket
-
-    def _recv_json_line(sock: _socket.socket, buf: bytearray) -> dict[str, Any]:
-        """Read until a newline-terminated JSON object is available.
-
-        QMP frames responses as newline-delimited JSON.  A single recv()
-        is unsafe: the response may be split across reads, multiple
-        responses (or async events) may arrive in one read, or the read
-        may include only a partial frame.  Loop until we have a full
-        line, return the first JSON object, and leave any extra bytes
-        in `buf` for the next call.
-        """
-        while b"\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("QMP socket closed mid-response")
-            buf.extend(chunk)
-        line, _, rest = bytes(buf).partition(b"\n")
-        buf.clear()
-        buf.extend(rest)
-        return json.loads(line)  # type: ignore[no-any-return]
-
-    with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)  # apply to connect() too, not just recv()
-        s.connect(str(qmp_path))
-        # Drain the greeting (bounded to avoid unbounded growth from
-        # a misbehaving QEMU that never sends "QMP").
-        data = bytearray()
-        while b"QMP" not in data or b"\n" not in data:
-            chunk = s.recv(4096)
-            if not chunk:
-                raise RuntimeError("QMP socket closed before greeting")
-            data.extend(chunk)
-            if len(data) > 65536:
-                raise RuntimeError("QMP greeting exceeded 64K, giving up")
-        # Drop the greeting line; keep any trailing bytes for the next
-        # frame so we don't lose data spilled past the newline.
-        _, _, rest = bytes(data).partition(b"\n")
-        buf = bytearray(rest)
-        tag = f"ltvm-{os.getpid()}-{next(_QMP_IDS)}"
-
-        def reply(rid: str) -> dict[str, Any]:
-            # Skip async events (e.g. NMI, RESET), and the reply to a
-            # request another client sent before it gave up: QEMU can
-            # run that request after this connection opened (a busy
-            # main loop, as while it loads a memory snapshot), and the
-            # reply then comes here.  QMP responses carry "return" or
-            # "error", and the request's "id".
-            while True:
-                got = _recv_json_line(s, buf)
-                if ("return" in got or "error" in got) and got.get(
-                    "id", rid
-                ) == rid:
-                    return got
-
-        s.sendall(
-            json.dumps(
-                {"execute": "qmp_capabilities", "id": f"{tag}-caps"}
-            ).encode()
-            + b"\n"
-        )
-        # A stale qmp_capabilities leaves this connection negotiated
-        # already, which QEMU answers with an error: either way the
-        # connection takes commands now.
-        reply(f"{tag}-caps")
-        request: dict[str, Any] = {"execute": command, "id": tag}
-        if arguments:
-            request["arguments"] = arguments
-        s.sendall(json.dumps(request).encode() + b"\n")
-        result = reply(tag)
-        if "error" in result:
-            raise RuntimeError(
-                result["error"].get("desc", str(result["error"]))
-            )
-        return result["return"]
 
 
 def run_state(vm: VMInfo) -> str | None:
