@@ -1280,7 +1280,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             orphaned = False
         if orphaned is False:
             die(f"cluster '{cluster_name}' already exists")
-        if orphaned:
+        if orphaned and not getattr(args, "dry_run", False):
             record.unlink(missing_ok=True)
             print(
                 f"removed stale cluster record {cluster_name}: "
