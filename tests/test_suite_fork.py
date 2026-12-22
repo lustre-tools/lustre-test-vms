@@ -23,6 +23,7 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    suite_shape,
     vm_claim,
     vm_commands,
     vm_fork,
@@ -262,6 +263,15 @@ def test_a_subtest_that_fails_on_a_fork_keeps_its_job_ordinary(tests, forks):
     job = {"suite": "replay-vbr", "tests": tests}
     problem = suite_fork.job_problem({}, {"kind": "single"}, job)
     assert (problem is None) == forks
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_failover_pairs_can_fork():
+    spec = suite_shape.parse("cluster:failover=mds+oss", {})
+    job = {"suite": "mmp", "shape": "fo", "state": "pending"}
+    cfg = {"fork": True, "shapes": {"fo": spec}}
+    assert suite_queue.plan_forks([job], cfg, check=lambda: None) is None
+    assert job["fork_group"]
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -1257,6 +1267,116 @@ def test_a_cluster_fork_starts_its_nodes_together(tmp_path, monkeypatch):
     assert started == [["vf1-srv", "vf1-c1"]]
     assert waits == {"launch_lock": 3.0}
     assert set(stages) == {"overlays", "launch", "load", "identify"}
+
+
+def test_a_forked_pair_shares_raw_copies_of_the_frozen_disks(
+    tmp_path, monkeypatch
+):
+    sources = [
+        VMInfo("t1-mds1", "10.77.0.100", mdt_disks=2, share_disks=True),
+        VMInfo("t1-mds1f", "10.77.0.101", disks_from="t1-mds1"),
+        VMInfo("t1-oss1", "10.77.0.102", ost_disks=1),
+    ]
+    nodes = [{"name": s.name, "roles": ["mds"]} for s in sources]
+    nodes[1] = {
+        "name": "t1-mds1f",
+        "roles": ["failover"],
+        "failover_for": "t1-mds1",
+    }
+    template = _launchable(
+        tmp_path, monkeypatch, sources, ClusterInfo("t1", nodes=nodes)
+    )
+    for source in sources:
+        for i, _ in enumerate(source.disk_paths(), 1):
+            disk = tmp_path / source.name / vm_fork._disk(i)
+            disk.write_bytes(f"{source.name} {i}".encode())
+            disk.chmod(0o400)
+
+    def parallel(vms, work):
+        if work.__name__ == "overlays":
+            for vm in vms:
+                work(vm)
+
+    overlays = []
+    monkeypatch.setattr(vm_fork, "_parallel", parallel)
+    monkeypatch.setattr(
+        vm_fork,
+        "_overlay",
+        lambda path, backing, fmt: overlays.append(path.name),
+    )
+    monkeypatch.setattr(
+        vm_fork, "_copy_disk", lambda src, dst, reflink: shutil.copy(src, dst)
+    )
+    vms = template.launch("vf1", "suite-queue:/q", 1)
+
+    primary, partner, oss = vms
+    assert partner.disks_from == "vf1-mds1"
+    assert ClusterInfo.load("vf1").get_nodes()[1].failover_for == "vf1-mds1"
+    assert [d.read_bytes() for d in primary.disk_paths()] == [
+        b"t1-mds1 1",
+        b"t1-mds1 2",
+    ]
+    assert os.access(primary.disk_paths()[0], os.W_OK)
+    assert [n for n in overlays if "disk" in n] == [oss.disk_paths()[0].name]
+    oss.disk_paths()[0].touch()
+    args = [" ".join(qemu_run.data_disk_args(vm)) for vm in vms]
+    assert args[0] == args[1]
+    assert args[0].count("share-rw=on") == args[0].count("format=raw") == 2
+    assert args[0].count("cache=none") == 2
+    assert "format=qcow2" in args[2]
+
+
+def test_a_failover_template_hides_its_management_addresses(tmp_path):
+    real = tmp_path / "real"
+    real.write_text('#!/bin/sh\necho "${1:-name}" 10.78.0.101 10.77.0.101\n')
+    real.chmod(0o755)
+    script = vm_fork._HOSTNAME.replace("/usr/bin/hostname", str(real))
+
+    def hostname(*args):
+        return subprocess.run(
+            ["bash", "-c", script, "hostname", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+
+    assert hostname("-I") == ["-I", "10.77.0.101"]
+    assert hostname("-s") == ["-s", "10.78.0.101", "10.77.0.101"]
+    assert hostname() == ["name", "10.78.0.101", "10.77.0.101"]
+
+
+@pytest.mark.parametrize("failover", ["", "mds+oss"])
+def test_only_a_failover_template_replaces_hostname(
+    tmp_path, monkeypatch, failover
+):
+    cfg = {
+        "prefix": "vf1",
+        "shapes": {"c": suite_shape.parse(f"cluster:failover={failover}", {})},
+    }
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.fork_cache.root.mkdir(parents=True)
+    hidden = []
+    monkeypatch.setattr(
+        vm_fork.fork_net, "network", lambda: contextlib.nullcontext(tmp_path)
+    )
+    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.ops, "create", lambda *a: True)
+    monkeypatch.setattr(q.ops, "owned", lambda *a: True)
+    monkeypatch.setattr(q.ops, "destroy", lambda *a: True)
+    monkeypatch.setattr(q.ops, "save_console", lambda *a: None)
+    monkeypatch.setattr(q.ops, "deploy", lambda *a: False)
+    monkeypatch.setattr(VMInfo, "load", lambda name: VMInfo(name, ""))
+    monkeypatch.setattr(
+        vm_fork, "hide_management_address", lambda vm: hidden.append(vm.name)
+    )
+    with pytest.raises(RuntimeError, match="deploy did not complete"):
+        q._build_template("vf1-t1", {"suite": "mmp", "shape": "c"}, {})
+    assert hidden == (q.ops.nodes("vf1-t1", "c") if failover else [])
 
 
 def test_a_cluster_fork_does_not_wait_for_another_cluster(

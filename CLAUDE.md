@@ -2545,6 +2545,16 @@ Admission wants the PSS of every running fork, about 30 ms each on a
 busy host, so `launch_together` reads them before it takes the lock
 (`mem_packing.recent_pss_mb`).
 
+A failover pair forks too.  Two QEMUs cannot write one qcow2, so its
+disks are sparse raw copies of the frozen ones, a few MiB each, not
+overlays; both nodes attach the same files.  The test framework makes
+failover NIDs of `hostname -I`, whose first address on a cluster fork is
+the management one, where LNet does not listen, so the template of a
+failover shape hides it (`vm_fork.hide_management_address`).  mmp 1 and
+5 passed on such a fork 2026-12-22, each node's kernel naming the other
+in its MMP failure, and conf-sanity 124 failed mds2 over to the partner.
+Shapes with extra LNet NICs still get ordinary VMs.
+
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own
 `staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and

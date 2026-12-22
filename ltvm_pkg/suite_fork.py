@@ -151,8 +151,6 @@ def job_problem(
     Lustre before the suite starts, and a suite that formats or reboots
     does so on the fork's own disks."""
     cluster = spec["kind"] == suite_shape.CLUSTER
-    if spec.get("failover"):
-        return "failover"
     if cluster and (cfg.get("interop") or spec.get("selinux")):
         return "mixed node builds"
     env = mount_env(spec, job)

@@ -1727,6 +1727,9 @@ class Queue:
                     raise NotOurs(vm)
                 if not cluster_job:
                     vm_fork.seed_source_name(VMInfo.load(vm))
+                elif self.ops.spec(shape).get("failover"):
+                    for name in nodes:
+                        vm_fork.hide_management_address(VMInfo.load(name))
                 stamp = partial / "deployment.json"
                 if self.stopping or not self.ops.deploy(vm, shape, stamp):
                     raise RuntimeError("template deploy did not complete")
@@ -7776,9 +7779,11 @@ def plan_forks(
     for job in pending:
         shape = job_shape(job)
         spec = specs.get(shape) or suite_shape.single_default(cfg)
-        reason = snapshot_shape_refusal(cfg, spec) or suite_fork.job_problem(
-            cfg, spec, job
-        )
+        # A template is saved with each target on its primary, and a fork
+        # runs one job.
+        reason = snapshot_shape_refusal(
+            cfg, {**spec, "failover": ""}
+        ) or suite_fork.job_problem(cfg, spec, job)
         if reason:
             job["fork_reason"] = reason
             ordinary.append(reason)

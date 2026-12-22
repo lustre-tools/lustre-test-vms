@@ -1693,7 +1693,8 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         if shared:
             device += ",share-rw=on"
         drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
-        if vm.fork_mb:
+        # Two QEMUs cannot both write a qcow2, so a pair has raw copies.
+        if vm.fork_mb and not shared:
             drive = drive.replace(",format=raw,", ",format=qcow2,", 1)
         args += ["-device", device, "-drive", drive]
     return args

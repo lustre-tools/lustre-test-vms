@@ -366,6 +366,28 @@ def seed_source_name(vm: VMInfo) -> None:
         )
 
 
+# The test framework gives mkfs.lustre every address of `hostname -I` as a
+# failover NID, the first one to be tried first.  Lustre does not listen on
+# a cluster fork's management address, so a target would not be found again.
+_HOSTNAME = r"""
+#!/bin/bash
+[[ $* == -I ]] || exec /usr/bin/hostname "$@"
+/usr/bin/hostname -I | sed 's/10\.78\.0\.[0-9]* *//'
+""".lstrip()
+
+
+def hide_management_address(vm: VMInfo) -> None:
+    r = suite_run._ssh(
+        vm.name,
+        "cat > /usr/local/bin/hostname && chmod 755 /usr/local/bin/hostname",
+        stdin=_HOSTNAME,
+    )
+    if r.returncode:
+        raise RuntimeError(
+            f"could not install hostname on {vm.name}: {r.stderr.strip()}"
+        )
+
+
 def _quiesce(vm: VMInfo) -> str:
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         r = suite_run._ssh(
@@ -678,13 +700,23 @@ class Template:
                 self._worker(src, names[src.name], owner, link, budget, layout)
                 for src, budget in zip(self.sources, self.budgets, strict=True)
             ]
+            for vm in vms:
+                if vm.disks_from:
+                    vm.disks_from = names[vm.disks_from]
             record = (
                 replace(
                     cluster,
                     name=name,
                     owner_id=owner,
                     nodes=[
-                        dict(node, name=names[node["name"]])
+                        {
+                            **node,
+                            **{
+                                key: names[node[key]]
+                                for key in ("name", "failover_for")
+                                if key in node
+                            },
+                        }
                         for node in cluster.nodes
                     ],
                 )
@@ -724,7 +756,12 @@ class Template:
                 backing = Path(vm.fork_ram).parent
                 _overlay(vm.overlay_path, backing / ROOT, "qcow2")
                 for i, disk in enumerate(vm.disk_paths(), 1):
-                    _overlay(disk, backing / _disk(i), "raw")
+                    if vm.share_disks:
+                        # Formatted disks hold a few MiB each.
+                        _copy_disk(backing / _disk(i), disk, reflink="auto")
+                        disk.chmod(0o644)
+                    else:
+                        _overlay(disk, backing / _disk(i), "raw")
 
             def load(vm: VMInfo) -> None:
                 _ignore_shared(vm)
