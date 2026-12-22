@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +16,9 @@ import pytest
 
 from ltvm_pkg import lnd_deps
 from ltvm_pkg import lustre_build as lb
+from ltvm_pkg.target_config import kernel_abi_marks
+from tests.conftest import _make_config
+from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
 
 
@@ -150,6 +156,131 @@ class TestKfabricFresh:
         assert a != lnd_deps._kfabric_input_hash("5.15", "k1")
         with patch.object(lnd_deps, "KFABRIC_COMMIT", "0" * 40):
             assert a != lnd_deps._kfabric_input_hash("5.14", "k1")
+
+
+class TestEnsureKfabric:
+    """Which kfabric tree a build is given: the shared one only while it
+    fits the kernel and nobody else could have written it."""
+
+    @pytest.fixture(autouse=True)
+    def _kernel(self, tmp_targets: Path, monkeypatch) -> None:
+        self.tc = _make_config(tmp_targets)
+        self.kdir = _seed_kernel(self.tc)
+        (self.kdir / "build-tree" / "Module.symvers").write_text("")
+        self.kdir.chmod(0o755)
+        self.shared = lnd_deps.kfabric_dir(self.tc, None)
+        self.user = lnd_deps.user_kfabric_dir(self.tc, None)
+        self.built: list[Path] = []
+
+        def build(tc, tree, kver, want, kmeta, out) -> None:
+            self.built.append(out)
+            self._lay_down(out, want, **kernel_abi_marks(kmeta))
+
+        monkeypatch.setattr(lnd_deps, "_build_kfabric", build)
+
+    def _lay_down(self, d: Path, want: str | None = None, **marks) -> None:
+        if want is None:
+            want = lnd_deps._kfabric_input_hash(_KVER, "kernelhash1")
+        (d / "include").mkdir(parents=True, exist_ok=True)
+        for f in ("include/kfi_endpoint.h", "Module.symvers", "kfabric.ko"):
+            (d / f).write_text("")
+        (d / "meta.json").write_text(json.dumps({"input_hash": want, **marks}))
+        for p in (d.parent, d, *d.rglob("*")):
+            p.chmod(0o755 if p.is_dir() else 0o644)
+
+    def _other_user(self, monkeypatch) -> None:
+        """Run as someone who does not own the kernel artifact."""
+        uid = self.kdir.stat().st_uid + 1
+        monkeypatch.setattr(os, "geteuid", lambda: uid)
+
+    def _ensure(self) -> Path:
+        return lnd_deps.ensure_kfabric(self.tc, None)
+
+    def test_no_kernel(self) -> None:
+        (self.kdir / "build-tree" / "Module.symvers").unlink()
+        with pytest.raises(lnd_deps.LndDepError, match="no built kernel"):
+            self._ensure()
+
+    def test_a_fresh_shared_tree_is_used(self, monkeypatch) -> None:
+        self._lay_down(self.shared)
+        assert self._ensure() == self.shared
+        self._other_user(monkeypatch)
+        assert self._ensure() == self.shared
+        assert self.built == []
+
+    def test_the_owner_builds_into_the_shared_tree(self) -> None:
+        assert self._ensure() == self.shared
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+
+    def test_another_user_builds_a_private_one(self, monkeypatch) -> None:
+        self._other_user(monkeypatch)
+        assert self._ensure() == self.user
+        assert self._ensure() == self.user
+        assert self.built == [self.user]
+        assert not self.shared.exists()
+
+    @pytest.mark.parametrize(
+        "name", ["", "kfabric.ko", "include/kfi_endpoint.h"]
+    )
+    def test_a_shared_tree_others_can_write_is_not_used(
+        self, name: str, monkeypatch
+    ) -> None:
+        self._lay_down(self.shared)
+        p = self.shared / name
+        p.chmod(p.stat().st_mode | 0o020)
+        self._other_user(monkeypatch)
+        assert self._ensure() == self.user
+        assert self.built == [self.user]
+
+    def test_the_owner_replaces_one_others_can_write(self) -> None:
+        self._lay_down(self.shared)
+        (self.shared / "kfabric.ko").chmod(0o664)
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+
+    def test_a_build_is_left_as_closed_as_the_kernel(self, monkeypatch) -> None:
+        build = lnd_deps._build_kfabric
+
+        def build_open(*args) -> None:
+            build(*args)
+            (args[-1] / "kfabric.ko").chmod(0o666)
+
+        monkeypatch.setattr(lnd_deps, "_build_kfabric", build_open)
+        ko = self._ensure() / "kfabric.ko"
+        assert ko.stat().st_mode & 0o777 == 0o644
+
+    @pytest.mark.parametrize(
+        "kernel",
+        [
+            {"input_hash": "kernelhash2"},
+            {"input_hash": "kernelhash1", "module_symvers_sha256": "new"},
+        ],
+        ids=["inputs", "abi"],
+    )
+    def test_a_rebuilt_kernel_makes_it_stale(self, kernel: dict) -> None:
+        self._lay_down(self.shared)
+        (self.kdir / "meta.json").write_text(json.dumps(kernel))
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+
+    @pytest.mark.parametrize("mode", [0o644, 0o664])
+    def test_one_built_while_waiting_for_the_lock(
+        self, mode: int, monkeypatch
+    ) -> None:
+        """It is used, unless others can write it."""
+
+        @contextmanager
+        def lock(out: Path) -> Iterator[None]:
+            self._lay_down(out)
+            (out / "kfabric.ko").chmod(mode)
+            yield
+
+        monkeypatch.setattr(lnd_deps, "_lock", lock)
+        assert self._ensure() == self.shared
+        assert self.built == ([] if mode == 0o644 else [self.shared])
 
 
 class TestCli:
