@@ -1514,6 +1514,40 @@ def _fetch(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 
 
+# Seconds a `gh` call that moves no asset may take.
+_GH_TIMEOUT = 120.0
+_GH_TIMED_OUT = 124
+
+
+def _upload_timeout(asset: Path) -> float:
+    """Time for *asset* at 1 Mbit/s: a slow upload is not a stalled one."""
+    return 600 + asset.stat().st_size / (1_000_000 / 8)
+
+
+def _gh(
+    cmd: list[str], timeout: float | None = None, capture: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run a `gh` command; one that runs out of time is killed and
+    returned as failed with _GH_TIMED_OUT."""
+    limit = _GH_TIMEOUT if timeout is None else timeout
+    try:
+        return subprocess.run(
+            cmd, capture_output=capture, text=True, timeout=limit
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd,
+            _GH_TIMED_OUT,
+            "",
+            f"no answer from gh in {limit:.0f} s"
+            + (
+                ""
+                if cmd[2] in ("view", "list")
+                else ", and it may have taken effect on GitHub"
+            ),
+        )
+
+
 def _gh_release_info(tag: str) -> dict[str, Any] | None:
     """The release ``tag`` as the logged-in gh user sees it, drafts
     included: {"state": "absent" | "draft" | "published", "body": its
@@ -1521,7 +1555,7 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1532,8 +1566,6 @@ def _gh_release_info(tag: str) -> dict[str, Any] | None:
                 "--json",
                 "isDraft,body,assets",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return None
@@ -1580,11 +1612,7 @@ def _gh_release_upload(
     import ltvm_pkg.cli as _cli
 
     def gh(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["gh", "release", *args, "--repo", _cli.GITHUB_REPO],
-            capture_output=True,
-            text=True,
-        )
+        return _gh(["gh", "release", *args, "--repo", _cli.GITHUB_REPO])
 
     def said(r: subprocess.CompletedProcess[str]) -> str:
         return ((r.stderr or "") + (r.stdout or "")).strip()
@@ -1619,7 +1647,11 @@ def _gh_release_upload(
                 return EXIT_ERROR, (
                     f"could not mark release {tag} incomplete before "
                     f"replacing its assets (rc={r.returncode}): {said(r)}; "
-                    f"nothing was changed"
+                    + (
+                        "no asset was changed, but it may be a draft now"
+                        if r.returncode == _GH_TIMED_OUT
+                        else "nothing was changed"
+                    )
                 )
     except FileNotFoundError:
         return EXIT_ERROR, "gh CLI not found (https://cli.github.com/)"
@@ -1628,7 +1660,7 @@ def _gh_release_upload(
         if not use_json:
             size_mb = a.stat().st_size / (1024 * 1024)
             print(f"  Uploading {a.name} ({size_mb:.0f} MB)...")
-        up = subprocess.run(
+        up = _gh(
             [
                 "gh",
                 "release",
@@ -1639,11 +1671,14 @@ def _gh_release_upload(
                 _cli.GITHUB_REPO,
                 "--clobber",
             ],
+            timeout=_upload_timeout(a),
+            capture=False,
         )
         if up.returncode != 0:
+            why = f": {up.stderr}" if up.stderr else ""
             return EXIT_ERROR, (
                 f"gh release upload failed (rc={up.returncode}) for "
-                f"{a.name}{left}"
+                f"{a.name}{why}{left}"
             )
     # The notes say what the release holds and who published it, which
     # fetch decides by: replaced with the assets, published with them.
@@ -1659,6 +1694,8 @@ def _gh_release_upload(
         "--draft=false" if public else "--draft=true",
     )
     if r.returncode != 0:
+        if r.returncode == _GH_TIMED_OUT:
+            left = f"; check release {tag} on GitHub, it may be finished"
         return EXIT_ERROR, (
             f"gh release edit failed (rc={r.returncode}) finishing {tag} "
             f"with its notes: {said(r)}{left}"
@@ -1671,7 +1708,7 @@ def _gh_release_delete(tag: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1682,8 +1719,6 @@ def _gh_release_delete(tag: str) -> str | None:
                 "--yes",
                 "--cleanup-tag",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1697,7 +1732,7 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1709,8 +1744,6 @@ def _gh_release_publish(tag: str, notes: str) -> str | None:
                 notes,
                 "--draft=false",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return "gh CLI not found (https://cli.github.com/)"
@@ -1727,7 +1760,7 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     import ltvm_pkg.cli as _cli
 
     try:
-        r = subprocess.run(
+        r = _gh(
             [
                 "gh",
                 "release",
@@ -1739,8 +1772,6 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
                 "--json",
                 "tagName,isDraft,createdAt",
             ],
-            capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         raise RuntimeError("gh CLI not found (https://cli.github.com/)")
@@ -3184,7 +3215,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     if cleanup_tag:
         cmd.append("--cleanup-tag")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = _gh(cmd)
     except FileNotFoundError:
         return _error("gh CLI not found (https://cli.github.com/)", use_json)
     if r.returncode != 0:
