@@ -17,6 +17,7 @@ the cluster block in ``ltvm``), which is why these are short.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from typing import Any
 
@@ -26,6 +27,7 @@ from ltvm_pkg.cli.util import (
     _error,
     _json_errors,
     _qemu_ns,
+    _stdout_to_stderr,
 )
 from ltvm_pkg.vm_state import ClusterNotFound
 
@@ -361,16 +363,21 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
     use_json = args.json
     if args.cleanup and args.server_only:
         return _error("--server-only has no effect with --cleanup", use_json)
-    return _call(
-        _handler("cmd_cluster_llmount"),
-        _qemu_ns(
-            name=args.name,
-            cleanup=args.cleanup,
-            server_only=args.server_only,
-            timeout=args.timeout,
-        ),
-        use_json,
-    )
+    with _stdout_to_stderr(use_json):
+        rc = _call(
+            _handler("cmd_cluster_llmount"),
+            _qemu_ns(
+                name=args.name,
+                cleanup=args.cleanup,
+                server_only=args.server_only,
+                timeout=args.timeout,
+            ),
+            use_json,
+        )
+    if use_json and rc == EXIT_OK:
+        action = "unmount" if args.cleanup else "mount"
+        print(json.dumps({"cluster": args.name, "action": action, "rc": rc}))
+    return rc
 
 
 def cmd_cluster_krb5(args: argparse.Namespace) -> int:
