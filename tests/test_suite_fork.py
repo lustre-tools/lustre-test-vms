@@ -180,7 +180,7 @@ def test_queue_dry_run_reports_one_fallback_note(
             "suite",
             "queue",
             "sanity",
-            "sanity:FAILURE_MODE=HARD",
+            "sanity:mds1_HOST=external",
             "--lustre-tree",
             str(tmp_path),
             "--dry-run",
@@ -244,47 +244,12 @@ def test_resume_keeps_the_saved_fork_setting(
 
 
 @pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize(
-    "helper",
-    [
-        "reset_guest() {\n\treboot\n}\n",
-        "reset_guest() { echo $#; reboot; }\n",
-        "reset_guest() { reboot_node mds1; }\n",
-        "reset_guest() { shutdown_node mds1; }\n",
-    ],
-)
-def test_reboot_in_a_selected_test_uses_the_ordinary_path(tmp_path, helper):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "sanity.sh").write_text(
-        helper + "test_1() {\n\ttrue\n}\ntest_2() {\n\treset_guest\n}\n"
-    )
-    spec = {"kind": "single"}
-    job = {"suite": "sanity", "tests": ["1"]}
-    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
-    job["tests"].append("2")
-    assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
-
-
-@pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize(
-    "assignment", ["FAILURE_MODE=HARD", "local FAILURE_MODE='HARD'"]
-)
-def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True)
-    (scripts / "recovery-small.sh").write_text(
-        "test_135() { fail mds1; }\n"
-        f"kill_mds() {{ {assignment}; fail mds1; }}\n"
-        "test_136() { kill_mds; }\n"
-    )
-    spec = {"kind": "cluster"}
-    job = {"suite": "recovery-small", "tests": ["135"]}
-    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
-    job["tests"].append("136")
-    assert "hard failure mode" in suite_fork.job_problem(
-        {}, spec, job, str(tmp_path)
-    )
+@pytest.mark.parametrize("env", [[], ["FAILURE_MODE=HARD"]])
+@pytest.mark.parametrize("suite", ["sanity", "conf-sanity", "a-new-suite"])
+@pytest.mark.parametrize("kind", ["single", "cluster"])
+def test_any_suite_can_fork(kind, suite, env):
+    job = {"suite": suite, "tests": None, "env": env}
+    assert suite_fork.job_problem({}, {"kind": kind}, job) is None
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -292,7 +257,7 @@ def test_framework_hard_failover_uses_ordinary_workers(tmp_path, assignment):
 def test_shared_network_environment_is_ineligible(env):
     job = {"suite": "sanity", "tests": ["1"], "env": [env]}
     assert (
-        suite_fork.job_problem({}, {"kind": "single"}, job, "")
+        suite_fork.job_problem({}, {"kind": "single"}, job)
         == "shared network settings"
     )
 
@@ -303,7 +268,7 @@ def test_shared_network_environment_is_ineligible(env):
 def test_nvme_shapes_are_ineligible(spec, opts):
     job = {"suite": "sanity", "tests": ["1"]}
     assert suite_fork.job_problem(
-        {"create_opts": opts}, {"kind": "single", **spec}, job, ""
+        {"create_opts": opts}, {"kind": "single", **spec}, job
     )
 
 
@@ -1138,62 +1103,8 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
     assert VMInfo.load(vm.name).fork_mb == 600
 
 
-def _suite(tmp_path, name, text):
-    scripts = tmp_path / "lustre" / "tests"
-    scripts.mkdir(parents=True, exist_ok=True)
-    (scripts / f"{name}.sh").write_text(text)
-
-
-@pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize(
-    "before",
-    [
-        "test_1() (\n\ttrue\n)\n",  # sanity 133f
-        "test_1() {\n\ttrue\n\t}\n",  # recovery-small 57
-        "test_1() {\n\ttrue\n}; # done\n",
-    ],
-)
-def test_a_subtest_after_an_oddly_closed_one_is_checked(tmp_path, before):
-    _suite(
-        tmp_path,
-        "sanity",
-        before
-        + 'run_test 1 "one"\n\ntest_2() { # bug 2\n\ttrue\n}\n'
-        + 'run_test 2 "two"\n\ntest_3() {\n\treboot\n}\nrun_test 3 "three"\n',
-    )
-    job = {"suite": "sanity", "tests": ["1", "2"]}
-    spec = {"kind": "single"}
-    assert suite_fork.job_problem({}, spec, job, str(tmp_path)) is None
-    job["tests"].append("3")
-    assert "reboot" in suite_fork.job_problem({}, spec, job, str(tmp_path))
-
-
-@pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize(
-    ("line", "refused"),
-    [
-        ('echo "Querying files on shutdown $ost: lfs find"', False),
-        ('error "no reboot of $host"', False),
-        ('do_node $host "shutdown -r now"', True),
-        ('echo "now"; reboot', True),
-        ('echo "$(reboot)"', True),
-        ('echo "b" > /proc/sysrq-trigger', True),
-        ('do_node $host "echo b > /proc/sysrq-trigger"', True),
-    ],
-)
-def test_a_message_that_names_a_power_operation_is_not_one(
-    tmp_path, line, refused
-):
-    _suite(tmp_path, "sanity", f'test_1() {{\n\t{line}\n}}\nrun_test 1 "a"\n')
-    job = {"suite": "sanity", "tests": ["1"]}
-    found = suite_fork.job_problem({}, {"kind": "single"}, job, str(tmp_path))
-    assert bool(found) is refused
-
-
 @pytest.mark.usefixtures("x86_host")
 def test_suites_on_one_shape_are_one_group(tmp_path):
-    for suite in ("sanity", "sanityn"):
-        _suite(tmp_path, suite, "test_1() { true; }\n")
     shapes = {
         "single": {"kind": "single", "slow": 0},
         "slow": {"kind": "single", "slow": 1},
@@ -1216,23 +1127,3 @@ def test_suites_on_one_shape_are_one_group(tmp_path):
     first, *others = [job["fork_group"] for job in jobs]
     assert others[:2] == [first, first]
     assert len({first, *others}) == 3
-
-
-@pytest.mark.usefixtures("x86_host")
-def test_only_the_subtests_that_cannot_fork_are_named(tmp_path):
-    _suite(
-        tmp_path,
-        "sanity",
-        "test_1() {\n\ttrue\n}\ntest_2() {\n\treboot\n}\n"
-        "test_3() {\n\ttrue\n}\n",
-    )
-
-    def refused(spec, cfg=None):
-        return suite_fork.refused_tests(
-            cfg or {}, spec, "sanity", [], ["1", "2", "3"], str(tmp_path)
-        )
-
-    assert refused({"kind": "single"}) == {"2"}
-    # Nothing to separate where no job could fork anyway.
-    assert refused({"kind": "single", "failover": "mds"}) == set()
-    assert refused({"kind": "single"}, {"zfs": True}) == set()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import mmap
 import re
@@ -13,8 +12,6 @@ from typing import Any
 
 from . import (
     staging_sources,
-    suite_changes,
-    suite_plan,
     suite_run,
     suite_shape,
     vm_fork,
@@ -29,29 +26,6 @@ from .vm_state import (
     resolve_os_artifacts,
 )
 
-# Suites whose setup can use an inherited single-node mount. The test
-# bodies still need to be checked for power and network operations.
-_SUITES = {
-    "sanity",
-    "sanityn",
-    "sanity-dom",
-    "sanity-lfsck",
-    "replay-single",
-    "replay-ost-single",
-    "replay-dual",
-    "recovery-small",
-}
-_HOST_OP = re.compile(
-    r"\b(?:reboot(?:_node)?|kexec|shutdown(?:_node)?|poweroff|power_(?:off|on)|"
-    r"POWER_(?:DOWN|UP)|ltvm-power|sysrq-trigger|"
-    r"switch_net|lnet_selftest|lctl_lnet_selftest)\b"
-)
-# A message's text, unless it is piped on or runs a command itself.
-_MESSAGE = re.compile(
-    r"\b(?:echo|log|error(?:_noexit|_ignore|_exit)?|skip(?:_env)?)[ \t]+"
-    r'"(?:[^"\\`$]|\\.|\$(?!\())*"(?![ \t]*\|)'
-)
-_HARD_FAIL = re.compile(r"\bFAILURE_MODE=[\"']?HARD\b")
 _REMOTE_ENV = re.compile(
     r"^(?:R?CLIENTS?|(?:MDS|OSS|MGS|OST)(?:[0-9]+)?(?:_HOST|_NID)?|"
     r"NETTYPE|LNET_NETWORKS|PDSH|PDSH_RCMD_TYPE)=",
@@ -158,81 +132,13 @@ def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
     return env
 
 
-@functools.lru_cache(maxsize=32)
-def _suite_functions(tree: Path, suite: str) -> dict[str, str]:
-    script = suite_plan.suite_script(tree, suite)
-    if script is None:
-        return {}
-    functions, _ = suite_changes.functions(script.read_text(errors="replace"))
-    for path in script.with_suffix(".d").glob("*.ltsh"):
-        extra, _ = suite_changes.functions(path.read_text(errors="replace"))
-        functions.update(extra)
-    return functions
-
-
-@functools.lru_cache(maxsize=4096)
-def _subtest_problem(tree: Path, suite: str, test: str) -> str | None:
-    funcs = _suite_functions(tree, suite)
-    todo = [f"test_{test}"]
-    if todo[0] not in funcs:
-        return "a subtest could not be checked for host operations"
-    seen = set()
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        body = re.sub(r"(?m)(?:^|[ \t]+)#.*$", "", funcs[name])
-        body = _MESSAGE.sub("", body)
-        if _HARD_FAIL.search(body):
-            return "a subtest sets hard failure mode and can power cycle nodes"
-        if _HOST_OP.search(body):
-            return "a subtest needs guest reboot or a shared network"
-        todo.extend(
-            word for word in re.findall(r"[\w-]+", body) if word in funcs
-        )
-    return None
-
-
-def _test_problem(tree: str, job: dict[str, Any]) -> str | None:
-    suite = job["suite"]
-    if suite not in _SUITES:
-        return "the suite needs its own setup or network"
-    selected = job.get("tests") or job.get("only")
-    if not tree or not selected:
-        return "the job has no inspectable subtest selection"
-    try:
-        for test in selected:
-            if problem := _subtest_problem(Path(tree), suite, test):
-                return problem
-    except OSError:
-        return "the test scripts are unavailable"
-    return None
-
-
-def refused_tests(
-    cfg: dict[str, Any],
-    spec: dict[str, Any],
-    suite: str,
-    env: list[str],
-    tests: list[str],
-    tree: str,
-) -> set[str]:
-    """Those of *tests* that alone keep a job of them from forking; none
-    when the shape or the suite cannot fork whatever it runs."""
-    if suite not in _SUITES or not tree:
-        return set()
-    if _shape_problem(cfg, spec, {"suite": suite, "env": env}):
-        return set()
-    try:
-        return {t for t in tests if _subtest_problem(Path(tree), suite, t)}
-    except OSError:
-        return set()
-
-
-def _shape_problem(
+def job_problem(
     cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any]
 ) -> str | None:
+    """Why *job* needs an ordinary VM.  Its suite is never a reason: in
+    an ordinary run auster also mounts Lustre before the suite starts,
+    and a suite that formats or reboots does so on the fork's own
+    disks."""
     cluster = spec["kind"] == suite_shape.CLUSTER
     if spec.get("failover"):
         return "failover"
@@ -260,17 +166,9 @@ def _shape_problem(
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
     if arch_for(target, None) != "x86_64":
         return "guest architecture"
-    if "FAILURE_MODE=HARD" in env:
-        return "hard failure mode can power cycle nodes"
     if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
     return None
-
-
-def job_problem(
-    cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any], tree: str
-) -> str | None:
-    return _shape_problem(cfg, spec, job) or _test_problem(tree, job)
 
 
 STALE = "the Lustre build is older than its source tree"

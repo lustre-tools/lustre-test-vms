@@ -51,10 +51,6 @@ CI_SCALE = 0.5
 # run on the mount the one before left, where the queue keeps mounts.
 MOUNT_JOB_SECONDS = 46.0
 KEPT_MOUNT_JOB_SECONDS = 7.0
-# Subtests that cannot fork get jobs of their own only when those left
-# run longer than the ordinary machine this adds takes to set up (about
-# 40 s to boot and deploy, then the mount).
-APART_MIN_SECONDS = 90.0
 # Recent durations kept per subtest.
 KEEP = 5
 # Results files the store remembers having read, so a second collect of
@@ -739,21 +735,6 @@ def split(
     return buckets
 
 
-def _set_apart(
-    tests: list[str], held: set[str], secs: dict[str, float]
-) -> list[list[str]]:
-    """*tests*, and apart from them the groups holding any of *held*."""
-    if not held:
-        return [tests]
-    split_: tuple[list[str], list[str]] = ([], [])
-    for g in groups(tests):
-        split_[not held.isdisjoint(g)].extend(g)
-    others, own = split_
-    if sum(secs[t] for t in others) < APART_MIN_SECONDS:
-        return [tests]
-    return [others, own]
-
-
 @dataclass
 class _Resolved:
     """A spec after its selections: the subtests it runs (None: the
@@ -792,7 +773,6 @@ def plan(
     keeps_mount: Callable[[str], bool] | None = None,
     chunk_by_kind: Mapping[str, float] | None = None,
     wall_factor: Callable[[str, str], float] | None = None,
-    apart: Callable[[SuiteSpec, list[str], list[str]], set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
@@ -823,10 +803,6 @@ def plan(
     together, in their order, cut at *chunk_seconds* like any run; those
     jobs are marked placed, so a skip there is reported.  The shape
     sets the subtest's dial cost.
-
-    *apart*, given a spec, its environment and subtests of one shape,
-    names those to keep out of the others' jobs (they cannot fork).  They
-    run on the same shape in jobs of their own, in their order.
 
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
@@ -897,29 +873,32 @@ def plan(
             continue
         secs, src = r.secs, r.src
         pieces: list[tuple[list[str], tuple[str, str] | None]] = []
-        runs: dict[tuple[str, str] | None, list[str]] = {}
-        if rest := [t for t in tests if t not in r.isolated]:
-            runs[None] = rest
+        moved: dict[tuple[str, str], list[str]] = {}
         for t in tests:
             if t in r.isolated:
-                runs.setdefault(r.isolated[t], []).append(t)
-        for moved, run_ in runs.items():
-            on, kind = moved or (spec.shape or "single", spec.kind)
-            wall = wall_factor(spec.suite, on) if wall_factor else 1.0
-            held = (
-                apart(replace(spec, shape=on, kind=kind), env, run_)
-                if apart
-                else set()
-            )
-            for part in _set_apart(run_, held, secs):
-                pieces.extend(
-                    (piece, moved)
-                    for piece in split(
-                        groups(part),
-                        secs,
-                        limits.get(kind, chunk_seconds) / wall,
-                    )
+                moved.setdefault(r.isolated[t], []).append(t)
+        rest = [t for t in tests if t not in r.isolated]
+        if rest:
+            pieces.extend(
+                (piece, None)
+                for piece in split(
+                    groups(rest),
+                    secs,
+                    limits.get(spec.kind, chunk_seconds) / factor,
                 )
+            )
+        for target, run_ in moved.items():
+            placed_factor = (
+                wall_factor(spec.suite, target[0]) if wall_factor else 1.0
+            )
+            pieces.extend(
+                (piece, target)
+                for piece in split(
+                    groups(run_),
+                    secs,
+                    limits.get(target[1], chunk_seconds) / placed_factor,
+                )
+            )
         for i, (piece, isolated) in enumerate(pieces):
             n = len(pieces)
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"

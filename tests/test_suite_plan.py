@@ -424,67 +424,6 @@ class TestPlan:
         assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
         assert jobs[3]["kind"] == "single"
 
-    def test_subtests_kept_apart_run_once_each_and_in_order(
-        self, tmp_path: Path
-    ) -> None:
-        names = ["1", "2", "3", "3a", "3b", "4", "5", "6"]
-        tree = _tree(tmp_path, {"sanity.sh": _script(names)})
-        store = self._store(tmp_path, {n: 100 for n in names})
-        asked = []
-
-        def apart(spec: sp.SuiteSpec, env: list[str], tests: list[str]) -> Any:
-            asked.append((spec.shape, tests))
-            return {"3a", "6"}
-
-        jobs = sp.plan(
-            [sp.SuiteSpec("sanity")],
-            tree,
-            10000,
-            store=store,
-            ci=None,
-            apart=apart,
-        )
-        # 3 names 3a and 3b too, so the three stay together.
-        assert [j["only"] for j in jobs] == [
-            ["1", "2", "4", "5"],
-            ["3", "3a", "3b", "6"],
-        ]
-        assert [j["id"] for j in jobs] == ["sanity.1of2", "sanity.2of2"]
-        assert asked == [("single", names)]
-        # A large part is still cut by length.
-        jobs = sp.plan(
-            [sp.SuiteSpec("sanity")],
-            tree,
-            200,
-            store=store,
-            ci=None,
-            apart=apart,
-        )
-        assert [j["only"] for j in jobs] == [
-            ["1", "2"],
-            ["4", "5"],
-            ["3", "3a", "3b"],
-            ["6"],
-        ]
-
-    @pytest.mark.parametrize("held", [set(), {"1"}, {"1", "2"}])
-    def test_no_job_is_added_for_little_or_nothing(
-        self, tmp_path: Path, held: set[str]
-    ) -> None:
-        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2"])})
-        plans = [
-            sp.plan(
-                [sp.SuiteSpec("sanity")],
-                tree,
-                400,
-                store=self._store(tmp_path, {"1": 30, "2": 30}),
-                ci=None,
-                apart=apart,
-            )
-            for apart in (None, lambda *a: held)
-        ]
-        assert plans[0] == plans[1]
-
     def test_every_job_mounts_where_mounts_are_not_kept(
         self, tmp_path: Path
     ) -> None:

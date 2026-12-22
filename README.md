@@ -971,8 +971,10 @@ uses the template's measured working set for the first launch, then
 uses the measured memory of that worker with room for growth.
 
 A queue uses ordinary VMs on hosts that fail the capability check
-and for jobs that need failover, ZFS, custom devices, reboots or a
-shared network. It explains the fallback once. `--dry-run` shows
+and for jobs whose VMs a fork cannot stand in for: failover pairs, ZFS,
+NVMe or protection information disks, extra NICs, IPv6 and a shared
+network. Any suite can fork, those that format, mount or reboot nodes
+for themselves included. The queue explains the fallback once. `--dry-run` shows
 which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
 queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
 queue keeps its saved setting unless given `--no-fork`. Standalone

@@ -2477,10 +2477,11 @@ setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
 pending jobs.
 
-Subtests that cannot fork get ordinary jobs of their own, so the rest
-of their suite can fork (`suite_plan.plan`'s `apart`, from
-`suite_fork.refused_tests`), unless the rest is under
-`APART_MIN_SECONDS`. A plan without forking does not separate them.
+Only a job's VMs decide whether it can fork (`suite_fork.job_problem`),
+never its suite: in an ordinary run auster also mounts Lustre before
+the suite starts, and a suite that formats, reboots or power cycles
+nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's own
+disks, inside the same QEMU.
 
 Jobs of every suite share a template when their shape, mount environment
 and `--short-timeouts` agree (`suite_fork.group`, `inputs`): the
