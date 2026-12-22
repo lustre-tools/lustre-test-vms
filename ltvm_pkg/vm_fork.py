@@ -47,6 +47,39 @@ ROOT = "root.qcow2"
 MANIFEST = "manifest.json"
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
+_CLOCK = """
+import sys
+import time
+from pathlib import Path
+
+behind_ns = int(sys.argv[1])
+ping_was = sys.argv[2]
+ping = Path('/sys/fs/lustre/ping_interval')
+floor = Path('/sys/module/ptlrpc/parameters/ldlm_enqueue_min')
+
+
+def step():
+    if behind_ns > 0:
+        now = time.time_ns()
+        time.clock_settime_ns(time.CLOCK_REALTIME, now + behind_ns)
+
+
+if not ping_was:
+    step()
+elif not ping.with_name('evict_multiplier').exists():
+    # Lustre keeps export deadlines in wall time, and the first request
+    # after a step can evict every other export. Have the pings that arrive
+    # before the step extend the deadlines past it.
+    was = floor.read_text()
+    floor.write_text(str(max(behind_ns, 0) // 10**9 + 1 + int(was)))
+    try:
+        time.sleep(2.2)
+        step()
+    finally:
+        floor.write_text(was)
+if ping_was:
+    ping.write_text(ping_was)
+""".lstrip()
 _GUEST = r"""
 #!/bin/bash
 set -euo pipefail
@@ -67,15 +100,29 @@ start_ssh() {
 	systemctl start "$service"
 }
 systemctl stop "$service"
+# Workers wait for every import to ping before they set the clock.
+ping_param=/sys/fs/lustre/ping_interval
+ping_was=
+if [[ -e $ping_param ]]; then
+	ping_was=$(< "$ping_param")
+	echo 1 > "$ping_param"
+	sleep "$((ping_was + 1))"
+fi
 sync
 printf 'QUIESCED\n' >&3
-while ! read -r name address mac entropy <&3; do sleep 0.1; done
+while ! read -r name address mac entropy host_ns <&3; do sleep 0.1; done
 if [[ $name == abort ]]; then
+	if [[ -n $ping_was ]]; then
+		echo "$ping_was" > "$ping_param"
+	fi
 	start_ssh
 	printf 'RESUMED\n' >&3
 	exit
 fi
 trap 'printf "ERROR\n" >&3' ERR
+python3 - "$((host_ns - $(date +%s%N)))" "$ping_was" <<'PY' &
+@CLOCK@PY
+clock=$!
 # A session saved open has lost its peer, and would hold off time warp.
 pkill -KILL -x 'sshd(-session|-auth)?' || true
 
@@ -111,11 +158,12 @@ if [[ $name != - ]]; then
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
+wait "$clock"
 start_ssh
 printf 'HOSTKEY ' >&3
 cat /etc/ssh/ssh_host_ed25519_key.pub >&3
 printf 'READY\n' >&3
-""".lstrip()
+""".lstrip().replace("@CLOCK@", _CLOCK)
 
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -284,7 +332,9 @@ def _identify(vm: VMInfo) -> None:
     seed = base64.b64encode(os.urandom(64)).decode("ascii")
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         name = "-" if vm.fork_network else vm.name
-        sock.sendall(f"{name} {vm.ip} {vm.mac} {seed}\n".encode())
+        sock.sendall(
+            f"{name} {vm.ip} {vm.mac} {seed} {time.time_ns()}\n".encode()
+        )
         key = stream.readline(256).decode("ascii").split()
         if len(key) < 3 or key[:2] != ["HOSTKEY", "ssh-ed25519"]:
             raise RuntimeError(f"{vm.name} did not supply its SSH host key")

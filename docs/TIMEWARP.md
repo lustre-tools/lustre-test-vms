@@ -411,10 +411,11 @@ therefore never serves a timewarp job, and a timewarp template never
 serves an ordinary job. `--timewarp-vcpus` also selects a separate
 template.
 
-A worker's wall clock starts at the time its template was saved, which
-can be days ago for a cached template. Ordinary forks behave the same
-way. The worker ends any ssh session saved in the template, because a
-connection without a peer would hold jumps for the whole job.
+A worker sets its wall clock to the host's as it is restored, before the
+supervisor records the wall time to return to, so skipped time is the
+only offset during the job. The worker ends any ssh session saved in the
+template, because a connection without a peer would hold jumps for the
+whole job.
 
 `--snapshots` still turns off forking. `--no-fork` runs every timewarp
 job on an ordinary VM.

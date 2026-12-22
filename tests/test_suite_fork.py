@@ -845,6 +845,51 @@ def test_private_cluster_segments_forward_only_to_their_members(
     assert not second.exists()
 
 
+@pytest.mark.parametrize(
+    ("ping_was", "params", "behind_s", "stepped"),
+    [
+        ("", {}, 86400, True),
+        ("5", {}, 86400, True),
+        ("5", {}, -3, False),
+        ("5", {"evict_multiplier": "3"}, 86400, False),
+    ],
+)
+def test_worker_clock_step_outlives_no_export_deadline(
+    tmp_path, monkeypatch, ping_was, params, behind_s, stepped
+):
+    lustre = tmp_path / "fs/lustre"
+    lustre.mkdir(parents=True)
+    ping = lustre / "ping_interval"
+    ping.write_text("1")
+    for name, value in params.items():
+        (lustre / name).write_text(value)
+    floor = tmp_path / "module/ptlrpc/parameters/ldlm_enqueue_min"
+    floor.parent.mkdir(parents=True)
+    floor.write_text("100\n")
+    steps, slept = [], []
+    monkeypatch.setattr(time, "time_ns", lambda: 1000)
+    monkeypatch.setattr(time, "sleep", slept.append)
+    monkeypatch.setattr(
+        time,
+        "clock_settime_ns",
+        lambda clock, ns: steps.append((clock, ns, floor.read_text())),
+    )
+    behind = behind_s * 10**9
+    monkeypatch.setattr(sys, "argv", ["-", str(behind), ping_was])
+    exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
+    held = "86501" if ping_was else "100\n"
+    want = [(time.CLOCK_REALTIME, 1000 + behind, held)] if stepped else []
+    assert steps == want
+    assert bool(slept) == bool(ping_was and not params)
+    assert floor.read_text() == "100\n"
+    assert ping.read_text() == (ping_was or "1")
+
+
+def test_guest_script_is_valid_bash():
+    subprocess.run(["bash", "-n"], input=vm_fork._GUEST, text=True, check=True)
+    assert vm_fork._CLOCK in vm_fork._GUEST
+
+
 @pytest.mark.parametrize("failure", ["quiesce", "save", "cancel", "publish"])
 def test_failed_save_never_publishes_template(tmp_path, monkeypatch, failure):
     partial, final = tmp_path / "partial", tmp_path / "ready"
