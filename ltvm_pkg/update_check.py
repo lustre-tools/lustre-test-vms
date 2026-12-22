@@ -650,8 +650,15 @@ def _emit_notice(state: dict[str, Any], pending: dict[str, Any]) -> None:
     so suppressing there would hide the notice from the audience that
     most needs it.
     """
-    # `ltvm update` would update the installed copy, not a second one.
-    advice = _pull_advice() if _is_second_copy() else "Run: sudo ltvm update"
+    from . import host_setup_version as hsv
+
+    if _is_second_copy():
+        # `ltvm update` would update the installed copy, not this one.
+        advice = _pull_advice()
+    else:
+        # In full: sudo's own path may lack /usr/local/bin.
+        script = hsv.LAUNCHER if hsv.is_installed_copy() else hsv.this_script()
+        advice = f"Run: sudo {script} update"
     print(
         _NOTICE.format(
             local=pending.get("local", "?"),
