@@ -147,22 +147,22 @@ def _answers(address: str, own: frozenset[str] = frozenset()) -> bool:
     reachable for up to a minute after its last QEMU stopped."""
     if arping := _arping():
         cmd = [arping, "-D", "-q", "-c", "1", "-w", "1", "-I", BRIDGE, address]
-        reply = 1
-    else:
-        cmd = ["ping", "-n", "-q", "-I", BRIDGE, "-c", "1", "-W", "1", address]
-        reply = 0
+        with suppress(OSError, subprocess.TimeoutExpired):
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=3
+            )
+            # Anything else is an error, such as no CAP_NET_RAW.
+            if result.returncode in (0, 1) and not result.stderr:
+                return result.returncode == 1
+    cmd = ["ping", "-n", "-q", "-I", BRIDGE, "-c", "1", "-W", "1", address]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        if result.returncode == 0:
+            return True
+        if result.returncode != 1 or result.stderr:
+            raise OSError(result.stderr.strip() or result.returncode)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AddressError(
-            f"Cannot probe {address} on {BRIDGE}: {exc}"
-        ) from exc
-    if result.returncode not in (0, 1) or result.stderr:
-        raise AddressError(
-            f"Cannot probe {address} on {BRIDGE}: {result.stderr.strip() or result.returncode}"
-        )
-    if arping or result.returncode == reply:
-        return result.returncode == reply
+        _warn(f"Cannot probe addresses on {BRIDGE} for conflicts: {exc}")
     try:
         neighbors = subprocess.run(
             ["ip", "-j", "neigh", "show", "to", address, "dev", BRIDGE],
@@ -178,9 +178,8 @@ def _answers(address: str, own: frozenset[str] = frozenset()) -> bool:
             for entry in json.loads(neighbors.stdout)
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise AddressError(
-            f"Cannot read the neighbor for {address} on {BRIDGE}: {exc}"
-        ) from exc
+        _warn(f"Cannot read the neighbors on {BRIDGE}: {exc}")
+        return False
 
 
 @functools.cache

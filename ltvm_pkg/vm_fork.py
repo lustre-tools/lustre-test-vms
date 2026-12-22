@@ -17,12 +17,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import (
+    disk_floor,
     fork_net,
     guest_reclaim,
     host_dump,
@@ -302,12 +304,40 @@ def _disk(index: int) -> str:
     return f"disk{index}.raw"
 
 
+_UNLINKABLE = (errno.EXDEV, errno.EPERM, errno.EACCES)
+
+
+@functools.cache
+def _can_link(image: Path, ident: str, cache: Path) -> bool:
+    probe = cache / f".link-{uuid.uuid4().hex}"
+    try:
+        os.link(image, probe)
+    except OSError as e:
+        if e.errno not in _UNLINKABLE:
+            raise
+        return False
+    probe.unlink()
+    return True
+
+
+def base_copy_bytes(image: Path, cache: Path) -> int:
+    """The disk a new template in *cache* needs for a copy of *image*: 0
+    when it can be linked, or another template already has the copy."""
+    ident = template_id({"image": file_id(image)})
+    if (cache / "bases" / ident).exists():
+        return 0
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return (
+        0 if _can_link(image, ident, cache) else disk_floor.allocated([image])
+    )
+
+
 def _freeze_base(image: str, base: Path) -> None:
     try:
         os.link(image, base)
         return
     except OSError as e:
-        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
+        if e.errno not in _UNLINKABLE:
             raise
     source = Path(image)
     ident = file_id(source)

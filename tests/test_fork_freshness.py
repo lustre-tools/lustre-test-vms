@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -258,6 +259,41 @@ def test_a_tree_that_never_settles_is_built_once(
     log = (queue.qdir / "queue.log").read_text()
     assert "using ordinary VMs" in log
     assert suite_fork.STALE in log
+
+
+@pytest.mark.parametrize("linkable", [True, False])
+def test_disk_admission_counts_a_base_image_to_copy(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch, linkable: bool
+) -> None:
+    queue = fork.queue
+    monkeypatch.setattr(queue.ops, "spec", lambda shape: {"kind": "single"})
+    monkeypatch.setattr(suite_queue, "template_disk_bytes", lambda spec: 1000)
+    image = Path(suite_fork.resolve_os_artifacts().image)
+    image.write_bytes(b"x" * 8192)
+    held = image.stat().st_blocks * 512
+    link, tried = os.link, []
+
+    def protected(src: object, dst: object) -> None:
+        if Path(str(src)) == image:
+            tried.append(dst)
+            if not linkable:
+                raise PermissionError(errno.EPERM, "protected hardlink")
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", protected)
+    monkeypatch.setattr(
+        vm_fork, "_copy_disk", lambda src, dst, reflink: shutil.copy(src, dst)
+    )
+    want = 1000 if linkable else 1000 + held
+    assert queue.template_disk_bytes("single") == want
+    assert queue.template_disk_bytes("single") == want
+    assert len(tried) == 1
+    root = queue.fork_cache.root
+    assert not list(root.iterdir())
+    # The copy is shared: the next template needs no other.
+    (root / "t").mkdir()
+    vm_fork._freeze_base(str(image), root / "t" / "base1.ext4")
+    assert queue.template_disk_bytes("single") == 1000
 
 
 CPUINFO = """\

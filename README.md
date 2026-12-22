@@ -990,6 +990,13 @@ the template's internal addresses and NIDs. A single fork keeps its
 template address inside its own network and gets a separate loopback
 SSH forwarding port.
 
+Two things differ in a forked guest. It boots without `init_on_free=1`,
+which ordinary VMs get on a host with KSM, because KSM does not merge
+its memory. So a test that reads freed memory may see its old contents
+in a fork and zeroes in an ordinary VM. Its wall clock starts at the
+time its template was saved, which for a cached template can be days
+ago.
+
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,
 Lustre build and mount settings, made by the same ltvm code on the same

@@ -222,6 +222,38 @@ class TestAllocIp:
             vm.ip, frozenset({"aa:fc:00:00:00:02"})
         )
 
+    @pytest.mark.parametrize("answered", [True, False])
+    def test_arping_that_cannot_probe_falls_back_to_ping(
+        self, monkeypatch: pytest.MonkeyPatch, answered: bool
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: "arping")
+
+        def probe(argv, **kwargs):
+            if argv[0] == "arping":
+                return subprocess.CompletedProcess(
+                    argv, 2, "", "arping: socket: Operation not permitted"
+                )
+            if argv[0] == "ping":
+                return subprocess.CompletedProcess(argv, int(not answered))
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert bridge_addresses._answers("192.168.100.77") is answered
+
+    def test_a_host_that_cannot_probe_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(bridge_addresses, "_arping", lambda: None)
+        monkeypatch.setattr(bridge_addresses, "_warned", set())
+
+        def probe(argv, **kwargs):
+            raise FileNotFoundError(argv[0])
+
+        monkeypatch.setattr(bridge_addresses.subprocess, "run", probe)
+        assert not bridge_addresses._answers("192.168.100.77")
+        assert not bridge_addresses._answers("192.168.100.78")
+        assert caplog.text.count("Cannot probe") == 1
+
     def test_shared_bridge_lease_survives_until_destroy(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

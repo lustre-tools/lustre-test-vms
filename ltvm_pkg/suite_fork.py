@@ -273,6 +273,21 @@ def _staging(
     return [str(staging.resolve()), ident]
 
 
+def artifacts(
+    cfg: dict[str, Any], spec: dict[str, Any]
+) -> tuple[str, str, OSArtifacts]:
+    """The target and variant of a shape's guests, and what they boot."""
+    target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
+    variant = suite_shape.SELINUX_VARIANT if spec.get("selinux") else "base"
+    kernel = (
+        cfg.get("kernel")
+        if target == (cfg.get("target") or DEFAULT_TARGET)
+        else None
+    )
+    arts = resolve_os_artifacts(target, kernel=kernel, variant=variant)
+    return target, variant, arts
+
+
 def inputs(
     cfg: dict[str, Any],
     spec: dict[str, Any],
@@ -284,14 +299,7 @@ def inputs(
     """What decides a template's content.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
-    target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
-    variant = suite_shape.SELINUX_VARIANT if spec.get("selinux") else "base"
-    kernel = (
-        cfg.get("kernel")
-        if target == (cfg.get("target") or DEFAULT_TARGET)
-        else None
-    )
-    arts = resolve_os_artifacts(target, kernel=kernel, variant=variant)
+    target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None
     if tree and not cfg.get("image_lustre"):

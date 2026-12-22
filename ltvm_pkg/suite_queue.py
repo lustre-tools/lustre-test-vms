@@ -1648,6 +1648,18 @@ class Queue:
             checked,
         )
 
+    def template_disk_bytes(self, shape: str) -> int:
+        """The disk saving a template of *shape* takes."""
+        spec = self.ops.spec(shape)
+        copy = 0
+        # With no image to look at, the build fails before it saves one.
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            _, _, arts = suite_fork.artifacts(self.cfg, spec)
+            copy = vm_fork.base_copy_bytes(
+                Path(arts.image), self.fork_cache.root
+            )
+        return template_disk_bytes(spec) + copy
+
     def _build_template(
         self,
         vm: str,
@@ -1657,7 +1669,7 @@ class Queue:
         shape = job_shape(job)
         started = time.monotonic()
         cache = self.fork_cache
-        cache.trim(extra=template_disk_bytes(self.ops.spec(shape)))
+        cache.trim(extra=self.template_disk_bytes(shape))
         digest = vm_fork.template_id(key)
         partial = cache.root / f".new-{digest}-{vm}"
         partial.mkdir(mode=0o700)
@@ -4928,7 +4940,7 @@ class DiskWatch:
             snap_dir = Path(
                 rec.get("template_path") or self.root_dir / ".unused-fork-build"
             )
-            snap = template_disk_bytes(self.q.ops.spec(shape))
+            snap = self.q.template_disk_bytes(shape)
         else:
             snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
