@@ -310,9 +310,11 @@ def host_checks(arch: str | None = None) -> list[Req]:
     qemu = _qemu(arch)
     caps = _qemu_caps(qemu)
     backend = shmrdma.SHARED_RAM_BACKEND
-    reinstall = "reinstall ltvm's QEMU: `sudo ltvm setup --qemu --force`"
-    qemu_fix: Callable[[], None] | None = None
     from .host_setup import is_macos
+    from .host_setup_version import install_command
+
+    reinstall = f"reinstall ltvm's QEMU: `{install_command()} --qemu --force`"
+    qemu_fix: Callable[[], None] | None = None
 
     if is_macos() and (arch or _native_arch()) != _native_arch():
         reinstall = (
@@ -562,8 +564,9 @@ def target_checks(t: Target) -> list[Req]:
             # last time), so only a forced rebuild retries it.
             fix=lambda: _build_image(t, force=True),
             how=f"ltvm build image {t.name}{k} --lustre-tree <tree> "
-            f"--force (a fetched image predates it, as does a cross-arch "
-            f"one built by an older ltvm)",
+            f"--force, or fetch a newer one (an image built or released "
+            f"before the module has none, nor has a cross-arch one built "
+            f"by an older ltvm)",
             recheck=lambda: _current_has_kmod(t),
         )
     )

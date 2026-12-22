@@ -773,9 +773,9 @@ nodes = N` in /etc/ltvm.conf) made TCP paths 2 to 3 times faster on
 Sookie; o2ib bulk is faster spread over nodes, since one node's memory
 channels cap the copies.  Shared-memory VMs cannot be merged by KSM,
 so they cost their full RAM on the host.  It works on macOS too, on
-ltvm's own QEMU.  When something it needs is missing (a fetched image
-has no guest module, say), create refuses and says to run `ltvm doctor
---fix --shmrdma <target>`, which installs and builds it.
+ltvm's own QEMU.  When something it needs is missing (an old image
+may have no guest module, say), create refuses and says to run
+`ltvm doctor --fix --shmrdma <target>`, which installs and builds it.
 docs/SHMRDMA.md has the detail.
 
 ```bash
