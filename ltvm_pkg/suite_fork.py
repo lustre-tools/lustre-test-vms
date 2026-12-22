@@ -216,8 +216,8 @@ def job_problem(
     env = mount_env(spec, job)
     if cfg.get("zfs") or any(item == "FSTYPE=zfs" for item in env):
         return "ZFS mounts"
-    if cfg.get("timewarp") or cfg.get("snapshots"):
-        return "time warp or per-VM snapshots"
+    if cfg.get("snapshots"):
+        return "per-VM snapshots"
     if (
         spec.get("ost_pi")
         or spec.get("nvme")

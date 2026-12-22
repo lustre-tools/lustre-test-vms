@@ -2515,7 +2515,9 @@ ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
 `--fork` is accepted for compatibility. Resume uses the saved
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
-pending jobs.
+pending jobs. Timewarp jobs fork as well: the template is mounted in
+ordinary time and each worker loads its own clock module. The create
+options in the template key keep timewarp and ordinary templates apart.
 
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own

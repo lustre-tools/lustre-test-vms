@@ -4043,6 +4043,8 @@ class Queue:
         if not j.get("tests"):
             body = j["est"] - setup
         body /= float(j.get("wall_factor") or 1)
+        if (att.get("start") or {}).get("from") == "fork":
+            setup = suite_plan.KEPT_MOUNT_JOB_SECONDS
         if body < 60 or elapsed <= setup:
             return
         factor = min(4.0, max(0.05, (elapsed - setup) / body))

@@ -343,29 +343,31 @@ def whpx_plan(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("kind", ["single", "cluster"])
-def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind):
-    _cfg, job, note = whpx_plan(kind, "")
+@pytest.mark.parametrize("timewarp", [False, True])
+def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
+    _cfg, job, note = whpx_plan(kind, "", timewarp=timewarp)
     assert "fork_group" in job and note is None
 
-    _cfg, job, note = whpx_plan(kind, "whpx")
+    _cfg, job, note = whpx_plan(kind, "whpx", timewarp=timewarp)
     assert "fork_group" not in job
     assert job["fork_reason"] == "the WHPX backend"
     assert "the WHPX backend" in note
 
     key = "cluster_create_opts" if kind == "cluster" else "create_opts"
     for opts in (["--backend", "whpx"], ["--backend=whpx"]):
-        _cfg, job, _note = whpx_plan(kind, "", **{key: opts})
+        _cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp, **{key: opts})
         assert job["fork_reason"] == "the WHPX backend"
 
 
 @pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("kind", ["single", "cluster"])
+@pytest.mark.parametrize("timewarp", [False, True])
 def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
-    tmp_path, monkeypatch, whpx_plan, kind
+    tmp_path, monkeypatch, whpx_plan, kind, timewarp
 ):
     from tests.test_suite_queue import FakeOps, _queue
 
-    cfg, job, _note = whpx_plan(kind, "")
+    cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp)
     group = job["fork_group"]
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
 
@@ -395,8 +397,28 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
 def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
     vm = VMInfo("vf1", "10.77.0.15", backend="whpx")
     template = vm_fork.Template(tmp_path, [vm], [512], 1, {})
+    for step in ("_quiesce", "_identify"):  # the guest's clock is set here
+        monkeypatch.setattr(
+            vm_fork, step, lambda vm: pytest.fail("ran the fork guest code")
+        )
     with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
         template.launch("vf1", "suite-queue:/q", 1)
+    with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
+        vm_fork.freeze([vm], tmp_path, tmp_path, {}, "", 0, None, {})
+
+
+def test_timewarp_jobs_can_fork_but_snapshots_cannot(tmp_path):
+    scripts = tmp_path / "lustre" / "tests"
+    scripts.mkdir(parents=True)
+    (scripts / "sanity.sh").write_text("test_1() {\n\ttrue\n}\n")
+    spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
+    cfg = {"timewarp": True}
+    assert suite_fork.job_problem(cfg, spec, job, str(tmp_path)) is None
+    cfg["snapshots"] = True
+    assert (
+        suite_fork.job_problem(cfg, spec, job, str(tmp_path))
+        == "per-VM snapshots"
+    )
 
 
 def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
@@ -921,6 +943,51 @@ def test_private_cluster_segments_forward_only_to_their_members(
         time.sleep(0.01)
     assert not first.exists()
     assert not second.exists()
+
+
+@pytest.mark.parametrize(
+    ("ping_was", "params", "behind_s", "stepped"),
+    [
+        ("", {}, 86400, True),
+        ("5", {}, 86400, True),
+        ("5", {}, -3, False),
+        ("5", {"evict_multiplier": "3"}, 86400, False),
+    ],
+)
+def test_worker_clock_step_outlives_no_export_deadline(
+    tmp_path, monkeypatch, ping_was, params, behind_s, stepped
+):
+    lustre = tmp_path / "fs/lustre"
+    lustre.mkdir(parents=True)
+    ping = lustre / "ping_interval"
+    ping.write_text("1")
+    for name, value in params.items():
+        (lustre / name).write_text(value)
+    floor = tmp_path / "module/ptlrpc/parameters/ldlm_enqueue_min"
+    floor.parent.mkdir(parents=True)
+    floor.write_text("100\n")
+    steps, slept = [], []
+    monkeypatch.setattr(time, "time_ns", lambda: 1000)
+    monkeypatch.setattr(time, "sleep", slept.append)
+    monkeypatch.setattr(
+        time,
+        "clock_settime_ns",
+        lambda clock, ns: steps.append((clock, ns, floor.read_text())),
+    )
+    behind = behind_s * 10**9
+    monkeypatch.setattr(sys, "argv", ["-", str(behind), ping_was])
+    exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
+    held = "86501" if ping_was else "100\n"
+    want = [(time.CLOCK_REALTIME, 1000 + behind, held)] if stepped else []
+    assert steps == want
+    assert bool(slept) == bool(ping_was and not params)
+    assert floor.read_text() == "100\n"
+    assert ping.read_text() == (ping_was or "1")
+
+
+def test_guest_script_is_valid_bash():
+    subprocess.run(["bash", "-n"], input=vm_fork._GUEST, text=True, check=True)
+    assert vm_fork._CLOCK in vm_fork._GUEST
 
 
 @pytest.mark.parametrize("failure", ["quiesce", "save", "cancel", "publish"])

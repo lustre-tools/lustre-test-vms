@@ -973,6 +973,10 @@ writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then
 uses the measured memory of that worker with room for growth.
 
+A `--timewarp` queue forks its jobs too, from templates of its own
+([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
+forking off.
+
 A queue uses ordinary VMs on hosts that fail the capability check
 and for jobs that need failover, ZFS, custom devices, reboots or a
 shared network. It explains the fallback once. `--dry-run` shows
@@ -993,12 +997,16 @@ the template's internal addresses and NIDs. A single fork keeps its
 template address inside its own network and gets a separate loopback
 SSH forwarding port.
 
-Two things differ in a forked guest. It boots without `init_on_free=1`,
+A worker's clocks resume at the values its template was saved with, so
+its uptime starts there. The wall clock is then set to the host's
+before the job starts, to within about a second. Lustre 2.15.52 to
+2.16.54 could evict clients at that step, so there the wall clock keeps
+running from the time the template was saved.
+
+One thing differs in a forked guest. It boots without `init_on_free=1`,
 which ordinary VMs get on a host with KSM, because KSM does not merge
 its memory. So a test that reads freed memory may see its old contents
-in a fork and zeroes in an ordinary VM. Its wall clock starts at the
-time its template was saved, which for a cached template can be days
-ago.
+in a fork and zeroes in an ordinary VM.
 
 Templates are stored in a per-user cache under the VM overlays directory.
 Later queues can reuse a template with matching QEMU, kernel, image,
