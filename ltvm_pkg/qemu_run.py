@@ -2375,12 +2375,33 @@ def tsc_clock() -> bool:
         return False
 
 
-def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
-    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
-    try:
-        bridge_addresses.verify_start(vm)
-    except bridge_addresses.AddressError as exc:
-        die(str(exc))
+def _boot_address(vm: VMInfo) -> tuple[str, str, str]:
+    """The IP, MAC and gateway eth0 boots with."""
+    if vm.fork_network:
+        # Images put LNet on the extra TCP interface.
+        ip = vm.ip.replace("10.77.", "10.78.", 1)
+        return ip, "52:54:00:78:00:15", "10.78.0.2"
+    return vm.ip, vm.mac, "10.77.0.2" if vm.fork_ram else GATEWAY
+
+
+def _clock_args(vm: VMInfo) -> str:
+    """The guest kernel's tick and clock arguments under KVM."""
+    if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
+        return ""
+    args = KVM_TICK_ARGS if periodic_tick() else ""
+    if vm.fork_ram:
+        args += " clocksource=kvm-clock"
+    elif tsc_clock():
+        args += KVM_TSC_CLOCK_ARGS
+    return args
+
+
+def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
+    """The guest's kernel command line.
+
+    *clock* and *memory* are the arguments that depend on the host and
+    its accelerator, each empty or starting with a space.
+    """
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 
@@ -2438,14 +2459,8 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
                 "" if nic.node is None else str(nic.node)
                 for (_i, nic, _t, _m) in extra_nics
             )
-    boot_ip = vm.ip
-    boot_mac = vm.mac
-    gateway = "10.77.0.2" if vm.fork_ram else GATEWAY
+    boot_ip, _, gateway = _boot_address(vm)
     if vm.fork_network:
-        # Images put LNet on the extra TCP interface.
-        boot_ip = vm.ip.replace("10.77.", "10.78.", 1)
-        boot_mac = "52:54:00:78:00:15"
-        gateway = "10.78.0.2"
         fc_nics_fragment = " fc_nics=tcp"
         fc_nic_ips_fragment = f" fc_nic_ips={vm.ip}"
         fc_nic_prefixes_fragment = " fc_nic_prefixes=24"
@@ -2466,13 +2481,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if vm_state.accel_for("x86_64") == "kvm":
-            if periodic_tick():
-                boot_args += KVM_TICK_ARGS
-            if vm.fork_ram:
-                boot_args += " clocksource=kvm-clock"
-            elif tsc_clock():
-                boot_args += KVM_TSC_CLOCK_ARGS
+    boot_args += clock
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
     # every create.  journald still forwards to the console, so a boot
@@ -2482,7 +2491,7 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
     # Lustre console messages during tests are logged as before.
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
-    boot_args += guest_reclaim.kernel_args(vm)
+    boot_args += memory
     # QEMU places the P2P BAR at the top of the 64-bit window, above the
     # direct map KASLR sizes from RAM, and the P2PDMA core then refuses it.
     if vm.p2pmem:
@@ -2503,6 +2512,18 @@ def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
             f"guest kernel command line is {boot_size} bytes; "
             "the limit is 2047 bytes"
         )
+    return boot_args
+
+
+def _start_qemu(vm: VMInfo, *, incoming: bool = False) -> None:
+    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
+    try:
+        bridge_addresses.verify_start(vm)
+    except bridge_addresses.AddressError as exc:
+        die(str(exc))
+    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
+    boot_ip, boot_mac, gateway = _boot_address(vm)
+    extra_nics = vm.extra_nics()
 
     # Every refusal comes before the TAPs below: nothing removes them
     # if launch dies before QEMU starts.

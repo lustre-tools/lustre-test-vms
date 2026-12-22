@@ -819,6 +819,16 @@ class TestLaunchQemuCommand:
         assert err.count("ignoring [host] clock") == 1
         assert "'fast'" in err
 
+    def test_host_arguments_come_before_the_users(
+        self, tmp_vmdir: Path
+    ) -> None:
+        vm = _make_vm(tmp_vmdir)
+        vm.kernel_args = "user=1"
+        args = qemu_run._boot_args(vm, " clock=1", " memory=1 other=1")
+        assert args.endswith(
+            f"{NMI_PANIC_ARGS} clock=1 quiet memory=1 other=1 user=1"
+        )
+
     def test_aarch64_gets_no_tick_args(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir, arch="aarch64")
         h = _LaunchHarness()
