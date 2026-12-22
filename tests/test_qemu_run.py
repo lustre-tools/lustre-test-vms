@@ -2874,16 +2874,16 @@ virt-10.1            QEMU 10.1 ARM Virtual Machine
 class TestRecordedMachine:
     """The versioned machine type create records, and what it changes."""
 
-    # conftest stubs newest_machine; these test the real one.
+    # conftest stubs these; the tests here want the real ones.
     newest = staticmethod(qemu_run.newest_machine)
+    types = staticmethod(qemu_run.machine_types.__wrapped__)
 
     def _types(self, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
         def run(cmd: list[str], **_kw: Any) -> Any:
             return subprocess.CompletedProcess(cmd, 0, text, "")
 
-        types = qemu_run.machine_types.__wrapped__
         with patch.object(qemu_run.subprocess, "run", run):
-            got = types("qemu")
+            got = self.types("qemu")
         monkeypatch.setattr(qemu_run, "machine_types", lambda _bin: got)
 
     @pytest.mark.parametrize(
