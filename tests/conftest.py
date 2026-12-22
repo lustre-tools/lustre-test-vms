@@ -268,12 +268,14 @@ def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
     for, a fetch or a build of the machine it runs on."""
     from ltvm_pkg import artifact_lock, target_config
 
-    real_dir, real_open = target_config.ARTIFACTS_DIR, artifact_lock._open
+    real_dir, real_open = target_config.ARTIFACTS_DIR, artifact_lock.open_lock
 
-    def open_lock(path: Path) -> int | None:
-        return None if path.parent == real_dir else real_open(path)
+    def open_lock(path: Path, risk: str, shared: bool = True) -> int | None:
+        if path.parent == real_dir:
+            return None
+        return real_open(path, risk, shared)
 
-    monkeypatch.setattr(artifact_lock, "_open", open_lock)
+    monkeypatch.setattr(artifact_lock, "open_lock", open_lock)
 
 
 @pytest.fixture(autouse=True)
@@ -655,6 +657,14 @@ def _isolate_podman_usage_lock(
     if hs._usage_fd is not None:
         os.close(hs._usage_fd)
         hs._usage_fd = None
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_podman_graph_root() -> object:
+    """Keep podman_store from asking the real podman where its store is.
+    Its lock is in the state directory, which is scratch already."""
+    with patch("ltvm_pkg.podman_store._graph_root", new=_returns("/store")):
+        yield
 
 
 @pytest.fixture(autouse=True)

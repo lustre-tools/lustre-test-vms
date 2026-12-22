@@ -1717,6 +1717,18 @@ def test_remote_podman_store_is_not_checked() -> None:
             assert rb.podman_store() == Path("/data/containers")
 
 
+def test_the_disk_check_guesses_where_podman_does_not_say() -> None:
+    failed = subprocess.CompletedProcess([], 125, "", "Error\n")
+    with (
+        patch.object(rb.sys, "platform", "linux"),
+        patch.object(rb.subprocess, "run", return_value=failed),
+    ):
+        guess = Path.home() / ".local/share/containers"
+        assert rb.podman_store() == guess
+        with pytest.raises(RuntimeError, match="exit status 125"):
+            rb.ask_podman_store()
+
+
 def test_a_release_candidate_is_unmatched() -> None:
     rel = _rel("rocky10-x86_64-6.12.0-rc5")
     builds, unmatched, _ = rb.published_builds(

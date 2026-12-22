@@ -66,6 +66,14 @@ unless that one can no longer be downloaded, when the newest available
 one stands in; mainline's series names take the newest point release.
 So a rebuild can move to a newer kernel.
 
+The slots share podman's storage, where a build that looks for a cached
+layer fails ("layer not known") if an image is removed meanwhile.  So a
+slot removes the images it replaced only when no other is in `podman
+build`, and otherwise leaves them to the next one to finish; `ltvm
+clean` lists what a stopped run left.  Processes with different `HOME`
+or `XDG_STATE_HOME` do not hold each other off this way.  Do not run `podman rmi` or
+`podman image prune` by hand during a run.
+
 Podman's cached package layers are not rebuilt by either.  Targets
 with the same image Dockerfile share them, so to refresh them remove
 every `ltvm-image-*` image (`podman images`), not just one target's.

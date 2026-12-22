@@ -1566,7 +1566,9 @@ Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each. A build warns when the disk is nearly full;
 `ltvm clean` then previews what can go (superseded kernels and images,
 dead ltvm podman images) and lists VMs idle for two weeks, and
-`ltvm clean --apply` removes all but the VMs.
+`ltvm clean --apply` removes all but the VMs.  It leaves podman images
+alone while another ltvm builds, loads or removes some, and says so: run
+it again after.
 
 ## Sharing VMs with other sessions
 

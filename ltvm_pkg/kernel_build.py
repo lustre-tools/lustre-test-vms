@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from . import build_budget, kernel_store
+from . import build_budget, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .cross_compile import host_podman_platform
 from .lustre_build import elf_build_id
@@ -934,7 +934,7 @@ def _ensure_container_image(
     ]
     superseded = Superseded()
     superseded.note(base_tag)
-    subprocess.run(cmd, check=True)
+    podman_store.build(subprocess.run, cmd, check=True)
 
     if variant == DEFAULT_VARIANT:
         superseded.drop()
@@ -980,7 +980,7 @@ def _ensure_container_image(
     v_cmd += ["--build-arg", f"MOFED_ARCH={target_config.arch}"]
     v_cmd += ["-f", str(overlay), str(TARGETS_DIR)]
     superseded.note(variant_tag)
-    subprocess.run(v_cmd, check=True)
+    podman_store.build(subprocess.run, v_cmd, check=True)
     superseded.drop()
 
     return variant_tag

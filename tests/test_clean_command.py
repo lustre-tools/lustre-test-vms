@@ -539,6 +539,58 @@ class TestPodmanImages:
         for tag in ("ltvm-image-rocky9-final", "ltvm-build-rocky9-mofed"):
             assert f"{tag}: podman rmi refused" in err
 
+    @pytest.mark.parametrize("apply", [False, True])
+    def test_waits_for_no_build(
+        self,
+        tmp_targets: Path,
+        apply: bool,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import podman_store
+
+        with (
+            patch("ltvm_pkg.podman_gc.dead_tags", return_value=self._dead()),
+            patch(
+                "ltvm_pkg.cli.clean.shutil.which", return_value="/bin/podman"
+            ),
+            patch("ltvm_pkg.podman_gc.remove_tag") as rmi,
+            podman_store.building(),
+        ):
+            rc = _run_prune(tmp_targets, apply=apply)
+        assert (rc != EXIT_OK) is apply
+        rmi.assert_not_called()
+        said = f"ltvm-image-rocky9-final: {podman_store.BUSY}"
+        assert (said in capsys.readouterr().err) is apply
+
+    def test_a_build_can_start_between_two_images(
+        self, tmp_targets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The lock is let go after each."""
+        from ltvm_pkg import podman_store
+
+        takes: list[str] = []
+        real = podman_store.removing
+
+        def removing() -> object:
+            takes.append("lock")
+            return real()
+
+        def rmi(tag: str) -> bool:
+            takes.append(tag)
+            return True
+
+        dead = self._dead()
+        with (
+            patch("ltvm_pkg.podman_gc.dead_tags", return_value=dead * 2),
+            patch(
+                "ltvm_pkg.cli.clean.shutil.which", return_value="/bin/podman"
+            ),
+            patch("ltvm_pkg.podman_gc.remove_tag", rmi),
+            patch("ltvm_pkg.podman_store.removing", removing),
+        ):
+            _run_prune(tmp_targets, apply=True)
+        assert takes == [x for t, _why in dead * 2 for x in ("lock", t.tag)]
+
     def test_one_target_leaves_podman_alone(
         self, tmp_targets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
