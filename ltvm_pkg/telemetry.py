@@ -53,6 +53,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,17 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# What a person may write for "off", in the environment or by hand in
+# config.json.
+_OFF_WORDS = ("", "0", "no", "n", "false", "off", "disabled", "never")
+
+
+def _says_off(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in _OFF_WORDS
+    return not value
+
+
 def _load_config() -> dict[str, Any]:
     """The telemetry block of ltvm's config, with defaults filled in."""
     out: dict[str, Any] = {
@@ -175,6 +187,9 @@ def _load_config() -> dict[str, Any]:
     block = data.get("telemetry") if isinstance(data, dict) else None
     if isinstance(block, dict):
         out.update(block)
+        out["enabled"] = not _says_off(out["enabled"])
+    elif block is not None:
+        out["enabled"] = not _says_off(block)
     return out
 
 
@@ -262,27 +277,36 @@ def _site_disabled() -> bool:
 
     The site file can only ever disable.  It exists so an admin can
     opt a shared lab out in one place, and an opt-out a user could
-    silently undo would not be one.
+    silently undo would not be one.  A file that cannot be read or
+    parsed may hold an opt-out, so it counts as one.
     """
     site = _site_config()
-    if not site.is_file():
-        return False
     parser = configparser.ConfigParser()
     try:
-        parser.read(site)
-        return not parser.getboolean("telemetry", "enabled", fallback=True)
+        if not stat.S_ISREG(site.stat().st_mode):
+            return False
+        # Not parser.read(), which skips a file it cannot open.
+        parser.read_string(site.read_text())
+        return not all(
+            parser.getboolean(name, "enabled", fallback=True)
+            for name in parser.sections()
+            if name.lower() == "telemetry"
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        # A link to nothing may be to a file system not mounted yet.
+        return site.is_symlink()
     except (configparser.Error, ValueError, OSError) as e:
-        log.debug("ignoring unreadable %s: %s", site, e)
-        return False
+        log.debug("telemetry off: cannot read %s: %s", site, e)
+        return True
 
 
 def _site_settings() -> dict[str, str]:
     """The [telemetry] section of /etc/ltvm.conf, or nothing."""
     site = _site_config()
-    if not site.is_file():
-        return {}
     parser = configparser.ConfigParser()
     try:
+        if not site.is_file():
+            return {}
         parser.read(site)
         if not parser.has_section("telemetry"):
             return {}
@@ -325,9 +349,14 @@ def _site_state_dir() -> Path | None:
     return Path(raw)
 
 
+def _env_disabled() -> bool:
+    value = os.environ.get("LTVM_TELEMETRY", "").strip()
+    return bool(value) and _says_off(value)
+
+
 def is_enabled() -> bool:
     """Whether telemetry may run at all, cheapest check first."""
-    if os.environ.get("LTVM_TELEMETRY", "").strip() in ("0", "no", "false"):
+    if _env_disabled():
         return False
     if _site_disabled():
         return False
@@ -861,7 +890,7 @@ def status() -> dict[str, Any]:
     cfg = _load_config()
     state = _load_state()
     reason = None
-    if os.environ.get("LTVM_TELEMETRY", "").strip() in ("0", "no", "false"):
+    if _env_disabled():
         reason = "LTVM_TELEMETRY in the environment"
     elif _site_disabled():
         reason = f"{_site_config()} (site-wide)"

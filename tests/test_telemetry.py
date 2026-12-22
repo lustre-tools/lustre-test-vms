@@ -46,9 +46,21 @@ def test_enabled_by_default(_home: Path) -> None:
 def test_env_kill_switch(_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import ltvm_pkg.telemetry as t
 
-    for value in ("0", "no", "false"):
+    for value in (
+        "0",
+        "no",
+        "false",
+        "off",
+        "OFF",
+        "No",
+        "False",
+        "n",
+        "Disabled",
+        "never",
+    ):
         monkeypatch.setenv("LTVM_TELEMETRY", value)
         assert t.is_enabled() is False, value
+        assert "LTVM_TELEMETRY" in (t.status()["disabled_by"] or ""), value
 
 
 def test_user_opt_out(_home: Path) -> None:
@@ -77,12 +89,96 @@ def test_site_opt_out_beats_the_user(_home: Path) -> None:
     assert "site-wide" in (t.status()["disabled_by"] or "")
 
 
-def test_unreadable_site_config_is_ignored(_home: Path) -> None:
-    """A broken /etc/ltvm.conf must not be a broken ltvm."""
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"this is not ini [[[\n",
+        b"[memory]\na = 1\na = 2\n[telemetry]\nenabled = false\n",
+        b"# caf\xe9\n[telemetry]\nenabled = false\n",
+        b"[telemetry]\nenabled = flase\n",
+    ],
+)
+def test_site_config_that_cannot_be_parsed_disables(
+    _home: Path, text: bytes
+) -> None:
+    """It may hold an opt-out, so it counts as one and nothing raises."""
     import ltvm_pkg.telemetry as t
 
-    t._site_config().write_text("this is not ini [[[\n")
+    t._site_config().write_bytes(text)
+    assert t.is_enabled() is False
+
+
+def test_site_config_that_is_a_dangling_link_disables(_home: Path) -> None:
+    """Its file system may not be mounted."""
+    import ltvm_pkg.telemetry as t
+
+    t._site_config().symlink_to(_home / "not-mounted" / "ltvm.conf")
+    assert t.is_enabled() is False
+
+
+def test_no_site_config_is_not_an_opt_out(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    monkeypatch.setenv("LTVM_SITE_CONFIG", "/dev/null")
     assert t.is_enabled() is True
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(_home / "no" / "ltvm.conf"))
+    assert t.is_enabled() is True
+
+
+def test_site_config_section_in_capitals_disables(_home: Path) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._site_config().write_text("[Telemetry]\nenabled = false\n")
+    assert t.is_enabled() is False
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches every directory")
+def test_site_config_in_an_unsearchable_directory_disables(
+    _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    closed = _home / "closed"
+    closed.mkdir()
+    monkeypatch.setenv("LTVM_SITE_CONFIG", str(closed / "ltvm.conf"))
+    closed.chmod(0)
+    try:
+        assert t.status()["enabled"] is False
+    finally:
+        closed.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("block", "want"),
+    [
+        ({"enabled": "false"}, False),
+        ({"enabled": "Off"}, False),
+        ({"enabled": "true"}, True),
+        (False, False),
+        ("off", False),
+        (True, True),
+        (None, True),
+    ],
+)
+def test_a_hand_edited_user_config(
+    _home: Path, block: object, want: bool
+) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._config_dir().mkdir(parents=True)
+    t._config_file().write_text(json.dumps({"telemetry": block}))
+    assert t.is_enabled() is want
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_site_config_that_cannot_be_opened_disables(_home: Path) -> None:
+    import ltvm_pkg.telemetry as t
+
+    t._site_config().write_text("[telemetry]\nenabled = false\n")
+    t._site_config().chmod(0)
+    assert t.is_enabled() is False
 
 
 # ---------------------------------------------------------------------------
