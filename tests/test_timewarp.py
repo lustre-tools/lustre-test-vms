@@ -328,6 +328,82 @@ def test_launch_and_interrupt(
         assert argv[auster - 1] == "bash" and argv[auster + 1] == "-k"
 
 
+def test_forked_worker_starts_the_clock_on_the_inherited_mount(
+    vm_target: suite_run.SuiteTarget,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ssh = FakeGuest()
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
+    ko = tmp_path / "ltvm_timewarp.ko"
+    ko.write_bytes(b"module")
+    monkeypatch.setattr(timewarp, "check_guest", lambda vm: None)
+    monkeypatch.setattr(timewarp, "build", lambda vm: ko)
+    exports = "export MOUNT=/mnt/lustre\n"
+    suite_run.start(
+        vm_target, "r-timewarp", "sanity", timewarp=True, fork_mount=exports
+    )
+    data = ssh.calls[-1][2]
+    assert data
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(data))) as tar:
+        script = tar.extractfile("run.sh")
+        assert script
+        text = script.read().decode()
+    assert "VM disk configuration" not in text
+    assert "llmountcleanup" not in text
+    assert (
+        text.index("flock -n")
+        < text.index("--reset --keep-active")
+        < text.index(exports.strip())
+        < text.index("guest.py --budget")
+    )
+
+
+def test_queue_forks_with_the_clock_and_keeps_templates_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = _tree(tmp_path, {"sanity.sh": "test_1() {\n\ttrue\n}\n"})
+    monkeypatch.setattr(suite_queue.suite_fork, "host_problem", lambda: None)
+    monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
+    artifact = tmp_path / "kernel"
+    artifact.touch()
+    monkeypatch.setattr(
+        suite_queue.suite_fork,
+        "resolve_os_artifacts",
+        lambda *a, **kw: SimpleNamespace(
+            image=artifact, kernel=artifact, arch="x86_64"
+        ),
+    )
+    monkeypatch.setattr(
+        suite_queue.suite_fork, "qemu_binary_for_arch", lambda a: str(artifact)
+    )
+    keys = {}
+    for clock in ("ordinary", "timewarp"):
+        cfg = {
+            "fork": True,
+            "timewarp": clock == "timewarp",
+            "prefix": "tt",
+            "lustre_tree": str(tree),
+            "mem": 2048,
+            "vcpus": 4,
+            "mdt_disks": 1,
+            "ost_disks": 2,
+        }
+        job = _job("sanity", ["1"], 5)
+        assert suite_queue.plan_forks([job], cfg) is None
+        assert job["fork_group"]
+        suite_queue.plan_timewarp(cfg, [job])
+        q = suite_queue.Queue(
+            tmp_path,
+            {"config": cfg, "jobs": [job], "vms": []},
+            suite_queue.Ops(cfg, tmp_path),
+        )
+        keys[clock] = q._template_inputs(job)
+    assert "--timewarp" in keys["timewarp"]["create"]
+    keys["timewarp"]["create"].remove("--timewarp")
+    assert keys["timewarp"] == keys["ordinary"]
+
+
 def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
     parser = ltvm.build_parser()
@@ -565,8 +641,9 @@ def test_mixed_queue_summary_and_learning(
     assert learn.call_args.args[0] == tmp_path / ordinary["attempts"][0]["dir"]
 
 
+@pytest.mark.parametrize("forked", [False, True])
 def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forked: bool
 ) -> None:
     job = _job("sanity", ["1"], 160)
     job.update(setup=60, weights={"1": 100})
@@ -599,13 +676,16 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
                 )
             )
         )
-        tick += 160.0
+        tick += 107.0 if forked else 160.0
         return True
 
     monkeypatch.setattr(suite_queue, "now", lambda: tick)
     monkeypatch.setattr(ops, "collect", copy)
     record = Mock(side_effect=TypeError("invalid timing history"))
     monkeypatch.setattr(q.timing, "record_timewarp_rate", record)
+    if forked:
+        rec = q.vm_record("tt-q1", 1, "single")
+        rec.update(fork_key="key", fork_startup_s=5.0, fork_mount="")
     assert q.launch("tt-q1", job) is None
     assert q.follow("tt-q1", job).verdict == "done"
     assert job["state"] == "done" and len(job["attempts"]) == 1

@@ -1020,8 +1020,9 @@ under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
 create`) is refused, or under `--wait` waited on, while the filesystem
 for its overlay or its data disks (`--disk-dir`) would keep less than
 the floor free once it has grown: 3 GiB of root overlay and half its
-data disks (`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`;
-a failover partner counts no data disks).  The floor is `--disk-floor
+data disks, or all of them with `--disk-prealloc`
+(`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`; a failover
+partner counts no data disks).  The floor is `--disk-floor
 SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
 /etc/ltvm.conf, else 15G.  It runs after the dry run and before
 anything is written, and the time it waits comes off the memory
@@ -2487,7 +2488,9 @@ ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
 `--fork` is accepted for compatibility. Resume uses the saved
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
-pending jobs.
+pending jobs. Timewarp jobs fork as well: the template is mounted in
+ordinary time and each worker loads its own clock module. The create
+options in the template key keep timewarp and ordinary templates apart.
 
 Only a job's VMs decide whether it can fork (`suite_fork.job_problem`),
 never its suite: in an ordinary run auster also mounts Lustre before

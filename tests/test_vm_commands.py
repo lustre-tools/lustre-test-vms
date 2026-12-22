@@ -637,6 +637,21 @@ class TestCmdDestroy:
         mock_kill.assert_not_called()
         assert "destroy: ghost not found" in capsys.readouterr().out
 
+    def test_destroy_missing_leaves_a_running_vm_its_name(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """One of that name runs from another VM directory."""
+        with (
+            patch.object(
+                vm_commands.bridge_addresses,
+                "running_nics",
+                return_value={"tap-x": "ghost"},
+            ),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg,
+        ):
+            vm_commands.cmd_destroy(argparse.Namespace(names=["ghost"]))
+        mock_unreg.assert_not_called()
+
     def test_destroy_live_vm_kills_and_unregisters(
         self,
         tmp_vmdir: Path,
@@ -649,7 +664,7 @@ class TestCmdDestroy:
         ):
             vm_commands.cmd_destroy(args)
         mock_kill.assert_called_once()
-        mock_unreg.assert_called_once_with("live")
+        mock_unreg.assert_called_once_with("live", vm.ip)
         assert not vm.info_path.exists()
         assert not vm.overlay_path.exists()
 
@@ -693,10 +708,12 @@ class TestOrphanClusterRecord:
         assert other.path.exists()
 
     @staticmethod
-    def _create(name: str, sockets: Path) -> None:
+    def _create(name: str, sockets: Path, dry_run: bool = False) -> None:
         # The same node twice dies right after the existing-record check.
         args = argparse.Namespace(
-            name=name, nodes=["client:co9-x", "client:co9-x"]
+            name=name,
+            nodes=["client:co9-x", "client:co9-x"],
+            dry_run=dry_run,
         )
         with (
             patch("ltvm_pkg.vm_cluster.SOCKETS", sockets),
@@ -713,6 +730,14 @@ class TestOrphanClusterRecord:
         captured = capsys.readouterr()
         assert "removed stale cluster record co9" in captured.out
         assert "listed more than once" in captured.err
+
+    def test_a_dry_run_keeps_an_orphan_record(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._record("co9", ["co9-gone"])
+        self._create("co9", cluster.path.parent, dry_run=True)
+        assert cluster.path.exists()
+        assert "removed" not in capsys.readouterr().out
 
     def test_create_refuses_a_live_cluster(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]

@@ -7,6 +7,7 @@ Lustre onto that machine's own root filesystem.
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -1802,3 +1803,38 @@ def _image():
         os_family="rhel",
         source="stamp",
     )
+
+
+@pytest.mark.parametrize("status", ["refuse", "error"])
+def test_a_refused_tree_is_json_under_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+) -> None:
+    from ltvm_pkg import cli as cli_mod
+    from ltvm_pkg import target_config
+    from ltvm_pkg.cli import build as build_mod
+    from ltvm_pkg.cli import make as mk
+    from ltvm_pkg.lustre_compat import ValidationResult
+
+    tc = MagicMock()
+    tc.kernel_output_dir.return_value = tmp_path
+    (tmp_path / "build-tree").mkdir()
+    monkeypatch.setattr(target_config, "TargetConfig", lambda *a, **kw: tc)
+    monkeypatch.setattr(build_mod, "_preflight_podman", lambda *a, **kw: None)
+    monkeypatch.setattr(build_mod, "_preflight_container", lambda *a: None)
+    result = ValidationResult(
+        status=status,
+        mode=None,
+        kernel_version=None,
+        matched_in=None,
+        message="no such series",
+    )
+    monkeypatch.setattr(cli_mod, "validate_target", lambda *a, **kw: result)
+    with pytest.raises(SystemExit) as exc:
+        mk._build_lustre_locally(
+            argparse.Namespace(), MagicMock(), tmp_path, use_json=True
+        )
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "no such series"

@@ -33,9 +33,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster
+from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_state import (
+    EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
@@ -1330,6 +1331,10 @@ class TestCmdClusterDestroyBehavior:
         assert not (tmp_sockets / "co1.cluster").exists()
 
 
+# TestCmdClusterLlmountBehavior stubs it; keep the real one.
+_REAL_READ_KEPT_BLOCKS = deploy.read_kept_blocks
+
+
 class TestCmdClusterLlmountBehavior:
     """llmount runs from the first client, and only on a running cluster."""
 
@@ -1413,6 +1418,26 @@ class TestCmdClusterLlmountBehavior:
                 vm_cluster.cmd_cluster_llmount(self._ns())
         assert exc.value.code == EXIT_ERROR
         assert self.kept.call_args.args[0] == "10.0.0.12"
+        assert not self.run.called
+
+    def test_an_unreachable_node_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """It was said to have no cluster configuration, with advice to
+        deploy again."""
+        self.kept.side_effect = _REAL_READ_KEPT_BLOCKS
+        refused = "ssh: connect to host 10.0.0.12 port 22: No route to host"
+        r = subprocess.CompletedProcess([], 255, "", refused)
+        with (
+            patch.object(vm_cluster, "_node_state", return_value="up"),
+            patch.object(deploy, "run_ssh", return_value=r),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_cluster.cmd_cluster_llmount(self._ns())
+        assert exc.value.code == EXIT_UNREACHABLE
+        err = capsys.readouterr().err
+        assert "co1-cli" in err and refused in err
+        assert "no cluster configuration" not in err
         assert not self.run.called
 
     def test_cleanup_needs_no_cluster_block(self) -> None:

@@ -4006,7 +4006,10 @@ def _record_host_setup() -> None:
     they were.  A failure costs a stale-host notice, not the install.
     """
     from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg.cli.setup import _bake_build_info
 
+    # A failed update left the old version there.
+    _bake_build_info(REPO_ROOT)
     try:
         hsv.write_record()
     except Exception as e:  # noqa: BLE001
@@ -4091,7 +4094,9 @@ def run_setup(
 
     from ltvm_pkg import host_cpufreq, site_config
 
-    if host_cpufreq.wanted():
+    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
+        log.info("cpufreq governor: left as is (%s)", why)
+    elif host_cpufreq.wanted():
         ok, done = host_cpufreq.apply()
         if ok:
             log.info(
@@ -4104,7 +4109,9 @@ def run_setup(
 
     from ltvm_pkg import host_ksm
 
-    if host_ksm.wanted():
+    if host_ksm.wanted() and (why := host_ksm.left_alone()):
+        log.info("KSM: left as is (%s)", why)
+    elif host_ksm.wanted():
         ok, done = host_ksm.apply()
         if ok:
             log.info(

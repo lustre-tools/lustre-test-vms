@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_ksm
+from ltvm_pkg import host_cpufreq, host_ksm, host_setup
+from tests.test_host_cpufreq import _install
 
 GIB_KB = 1024 * 1024
 
@@ -310,7 +311,6 @@ def test_leave_turns_issues_into_notes(ksm: Path, site: Path) -> None:
     assert issues == [] and failures == 0
     assert len(notes) == 1 and "[host] ksm = leave" in notes[0]
     assert _value(ksm, "run") == "0"
-    assert not host_ksm.wanted()
     (ksm / "run").write_text("1\n")
     issues, notes, _ = host_ksm.doctor_report(fix=True)
     assert issues == [] and len(notes) == 3
@@ -359,10 +359,36 @@ def test_a_failed_sudo_write_is_reported(advisor: Path, root: None) -> None:
     assert str(host_ksm.TMPFILES) in why and "sudo install" in why
 
 
-def test_a_non_utf8_site_config_does_not_raise(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+BROKEN = [b"[host]\nksm = leave\n# caf\xe9\n", b"ksm = leave\n"]
+
+
+@pytest.mark.parametrize("conf", BROKEN)
+def test_fix_changes_nothing_when_the_site_config_does_not_parse(
+    ksm: Path, site: Path, root: None, conf: bytes
 ) -> None:
-    conf = tmp_path / "ltvm.conf"
-    conf.write_bytes(b"[host]\n# caf\xe9\n")
-    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
-    assert host_ksm.left_alone() is False
+    """It may hold the ``ksm = leave`` that cannot be read."""
+    site.write_bytes(conf)
+    issues, notes, failures = host_ksm.doctor_report(fix=True)
+    assert issues == [] and failures == 0
+    assert "left as is" in notes[0] and f"{site} does not parse" in notes[0]
+    assert _value(ksm, "run") == "0"
+    assert not host_ksm.TMPFILES.exists()
+
+
+@pytest.mark.parametrize("conf", BROKEN)
+def test_install_changes_nothing_when_the_site_config_does_not_parse(
+    ksm: Path,
+    site: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conf: bytes,
+) -> None:
+    site.write_bytes(conf)
+    monkeypatch.setattr(host_cpufreq, "SYSFS_CPU", tmp_path / "no-cpus")
+    log = MagicMock()
+    monkeypatch.setattr(host_setup, "log", log)
+    _install(monkeypatch, tmp_path)
+    assert _value(ksm, "run") == "0"
+    assert not host_ksm.TMPFILES.exists()
+    said = " ".join(c.args[0] % c.args[1:] for c in log.info.mock_calls)
+    assert f"KSM: left as is ({site} does not parse" in said

@@ -283,14 +283,10 @@ MOUNT_EXPORTS = "/run/ltvm-mount-exports"
 # left (export_dm_dev): each ldiskfs target's device is the dm-flakey
 # mapper it is mounted through, not the raw disk, which tests that read
 # the device behind Lustre's back need (sanity 39r).
-REUSE_CHECK = (
-    r"""
+REUSE_CHECK = r"""
 . ./test-framework.sh
 init_test_env >&2
 is_mounted $MOUNT || { echo "$MOUNT is not mounted" >&2; exit 1; }
-"""
-    + f'[[ -r {MOUNT_EXPORTS} ]] || {{ echo "no {MOUNT_EXPORTS}" >&2; exit 1; }}'
-    + r"""
 $LFS check servers >&2 || exit 1
 # start() names the raw device as a combined MGS's failover device
 combined_mgs_mds && mgs= || mgs=mgs
@@ -307,7 +303,6 @@ for facet in $(get_facets MDS OST | tr , ' ') $mgs; do
 done
 exit 0
 """
-)
 
 
 # Sourced by the run's copy of auster around setup_if_needed.  Setup
@@ -516,13 +511,16 @@ def run_script(
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
     if fork_mount is not None:
         lines += [
-            f"printf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            f"\tprintf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
         ]
     elif reuse:
         lines += [
-            " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            "\t"
+            + " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
@@ -1619,6 +1617,11 @@ def _ensure_layout(
         f"grep -qF {shlex.quote(CLUSTER_BLOCK_BEGIN)} {cfg}",
         timeout=30,
     )
+    if r.returncode == 255:
+        die(
+            f"{t.exec_node} is unreachable: {r.stderr.strip()}",
+            EXIT_UNREACHABLE,
+        )
     if r.returncode != 0:
         die(
             f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
@@ -1711,13 +1714,14 @@ def start(
     if timewarp:
         boots = boot_ids(t.nodes, before=active_run_check())
     layout = ""
-    if timewarp:
+    # A fork inherits the layout its template mounted.
+    if timewarp and fork_mount is None:
         from .deploy import test_disks_script
 
         layout = test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
-    elif fork_mount is None:
+    elif not timewarp and fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets

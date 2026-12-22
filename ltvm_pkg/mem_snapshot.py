@@ -123,12 +123,13 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
 def effective_of(vm: VMInfo) -> dict[str, Any]:
     """What the host's settings, not the .info, put on the QEMU command
     line in ways a migration stream depends on."""
-    from . import page_reporting
+    from . import host_dump, page_reporting
     from .qemu_run import bound_node, machine_for
 
     out = {
         "machine": machine_for(vm),
         "page_reporting": page_reporting.wanted(vm),
+        "kdump": host_dump.kdump_wanted(vm),
     }
     if vm.host_node >= 0:
         # QEMU names the RAM differently when it binds it to a node.
@@ -321,12 +322,15 @@ def _put_back(copy: Path, disk: Path, *, sparse: bool) -> None:
     except FileNotFoundError:
         st = None
     tmp.unlink(missing_ok=True)
-    _copy(copy, tmp, sparse=sparse)
-    if st is not None:
-        os.chmod(tmp, st.st_mode & 0o7777)
-        if os.geteuid() == 0:
-            os.chown(tmp, st.st_uid, st.st_gid)
-    os.replace(tmp, disk)
+    try:
+        _copy(copy, tmp, sparse=sparse)
+        if st is not None:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            if os.geteuid() == 0:
+                os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, disk)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _qemu_img(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -472,11 +476,24 @@ def _qemu_problem(built: str, running: str, vms: list[VMInfo]) -> str | None:
     return None
 
 
-def _version_problems(vms: list[VMInfo]) -> list[str]:
+def _version_problems(
+    vms: list[VMInfo],
+    effective: dict[str, dict[str, Any]],
+    builds: dict[str, str] | None = None,
+) -> list[str]:
     """A node whose own QEMU saves what the installed one cannot load:
     refuse it now rather than at the restore."""
+    from . import host_dump
+
     out = []
+    if builds is None:
+        builds = _qemu_builds(vms)
     for vm in vms:
+        if host_dump.booted_with(vm) == effective[vm.name]["kdump"]:
+            out.append(
+                f"{vm.name}: crash policy changed since QEMU started; stop "
+                f"and start it first"
+            )
         if vm.machine and not _runs_recorded_machine(vm):
             out.append(
                 f"{vm.name}: its QEMU was not started with machine type "
@@ -484,7 +501,7 @@ def _version_problems(vms: list[VMInfo]) -> list[str]:
                 f"it first"
             )
             continue
-        installed = _version(qemu_build(vm.arch))
+        installed = _version(builds[vm.arch])
         if not installed:
             continue
         try:
@@ -584,11 +601,25 @@ def create(
     space = _space_problem(kind, name, vms, floor)
     if space:
         raise SnapshotError(space)
-    versions = _version_problems(vms)
-    if versions:
-        raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
     with _locked(vms):
-        return _create(kind, name, vms, tag, final, cluster, log)
+        if final.exists():
+            raise SnapshotError(f"snapshot {tag!r} of {name} already exists")
+        effective = {vm.name: effective_of(vm) for vm in vms}
+        builds = _qemu_builds(vms)
+        versions = _version_problems(vms, effective, builds)
+        if versions:
+            raise SnapshotError("cannot snapshot:\n" + "\n".join(versions))
+        return _create(
+            kind,
+            name,
+            vms,
+            tag,
+            final,
+            cluster,
+            log,
+            effective,
+            builds,
+        )
 
 
 def _create(
@@ -599,6 +630,8 @@ def _create(
     final: Path,
     cluster: ClusterInfo | None,
     log: Callable[[str], None],
+    effective: dict[str, dict[str, Any]],
+    builds: dict[str, str],
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
     # a tag, and the qcow2 holds both.
@@ -620,13 +653,16 @@ def _create(
     timings: dict[str, float] = {}
 
     t0 = time.monotonic()
+    needs_resume = True
+    stuck: qmp.SnapshotQmpError | None = None
     try:
-        qmp.pause_all(vms)
-    except qmp.SnapshotQmpError as e:
-        shutil.rmtree(work, ignore_errors=True)
-        raise SnapshotError(f"could not pause every node:\n{e}") from e
-    paused = time.monotonic()
-    try:
+        try:
+            qmp.pause_all(vms)
+        except qmp.SnapshotQmpError as e:
+            needs_resume = False  # pause_all has resumed them
+            raise SnapshotError(f"could not pause every node:\n{e}") from e
+        paused = time.monotonic()
+
         errors = _parallel(vms, lambda vm: _root_create(vm, root_id, rooted))
         if errors:
             raise SnapshotError("; ".join(errors))
@@ -641,9 +677,19 @@ def _create(
         t_ram = time.monotonic()
         sizes = qmp.save_all(vms, ram, mapped_ram=mapped, timeout=SAVE_TIMEOUT)
         timings["ram_s"] = round(time.monotonic() - t_ram, 2)
+        timings["paused_s"] = round(time.monotonic() - paused, 2)
+
+        # Publish a complete snapshot even if a node will not resume.
+        try:
+            qmp.resume_all(vms)
+        except qmp.SnapshotQmpError as e:
+            stuck = e
+        else:
+            needs_resume = False
     except BaseException as e:
         # Interrupted too: never leave the guests paused.
-        _resume_after_failure(vms)
+        if needs_resume:
+            _resume_after_failure(vms)
         for vm in rooted:
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
@@ -651,14 +697,6 @@ def _create(
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
             raise SnapshotError(f"snapshot failed: {e}") from e
         raise
-    timings["paused_s"] = round(time.monotonic() - paused, 2)
-    # A node that will not resume does not spoil a complete snapshot:
-    # publish it, then report the node.
-    stuck: qmp.SnapshotQmpError | None = None
-    try:
-        qmp.resume_all(vms)
-    except qmp.SnapshotQmpError as e:
-        stuck = e
     timings["total_s"] = round(time.monotonic() - t0, 2)
 
     manifest: dict[str, Any] = {
@@ -668,7 +706,7 @@ def _create(
         "tag": tag,
         "created": int(time.time()),
         "mapped_ram": mapped,
-        "qemu": _qemu_builds(vms),
+        "qemu": builds,
         "root_id": root_id,
         "root_snapshot": qmp.root_snapshot_name(root_id),
         "nodes": {
@@ -676,7 +714,7 @@ def _create(
                 "ram": ram[vm.name].name,
                 "ram_bytes": sizes.get(vm.name, 0),
                 "config": config_of(vm),
-                "effective": effective_of(vm),
+                "effective": effective[vm.name],
                 "deploy": {k: getattr(vm, k) for k in _DEPLOY},
             }
             for vm in vms
@@ -810,8 +848,9 @@ def restore_problems(
             continue
         for change in config_changes(node["config"], vm):
             out.append(f"{vm.name}: {change}")
+        effective = effective_of(vm)
         for key, was in (node.get("effective") or {}).items():
-            here = effective_of(vm).get(key)
+            here = effective.get(key)
             if here != was:
                 out.append(
                     f"{vm.name}: {key} is {here!r} on this host now, "

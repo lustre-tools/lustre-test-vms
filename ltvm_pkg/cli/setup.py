@@ -512,7 +512,7 @@ def _current_version(refresh: bool = False) -> str:
 
 
 def _bake_build_info(repo: Path) -> None:
-    """Write *repo*'s HEAD into _build_info.py after a pull.
+    """Write *repo*'s HEAD into _build_info.py after a pull or install.
 
     The new version then takes effect immediately, even if the
     post-commit hook isn't installed.
@@ -532,7 +532,7 @@ def _bake_build_info(repo: Path) -> None:
             build_info = repo / "ltvm_pkg" / "_build_info.py"
             build_info.write_text(
                 version_info.build_info_text(
-                    "ltvm update",
+                    "ltvm install or update",
                     new_hash,
                     version_info.version_from(new_hash, desc or ""),
                 )
@@ -618,6 +618,12 @@ def cmd_update(args: argparse.Namespace) -> int:
     except subprocess.CalledProcessError as e:
         return _error(f"git fetch failed: {e.stderr.strip() or e}", use_json)
 
+    # The version to go back to when install fails.
+    build_info = repo / "ltvm_pkg" / "_build_info.py"
+    if not build_info.exists():
+        _bake_build_info(repo)
+    baked = build_info.read_text() if build_info.exists() else None
+
     try:
         pull = _cli._git(repo, "pull", "--ff-only")
     except subprocess.CalledProcessError as e:
@@ -664,10 +670,17 @@ def cmd_update(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     elif result["changed"] or host_setup_version.is_stale():
-        # Under --json, install's chatter goes to stderr.
-        ok = update_check.run_install(
-            repo, stdout=sys.stderr if use_json else None
-        )
+        ok = False
+        try:
+            # Under --json, install's chatter goes to stderr.
+            ok = update_check.run_install(
+                repo, stdout=sys.stderr if use_json else None
+            )
+        finally:
+            # With the new version baked, the next update would find
+            # nothing changed and not run install again.
+            if not ok and baked is not None:
+                build_info.write_text(baked)
         result["install"] = "ran" if ok else "failed"
     else:
         result["install"] = "not needed"

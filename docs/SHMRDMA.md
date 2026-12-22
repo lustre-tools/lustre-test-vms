@@ -133,8 +133,9 @@ ltvm vm link co1-d eth2 up
   mainline. A kernel with virtiofs built in (Debian's) binds the device
   first, which the softdep cannot prevent, so the boot hook moves it
   to shmrdma. Where the module does not build, the image build warns
-  and goes on, and `create --shmrdma` refuses that image. Fetched
-  images predate it: rebuild with `ltvm build image <target>`.  An
+  and goes on, and `create --shmrdma` refuses that image. An image
+  built or released before the module has none: fetch a newer one, or
+  rebuild it with `ltvm build image <target>`.  An
   image cross-built for another arch (`--arch aarch64` on an x86_64
   host) has it too: the module is cross-compiled in the host-arch build
   container, as Lustre is. One cross-built by an older ltvm does not,
@@ -281,13 +282,13 @@ command; they never build anything themselves.
 | requirement | needed by | fixed by `doctor --fix` |
 |---|---|---|
 | a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc |
-| QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm setup --qemu --force`; macOS: installs ltvm's QEMU |
+| QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm install --qemu --force`; macOS: installs ltvm's QEMU |
 | QEMU with memory-backend-memfd (memory-backend-shm on macOS) | shmrdma, shmnet | as above |
 | QEMU with the vhost-user netdev | shmnet | as above |
 | a private runtime directory for the daemon | shmrdma, shmnet | creates it |
 | taskset (Linux) | --host-node | installs util-linux |
 | QEMU with libnuma, or numactl (Linux; optional: pinned vCPUs place most memory anyway) | --host-node | installs numactl |
-| TARGET's image built with the guest module (a fetched one is not) | shmrdma | `ltvm build image --force` |
+| TARGET's image built with the guest module (an old one may not be) | shmrdma | `ltvm build image --force` |
 | TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image |
 
 `ltvm install` installs gcc and numactl with its other prerequisites.
@@ -298,9 +299,9 @@ The daemon's node list (`[shmrdma] nodes`), when set, is checked too.
 Homebrew's QEMU has no vhost-user, so ltvm publishes its own
 qemu-system-aarch64 for Apple Silicon (GitHub release
 `qemu-macos-<version>`, built by `shmrdma/macos/build-qemu.sh`, which
-lists the configure flags and the one QEMU patch).  `ltvm install` and
+lists the configure flags and the two QEMU patches).  `ltvm install` and
 `ltvm doctor --fix --shmrdma` download it, check it against the sha256
-pinned beside `QEMU_MACOS_VERSION` in `ltvm_pkg/host_setup.py`, unpack it
+pinned in `ltvm_pkg/host_setup.py` (`_QEMU_MACOS_SHA256`), unpack it
 under `/opt/qemu/macos-<version>` and point
 `/opt/qemu/bin/qemu-system-aarch64` at it; Homebrew's QEMU stays for
 x86_64 guests and `qemu-img`.  It carries the few Homebrew libraries

@@ -133,6 +133,7 @@ def _build_lustre_locally(
             force=getattr(args, "force_compat", False),
             kernel_build_tree=build_tree,
             kernel=image.kernel,
+            use_json=use_json,
         )
 
         enable_server = tc.lustre_mode != LustreMode.CLIENT

@@ -1018,6 +1018,21 @@ class TestArgs:
             with pytest.raises(SystemExit):
                 bi.config_from_args(_args(tmp_path, r, **kw))
 
+    @pytest.mark.parametrize("size", ["3000", "10M", "200G", "1T", "big"])
+    def test_disk_size_is_checked_up_front(
+        self,
+        tmp_path: Path,
+        repo: Any,
+        capsys: pytest.CaptureFixture[str],
+        size: str,
+    ) -> None:
+        """create would refuse it, once the first build is done."""
+        r, _ = repo
+        with pytest.raises(SystemExit):
+            bi.config_from_args(_args(tmp_path, r, disk_size=size))
+        assert "--disk-size" in capsys.readouterr().err
+        assert bi.config_from_args(_args(tmp_path, r, disk_size="3g"))
+
     def test_judge_may_name_part_of_a_span(
         self, tmp_path: Path, repo: Any
     ) -> None:

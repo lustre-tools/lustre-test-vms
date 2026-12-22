@@ -272,8 +272,18 @@ class TestRunScript:
         ]
 
     def test_a_mount_without_its_exports_is_not_reused(self) -> None:
-        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", reuse=True)
-        assert f"[[ -r {suite_run.MOUNT_EXPORTS} ]]" in s
+        need = f"[[ -r {suite_run.MOUNT_EXPORTS} ]] &&\n"
+        for fork_mount in (None, "export mds1_dev=x\n"):
+            assert need in suite_run.run_script(
+                RID,
+                "/usr/lib64/lustre",
+                "sanity",
+                reuse=True,
+                fork_mount=fork_mount,
+            )
+        # It is made only where the suite runs, and a fork checks the
+        # mount on every client.
+        assert suite_run.MOUNT_EXPORTS not in suite_run.REUSE_CHECK
 
     def test_fork_reuses_the_checked_mount(self) -> None:
         exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
@@ -411,7 +421,9 @@ class TestRunScript:
         assert check < cleanup < auster
         assert lines[cleanup].lstrip().startswith("{ echo no >")
         # the check sees the suite's environment
-        assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
+        assert any(
+            x.lstrip().startswith("SHARED_KEY=true bash -c") for x in lines
+        )
 
     @pytest.mark.parametrize(
         "kw",
@@ -477,16 +489,8 @@ class TestRunScript:
             "facet_device_alias() { echo $1; }\n"
             "facet_device() { echo /dev/raw-$1; }\n"
         )
-        exports = tmp_path / "exports"
-        exports.touch()
         r = subprocess.run(
-            [
-                "bash",
-                "-c",
-                suite_run.REUSE_CHECK.replace(
-                    suite_run.MOUNT_EXPORTS, str(exports)
-                ),
-            ],
+            ["bash", "-c", suite_run.REUSE_CHECK],
             cwd=tmp_path,
             capture_output=True,
             text=True,
@@ -1279,6 +1283,33 @@ class TestCmdRun:
         assert vm_target.disks == [  # type: ignore[attr-defined]
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
+
+    @pytest.mark.parametrize(
+        ("rc", "status", "said"),
+        [
+            (
+                255,
+                suite_run.EXIT_UNREACHABLE,
+                "co2-c1 is unreachable: No route",
+            ),
+            (1, suite_run.EXIT_ERROR, "has no cluster block"),
+        ],
+    )
+    def test_an_unreachable_node_is_not_one_without_a_cluster_block(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        rc: int,
+        status: int,
+        said: str,
+    ) -> None:
+        target = suite_run.SuiteTarget("co2", "cluster", "co2-c1", ["co2-c1"])
+        r = subprocess.CompletedProcess([], rc, "", "No route to host\n")
+        monkeypatch.setattr(suite_run, "_ssh", lambda *a, **kw: r)
+        with pytest.raises(SystemExit) as exc:
+            suite_run._ensure_layout(target, SimpleNamespace(), "rhel", "/l")  # type: ignore[arg-type]
+        assert exc.value.code == status
+        assert said in capsys.readouterr().err
 
     def test_cluster_trim_keeps_rpc_config_available_on_each_node(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

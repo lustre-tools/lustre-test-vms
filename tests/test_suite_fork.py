@@ -272,6 +272,14 @@ def test_nvme_shapes_are_ineligible(spec, opts):
     )
 
 
+def test_timewarp_jobs_can_fork_but_snapshots_cannot():
+    spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
+    cfg = {"timewarp": True}
+    assert suite_fork.job_problem(cfg, spec, job) is None
+    cfg["snapshots"] = True
+    assert suite_fork.job_problem(cfg, spec, job) == "per-VM snapshots"
+
+
 def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     tree = tmp_path / "real"
     tree.mkdir()
@@ -834,6 +842,51 @@ def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
         b.sendall(packet)
         assert a.makefile("rb").read(len(packet)) == packet
     assert gone()
+
+
+@pytest.mark.parametrize(
+    ("ping_was", "params", "behind_s", "stepped"),
+    [
+        ("", {}, 86400, True),
+        ("5", {}, 86400, True),
+        ("5", {}, -3, False),
+        ("5", {"evict_multiplier": "3"}, 86400, False),
+    ],
+)
+def test_worker_clock_step_outlives_no_export_deadline(
+    tmp_path, monkeypatch, ping_was, params, behind_s, stepped
+):
+    lustre = tmp_path / "fs/lustre"
+    lustre.mkdir(parents=True)
+    ping = lustre / "ping_interval"
+    ping.write_text("1")
+    for name, value in params.items():
+        (lustre / name).write_text(value)
+    floor = tmp_path / "module/ptlrpc/parameters/ldlm_enqueue_min"
+    floor.parent.mkdir(parents=True)
+    floor.write_text("100\n")
+    steps, slept = [], []
+    monkeypatch.setattr(time, "time_ns", lambda: 1000)
+    monkeypatch.setattr(time, "sleep", slept.append)
+    monkeypatch.setattr(
+        time,
+        "clock_settime_ns",
+        lambda clock, ns: steps.append((clock, ns, floor.read_text())),
+    )
+    behind = behind_s * 10**9
+    monkeypatch.setattr(sys, "argv", ["-", str(behind), ping_was])
+    exec(vm_fork._CLOCK.replace("/sys/", f"{tmp_path}/"), {})
+    held = "86501" if ping_was else "100\n"
+    want = [(time.CLOCK_REALTIME, 1000 + behind, held)] if stepped else []
+    assert steps == want
+    assert bool(slept) == bool(ping_was and not params)
+    assert floor.read_text() == "100\n"
+    assert ping.read_text() == (ping_was or "1")
+
+
+def test_guest_script_is_valid_bash():
+    subprocess.run(["bash", "-n"], input=vm_fork._GUEST, text=True, check=True)
+    assert vm_fork._CLOCK in vm_fork._GUEST
 
 
 @pytest.mark.parametrize("failure", ["quiesce", "save", "cancel", "publish"])

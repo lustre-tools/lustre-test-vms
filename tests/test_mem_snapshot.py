@@ -36,7 +36,9 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(ms, "run_state", lambda vm: "running")
-    monkeypatch.setattr(ms, "_version_problems", lambda vms: [])
+    monkeypatch.setattr(
+        ms, "_version_problems", lambda vms, effective, builds=None: []
+    )
     monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
     monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
     # GNU cp's --reflink and --sparse are not on macOS; one test below
@@ -311,7 +313,7 @@ def test_a_host_node_binding_must_match(
 def test_a_vm_an_older_ltvm_started_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    vm = VMInfo(name="co1-a", ip="", pid=7, machine="pc-q35-9.2")
+    vm = VMInfo(name="co1-a", ip="", pid=7, machine="pc-q35-9.2", kdump=True)
     argv = ""
     monkeypatch.setattr(ms.Path, "read_bytes", lambda _p: argv.encode())
     for extra in ("", ",mem-merge=off"):
@@ -319,7 +321,7 @@ def test_a_vm_an_older_ltvm_started_is_not_saved(
         argv = "\0".join(["qemu", "-machine", machine, "-m", "1"])
         assert ms._runs_recorded_machine(vm)
     argv = "\0".join(["qemu", "-machine", "q35,accel=kvm"])
-    (why,) = ms._version_problems([vm])
+    (why,) = ms._version_problems([vm], {vm.name: ms.effective_of(vm)})
     assert "was not started with machine type pc-q35-9.2" in why
 
 
@@ -375,6 +377,22 @@ class TestCreate:
             _snap([_vm("co1-a")])
         assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
 
+    @pytest.mark.parametrize("step", ["pause", "resume"])
+    def test_an_interrupted_pause_or_resume_leaves_no_guest_paused(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        interrupted = getattr(fake, f"{step}_all")
+
+        def interrupt(vms: list[VMInfo]) -> None:
+            monkeypatch.setattr(qmp, f"{step}_all", interrupted)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(qmp, f"{step}_all", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _snap([_vm("co1-a", disks=1)])
+        assert "resume" in fake.order()
+        assert list(ms.scope_dir(ms.CLUSTER, "co1").iterdir()) == []
+
     def test_a_node_that_will_not_resume_keeps_the_snapshot(
         self, fake: FakeQmp
     ) -> None:
@@ -389,6 +407,34 @@ class TestCreate:
         _snap(vms)
         with pytest.raises(ms.SnapshotError, match="delete it first"):
             _snap(vms)
+
+    def test_a_tag_made_meanwhile_is_refused_before_the_pause(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        final = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
+        monkeypatch.setattr(
+            ms, "_space_problem", lambda *a: final.mkdir(parents=True)
+        )
+        with pytest.raises(ms.SnapshotError, match="already exists"):
+            _snap([_vm("co1-a")])
+        assert fake.calls == []
+
+    def test_records_the_host_as_it_was_before_the_save(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ltvm install or a changed ltvm.conf during the save."""
+        save = qmp.save_all
+
+        def save_all(*args: Any, **kw: Any) -> dict[str, int]:
+            monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU 11.2.0")
+            monkeypatch.setattr(ms, "effective_of", lambda vm: {"new": 1})
+            return save(*args, **kw)
+
+        monkeypatch.setattr(qmp, "save_all", save_all)
+        before = ms.effective_of(vm := _vm("co1-a"))
+        m = _snap([vm])
+        assert m["qemu"] == {"x86_64": "QEMU emulator 9.2.2"}
+        assert m["nodes"]["co1-a"]["effective"] == before
 
     def test_refuses_short_of_space(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
@@ -503,6 +549,21 @@ class TestRestore:
         vms[1].vcpus = 8
         manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
         with pytest.raises(ms.SnapshotError, match="co1-b: vcpus: 2 -> 8"):
+            ms.restore(manifest, vms)
+        assert host.calls == [] and fake.calls == []
+
+    def test_restore_compares_effective_crash_policy(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import host_dump
+
+        monkeypatch.setattr(host_dump, "site_kdump", lambda: False)
+        vms, manifest, host = self._setup(fake, monkeypatch)
+        assert manifest["nodes"][vms[0].name]["effective"]["kdump"] is False
+        monkeypatch.setattr(host_dump, "site_kdump", lambda: True)
+        with pytest.raises(
+            ms.SnapshotError, match="kdump is True.*False at the snapshot"
+        ):
             ms.restore(manifest, vms)
         assert host.calls == [] and fake.calls == []
 
@@ -865,18 +926,53 @@ class TestReviewChecks:
             },
         )
         vm = VMInfo(name="co1-a", ip="192.168.100.5")
-        (why,) = ms._version_problems([vm])
+        effective = {vm.name: ms.effective_of(vm)}
+        (why,) = ms._version_problems([vm], effective)
         assert "runs QEMU 9.1.0" in why
         vm.machine = "pc-q35-9.1"
         monkeypatch.setattr(ms, "_runs_recorded_machine", lambda vm: True)
-        assert ms._version_problems([vm]) == []
+        assert ms._version_problems([vm], effective) == []
         vm.nvme_sizes = [GB]
-        assert "cannot save local NVMe" in ms._version_problems([vm])[0]
+        (why,) = ms._version_problems([vm], effective)
+        assert "cannot save local NVMe" in why
         vm.nvme_sizes = []
         monkeypatch.setattr(
             ms, "qemu_build", lambda arch: "QEMU emulator version 8.2.2"
         )
-        assert "runs QEMU 9.1.0" in ms._version_problems([vm])[0]
+        (why,) = ms._version_problems([vm], effective)
+        assert "runs QEMU 9.1.0" in why
+
+
+def test_a_vm_started_under_another_crash_policy_is_not_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vm = VMInfo(name="co1-a", ip="", pid=7, kdump=True)
+    argv = b"qemu\0-qmp\0unix:/s/co1-a.watch.qmp,server=on,wait=off"
+    monkeypatch.setattr(ms.Path, "read_bytes", lambda _p: argv)
+    builds = {vm.arch: "unknown"}
+    effective = {vm.name: ms.effective_of(vm)}
+    (why,) = ms._version_problems([vm], effective, builds)
+    assert "crash policy changed since QEMU started" in why
+    vm.kdump = False
+    effective = {vm.name: ms.effective_of(vm)}
+    assert ms._version_problems([vm], effective, builds) == []
+
+
+def test_interrupted_restore_copy_leaves_original_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = tmp_path / "disk.img"
+    disk.write_bytes(b"original")
+
+    def interrupt(_src: Path, dst: Path, *, sparse: bool) -> None:
+        dst.write_bytes(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ms, "_copy", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ms._put_back(tmp_path / "saved", disk, sparse=True)
+    assert disk.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [disk]
 
 
 @pytest.mark.skipif(

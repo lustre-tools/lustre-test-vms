@@ -269,8 +269,14 @@ class Qmp:
         self.sock.connect(str(path))
         self.buf = bytearray()
         self.events: list[dict[str, Any]] = []
-        self._read_frame(timeout)  # the greeting
-        self.execute("qmp_capabilities")
+        try:
+            greeting = self._read_frame(timeout)
+            if greeting is None or "QMP" not in greeting:
+                raise QmpClosed("QMP greeting missing")
+            self.execute("qmp_capabilities", timeout=timeout)
+        except BaseException:
+            self.sock.close()
+            raise
 
     def close(self) -> None:
         self.sock.close()
@@ -502,7 +508,7 @@ def _connect(path: Path, wait: float = 30) -> Qmp | None:
     while True:
         try:
             return Qmp(path)
-        except OSError:
+        except (OSError, QmpClosed):
             if time.monotonic() > deadline:
                 return None
             time.sleep(0.2)

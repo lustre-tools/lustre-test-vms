@@ -42,7 +42,8 @@ job's mount. Clusters and unsupported single VMs run in ordinary time.
 The queue chooses the clock from the job's shape and effective target
 and saves the decision for resume. The dry run labels each job with its
 clock mode. The JSON plan lists eligible shapes in
-`config.timewarp_shapes`.
+`config.timewarp_shapes`. Eligible timewarp jobs also start from forked
+templates, as described under [Forked workers](#forked-workers).
 
 ```bash
 ltvm suite queue --review --subtests-key split --timewarp --dry-run \
@@ -336,8 +337,9 @@ them.
 `wall_ns` divides the run's wall time by why the guest did not jump:
 `busy` (a vCPU was not idle), `runnable`, `iowait`, `block` (block I/O
 in flight), `socket` or `connecting` (an outside TCP connection),
-`packet` (network traffic since the last grant), `lease` (the host has
-not renewed the grant), `interrupt`, `refresh` and `stale` (a CPU's
+`packet` (network traffic since the last grant), `lease` (the guest
+supervisor has not renewed the grant), `interrupt`, `refresh` and
+`stale` (a CPU's
 deadline was out of date), `no_event` and `short` (no timer far enough
 ahead), `overflow`, `budget` (the runaway guard), and
 `jump_to_idle_hook` (the jump itself, until a CPU next enters idle).
@@ -386,6 +388,38 @@ module, including a loaded but disabled one, and repairs any saved
 settings subject to the mounted Lustre rule above. It then loads a
 fresh module with zero counters. An older snapshot can rewind the
 pending wall time correction along with the clock.
+
+## Forked workers
+
+A timewarp queue forks its eligible jobs from mounted templates, like
+an ordinary queue. The template is a VM made with `create --timewarp`,
+so it boots with `nohz=on ibt=off`. Its deploy, format and mount run in
+ordinary time. It is saved with no module loaded, no supervisor running
+and no `/run/ltvm-timewarp.json`, so it holds no skipped time and no
+grant.
+
+Each worker resumes with kvm-clock and the monotonic clock at the
+template's saved values. The queue then launches the job with the usual
+timewarp supervisor, which takes the guest lock, checks the clock and
+timers, and loads a fresh module with zero counters. The runaway guard
+starts with a full budget. The worker keeps the disk layout and mount
+settings from its template, so the launch skips the layout step and the
+pre-run cleanup. The queue discards the worker after its job, including
+any wall time still owed.
+
+The create options are part of the template key. An ordinary template
+therefore never serves a timewarp job, and a timewarp template never
+serves an ordinary job. `--timewarp-vcpus` also selects a separate
+template.
+
+A worker sets its wall clock to the host's as it is restored, before the
+supervisor records the wall time to return to, so skipped time is the
+only offset during the job. The worker ends any ssh session saved in the
+template, because a connection without a peer would hold jumps for the
+whole job.
+
+`--snapshots` still turns off forking. `--no-fork` runs every timewarp
+job on an ordinary VM.
 
 ## Known limits
 
