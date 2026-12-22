@@ -150,3 +150,26 @@ def test_a_header_run_time_reaches_the_plan(
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
     assert weights["2"] == 77.0
     assert weights["1"] == sq.suite_plan.DEFAULT_SUBTEST_SECONDS
+
+
+@pytest.mark.parametrize(
+    "need",
+    [
+        "mdsnodes: 1000",
+        "mdtcount: '>= 1000'",
+        "nics: '> 1000'",
+        "memory: 1000T",
+        "target_size: 1000T",
+    ],
+)
+def test_a_machine_nobody_has_is_not_built(
+    need: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = _tree(
+        tmp_path,
+        {"a.d/test_2.ltsh": HEADER.replace("mds1_fstype: [zfs]", need)},
+    )
+    needs = suite_needs.read(tree, "a")["2"]
+    cfg: dict[str, Any] = {"shapes": ss.shapes_from_args([], {})}
+    with pytest.raises(ss.ShapeError, match="is over"):
+        suite_needs.fit("a", "single", needs, cfg)

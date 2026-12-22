@@ -410,6 +410,30 @@ def _fit_count(
     raise shape.ShapeError(f"cannot satisfy {hosts} and {disks} counts")
 
 
+# The most a header can ask ltvm for.  Lustre's own header tests ask for
+# 1000 servers or a petabyte to see the framework skip them.
+_CEILINGS = {
+    "mds": 8,
+    "oss": 8,
+    "clients": 8,
+    "mdts": 16,
+    "osts": 32,
+    "nics": 8,
+    "mem": 16 << 10,
+}
+_DISK_CEILING = 64 << 30
+
+
+def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
+    for key, most in _CEILINGS.items():
+        if int(want.get(key) or 0) > max(most, int(base.get(key) or 0)):
+            raise shape.ShapeError(f"{key}={want[key]} is over {most}")
+    if shape._disk_bytes(want["disk"]) > max(
+        _DISK_CEILING, shape._disk_bytes(base["disk"])
+    ):
+        raise shape.ShapeError(f"disk={want['disk']} is over 64G")
+
+
 def fit(
     suite: str,
     name: str,
@@ -518,4 +542,5 @@ def fit(
             raise suite_plan.PlanError(f"{suite} shape {name}: {problem}")
     if want == base:
         return None
+    _check_ceilings(want, base)
     return shape.register_shape(shapes, f"{name}-ltsh", want)
