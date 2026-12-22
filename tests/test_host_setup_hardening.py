@@ -136,6 +136,62 @@ class TestSudoersFragmentRerun:
         self._install(target, self.ROCKY, visudo_rc=1)
         assert target.read_text() == first
 
+    @staticmethod
+    def _secure_path(target: Path, user: str) -> str | None:
+        """The secure_path sudo takes from the fragment for ``user``."""
+        path = None
+        for line in target.read_text().splitlines():
+            m = re.fullmatch(
+                r'Defaults(:ALL,!root)? secure_path="([^"]*)"', line
+            )
+            if m and not (m[1] and user == "root"):
+                path = m[2]
+        return path
+
+    def test_a_killed_reinstall_keeps_secure_path(self, tmp_path: Path) -> None:
+        """`sudo ltvm install` must still be found to run it again."""
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        first = target.read_text()
+
+        def killed(cmd: list[str], **kw: object) -> MagicMock:
+            if cmd[0] == "visudo":
+                return MagicMock(returncode=0, stdout="", stderr="")
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(host_setup.subprocess, "run", side_effect=killed),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            host_setup._install_sudoers_fragment(target)
+        path = self._secure_path(target, "someone")
+        assert path is not None and "/usr/local/bin" in path.split(":")
+        # The next install works from the host's own path again.
+        self._install(target, self.ROCKY)
+        assert target.read_text() == first
+
+    @pytest.mark.parametrize("scoped_visudo_rc", [0, 1])
+    def test_a_sudo_without_scoped_defaults_keeps_the_line(
+        self, tmp_path: Path, scoped_visudo_rc: int
+    ) -> None:
+        """Whether it refuses the scoped line or applies it to root too,
+        the path it reports is ltvm's own, which says nothing."""
+        target = tmp_path / "ltvm"
+        self._install(target, self.ROCKY)
+        first = target.read_text()
+
+        def fake_run(cmd: list[str], **kw: object) -> MagicMock:
+            if cmd[0] == "visudo":
+                scoped = "Defaults:" in Path(cmd[-1]).read_text()
+                rc = scoped_visudo_rc if scoped else 0
+                return MagicMock(returncode=rc, stdout="", stderr="")
+            path = self._secure_path(target, "someone")
+            return MagicMock(returncode=0, stdout=f"{path}\n")
+
+        with patch.object(host_setup.subprocess, "run", side_effect=fake_run):
+            host_setup._install_sudoers_fragment(target)
+        assert target.read_text() == first
+
 
 class TestQemuAssetVerification:
     """The archive is unpacked as root, so its digest is pinned in ltvm's
