@@ -912,6 +912,31 @@ def test_a_clock_step_restarts_statistics_with_an_age(
     assert other.read_text() == "unstable_pages: 0\n"
 
 
+def test_cluster_fork_nodes_reach_each_other_on_every_address(tmp_path):
+    # large-scale 3a: MPI ranks on two clients hung connecting over eth0.
+    hosts = tmp_path / "hosts"
+    hosts.write_text(
+        "127.0.0.1 localhost\n10.77.0.100\tt-srv\n10.77.0.101\tt-c1\n"
+        "10.77.0.110\tt-c2\n"
+    )
+    ip = tmp_path / "ip"
+    ip.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = route ] && echo "$@" >> "$0.log" && exit\n'
+        "echo '2: eth0    inet 10.78.0.101/24 scope global eth0'\n"
+    )
+    ip.chmod(0o755)
+    subprocess.run(
+        ["bash", "-c", vm_fork._ROUTES.replace("/etc/hosts", str(hosts))],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        check=True,
+    )
+    assert (tmp_path / "ip.log").read_text().splitlines() == [
+        "route replace 10.78.0.100 via 10.77.0.100 dev eth1",
+        "route replace 10.78.0.110 via 10.77.0.110 dev eth1",
+    ]
+
+
 def test_guest_script_is_valid_bash():
     subprocess.run(["bash", "-n"], input=vm_fork._GUEST, text=True, check=True)
     assert vm_fork._CLOCK in vm_fork._GUEST

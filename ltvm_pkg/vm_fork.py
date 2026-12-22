@@ -93,7 +93,20 @@ elif not ping.with_name('evict_multiplier').exists():
 if ping_was:
     ping.write_text(ping_was)
 """.lstrip()
-_GUEST = r"""
+# A cluster fork's nodes each have a management segment of their own, all
+# with the same subnet.  Software that picks interfaces by subnet (Open MPI)
+# takes it for a shared one and hangs, so route the peers' management
+# addresses over the segment they do share.
+_ROUTES = r"""
+#!/bin/bash
+sed -n 's/^10\.77\.0\.\([0-9]*\)[[:space:]].*/\1/p' /etc/hosts |
+while read -r node; do
+	[[ $(ip -4 -o addr show dev eth0) == *" 10.78.0.$node/"* ]] ||
+		ip route replace "10.78.0.$node" via "10.77.0.$node" dev eth1
+done
+""".lstrip()
+_GUEST = (
+    r"""
 #!/bin/bash
 set -euo pipefail
 exec 3<>/dev/virtio-ports/org.ltvm.fork
@@ -120,6 +133,21 @@ if [[ -e $ping_param ]]; then
 	ping_was=$(< "$ping_param")
 	echo 1 > "$ping_param"
 	sleep "$((ping_was + 1))"
+fi
+if grep -q ' fc_ip=10\.78\.' /proc/cmdline; then
+	cat > /usr/local/sbin/ltvm-fork-routes <<'EOF'
+@ROUTES@EOF
+	chmod 755 /usr/local/sbin/ltvm-fork-routes
+	cat > /etc/systemd/system/ltvm-fork-routes.service <<'EOF'
+[Unit]
+After=rc-local.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ltvm-fork-routes
+[Install]
+WantedBy=multi-user.target
+EOF
+	systemctl enable --quiet --now ltvm-fork-routes.service
 fi
 sync
 printf 'QUIESCED\n' >&3
@@ -178,7 +206,10 @@ start_ssh
 printf 'HOSTKEY ' >&3
 cat /etc/ssh/ssh_host_ed25519_key.pub >&3
 printf 'READY\n' >&3
-""".lstrip().replace("@CLOCK@", _CLOCK)
+""".lstrip()
+    .replace("@CLOCK@", _CLOCK)
+    .replace("@ROUTES@", _ROUTES)
+)
 
 
 CHECKOUT = Path(__file__).resolve().parent.parent
