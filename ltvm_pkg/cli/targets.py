@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,14 @@ def _cli_attr(name: str) -> Any:
     import ltvm_pkg.cli as _cli
 
     return getattr(_cli, name)
+
+
+def _warn_no_releases(e: Exception) -> None:
+    print(
+        f"warning: could not read the releases from GitHub, so which are "
+        f"published is unknown: {e}",
+        file=sys.stderr,
+    )
 
 
 # ------------------------------------------------------------------
@@ -279,7 +288,8 @@ def cmd_targets(args: argparse.Namespace) -> int:
     try:
         resp = _cli_attr("_gh_api")("releases")
         all_releases = resp if isinstance(resp, list) else [resp]
-    except Exception:
+    except Exception as e:
+        _warn_no_releases(e)
         all_releases = None
 
     # Pick which arches to render per target: every arch the target
@@ -485,7 +495,7 @@ def cmd_targets(args: argparse.Namespace) -> int:
         elif scope == "remote":
             if gh_unreachable:
                 print(
-                    "github unreachable -- remote status unknown; "
+                    "remote status unknown; "
                     "try `ltvm target list` without a filter"
                 )
             else:
@@ -721,7 +731,7 @@ def cmd_targets(args: argparse.Namespace) -> int:
     if has_experimental:
         print("* experimental -- may not build or boot cleanly")
     if has_unreachable:
-        print("? github unreachable -- remote status unknown")
+        print("? remote status unknown")
     if True in has_keyed:
         print(f"{CHECK}= release built from this checkout's inputs")
     if False in has_keyed:
@@ -797,7 +807,8 @@ def cmd_target_show(args: argparse.Namespace) -> int:
     try:
         resp = _cli_attr("_gh_api")("releases")
         all_releases: list | None = resp if isinstance(resp, list) else [resp]
-    except Exception:
+    except Exception as e:
+        _warn_no_releases(e)
         all_releases = None
 
     kernels: list[dict[str, Any]] = []

@@ -614,7 +614,7 @@ class TestCmdTargetsTextOutput:
         ):
             cmd_targets(_ns(json=False))
         out = capsys.readouterr().out
-        assert "github unreachable" in out
+        assert "remote status unknown" in out
 
     def test_target_load_error_surfaces_in_table(
         self,
