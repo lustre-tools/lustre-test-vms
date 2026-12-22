@@ -729,7 +729,7 @@ def test_fetch_otherwise_takes_the_newest_and_says_so(
     err = capsys.readouterr().err
     assert err.count("\n") == 1
     assert "built from other inputs" in err
-    assert "sudo ltvm update" not in err
+    assert " update`" not in err
 
 
 def test_fetch_asks_for_an_update_when_the_release_is_newer(
@@ -742,7 +742,30 @@ def test_fetch_asks_for_an_update_when_the_release_is_newer(
     err = capsys.readouterr().err
     assert "published by ltvm 0.5.410+pr, newer than this one" in err
     assert THIS_LTVM in err
-    assert "sudo ltvm update" in err
+    assert rt.update_hint() in err
+
+
+@pytest.mark.parametrize("installed", ["this", "none", "other"])
+def test_update_hint_is_a_command_sudo_can_find(
+    installed: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sudo's path may lack /usr/local/bin, so `sudo ltvm` is not found."""
+    from ltvm_pkg import host_setup_version as hsv
+
+    this = hsv.this_script()
+    link = tmp_path / "launcher"
+    monkeypatch.setattr(hsv, "LAUNCHER", link)
+    if installed == "other":
+        (tmp_path / "ltvm").touch()
+        link.symlink_to(tmp_path / "ltvm")
+    elif installed == "this":
+        link.symlink_to(this)
+    want = {
+        "this": f"run `sudo {link} update`",
+        "none": f"run `sudo {this} update`",
+        "other": f"pull {this.parent} and",
+    }[installed]
+    assert rt.update_hint().startswith(want)
 
 
 def test_fetch_never_takes_a_draft(capsys: pytest.CaptureFixture[str]) -> None:
@@ -848,7 +871,7 @@ def test_schema_mismatch_asks_for_a_newer_ltvm(tmp_path: Path) -> None:
     msg = str(exc.value)
     assert "needs a newer ltvm" in msg
     assert "0.9.1+x" in msg
-    assert "sudo ltvm update" in msg
+    assert rt.update_hint() in msg
 
 
 # ------------------------------------------------------------------
