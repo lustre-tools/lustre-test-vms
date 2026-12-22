@@ -111,7 +111,9 @@ class TestRecord:
         monkeypatch.delenv("LTVM_HOST_SETUP_RECORD")
         monkeypatch.setattr(hsv, "_is_macos", lambda: False)
         assert hsv.record_path() == Path("/var/lib/ltvm/host-setup.json")
-        assert hsv.install_command() == "sudo ltvm install"
+        # In full: a stale host's sudo may not search /usr/local/bin.
+        monkeypatch.setattr(hsv, "LAUNCHER", Path("/usr/local/bin/ltvm"))
+        assert hsv.install_command() == "sudo /usr/local/bin/ltvm install"
         monkeypatch.setattr(hsv, "_is_macos", lambda: True)
         assert hsv.record_path().parts[:2] == ("/", "Library")
         assert hsv.install_command() == "ltvm install"
@@ -123,7 +125,7 @@ class TestNotice:
         monkeypatch.setattr(hsv, "_is_macos", lambda: False)
         assert hsv.notice_text(1) == (
             "ltvm: host setup is older than this ltvm (1 < 3). "
-            "Run: sudo ltvm install"
+            f"Run: sudo {hsv.LAUNCHER} install"
         )
 
     def test_once_a_day(
