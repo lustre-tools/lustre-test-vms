@@ -879,6 +879,23 @@ class TestReviewChecks:
         assert "runs QEMU 9.1.0" in ms._version_problems([vm])[0]
 
 
+def test_interrupted_restore_copy_leaves_original_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = tmp_path / "disk.img"
+    disk.write_bytes(b"original")
+
+    def interrupt(_src: Path, dst: Path, *, sparse: bool) -> None:
+        dst.write_bytes(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ms, "_copy", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ms._put_back(tmp_path / "saved", disk, sparse=True)
+    assert disk.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [disk]
+
+
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="GNU cp options"
 )
