@@ -636,6 +636,39 @@ class TestInstallIntoRoot:
             / "lustre.ko"
         ).is_file()
 
+    @pytest.mark.skipif(
+        not _has_gnu_tar(), reason="needs GNU tar (--no-overwrite-dir)"
+    )
+    def test_existing_dirs_keep_their_modes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A staging tree made under umask 0002 is group writable; / and
+        /usr must not become so."""
+        import ltvm_pkg.local_install as li
+
+        # tar run by root sets archive modes exactly, as -p does.
+        monkeypatch.setattr(li, "_sudo_argv", lambda cmd: [*cmd, "-p"])
+        staging = _make_staging(tmp_path)
+        root = tmp_path / "root"
+        (root / "usr" / "sbin").mkdir(parents=True)
+        old = root / "usr" / "sbin" / "mount.lustre"
+        old.write_text("old")
+        running = tmp_path / "running"
+        running.hardlink_to(old)
+        dirs = [root, root / "usr", root / "usr" / "sbin"]
+        for d in dirs:
+            d.chmod(0o755)
+        for d in (staging, staging / "usr", staging / "usr" / "sbin"):
+            d.chmod(0o775)
+
+        li.install_staging_into_root(staging, root)
+
+        assert [oct(d.stat().st_mode & 0o777) for d in dirs] == ["0o755"] * 3
+        # Files are still replaced, and not written in place: one may be
+        # a program that is running.
+        assert old.read_text() != "old"
+        assert running.read_text() == "old"
+
 
 # ======================================================================
 # Manifest
