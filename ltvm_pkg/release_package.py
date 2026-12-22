@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1725,12 +1726,16 @@ def fetch_target(
     output_base: str | Path,
     arch: str = "x86_64",
     variant: str = DEFAULT_VARIANT,
+    clear: Callable[[], None] = lambda: None,
 ) -> Path:
     """Download and extract a split-asset release.
 
     ``manifest_url`` points at ``manifest-<key>.json``.  Fetch reads
     the manifest, downloads each listed asset, verifies sha256, and
     extracts into ``output_base/<target>/<arch>/``.
+
+    ``clear`` removes what the release replaces.  It runs once every
+    asset is unpacked, so a fetch that fails before then costs nothing.
 
     After extraction, the build container tar is ``podman load``-ed so
     ``ltvm build lustre`` can find it.
@@ -1780,6 +1785,8 @@ def fetch_target(
         )
 
         progress = FetchProgress(total_bytes, len(manifest["assets"]))
+        arch_dir = output_base / target_name / arch
+        unpacked: list[tuple[str, Path]] = []
         try:
             for asset in manifest["assets"]:
                 name = asset["name"]
@@ -1793,7 +1800,6 @@ def fetch_target(
                 progress.set_phase("extracting")
                 # Unpacked beside its destination, then renamed in: other
                 # kernels and variants use the files it replaces.
-                arch_dir = output_base / target_name / arch
                 arch_dir.mkdir(parents=True, exist_ok=True)
                 staging = Path(
                     tempfile.mkdtemp(
@@ -1801,33 +1807,52 @@ def fetch_target(
                         dir=_staging_parent(arch_dir, asset["kind"]),
                     )
                 )
-                try:
-                    _untar_zstd(tarball, staging)
-                    if asset["kind"] == "image":
-                        _install_fetched_images(staging, output_base)
-                    elif asset["kind"] == "kernel":
-                        # The fetched vmlinuz gets a versioned name of
-                        # its own, beside those VMs boot (kernel_store).
-                        kdir = _variant_paths(
-                            arch_dir, manifest["kernel"], variant
-                        )["kernel_dir"]
-                        _forget_other_kernel_build(
-                            arch_dir,
-                            kdir,
-                            staging / kdir.relative_to(output_base),
-                        )
-                        with kernel_store.replacing(kdir):
-                            _install_unpacked(staging, output_base)
-                    else:
-                        _install_unpacked(staging, output_base)
-                finally:
-                    shutil.rmtree(staging, ignore_errors=True)
+                unpacked.append((asset["kind"], staging))
+                _untar_zstd(tarball, staging)
                 tarball.unlink()  # free disk eagerly on a multi-GB fetch
                 progress.finish_item()
+            progress.close()
+            # All in one step, the container's tag included, so nobody
+            # sees one asset of this release beside another's old one.
+            clear()
+            return _install_release(
+                unpacked, output_base, target_name, arch, variant, manifest
+            )
         finally:
             # Land the cursor below the bar before anything else prints,
             # including the traceback of whatever went wrong.
             progress.close()
+            for _kind, staging in unpacked:
+                shutil.rmtree(staging, ignore_errors=True)
+
+
+def _install_release(
+    unpacked: list[tuple[str, Path]],
+    output_base: Path,
+    target_name: str,
+    arch: str,
+    variant: str,
+    manifest: dict[str, Any],
+) -> Path:
+    """Move a release's unpacked assets into place and load its build
+    container."""
+    arch_dir = output_base / target_name / arch
+    for kind, staging in unpacked:
+        if kind == "image":
+            _install_fetched_images(staging, output_base)
+        elif kind == "kernel":
+            # The fetched vmlinuz gets a versioned name of its own,
+            # beside those VMs boot (kernel_store).
+            kdir = _variant_paths(arch_dir, manifest["kernel"], variant)[
+                "kernel_dir"
+            ]
+            _forget_other_kernel_build(
+                arch_dir, kdir, staging / kdir.relative_to(output_base)
+            )
+            with kernel_store.replacing(kdir):
+                _install_unpacked(staging, output_base)
+        else:
+            _install_unpacked(staging, output_base)
 
     target_dir = output_base / target_name / arch
     if not target_dir.is_dir():
