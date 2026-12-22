@@ -11,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -1692,6 +1693,101 @@ class TestMakeInstallTwice:
         unpack.assert_not_called()
         err = capsys.readouterr().err
         assert "Cannot write the install manifest" in err and str(error) in err
+
+
+class TestMakeJson:
+    """--json leaves one JSON document on stdout; what the build prints,
+    its child processes included, goes to stderr."""
+
+    def _patches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import ltvm_pkg.cli.make as mk
+        import ltvm_pkg.local_install as li
+
+        staging = tmp_path / "staging"
+        (staging / "usr" / "sbin").mkdir(parents=True)
+        (staging / "usr" / "sbin" / "ltvm-test-none").write_text("x")
+
+        def build(*a: Any, **kw: Any) -> tuple[dict, None]:
+            print("  Container: progress")
+            subprocess.run(["echo", "from the container"], check=True)
+            return {
+                "staging": str(staging),
+                "lustre_tree": str(tmp_path),
+                "kernel_version": "k",
+            }, None
+
+        monkeypatch.setattr(li, "MANIFEST_PATH", tmp_path / "manifest.json")
+        monkeypatch.setattr(mk, "MANIFEST_PATH", tmp_path / "manifest.json")
+        monkeypatch.setattr(
+            mk, "_guard", lambda *a: (("stamp", tmp_path), None)
+        )
+        monkeypatch.setattr(mk, "_resolve_machine", lambda *a: (_image(), None))
+        monkeypatch.setattr(mk, "_build_lustre_locally", build)
+        monkeypatch.setattr(mk, "install_staging_into_root", lambda p: None)
+        monkeypatch.setattr(mk, "check_kernel_match", lambda *a: None)
+        monkeypatch.setattr(mk, "loaded_lustre_modules", lambda: [])
+        monkeypatch.setattr(mk, "unload_lustre_modules", lambda: (True, "none"))
+
+    @pytest.mark.parametrize("cmd", ["cmd_make_install", "cmd_make_reinstall"])
+    @pytest.mark.parametrize("installed", [False, True])
+    def test_stdout_is_one_document(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+        cmd: str,
+        installed: bool,
+    ) -> None:
+        import ltvm_pkg.cli.make as mk
+
+        self._patches(tmp_path, monkeypatch)
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+        args = TestMakeCommandBehaviour()._args(tmp_path, json=True)
+        if installed:
+            assert mk.cmd_make_install(args) == 0
+            sys.stdout.flush()
+            capfd.readouterr()
+        assert getattr(mk, cmd)(args) == 0
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert json.loads(out)["action"] == "make-install"
+        assert "progress" in err and "from the container" in err
+
+    @pytest.mark.parametrize("installed", [False, True])
+    @pytest.mark.parametrize("exits", [False, True])
+    def test_failed_reinstall_says_the_old_one_is_gone(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        installed: bool,
+        exits: bool,
+    ) -> None:
+        """The version check ends the command with SystemExit."""
+        import ltvm_pkg.cli.make as mk
+
+        self._patches(tmp_path, monkeypatch)
+        args = TestMakeCommandBehaviour()._args(tmp_path, json=True)
+        if installed:
+            assert mk.cmd_make_install(args) == 0
+        capsys.readouterr()
+        monkeypatch.setattr(
+            mk,
+            "_build_lustre_locally",
+            MagicMock(
+                side_effect=SystemExit(1) if exits else None,
+                return_value=(None, 1),
+            ),
+        )
+        if exits:
+            with pytest.raises(SystemExit):
+                mk.cmd_make_reinstall(args)
+        else:
+            assert mk.cmd_make_reinstall(args) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert ("old Lustre was uninstalled" in err) is installed
 
 
 def _image():
