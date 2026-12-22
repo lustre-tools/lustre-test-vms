@@ -1374,6 +1374,11 @@ class TestBackendChoice:
         assert whpx_create.backend_for(argparse.Namespace()) == "whpx"
         native = argparse.Namespace(backend="native")
         assert whpx_create.backend_for(native) == ""
+        # A cluster names what its nodes would not choose by themselves.
+        assert whpx_create.node_option("") == "native"
+        assert whpx_create.node_option("whpx") == "whpx"
+        monkeypatch.delenv("LTVM_BACKEND")
+        assert whpx_create.node_option("") is None
 
     def test_site_config(
         self, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -467,6 +467,8 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
     """Why *vm* cannot be a WHPX guest, or None."""
     from . import p2pmem, whpx_placement
 
+    if vm.fork_ram:
+        return "a WHPX VM cannot be a fork or the source of forks"
     problem = platform_problem(vm.arch) or disk_problem(vm.disk_dir)
     if problem:
         return problem

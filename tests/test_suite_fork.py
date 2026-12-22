@@ -27,6 +27,7 @@ from ltvm_pkg import (
     vm_commands,
     vm_fork,
     vm_state,
+    whpx,
 )
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
@@ -333,15 +334,25 @@ def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
 
 
 @pytest.mark.usefixtures("x86_host")
-@pytest.mark.parametrize("kind", ["single", "cluster"])
-@pytest.mark.parametrize("timewarp", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "timewarp", "base"),
+    [
+        ("single", False, False),
+        ("single", False, True),
+        ("single", True, False),
+        ("cluster", False, False),
+        ("cluster", True, False),
+    ],
+)
 def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
-    tmp_path, monkeypatch, whpx_plan, kind, timewarp
+    tmp_path, monkeypatch, whpx_plan, kind, timewarp, base
 ):
     from tests.test_suite_queue import FakeOps, _queue
 
     cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp)
     group = job["fork_group"]
+    if base:
+        job["fork_base"] = True
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
 
     q = _queue(tmp_path, [job], FakeOps({}), **cfg)
@@ -370,14 +381,51 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
 def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
     vm = VMInfo("vf1", "10.77.0.15", backend="whpx")
     template = vm_fork.Template(tmp_path, [vm], [512], 1, {})
-    for step in ("_quiesce", "_identify"):  # the guest's clock is set here
+    # _identify sets the guest's clock, _grow_disks its shape's disk size.
+    for step in ("_quiesce", "_identify", "_grow_disks"):
         monkeypatch.setattr(
             vm_fork, step, lambda vm: pytest.fail("ran the fork guest code")
         )
     with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
         template.launch("vf1", "suite-queue:/q", 1)
     with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
+        layout = vm_fork.Layout(1, 2, 5 << 30)
+        template.launch("vf1", "suite-queue:/q", 1, layout=layout)
+    with pytest.raises(ValueError, match="WHPX VM cannot be forked"):
         vm_fork.freeze([vm], tmp_path, tmp_path, {}, "", 0, None, {})
+
+
+@pytest.mark.parametrize("network", ["", "/s/.fn-1/s"])
+@pytest.mark.parametrize("budget", [0, 512])
+def test_a_whpx_vm_with_a_forks_record_does_not_start(
+    monkeypatch, capsys, network, budget
+):
+    """`ltvm start` boots a stopped fork again, on its private network."""
+    vm = VMInfo(
+        "vf1",
+        "10.77.0.100",
+        backend="whpx",
+        fork_ram="/t/guest.ram",
+        fork_mb=budget,
+        fork_network=network,
+    )
+    monkeypatch.setattr(Path, "exists", lambda path: True)
+    monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
+    monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
+    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    monkeypatch.setattr(whpx, "host_problem", lambda: None)
+    monkeypatch.setattr(whpx, "ensure_qemu", lambda: None)
+    monkeypatch.setattr(
+        fork_net, "rejoin", lambda path: pytest.fail("joined a fork network")
+    )
+    monkeypatch.setattr(
+        whpx, "start", lambda *a, **kw: pytest.fail("started QEMU")
+    )
+    for incoming in (False, True):
+        with pytest.raises(SystemExit):
+            qemu_run.launch_qemu(vm, incoming=incoming)
+        assert "a WHPX VM cannot be a fork" in capsys.readouterr().err
+    assert vm.fork_mb == budget
 
 
 def test_timewarp_jobs_can_fork_but_snapshots_cannot(monkeypatch):
@@ -1426,6 +1474,19 @@ def test_shapes_with_few_jobs_share_the_base_template():
     assert based == {"mgt", "osts8", "disk5g"}
     assert len({j["fork_group"] for j in jobs if j.get("fork_base")}) == 1
     assert len({j["fork_group"] for j in jobs}) == 5
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_whpx_shapes_get_no_base_template(monkeypatch):
+    shapes = {"a": _single(mgs=1), "b": _single(osts=8)}
+    jobs, cfg = _planned(shapes, list(shapes))
+    assert all(job["fork_base"] for job in jobs)
+
+    monkeypatch.setenv("LTVM_BACKEND", "whpx")
+    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None)
+    for job in jobs:
+        assert not {"fork_base", "fork_group"} & set(job)
+        assert job["fork_reason"] == "the WHPX backend"
 
 
 @pytest.mark.usefixtures("x86_host")
