@@ -4073,7 +4073,7 @@ def run_setup(
 
     from ltvm_pkg import host_cpufreq, site_config
 
-    if host_cpufreq.slow_cpus() and not host_cpufreq.left_alone():
+    if host_cpufreq.wanted():
         ok, done = host_cpufreq.apply()
         if ok:
             log.info(

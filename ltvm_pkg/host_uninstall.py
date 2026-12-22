@@ -482,9 +482,7 @@ def left_in_place(s: Survey, c: Choices | None = None) -> list[str]:
         "/etc/modules-load.d/br_netfilter.conf, and net.ipv4.ip_forward "
         "until the next reboot",
         "the CPU governor, the KSM settings, the vhost_net module and the "
-        "group of /dev/vhost-net as install set them, until the next reboot; "
-        "reboot before installing ltvm again, or install does not see that "
-        "the CPU governor needs setting at boot",
+        "group of /dev/vhost-net as install set them, until the next reboot",
         "the subordinate uid and gid ranges in /etc/subuid and /etc/subgid, "
         "which rootless podman uses",
         "membership of the kvm group",
