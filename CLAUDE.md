@@ -268,6 +268,8 @@ ltvm build mofed-kmods rocky9 --variant mofed-24 # MOFED kmods per variant
 
 All build commands accept `--arch <arch>` to override
 the target's configured architecture (e.g. `aarch64`).
+Commands that do not read it refuse it (`_ARCH_COMMANDS` in `ltvm`):
+a VM keeps the arch it was created with.
 
 ### Pruning stale artifacts
 
