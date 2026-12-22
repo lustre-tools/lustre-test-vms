@@ -8016,6 +8016,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
         except (OSError, ValueError) as e:
             die(f"cannot read {qdir / STATE}: {e}")
+        shapes = saved["config"].get("shapes") or {}
+        for name in sorted({job_shape(j) for j in saved["jobs"]}):
+            if disk := shapes.get(name, {}).get("disk"):
+                try:
+                    suite_shape.check_disk(name, disk)
+                except suite_shape.ShapeError as e:
+                    die(f"cannot resume {qdir}: {e}")
         if getattr(args, "snapshots", False) and not saved["config"].get(
             "snapshots"
         ):
