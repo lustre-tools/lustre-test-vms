@@ -99,7 +99,9 @@ The claimant is, in order: `--owner`; `LTVM_OWNER_ID`; `claude:<id>` from
 Claude Code's `CLAUDE_CODE_SESSION_ID`; otherwise `user:<name>`.  A claim
 ends when its process exits (`--pid`, `LTVM_OWNER_PID`, or Claude Code's
 `CLAUDE_PID`; checked by pid and start time), when a `--ttl` runs out, or
-on release; a claim with neither lasts until released.  The next claim
+on release; a claim with neither lasts until released.  Claiming again
+keeps the process and the time, unless it names a new `--pid`, which
+replaces the process, or a new `--ttl`, which replaces both.  The next claim
 takes over a stale one, and `ltvm doctor --fix` clears them.
 
 `deploy-lustre` and `cluster deploy` claim unclaimed VMs for a session
