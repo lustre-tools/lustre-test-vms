@@ -243,6 +243,47 @@ class TestRunScript:
         assert "/auster -k -v -r" in s
         assert "/drop-cache; exit 0" in s
 
+    @pytest.mark.parametrize(
+        ("options", "written"),
+        [
+            ({}, True),
+            # A template of an image's own Lustre is never deployed to.
+            (
+                {
+                    "keep_mounted": True,
+                    "mount_only": True,
+                    "fresh_mount": True,
+                },
+                True,
+            ),
+            ({"reuse": True, "fork_mount": "export A=1\n"}, False),
+        ],
+        ids=["ordinary", "template", "fork"],
+    )
+    def test_start_writes_the_disk_layout_before_formatting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        options: dict[str, Any],
+        written: bool,
+    ) -> None:
+        class Launched(Exception):
+            pass
+
+        def launch(*_a: Any, **_kw: Any) -> str:
+            raise Launched
+
+        target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
+        vm = suite_run.VMInfo("vm", "10.0.0.1", os_id="rocky9")
+        monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+        layouts = []
+        monkeypatch.setattr(
+            suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
+        )
+        monkeypatch.setattr(suite_run, "run_script", launch)
+        with pytest.raises(Launched):
+            suite_run.start(target, RID, "sanity", **options)
+        assert layouts == (["vm"] if written else [])
+
     def test_every_run_drops_the_page_cache_after_its_setup(
         self, tmp_path: Path
     ) -> None:
