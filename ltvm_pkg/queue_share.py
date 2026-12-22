@@ -67,6 +67,8 @@ REGISTRY_ENV = "LTVM_QUEUE_REGISTRY"
 DEFAULT_REGISTRY = Path("/var/tmp/ltvm-queues")
 QUEUE_PREFIX = "q-"
 WAIT_PREFIX = "w-"
+# A file under its hidden name this old was left by a killed process.
+LEFTOVER_SECONDS = 60
 # Set by a suite queue on its ltvm children: the machine (VM or
 # cluster) they make, so a node of a cluster already partly running is
 # not held (qemu_run._share_shortfall).
@@ -310,14 +312,16 @@ def _live(directory: Path, prefix: str) -> list[dict[str, Any]]:
     """The readable entries in *directory* named *prefix*\\*.json whose
     holder is alive (its lock is held).  A file whose lock can be taken
     is skipped, and removed when this user may; one that cannot be
-    opened or parsed is skipped."""
+    opened or parsed is skipped.  The hidden files a killed Held left
+    are removed too."""
     out: list[dict[str, Any]] = []
     try:
         names = sorted(os.listdir(directory))
     except OSError:
         return out
     for name in names:
-        if not (name.startswith(prefix) and name.endswith(".json")):
+        hidden = name.startswith(f".{prefix}")
+        if not ((hidden or name.startswith(prefix)) and name.endswith(".json")):
             continue
         path = directory / name
         try:
@@ -331,8 +335,13 @@ def _live(directory: Path, prefix: str) -> list[dict[str, Any]]:
                 if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                     continue
             else:
-                with contextlib.suppress(OSError):
-                    path.unlink()
+                # A new hidden one is about to be locked by its maker.
+                age = time.time() - os.fstat(fd).st_mtime
+                if not hidden or age > LEFTOVER_SECONDS:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                continue
+            if hidden:
                 continue
             try:
                 data = json.loads(os.read(fd, 65536) or b"null")
@@ -415,13 +424,20 @@ class Held:
             f"{prefix}{_user()}-{os.getpid()}-{threading.get_ident()}-{n}.json"
         )
         self.path = directory / name
-        # _live() removes an entry it finds unlocked, so the file gets its
-        # entry name only once it is locked.
+        # _live() removes an entry it finds unlocked and skips an empty
+        # one, so the file gets its entry name only once it is locked and
+        # written.
         new = directory / f".{name}"
         self.fd = _open_shared(new, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        new.rename(self.path)
-        self.write(data)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            self.write(data)
+            new.rename(self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                new.unlink()
+            os.close(self.fd)
+            raise
 
     def write(self, data: dict[str, Any]) -> None:
         text = json.dumps(data).encode()
