@@ -984,7 +984,12 @@ queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
 queue keeps its saved setting unless given `--no-fork`. Standalone
 `ltvm suite run` continues to run on the VM or cluster you supply.
 
-On a cold queue, eligible jobs wait for their mounted template.
+Single VM shapes with only a few jobs share one base template, which has
+Lustre deployed but not mounted and the disks of every shape. Each of
+their jobs mounts its own layout, so `lsblk` there shows disks the
+job does not use.
+
+On a cold queue, eligible jobs wait for their template.
 The queue builds the needed templates in parallel within its VM and
 cluster limits and reserves each source's full RAM, ordinary disks
 and the additional template files. Once the template is ready,

@@ -2510,6 +2510,16 @@ exported when it mounted (`suite_run.MOUNT_EXPORTS`), since a suite
 inherits them: without `ost2_FSTRIM` its first start of ost2 trims it,
 which hid a race in conf-sanity 71a.
 
+Single VM shapes with one to three jobs each (`BASE_MAX_JOBS`) fork an
+unmounted base template instead (`suite_fork.use_bases`), when at least
+two such shapes have the same node. It has the disks of every shape
+(`suite_shape.base_spec`). They are blank and of one size, so a shape
+takes the first of them and its targets have the device names of an
+ordinary VM. The rest are the fork's `spare_disks`; a shape with bigger
+disks grows them all. Each job writes its own `cfg/local.sh` and
+mounts, as on a new VM, which takes about 20 s longer than a mounted
+fork, where a mounted template takes about a minute to build.
+
 A template is used only while a deploy would neither rebuild nor
 refresh its staging (`suite_fork._staging`, on deploy's own
 `staging_is_fresh` and `needs_refresh`). Otherwise the key is stale and

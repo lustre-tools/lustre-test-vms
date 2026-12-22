@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import os
 import socket
 import subprocess
@@ -17,24 +18,60 @@ from .vm_state import SOCKETS
 
 _MAX_FRAME = 1 << 17
 _MAX_BACKLOG = 1 << 20
+_LINGER = 0.5
+
+
+def _connect(path: Path) -> socket.socket | None:
+    probe = socket.socket(socket.AF_UNIX)
+    try:
+        probe.settimeout(0.1)
+        probe.connect(str(path))
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        probe.close()
+        return None
+    return probe
 
 
 def _answers(path: Path) -> bool:
-    try:
-        with socket.socket(socket.AF_UNIX) as probe:
-            probe.settimeout(0.1)
-            probe.connect(str(path))
-        return True
-    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+    probe = _connect(path)
+    if probe is None:
         return False
+    probe.close()
+    return True
+
+
+def _wait_ended(directory: Path) -> None:
+    """Wait until a helper that no longer answers has cleaned up."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except FileNotFoundError:
+        return
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "the old fork network did not end"
+                    ) from None
+            time.sleep(0.05)
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
 def rejoin(path: Path) -> Iterator[Path]:
     """The network at *path*, made again if it ended with its last node."""
-    if _answers(path):
-        yield path
+    held = _connect(path)
+    if held is not None:
+        # The connection keeps the helper until the node has its own.
+        with held:
+            yield path
         return
+    _wait_ended(path.parent)
     path.unlink(missing_ok=True)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     with _serve(path):
@@ -92,13 +129,17 @@ async def serve(path: Path, lease: int) -> None:
     ended = asyncio.Event()
     leased = True
 
+    def end_if_unused() -> None:
+        if not peers and not leased:
+            ended.set()
+
     def end_lease() -> None:
         nonlocal leased
         loop.remove_reader(lease)
         os.close(lease)
         leased = False
-        if not peers:
-            ended.set()
+        # A node that has just connected may still wait to be accepted.
+        loop.call_later(_LINGER, end_if_unused)
 
     async def forward(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -121,8 +162,7 @@ async def serve(path: Path, lease: int) -> None:
         finally:
             peers.discard(writer)
             writer.close()
-            if not peers and not leased:
-                ended.set()
+            loop.call_later(_LINGER, end_if_unused)
 
     loop = asyncio.get_running_loop()
     server = await asyncio.start_unix_server(forward, path=str(path))
@@ -133,6 +173,8 @@ async def serve(path: Path, lease: int) -> None:
 
 if __name__ == "__main__":
     sock = Path(sys.argv[1])
+    # Held until this process ends, see _wait_ended().
+    fcntl.flock(os.open(sock.parent, os.O_RDONLY), fcntl.LOCK_EX)
     try:
         asyncio.run(serve(sock, int(sys.argv[2])))
     finally:

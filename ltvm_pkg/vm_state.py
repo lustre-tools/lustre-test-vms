@@ -646,6 +646,9 @@ class VMInfo:
     mem: int = 2048
     mdt_disks: int = 0
     ost_disks: int = 0
+    # Data disks after those, which the VM's layout does not use: a fork of
+    # a base template keeps the template's whole set (vm_fork.Template).
+    spare_disks: int = 0
     disk_size: int = DISK_SIZE_BYTES  # per-disk size in bytes
     root_size: int = ROOT_SIZE_BYTES  # root (OS) disk size in bytes
     image: str = ""  # base image path; empty = default (rocky9)
@@ -846,7 +849,9 @@ class VMInfo:
         """This VM's own data disks, vdb onwards."""
         return [
             self.disk_path(n)
-            for n in range(1, self.mdt_disks + self.ost_disks + 1)
+            for n in range(
+                1, self.mdt_disks + self.ost_disks + self.spare_disks + 1
+            )
         ]
 
     def nvme_paths(self) -> list[Path]:
@@ -928,7 +933,8 @@ class VMInfo:
             f"MEM={self.mem}\n"
             f"MDT_DISKS={self.mdt_disks}\n"
             f"OST_DISKS={self.ost_disks}\n"
-            f"DISK_SIZE={self.disk_size}\n"
+            + (f"SPARE_DISKS={self.spare_disks}\n" if self.spare_disks else "")
+            + f"DISK_SIZE={self.disk_size}\n"
             f"ROOT_SIZE={self.root_size}\n"
             f"IMAGE={self.image}\n"
             f"KERNEL={self.kernel}\n"
@@ -1160,6 +1166,7 @@ class VMInfo:
             mem=_int("MEM", 2048),
             mdt_disks=_int("MDT_DISKS", 0),
             ost_disks=_int("OST_DISKS", 0),
+            spare_disks=_int("SPARE_DISKS", 0),
             disk_size=_int("DISK_SIZE", DISK_SIZE_BYTES),
             root_size=_int("ROOT_SIZE", ROOT_SIZE_BYTES),
             image=vals.get("IMAGE", ""),

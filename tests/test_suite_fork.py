@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import json
 import os
 import platform
@@ -849,10 +850,44 @@ def test_a_stopped_cluster_gets_its_segment_back(socket_dir, monkeypatch):
         # The next node to start joins the first.
         with fork_net.rejoin(lan):
             b.connect(str(lan))
-        a.settimeout(2)
+        # A frame sent before the segment has accepted both is lost.
+        time.sleep(0.2)
+        a.settimeout(5)
         b.sendall(packet)
         assert a.makefile("rb").read(len(packet)) == packet
     assert gone()
+
+
+def test_a_segment_found_ending_stays_for_the_node_that_starts(
+    socket_dir, monkeypatch
+):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
+    with fork_net.network() as lan:
+        pass
+    # Its launcher just let go, so it still answers but is about to end.
+    with fork_net.rejoin(lan):
+        time.sleep(2 * fork_net._LINGER)
+        with socket.socket(socket.AF_UNIX) as node:
+            node.connect(str(lan))
+
+
+def test_a_new_segment_waits_for_the_old_one_to_clean_up(
+    socket_dir, monkeypatch
+):
+    lan = socket_dir / ".fn-old" / "s"
+    lan.parent.mkdir()
+    old = os.open(lan.parent, os.O_RDONLY)
+    fcntl.flock(old, fcntl.LOCK_EX)
+
+    def clean_up():
+        lan.parent.rmdir()
+        os.close(old)
+
+    timer = threading.Timer(0.5, clean_up)
+    timer.start()
+    with fork_net.rejoin(lan), socket.socket(socket.AF_UNIX) as node:
+        assert not timer.is_alive()
+        node.connect(str(lan))
 
 
 @pytest.mark.parametrize(
@@ -1233,11 +1268,12 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_suites_on_one_shape_are_one_group(tmp_path):
+def test_suites_on_one_shape_are_one_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_fork, "BASE_MAX_JOBS", 0)
     shapes = {
-        "single": {"kind": "single", "slow": 0},
-        "slow": {"kind": "single", "slow": 1},
-        "disk5g": {"kind": "single", "slow": 0, "disk": "5G"},
+        "single": _single(),
+        "slow": _single(slow=1),
+        "disk5g": _single(disk="5G"),
     }
     jobs = [
         {"suite": suite, "shape": shape, "env": env, "tests": ["1"]}
@@ -1256,3 +1292,95 @@ def test_suites_on_one_shape_are_one_group(tmp_path):
     first, *others = [job["fork_group"] for job in jobs]
     assert others[:2] == [first, first]
     assert len({first, *others}) == 3
+
+
+def _single(**settings):
+    spec = {"kind": "single", "vcpus": 4, "mem": 1792, "mdts": 2, "osts": 4}
+    return spec | {"mgs": 0, "fs2": 0, "slow": 0, "disk": ""} | settings
+
+
+def _planned(shapes, names, **cfg):
+    jobs = [
+        {"id": str(i), "suite": "sanity", "shape": n, "tests": ["1"]}
+        for i, n in enumerate(names)
+    ]
+    for job in jobs:
+        job["state"] = "pending"
+    cfg = {"fork": True, "lustre_tree": "/t", "shapes": shapes} | cfg
+    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    return jobs, cfg
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_shapes_with_few_jobs_share_the_base_template():
+    shapes = {
+        "single": _single(),
+        "mgt": _single(mgs=1),
+        "osts8": _single(osts=8),
+        "disk5g": _single(disk="5G"),
+        "mem2560": _single(mem=2560),
+        "osts20": _single(osts=20),
+        "c2": {"kind": "cluster"},
+    }
+    names = ["single"] * 4 + ["mgt"] * 3 + list(shapes)[2:]
+    jobs, _ = _planned(shapes, names)
+    based = {j["shape"] for j in jobs if j.get("fork_base")}
+    # mem2560 is another node, for which one base would serve one shape.
+    assert based == {"mgt", "osts8", "disk5g"}
+    assert len({j["fork_group"] for j in jobs if j.get("fork_base")}) == 1
+    assert len({j["fork_group"] for j in jobs}) == 5
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_one_small_shape_keeps_its_mounted_template():
+    shapes = {"single": _single(), "mgt": _single(mgs=1)}
+    jobs, _ = _planned(shapes, ["single"] * 4 + ["mgt"])
+    assert not any(j.get("fork_base") for j in jobs)
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_time_warp_and_larger_queue_disks_stay_off_the_base():
+    shapes = {"mgt": _single(mgs=1), "osts8": _single(osts=8)}
+    for cfg in ({"timewarp_shapes": ["mgt"]}, {"disk_size": "1G"}):
+        jobs, _ = _planned(shapes, list(shapes), **cfg)
+        assert not any(j.get("fork_base") for j in jobs)
+
+
+@pytest.mark.usefixtures("x86_host")
+def test_base_template_is_one_machine_for_its_shapes(tmp_path):
+    shapes = {
+        "fs2": _single(mgs=1, fs2=1),
+        "osts8": _single(osts=8),
+        "disk5g": _single(disk="5G", slow=1),
+    }
+    jobs, cfg = _planned(shapes, list(shapes))
+    ops = suite_queue.Ops(cfg, tmp_path)
+    argvs = {
+        tuple(ops.create_argv("t", suite_queue.template_shape(j))) for j in jobs
+    }
+    assert len(argvs) == 1
+    argv = argvs.pop()
+    # 4 MDTs, the MGT and fs2mds; 8 OSTs, fs2ost and fs3ost.
+    assert argv[argv.index("--mdt-disks") + 1] == "6"
+    assert argv[argv.index("--ost-disks") + 1] == "10"
+    assert "--disk-size" not in argv
+
+
+def test_a_base_fork_has_the_layout_of_its_shape(tmp_path, monkeypatch):
+    source = VMInfo("src", "10.77.0.15", mdt_disks=6, ost_disks=10)
+    template = _launchable(tmp_path, monkeypatch, [source])
+    grown = []
+    monkeypatch.setattr(
+        vm_fork, "_grow_disks", lambda vm: grown.append(vm.name)
+    )
+    want = suite_fork.layout(_single(mgs=1))
+    template.launch("vf1", "suite-queue:/q", 1, layout=want)
+    vm = VMInfo.load("vf1")
+    assert (vm.mdt_disks, vm.ost_disks, vm.spare_disks) == (3, 4, 9)
+    assert len(vm.disk_paths()) == 16
+    assert not grown
+
+    want = suite_fork.layout(_single(disk="5G"))
+    template.launch("vf2", "suite-queue:/q", 1, layout=want)
+    assert VMInfo.load("vf2").disk_size == 5 << 30
+    assert grown == ["vf2"]

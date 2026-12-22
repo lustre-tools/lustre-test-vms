@@ -543,6 +543,21 @@ def template_id(key: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class Layout:
+    mdts: int
+    osts: int
+    disk_size: int
+
+
+def _grow_disks(vm: VMInfo) -> None:
+    # The guest drops a disk's old size when the device tells it.
+    for n in range(1, len(vm.disk_paths()) + 1):
+        mem_snapshot_qmp.default_qmp(
+            vm, "block_resize", {"device": f"disk{n}", "size": vm.disk_size}
+        )
+
+
 @dataclass
 class Template:
     path: Path
@@ -599,9 +614,21 @@ class Template:
         owner: str,
         link: Path | None,
         budget: int,
+        layout: Layout | None = None,
     ) -> VMInfo:
         disk = (self.path / source.name / ROOT).stat()
         mac = bytes([2]) + os.urandom(5)
+        if layout is not None:
+            spare = len(source.disk_paths()) - layout.mdts - layout.osts
+            if spare < 0 or layout.disk_size < source.disk_size:
+                raise ValueError(f"{source.name} cannot hold {layout}")
+            source = replace(
+                source,
+                mdt_disks=layout.mdts,
+                ost_disks=layout.osts,
+                spare_disks=spare,
+                disk_size=layout.disk_size,
+            )
         return replace(
             source,
             name=name,
@@ -628,7 +655,10 @@ class Template:
         wait: int,
         *,
         start_nodes: contextlib.AbstractContextManager[object] | None = None,
+        layout: Layout | None = None,
     ) -> list[VMInfo]:
+        """*layout* gives a fork of an unmounted template its own targets,
+        on the first of the template's disks."""
         for source in self.sources:
             _check_layout(source)
         with contextlib.ExitStack() as stack:
@@ -641,7 +671,7 @@ class Template:
                 for src in self.sources
             }
             vms = [
-                self._worker(src, names[src.name], owner, link, budget)
+                self._worker(src, names[src.name], owner, link, budget, layout)
                 for src, budget in zip(self.sources, self.budgets, strict=True)
             ]
             record = (
@@ -704,6 +734,10 @@ class Template:
             with start_nodes or contextlib.nullcontext():
                 _parallel(vms, load)
             mem_snapshot_qmp.resume_all(vms)
+            if layout is not None:
+                for vm, source in zip(vms, self.sources, strict=True):
+                    if vm.disk_size != source.disk_size:
+                        _grow_disks(vm)
             _parallel(vms, _identify)
             return vms
 
