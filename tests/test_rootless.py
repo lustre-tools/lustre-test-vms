@@ -753,6 +753,17 @@ class TestSharedRegistration:
         assert f"{MARKER}:co1-a" in paths["etc"].read_text()
         paths["reload"].assert_called_once()
 
+    def test_unregister_leaves_another_address_alone(
+        self, paths: dict, hosts_dir: Path
+    ) -> None:
+        vm_net.register_ssh_name("co1-a", "192.168.100.7")
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.8")
+        assert (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" in paths["etc"].read_text()
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.7")
+        assert not (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" not in paths["etc"].read_text()
+
     def test_unregister_removes_the_entry(
         self, paths: dict, hosts_dir: Path
     ) -> None:

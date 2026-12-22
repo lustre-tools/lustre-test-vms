@@ -1810,7 +1810,7 @@ def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
     try:
         ip = VMInfo.load(cluster.local_node().name).ssh_host
         block = read_kept_blocks(ip, os_family).get(CLUSTER_BLOCK_BEGIN, "")
-    except (VMNotFound, OSError, subprocess.SubprocessError):
+    except (VMNotFound, OSError, RuntimeError, subprocess.SubprocessError):
         return None
     m = re.search(
         r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(ldiskfs|zfs)\b", block, re.M
@@ -3077,6 +3077,8 @@ def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
         blocks = read_kept_blocks(VMInfo.load(node.name).ssh_host, os_family)
     except subprocess.TimeoutExpired:
         return
+    except RuntimeError as e:
+        die(f"{node.name} is unreachable: {e}", EXIT_UNREACHABLE)
     if CLUSTER_BLOCK_BEGIN not in blocks:
         die(
             f"{node.name}'s cfg/local.sh has no cluster configuration, so "

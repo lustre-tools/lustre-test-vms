@@ -144,21 +144,39 @@ boot whatever mix is on disk.
 
 ### Clocks
 
-On x86 KVM, QMP `stop` freezes the guest's kvm-clock. WHPX suspends
-partition time and saves the guest TSC and Hyper-V reference time.
-In both cases, wall time and monotonic time resume from the saved point
-on each restored node. From the host or from the discarded VM's point
-of view, both clocks rewind. Inside the restored VM, the clocks and
-the filesystem state resume together, so Lustre deadlines advance
-from the restored state. Keep peers that share the state in the same
-snapshot.
+QMP `stop` saves the guest's clock, and the migration stream carries it,
+so a restored guest's monotonic and wall clocks continue from the
+instant of the snapshot, on every node alike (checked: a guest's uptime
+goes on from its value at the snapshot, and the nodes agree).  The
+nodes' clocks differ from each other only by the spread of the `stop`
+and `cont` calls, so in a restored cluster Lustre's timers (pings, lock
+callbacks, obd timeouts, the server's ping evictor) see no time pass.  A
+restored cluster kept its mounts and showed no eviction, reconnection or
+recovery, through two restores, a sanity subset and several idle
+minutes.
 
-Guest wall time lags the host by roughly the time since the snapshot.
-The Rocky 9 image used for verification has no active NTP service.
-ltvm leaves the guest clock alone. A time service configured to step
-the guest clock may expire Lustre requests on a large forward step.
-The KVM checks used kvm-clock and the WHPX checks used the Hyper-V
-reference TSC page. Other clock sources need separate validation.
+The cost is that a guest's wall clock lags the host by the snapshot's
+age.  ltvm does not step it.  Lustre compares wall clock times for
+export deadlines and the ping evictor, so a large forward step on a
+server can expire requests and evict clients.  The rocky9 images run no
+NTP daemon, so nothing steps it behind ltvm's back.  Tests that compare
+a guest's time with the host's will see the lag.  This holds for x86_64
+KVM guests on the TSC, the default when the host's own clock is the TSC,
+and on kvm-clock, the default otherwise (`[host] clock` in
+/etc/ltvm.conf overrides it): a guest restored on either came back
+behind the host (docs/VM_EXIT_OVERHEAD.md).  That measurement was of a
+single VM, not of a cluster.
+
+The cluster that goes on running after a snapshot is different.  On
+`cont` QEMU sets kvm-clock back to its value at the `stop`, so guests
+on it do not see the pause.  It does not set the TSC back, so the
+clocks of a guest on the TSC jump forward by the length of the pause,
+and Lustre's timers see that time pass.  This is from the QEMU 11.2.0
+source and was not tried on a guest.
+
+WHPX suspends partition time and saves the guest TSC and Hyper-V
+reference time, so a restored guest continues from the snapshot in the
+same way.  The WHPX checks used the Hyper-V reference TSC page.
 
 ### Network
 
@@ -243,11 +261,13 @@ may not load the state (below), a RAM
 file's or disk copy's size is not what was written, a disk copy is
 missing, QEMU binds the RAM to a host node (`--host-node`) on only one
 of the two builds, an overlay lacks its internal snapshot, or the base image or
-kernel fails the check a start makes.  Two host settings that change
+kernel fails the check a start makes.  Three host settings that change
 the QEMU command line without being in `.info` are recorded and
-compared as well: the machine type and the free page reporting
+compared as well: the machine type, the free page reporting
 balloon (a migration stream with the balloon does not load into a
-QEMU without it).
+QEMU without it) and `[crash] kdump`, which decides whether a crash is
+dumped by the guest or from the host.  A VM started under another
+`kdump` setting than the present one is not saved.
 
 `ltvm create` records the newest machine type of the installed QEMU in
 the VM's `.info` (`MACHINE=pc-q35-11.2`), and every later start uses it.

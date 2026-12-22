@@ -15,7 +15,7 @@ for the run in the guest.
   mount the last one left, as the queue does.
 - A batch that fails, or a node that crashed under it, is a
   reproduction: the worker stops at once, copies the run with its debug
-  logs, saves `lctl dk`, dmesg and any kdump crash from every node, stops
+  logs, saves `lctl dk`, dmesg and any crash dump from every node, stops
   every node with QMP stop (nothing evicts, timers stop) and, with
   --dump, has QEMU write each node's memory to a vmcore.  The machine is
   kept, frozen, until `--release`.
@@ -412,9 +412,14 @@ class Farm:
             return True
         if owned is False:
             return True
-        ok = bool(self.ops.destroy(name, self.shape()))
+        lost = save_dumps(self.ops, name, self.fdir / "workers" / name)
+        ok = not lost and bool(self.ops.destroy(name, self.shape()))
         if not ok:
-            self.log(f"{name}: destroy failed (see vms/{name}.log)")
+            self.log(
+                f"{name}: kept, crash dump not saved: {lost}"
+                if lost
+                else f"{name}: destroy failed (see vms/{name}.log)"
+            )
             with self.lock:
                 rec["destroy_failed"] = True
         return ok
@@ -649,7 +654,9 @@ class Farm:
         captures = {}
         for node in t.nodes:
             try:
-                captures[node] = flake_capture.capture_node(node, out / node)
+                captures[node] = flake_capture.capture_node(
+                    node, out / node, since=self.state["started"]
+                )
             except Exception as e:  # noqa: BLE001
                 info["errors"][f"capture {node}"] = repr(e)
         info["captures"] = captures
@@ -1308,9 +1315,21 @@ def cmd_thaw(where: str, use_json: bool) -> int:
     return EXIT_ERROR if _failed(out) else EXIT_OK
 
 
+def save_dumps(ops: suite_queue.Ops, name: str, dest: Path) -> str | None:
+    """Copy the host's crash dumps of machine *name*'s nodes to
+    dest/<node>/crash/ before it is destroyed with them; None, or why
+    one was not saved."""
+    for node, _ in ops._per_node(name, dest):
+        err = flake_capture.save_host_dumps(node, dest / node)
+        if err:
+            return err
+    return None
+
+
 def cmd_release(where: str, use_json: bool) -> int:
     """Destroy the farm's frozen machines (a machine given with --on is
-    thawed and left), and any other machine of the farm still there."""
+    thawed and left), and any other machine of the farm still there.  A
+    machine whose crash dump cannot be saved is kept."""
     fdir = _fdir(where)
     state = load(fdir)
     if runner_alive(state, fdir):
@@ -1339,6 +1358,10 @@ def cmd_release(where: str, use_json: bool) -> int:
             out[name] = "gone"
         elif owned is False:
             out[name] = "not this farm's, left alone"
+            continue
+        elif lost := save_dumps(ops, name, fdir / "frozen" / name):
+            out[name] = f"crash dump not saved, left alone: {lost}"
+            failed = True
             continue
         elif ops.destroy(name, shape):
             out[name] = "destroyed"

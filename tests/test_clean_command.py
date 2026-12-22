@@ -522,6 +522,23 @@ class TestPodmanImages:
         assert payload["removed_podman"] == []
         assert len(payload["errors"]) == 2
 
+    def test_refused_rmi_is_named(
+        self, tmp_targets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch("ltvm_pkg.podman_gc.dead_tags", return_value=self._dead()),
+            patch(
+                "ltvm_pkg.cli.clean.shutil.which", return_value="/bin/podman"
+            ),
+            patch("ltvm_pkg.podman_gc.remove_tag", return_value=False),
+        ):
+            rc = _run_prune(tmp_targets, apply=True)
+        assert rc != EXIT_OK
+        out, err = capsys.readouterr()
+        assert "Removed 0 podman images." in out
+        for tag in ("ltvm-image-rocky9-final", "ltvm-build-rocky9-mofed"):
+            assert f"{tag}: podman rmi refused" in err
+
     def test_one_target_leaves_podman_alone(
         self, tmp_targets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

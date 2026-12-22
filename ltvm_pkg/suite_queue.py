@@ -298,7 +298,7 @@ class Ops:
             except subprocess.TimeoutExpired:
                 # The whole group: a cluster create's per-node creates
                 # outlive their parent otherwise.
-                kill_group(p.pid)
+                kill_group(p.pid, child=p)
                 p.wait()
                 _note(f, f"(timed out after {timeout:.0f}s)\n")
                 return False
@@ -327,7 +327,7 @@ class Ops:
                 return p.wait(timeout=min(0.25, left))
             except subprocess.TimeoutExpired:
                 continue
-        kill_group(p.pid, grace=2)
+        kill_group(p.pid, grace=2, child=p)
         p.wait()
         return None
 
@@ -1107,15 +1107,26 @@ def proc_start(pid: int) -> str | None:
     return r.stdout.strip() or None
 
 
-def kill_group(pgid: int, grace: float = 30.0) -> None:
+# An ltvm stopping its build container (podman_run) takes up to 41 s.
+KILL_GRACE = 60.0
+
+
+def kill_group(
+    pgid: int,
+    grace: float = KILL_GRACE,
+    child: subprocess.Popen[Any] | None = None,
+) -> None:
     """SIGTERM process group *pgid*, then SIGKILL what is left of it
-    after *grace* seconds."""
+    after *grace* seconds.  *child* is its leader when that is this
+    process's child: until it is reaped the group still exists."""
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
     end = time.monotonic() + grace
     while time.monotonic() < end:
+        if child is not None:
+            child.poll()
         try:
             os.killpg(pgid, 0)
         except (ProcessLookupError, PermissionError):
@@ -8112,6 +8123,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
         except (OSError, ValueError) as e:
             die(f"cannot read {qdir / STATE}: {e}")
+        shapes = saved["config"].get("shapes") or {}
+        for name in sorted({job_shape(j) for j in saved["jobs"]}):
+            if disk := shapes.get(name, {}).get("disk"):
+                try:
+                    suite_shape.check_disk(name, disk)
+                except suite_shape.ShapeError as e:
+                    die(f"cannot resume {qdir}: {e}")
         if getattr(args, "snapshots", False) and not saved["config"].get(
             "snapshots"
         ):

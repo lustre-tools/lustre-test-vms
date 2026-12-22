@@ -21,9 +21,12 @@ import pytest
 
 from ltvm_pkg import (
     bridge_addresses,
+    disk_reserve,
     guest_reclaim,
     host_dump,
     l3_bind,
+    mem_packing,
+    mem_pool,
     mem_snapshot,
     page_reporting,
     qemu_run,
@@ -1236,6 +1239,39 @@ class TestPruneStore:
         assert whpx.bundled_qemu_dir().exists()
 
 
+@pytest.mark.parametrize("packing", ["reserved", "measured", "pooled"])
+def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
+    store: Path, monkeypatch: pytest.MonkeyPatch, packing: str
+) -> None:
+    """Its RAM is in Windows; the process in WSL is a stub."""
+    limit = mem_pool.Limit("/guests.slice", 8192, 6000)
+    live = qemu_run.LiveMemory(20000, limits=(limit,))
+    settings = {
+        "reserved": None,
+        "measured": mem_packing.Packing(0.5, 1.0, 5.0),
+        "pooled": mem_packing.Packing(0.5, 1.0, 5.0, mode="pooled"),
+    }[packing]
+    monkeypatch.setattr(mem_packing, "settings", _returns(settings))
+    monkeypatch.setattr(mem_packing, "psi_some_avg10", _returns(None))
+    monkeypatch.setattr(mem_pool, "PROC", store)
+    monkeypatch.setattr(mem_pool, "cgroup_of", _returns("/guests.slice"))
+    monkeypatch.setattr(mem_pool, "builds", _returns([]))
+    monkeypatch.setattr(qemu_run, "live_memory", _returns(live))
+    monkeypatch.setattr(qemu_run, "_read_meminfo_mb", _returns(32000))
+    monkeypatch.setattr(qemu_run, "resident_mb", _returns(10))
+
+    def room(*vms: VMInfo) -> int:
+        monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [*vms])
+        found = qemu_run.live_headroom()
+        assert found is not None
+        return found[0]
+
+    empty = room()
+    assert empty <= limit.room_mb
+    assert room(_vm(mem=4096, pid=os.getpid())) == empty
+    assert room(_vm(mem=4096, pid=os.getpid(), backend="")) < empty
+
+
 class TestBridgeNics:
     """A WHPX guest's NICs are on the VM bridge, through its switch."""
 
@@ -1787,19 +1823,15 @@ class TestFeatureGates:
         path = tmp_path / "guest.ram"
         path.write_bytes(b"memory")
 
-        def refuse(
-            reservation: str, need: int, floor: int, scope: Path, label: str
-        ) -> str:
-            assert reservation.startswith("snapshot-ram:")
-            assert need == ((1024 + 64) * 1024**2 if saving else 6)
+        def refuse(floor: int, m: disk_reserve.Machine) -> SimpleNamespace:
+            assert m.name.startswith("snapshot-ram:")
+            assert m.snap == ((1024 + 64) * 1024**2 if saving else 6)
             assert floor == 10 * 1024**3
-            assert scope.parent == store
-            return "cannot reserve WHPX RAM staging"
+            assert m.snap_dir is not None and m.snap_dir.parent == store
+            return SimpleNamespace(ok=False, reason="full")
 
-        monkeypatch.setattr(mem_snapshot, "_space_problem", refuse)
-        monkeypatch.setattr(
-            mem_snapshot.disk_reserve, "forget", lambda name: None
-        )
+        monkeypatch.setattr(disk_reserve, "admit", refuse)
+        monkeypatch.setattr(disk_reserve, "forget", lambda name: None)
         monkeypatch.setattr(whpx_snapshot, "_prepare_launches", _returns({}))
         begin: Any = (
             whpx_snapshot.stage_save

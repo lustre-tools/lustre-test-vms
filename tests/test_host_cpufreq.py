@@ -120,13 +120,21 @@ def test_a_failed_sudo_write_is_reported(sysfs: Path) -> None:
     assert str(host_cpufreq.TMPFILES) in why and "sudo install" in why
 
 
-def test_a_non_utf8_site_config_does_not_raise(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+BROKEN = [b"[host]\ncpufreq = leave\n# caf\xe9\n", b"cpufreq = leave\n"]
+
+
+@pytest.mark.parametrize("conf", BROKEN)
+def test_fix_changes_nothing_when_the_site_config_does_not_parse(
+    sysfs: Path, site: Path, conf: bytes
 ) -> None:
-    conf = tmp_path / "ltvm.conf"
-    conf.write_bytes(b"[host]\n# caf\xe9\n")
-    monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
-    assert host_cpufreq.left_alone() is False
+    """It may hold the ``cpufreq = leave`` that cannot be read."""
+    _cpus(sysfs, ["schedutil"])
+    site.write_bytes(conf)
+    with patch.object(host_cpufreq, "_set") as setter:
+        issues, notes, failures = host_cpufreq.doctor_report(fix=True)
+    setter.assert_not_called()
+    assert issues == [] and failures == 0
+    assert "left as is" in notes[0] and f"{site} does not parse" in notes[0]
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -182,3 +190,24 @@ def test_install_leaves_other_governors_alone(
     assert not host_cpufreq.TMPFILES.exists()
     now = (sysfs / "cpu0/cpufreq/scaling_governor").read_text()
     assert now == f"{gov}\n"
+
+
+@pytest.mark.parametrize("gov", ["schedutil", "performance"])
+@pytest.mark.parametrize("conf", BROKEN)
+def test_install_changes_nothing_when_the_site_config_does_not_parse(
+    sysfs: Path,
+    site: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gov: str,
+    conf: bytes,
+) -> None:
+    _cpus(sysfs, [gov])
+    site.write_bytes(conf)
+    log = MagicMock()
+    monkeypatch.setattr(host_setup, "log", log)
+    _install(monkeypatch, tmp_path)
+    assert not host_cpufreq.TMPFILES.exists()
+    assert (sysfs / "cpu0/cpufreq/scaling_governor").read_text() == f"{gov}\n"
+    said = " ".join(c.args[0] % c.args[1:] for c in log.info.mock_calls)
+    assert f"cpufreq governor: left as is ({site} does not" in said

@@ -1681,8 +1681,12 @@ def read_kept_blocks(ip: str, os_family: str = "rhel") -> dict[str, str]:
     replaces the file with the staging's stock one."""
     cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
     r = run_ssh(ip, f"cat {cfg} 2>/dev/null; true", timeout=step_timeout())
-    if r.returncode != 0 or not isinstance(r.stdout, str):
-        return {}
+    # The command itself always succeeds.
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"cannot read {cfg} over ssh (rc={r.returncode}): "
+            f"{(r.stderr or '').strip() or '(no stderr)'}"
+        )
     return parse_kept_blocks(r.stdout)
 
 

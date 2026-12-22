@@ -105,6 +105,12 @@ def _scope_dirs(kind: str, name: str) -> tuple[Path, ...]:
     )
 
 
+def _new_scope(kind: str, name: str, vms: list[VMInfo]) -> Path:
+    """Where a new snapshot of *vms* goes."""
+    backend = next((vm.backend for vm in vms if vm.backend), "")
+    return scope_dir(kind, name, backend=backend)
+
+
 def snapshot_dir(kind: str, name: str, tag: str) -> Path:
     dirs = [d / tag for d in _scope_dirs(kind, name)]
     existing = [d for d in dirs if d.exists()]
@@ -427,15 +433,21 @@ def _ram_bytes(vm: VMInfo) -> int:
 
 
 def _space_problem(
-    reservation: str, need: int, floor: int, scope: Path, label: str
+    kind: str, name: str, vms: list[VMInfo], floor: int
 ) -> str | None:
-    """Reserve space for a snapshot or a staged copy of its RAM."""
+    """Reserve the snapshot's room host wide (disk_reserve), or say why
+    the snapshot directory's filesystem would keep less than *floor*.
+    The reservation names the snapshot, not its nodes, so it adds to
+    what their own reservations hold; it lasts while this process
+    runs, which covers the write."""
+    need = snapshot_bytes(vms)
+    scope = _new_scope(kind, name, vms)
     where = scope.parent
     r = disk_reserve.admit(
         floor,
         disk_reserve.Machine(
-            reservation,
-            (reservation,),
+            f"snapshot:{kind}-{name}",
+            (f"snapshot:{kind}-{name}",),
             where,
             0,
             where,
@@ -447,7 +459,7 @@ def _space_problem(
     if r is None or r.ok:
         return None
     return (
-        f"not enough space for {label} in {where}: it needs up to "
+        f"not enough space for the snapshot in {where}: it needs up to "
         f"{disk_floor.fmt(need)}; {r.reason} (--disk-floor)"
     )
 
@@ -480,8 +492,6 @@ def qemu_build(platform: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"unknown ({e})"
-    if r.returncode != 0:
-        return f"unknown (exit status {r.returncode})"
     lines = (r.stdout or "").splitlines()
     return lines[0].strip() if lines else "unknown"
 
@@ -548,14 +558,14 @@ def _version_problems(
     for vm in vms:
         if host_dump.booted_with(vm) == effective[vm.name]["kdump"]:
             out.append(
-                f"{vm.name}: crash policy changed since QEMU started; stop and start it first"
+                f"{vm.name}: crash policy changed since QEMU started; stop "
+                f"and start it first"
             )
-        version = builds[_qemu_platform(vm)]
         if vm.backend:
             from . import whpx_snapshot
 
             out += whpx_snapshot.running_problems(
-                vm, effective[vm.name], version
+                vm, effective[vm.name], builds[_qemu_platform(vm)]
             )
             continue
         if vm.machine and not _runs_recorded_machine(vm):
@@ -565,13 +575,13 @@ def _version_problems(
                 f"it first"
             )
             continue
-        installed = _version(version)
+        installed = _version(builds[vm.arch])
         if not installed:
             continue
         try:
             v = qmp.default_qmp(vm, "query-version")["qemu"]
         except (RuntimeError, OSError, KeyError, TypeError) as e:
-            out.append(f"{vm.name}: cannot verify its running QEMU: {e}")
+            out.append(f"{vm.name}: cannot ask its QEMU's version: {e}")
             continue
         running = (v.get("major"), v.get("minor"), v.get("micro"))
         if vm.nvme_sizes and running < NVME_SAVE_QEMU:
@@ -661,16 +671,8 @@ def create(
         raise SnapshotError(
             "cannot snapshot:\n" + "\n".join(f"  {p}" for p in problems)
         )
-    backend = next((vm.backend for vm in vms if vm.backend), "")
-    scope = scope_dir(kind, name, backend=backend)
-    final = scope / tag
-    space = _space_problem(
-        f"snapshot:{kind}-{name}",
-        snapshot_bytes(vms),
-        floor,
-        scope,
-        "the snapshot",
-    )
+    final = _new_scope(kind, name, vms) / tag
+    space = _space_problem(kind, name, vms, floor)
     if space:
         raise SnapshotError(space)
     with _locked(vms):
@@ -680,7 +682,7 @@ def create(
         builds = _qemu_builds(vms)
         versions = _version_problems(vms, effective, builds)
         build_id = ""
-        if backend:
+        if any(vm.backend for vm in vms):
             from . import whpx_snapshot
 
             build_id = whpx.qemu_build_id()
@@ -696,8 +698,8 @@ def create(
             cluster,
             log,
             effective,
-            floor,
             builds,
+            floor,
             build_id,
         )
 
@@ -711,8 +713,8 @@ def _create(
     cluster: ClusterInfo | None,
     log: Callable[[str], None],
     effective: dict[str, dict[str, Any]],
-    floor: int,
     builds: dict[str, str],
+    floor: int,
     build_id: str,
 ) -> dict[str, Any]:
     # Unique per snapshot: a VM's and its cluster's snapshots may share
@@ -735,21 +737,20 @@ def _create(
     timings: dict[str, float] = {}
 
     t0 = time.monotonic()
-    needs_resume = False
+    needs_resume = True
     stuck: qmp.SnapshotQmpError | None = None
     stage: whpx_snapshot.Stage | None = None
-    paths = ram
     try:
         if any(vm.backend for vm in vms):
             from . import whpx_snapshot
 
+            needs_resume = False  # still running
             stage = whpx_snapshot.stage_save(vms, ram, floor)
-            paths = stage.paths
-        needs_resume = True
+            needs_resume = True
         try:
             qmp.pause_all(vms)
         except qmp.SnapshotQmpError as e:
-            needs_resume = False
+            needs_resume = False  # pause_all has resumed them
             raise SnapshotError(f"could not pause every node:\n{e}") from e
         paused = time.monotonic()
 
@@ -765,6 +766,7 @@ def _create(
             raise SnapshotError("; ".join(errors))
         timings["disks_s"] = round(time.monotonic() - t_disk, 2)
         t_ram = time.monotonic()
+        paths = stage.paths if stage is not None else ram
         sizes = qmp.save_all(
             vms, paths, mapped_ram=mapped, timeout=SAVE_TIMEOUT
         )
@@ -781,6 +783,7 @@ def _create(
         if stage is not None:
             stage.finish(timings)
     except BaseException as e:
+        # Interrupted too: never leave the guests paused.
         if needs_resume:
             _resume_after_failure(vms)
         if stage is not None:
@@ -1022,23 +1025,10 @@ def restore(
             raise SnapshotError(
                 "cannot restore:\n" + "\n".join(f"  {p}" for p in problems)
             )
-        where = snapshot_dir(
-            manifest["kind"], manifest["name"], manifest["tag"]
-        )
-        ram = {vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms}
-        try:
-            if windows:
-                with whpx_snapshot.prepare_restore(
-                    vms, ram, disk_floor.floor_of({})
-                ) as staged:
-                    timings = _restore(
-                        manifest, vms, wait_seconds, staged.paths, staged
-                    )
-                staged.record(timings)
-            else:
-                timings = _restore(manifest, vms, wait_seconds, ram)
-        except OSError as e:
-            raise SnapshotError(f"restore failed: {e}") from e
+        if windows:
+            timings = whpx_snapshot.restore(manifest, vms, wait_seconds)
+        else:
+            timings = _restore(manifest, vms, wait_seconds)
         _record_deploy(manifest, vms, cluster)
     log(
         f"restored {manifest['name']} to '{manifest['tag']}' in "
@@ -1051,7 +1041,6 @@ def _restore(
     manifest: dict[str, Any],
     vms: list[VMInfo],
     wait_seconds: int,
-    ram: dict[str, Path],
     staged: whpx_snapshot.Restore | None = None,
 ) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
@@ -1090,8 +1079,7 @@ def _restore(
     errors = _parallel(vms, apply_root) + _parallel(manifest["disks"], put_disk)
     if errors:
         raise SnapshotError(
-            "restore failed after starting disk rollback. The nodes are stopped. "
-            + "; ".join(errors)
+            "restore failed, the nodes are stopped: " + "; ".join(errors)
         )
     timings["disks_s"] = round(time.monotonic() - t, 2)
 
@@ -1108,7 +1096,11 @@ def _restore(
         t = time.monotonic()
         qmp.load_all(
             vms,
-            ram,
+            staged.paths
+            if staged
+            else {
+                vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms
+            },
             mapped_ram=bool(manifest.get("mapped_ram")),
             timeout=LOAD_TIMEOUT,
             alive=is_running,
@@ -1133,18 +1125,12 @@ def _restore(
         if isinstance(e, SystemExit):
             # launch_qemu has printed why (host memory, most often).
             raise SnapshotError(
-                f"restore failed after applying snapshot disks, {state} "
-                f"(a node's QEMU did not start; "
+                f"restore failed, {state} (a node's QEMU did not start; "
                 f"--wait SECONDS waits for host memory)"
             ) from e
         if isinstance(e, (SnapshotError, RuntimeError, OSError)):
-            raise SnapshotError(
-                f"restore failed after applying snapshot disks, {state}: {e}"
-            ) from e
-        print(
-            f"error: restore interrupted after applying snapshot disks, {state}",
-            file=sys.stderr,
-        )
+            raise SnapshotError(f"restore failed, {state}: {e}") from e
+        print(f"error: restore interrupted, {state}", file=sys.stderr)
         raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
     return timings

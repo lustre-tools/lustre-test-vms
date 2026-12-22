@@ -765,13 +765,17 @@ def _register_ssh_config(name: str, ip: str) -> None:
     _chown_to_real_user(ssh_cfg)
 
 
-def unregister_ssh_name(name: str) -> None:
-    """Remove /etc/hosts and ~/.ssh/config entries for a VM."""
+def unregister_ssh_name(name: str, own_ip: str | None = None) -> None:
+    """Remove /etc/hosts and ~/.ssh/config entries for a VM.
+
+    With *own_ip*, only those for that address: a VM of the same name in
+    another VM directory may have replaced them with its own.
+    """
     with _hosts_lock():
-        _unregister_ssh_name_locked(name)
+        _unregister_ssh_name_locked(name, own_ip)
 
 
-def _unregister_ssh_name_locked(name: str) -> None:
+def _unregister_ssh_name_locked(name: str, own_ip: str | None = None) -> None:
     marker = f"{MARKER}:{name}"
 
     # Capture the IP from /etc/hosts BEFORE we strip the entry, so we
@@ -783,7 +787,7 @@ def _unregister_ssh_name_locked(name: str) -> None:
     shared = rootless.hosts_dir_writable()
     ip: str | None = rootless.read_hosts_ip(name) if shared else None
     unpublished = False
-    if shared:
+    if shared and own_ip in (None, ip):
         try:
             rootless.remove_hosts_entry(name)
             unpublished = True
@@ -801,7 +805,9 @@ def _unregister_ssh_name_locked(name: str) -> None:
             log.warning(
                 "could not remove %s from %s: %s", name, rootless.HOSTS_DIR, e
             )
-    if ip is None and hosts.exists():
+    if own_ip is not None:
+        ip = own_ip
+    elif ip is None and hosts.exists():
         for line in hosts.read_text().splitlines():
             stripped = line.rstrip("\r\n")
             if stripped.endswith(marker):
@@ -818,6 +824,7 @@ def _unregister_ssh_name_locked(name: str) -> None:
         line
         for line in hosts_text.splitlines(keepends=True)
         if not line.rstrip("\r\n").endswith(marker)
+        or (own_ip is not None and line.split()[0] != own_ip)
     ]
     stale = "".join(lines) != hosts_text
     if stale and shared and not _may_edit_etc_hosts():
@@ -853,8 +860,10 @@ def _unregister_ssh_name_locked(name: str) -> None:
         lines = ssh_cfg.read_text().splitlines()
         out: list[str] = []
         skip = False
-        for line in lines:
-            if f"Host {name} {marker}" in line:
+        for line, following in zip(lines, [*lines[1:], ""]):
+            if f"Host {name} {marker}" in line and (
+                own_ip is None or following.split() == ["HostName", own_ip]
+            ):
                 skip = True
                 if out and out[-1] == "":
                     out.pop()

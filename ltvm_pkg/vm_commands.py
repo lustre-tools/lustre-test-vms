@@ -2103,7 +2103,7 @@ def _rollback_launch_failure(vm: VMInfo) -> None:
         )
     try:
         if not vm.fork_ram:
-            unregister_ssh_name(vm.name)
+            unregister_ssh_name(vm.name, vm.ip)
     except Exception as e:
         print(
             f"  rollback: unregister_ssh_name failed: {e}",
@@ -2316,9 +2316,9 @@ def _wait_for_disk(
     filesystem its disks go on would keep less than the disk floor
     (disk_floor) once it and every machine admitted on the host have
     grown: its root overlay, and half of its data disks (*data_disks*,
-    else --mdt-disks plus --ost-disks).  Admitted, the VM's room stays
-    reserved while it runs (disk_reserve).  The seconds spent
-    waiting."""
+    else --mdt-disks plus --ost-disks), or all of them preallocated.
+    Admitted, the VM's room stays reserved while it runs (disk_reserve).
+    The seconds spent waiting."""
     from . import disk_floor
 
     try:
@@ -2664,18 +2664,21 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
         passthrough_rebinds: dict[str, str] = {}
-        private_network = False
+        keep_name = False
+        ip: str | None = None
         try:
             vm = VMInfo.load(name)
+            ip = vm.ip
             _require_manageable(vm, "destroy")
             _require_signalable(vm, "destroy")
             # Capture before kill so we still know what to rebind even
             # if the QMP socket is gone or kill_qemu raises partway.
             passthrough_rebinds = dict(vm.passthrough_drivers)
-            private_network = bool(vm.fork_ram)
+            keep_name = bool(vm.fork_ram)
             kill_qemu(vm)
         except VMNotFound:
-            pass
+            # The name may be that of a VM in another VM directory.
+            keep_name = name in bridge_addresses.running_nics().values()
 
         # Rebind any passthrough devices to their original drivers
         # BEFORE clearing .info so a mid-destroy interruption can still
@@ -2703,8 +2706,8 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         try:
             _destroy_vm_artifacts(name)
         finally:
-            if not private_network:
-                unregister_ssh_name(name)
+            if not keep_name:
+                unregister_ssh_name(name, ip)
         if existed:
             vm_claim.forget(name)
         # Match cmd_stop's "{name} not found" wording so a typo like

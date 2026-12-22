@@ -1586,6 +1586,9 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
             "ltvm bisect builds and runs for each host's own architecture; "
             "--arch is not supported"
         )
+    from .vm_commands import _parse_disk_size
+
+    _parse_disk_size(args.disk_size)
     try:
         policy = Policy.make(
             repeats=args.repeats,

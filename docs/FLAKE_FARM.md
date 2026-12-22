@@ -69,7 +69,7 @@ its lettered subtests, and the farm stops on any of them.
 **On a failure** the worker stops at once and, while the guest still
 runs, copies the batch with its debug logs to `frozen/<machine>/auster/`
 and from every node saves `lctl-dk.log` (the debug buffer),
-`lctl-params.txt`, `dmesg.txt`, `uptime-boot.txt`, and a kdump crash
+`lctl-params.txt`, `dmesg.txt`, `uptime-boot.txt`, and the crash dump
 (`crash-dmesg.txt`, `crash/`) if the node crashed.  test-framework's
 `error()` already dumped every node's debug buffer at the moment of the
 failure, into `auster/logs/*/*/*.debug_log.*`, so that is where the
@@ -100,10 +100,10 @@ ended for `--hang-minutes` (default 30; 0 turns it off): test-framework
 checks `ONLY_MINUTES` only between iterations, so a hung subtest would
 never end its batch.  It is frozen like a failure, with the run still
 going in the guest.  A crashed node is frozen like a failure too.  The
-farm saves its `/var/crash`, which only a guest booted with `--kdump`
-fills.  Without `--kdump` the host's dump of the node is in
-`/opt/qemu-vms/crash/<node>/`: copy it before `suite flake --release`,
-which deletes it with the VM.
+farm saves the host's dump of the node, and its `/var/crash`, which only
+a guest booted with `--kdump` fills.  `suite flake --release` deletes
+the host's copy with the VM: it first saves any dump written since the
+capture, and keeps a VM whose dump it cannot save.
 
 **Infrastructure trouble is not a reproduction.**  A machine whose QEMU
 is gone, that does not answer ssh for 10 minutes, that cannot be made,

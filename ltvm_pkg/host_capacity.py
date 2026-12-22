@@ -25,12 +25,14 @@ mem_pool.plan) and reports, under stable JSON keys (version 1):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
 from typing import Any
 
-from . import mem_packing, mem_pool, queue_share
+from . import guest_reclaim, mem_packing, mem_pool, queue_share
+from .vm_state import VMInfo
 
 VERSION = 1
 # Past this many, the count is reported as at least it.
@@ -64,11 +66,13 @@ def admit_counts(
     cpus: int,
     busy: float | None,
     vcpus_used: int,
+    reclaim: bool = False,
 ) -> dict[str, int]:
     """How many more guests of *mem* MiB and *vcpus* vCPUs pooled
     admission would take now, by kind and evictability: memory by
     mem_pool.plan, CPU for queue guests by the busy share and
-    packing_cpu_target, and for every guest the vCPU ceiling."""
+    packing_cpu_target, and for every guest the vCPU ceiling.
+    *reclaim* says they boot with guest reclaim."""
     ceiling = max(0, int(cpus * packing.vcpu_ratio) - vcpus_used)
     by_vcpu = ceiling // max(1, vcpus)
     out = {}
@@ -88,6 +92,8 @@ def admit_counts(
                 [(mem, kind, False, evict)] * n,
                 packing,
                 room.ksm,
+                reclaim,
+                limits=room.limits,
             )
             return r.fits
 
@@ -119,8 +125,8 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     queues = queue_share.running()
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = qemu_run.LiveMemory(
-            live.available_mb, qemu_run.REFUSING_PRESSURE, psi
+        live = dataclasses.replace(
+            live, pressure=qemu_run.REFUSING_PRESSURE, psi=psi
         )
     guests, tenants, ksm = qemu_run.pooled_inputs(packing)
     total = qemu_run._read_meminfo_mb("MemTotal")
@@ -132,6 +138,7 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         [],
         packing,
         ksm,
+        limits=live.limits,
     )
     cap, room_cpus = qemu_run.fill_queues(pool, queues, packing, busy)
     cpus = mem_packing.host_cpus()
@@ -192,6 +199,7 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
                     cpus,
                     busy,
                     vcpus_used,
+                    guest_reclaim.expected(VMInfo(name="ltvm-new", ip="")),
                 ),
             },
             "queue_capacity": {

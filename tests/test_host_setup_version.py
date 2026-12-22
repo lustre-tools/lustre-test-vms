@@ -11,12 +11,12 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from ltvm_pkg import cli as ltvm_cli
-from ltvm_pkg import host_setup, update_check, vm_commands
+from ltvm_pkg import host_setup, update_check, version_info, vm_commands
 from ltvm_pkg import host_setup_version as hsv
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK, cmd_update
 
@@ -94,8 +94,12 @@ class TestRecord:
         assert not hsv.is_stale()
 
     def test_install_records_and_survives_a_failed_write(
-        self, record: Path
+        self,
+        record: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(host_setup, "REPO_ROOT", tmp_path)
         host_setup._record_host_setup()
         assert hsv.recorded_version() == hsv.HOST_SETUP_VERSION
         with (
@@ -377,6 +381,107 @@ class TestUpdateRunsInstall:
         rc, _ = self._update(tmp_path, ["0.1.a", "0.1.b"], install_ok=False)
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
+
+    def test_a_full_install_after_a_failed_update(
+        self,
+        tmp_path: Path,
+        record: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """What the failed update says to run records the version, or the
+        update would be offered at every command."""
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        build_info = repo / "ltvm_pkg" / "_build_info.py"
+        build_info.parent.mkdir()
+        # What a failed update puts back.
+        build_info.write_text('BUILD_HASH = "aaaaaaa"\n')
+
+        def fake_git(repo_arg: Path, *args: str, check: bool = True) -> Any:
+            assert repo_arg == repo
+            out = "bbbbbbb\n" if args[:1] == ("rev-parse",) else ""
+            return subprocess.CompletedProcess(list(args), 0, out, "")
+
+        def baked() -> str:
+            return build_info.read_text().split('BUILD_HASH = "')[1][:7]
+
+        for name in (
+            "HostInfo",
+            "check_prerequisites",
+            "check_kvm",
+            "choose_subnet",
+            "install_qemu",
+            "setup_network",
+            "install_scripts",
+            "setup_ssh",
+            "_install_completion",
+        ):
+            monkeypatch.setattr(host_setup, name, MagicMock())
+        monkeypatch.setattr(host_setup, "is_macos", lambda: False)
+        monkeypatch.setattr(host_setup, "REPO_ROOT", repo)
+        monkeypatch.setattr(host_setup.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(ltvm_cli, "_git", fake_git)
+        monkeypatch.setattr(
+            "ltvm_pkg.read_baked_version",
+            lambda path: f"0.1+{baked()}",
+        )
+        monkeypatch.setattr(update_check, "_local_hash", baked)
+        state = {"pending_update": {"local": "aaaaaaa", "remote": "bbbbbbb"}}
+
+        host_setup.run_setup(steps=["install"])
+        assert baked() == "aaaaaaa"
+        assert update_check._pending_if_current(state)
+
+        for _ in range(2):
+            host_setup.run_setup()
+            assert baked() == "bbbbbbb"
+        assert update_check._pending_if_current(state) is None
+        data = json.loads(record.read_text())
+        assert data["version"] == hsv.HOST_SETUP_VERSION
+        assert data["ltvm_version"] == "0.1+bbbbbbb"
+
+    @pytest.mark.parametrize("baked", [True, False])
+    def test_a_failed_install_is_run_again(
+        self, tmp_path: Path, baked: bool
+    ) -> None:
+        """The second update pulls nothing, and the setup version alone
+        does not say that the install failed."""
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        build_info = repo / "ltvm_pkg" / "_build_info.py"
+        build_info.parent.mkdir()
+        head = "aaaaaaa"
+        if baked:
+            build_info.write_text(f'BUILD_HASH = "{head}"\n')
+
+        def fake_git(repo_arg: Path, *args: str, check: bool = True) -> Any:
+            nonlocal head
+            if args[:1] == ("pull",):
+                head = "bbbbbbb"
+            out = f"{head}\n" if args[:1] == ("rev-parse",) else ""
+            rc = 128 if args[:1] == ("describe",) else 0
+            return subprocess.CompletedProcess(list(args), rc, out, "")
+
+        def version(refresh: bool = False) -> str:
+            if build_info.exists():
+                return version_info.read_baked_version(build_info) or ""
+            return version_info.version_from(head, "")
+
+        with (
+            patch.object(ltvm_cli, "_require_root", return_value=None),
+            patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
+            patch.object(ltvm_cli, "_current_version", side_effect=version),
+            patch.object(ltvm_cli, "_git", side_effect=fake_git),
+            patch.object(update_check, "run_install") as ri,
+        ):
+            ri.side_effect = [False, KeyboardInterrupt, True]
+            assert cmd_update(_update_args()) == EXIT_ERROR
+            with pytest.raises(KeyboardInterrupt):
+                cmd_update(_update_args())
+            assert cmd_update(_update_args()) == EXIT_OK
+            assert ri.call_count == 3
+            assert cmd_update(_update_args()) == EXIT_OK
+            assert ri.call_count == 3
 
     @pytest.mark.parametrize("macos", [False, True])
     @pytest.mark.parametrize("use_json", [False, True])

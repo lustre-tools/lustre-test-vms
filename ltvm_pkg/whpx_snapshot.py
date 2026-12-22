@@ -251,15 +251,19 @@ def _stage_paths(
             tempfile.TemporaryDirectory(prefix=".snapshot-", dir=whpx.store())
         )
     )
-    problem = mem_snapshot._space_problem(
-        reservation,
-        sum(size(vm) for vm in staged),
+    need = sum(size(vm) for vm in staged)
+    store = directory.parent
+    room = disk_reserve.admit(
         floor,
-        directory,
-        "WHPX RAM staging",
+        disk_reserve.Machine(
+            reservation, (reservation,), store, 0, store, 0, directory, need
+        ),
     )
-    if problem:
-        raise SnapshotError(problem)
+    if room is not None and not room.ok:
+        raise SnapshotError(
+            f"not enough space for WHPX RAM staging in {store}: it needs "
+            f"up to {disk_floor.fmt(need)}; {room.reason} (--disk-floor)"
+        )
     return {**ram, **{v.name: directory / ram[v.name].name for v in staged}}
 
 
@@ -455,3 +459,20 @@ def prepare_restore(
         return Restore(
             plans, ram, paths, t0, time.monotonic() - t0, stack.pop_all()
         )
+
+
+def restore(
+    manifest: dict[str, Any], vms: list[VMInfo], wait_seconds: int
+) -> dict[str, float]:
+    """mem_snapshot._restore for WHPX VMs."""
+    where = mem_snapshot.snapshot_dir(
+        manifest["kind"], manifest["name"], manifest["tag"]
+    )
+    ram = {vm.name: where / manifest["nodes"][vm.name]["ram"] for vm in vms}
+    try:
+        with prepare_restore(vms, ram, disk_floor.floor_of({})) as staged:
+            timings = mem_snapshot._restore(manifest, vms, wait_seconds, staged)
+        staged.record(timings)
+    except OSError as e:
+        raise SnapshotError(f"restore failed: {e}") from e
+    return timings

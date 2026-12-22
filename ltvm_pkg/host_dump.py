@@ -27,6 +27,7 @@ the old way instead: crashkernel reserved, kdump in the guest.
 from __future__ import annotations
 
 import configparser
+import contextlib
 import json
 import os
 import re
@@ -206,6 +207,22 @@ def dumps(name: str) -> list[Path]:
         except OSError:
             continue
     return sorted(found, key=lambda d: (d / VMCORE).stat().st_mtime)
+
+
+def unreadable(name: str) -> str | None:
+    """Why some of *name*'s dumps may be missing from dumps(): a
+    directory that cannot be read.  None when all can."""
+    for root in dump_roots(name):
+        try:
+            for d in root.iterdir():
+                if d.is_dir():
+                    with contextlib.suppress(FileNotFoundError):
+                        (d / VMCORE).stat()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return str(e)
+    return None
 
 
 def latest(name: str, since: float = 0) -> Path | None:
