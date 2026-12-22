@@ -1141,16 +1141,45 @@ class TestComputeImageSizeFromTar:
 
 
 class TestBuildImageNotRootGated:
-    def test_cli_cmd_build_image_has_no_require_root_call(self) -> None:
-        """build-image and build-all must not be gated by _require_root."""
-        import inspect
-
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["build", "image", "rocky9", "--no-lustre"],
+            ["build", "image", "rocky9", "--base-only"],
+            ["build", "all", "rocky9", "--yes"],
+        ],
+        ids=["image", "image-base", "all"],
+    )
+    def test_a_plain_user_can_build(
+        self,
+        argv: list[str],
+        tmp_targets: Path,
+        lustre_tree: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """build image and build all must not be gated on root."""
         from ltvm_pkg import cli
+        from tests.test_build_commands import _make_tc, _run_main
 
-        src_image = inspect.getsource(cli.cmd_build_image)
-        src_all = inspect.getsource(cli.cmd_build_all)
-        assert "_require_root" not in src_image
-        assert "_require_root" not in src_all
+        # the suite itself may run as root
+        monkeypatch.setattr(os, "getuid", lambda: 1000)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        if "all" in argv:
+            argv = [*argv, "--lustre-tree", str(lustre_tree)]
+        with (
+            patch.object(
+                cli, "TargetConfig", return_value=_make_tc(tmp_targets)
+            ),
+            patch.object(cli, "_gate_lustre_validation"),
+            patch.object(cli, "_do_build_container"),
+            patch.object(cli, "build_kernel", return_value={}),
+            patch.object(cli, "build_lustre", return_value={}),
+            patch.object(cli, "snapshot_lustre"),
+            patch.object(cli, "build_image", return_value="i") as image,
+            patch.object(cli, "build_image_base", return_value="b") as base,
+        ):
+            assert _run_main(argv) == cli.EXIT_OK
+        assert image.call_count + base.call_count == 1
 
 
 class TestLustreBakedImageStaleness:
