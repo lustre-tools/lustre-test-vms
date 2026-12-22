@@ -560,6 +560,8 @@ class TestCmdUpdate:
                     cmd=["git", "pull"],
                     stderr="fatal: not a fast-forward",
                 )
+            if args[:1] in (("rev-parse",), ("describe",)):
+                return subprocess.CompletedProcess(list(args), 0, "", "")
             raise AssertionError(f"unexpected git call: {args}")
 
         with (
