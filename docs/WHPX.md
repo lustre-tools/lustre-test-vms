@@ -17,6 +17,40 @@ and 2 GB each), sanity tests 1 to 33 across a two node cluster took
 12 s and 31 s.  [Performance against nested KVM](#performance-against-nested-kvm)
 has the rest, including where whpx is slower.
 
+## When to use it
+
+The backend is chosen per VM or cluster with `--backend whpx`.  The
+default is nested KVM, and both kinds can run on one host at once.
+
+Use whpx when the time one VM or one small cluster takes is what
+matters:
+
+- Developing on a Windows machine: one VM or a cluster of a few
+  nodes, running sanity or a single test over and over.  This is
+  where the twofold gain shows.
+- A test run on a few machines where Windows has RAM to spare, about
+  the VM's size plus 300 MiB for each.
+
+Stay on nested KVM when:
+
+- The goal is the most tests per hour from the whole host.  The suite
+  queue forks nested KVM guests from a template and KSM shares their
+  pages, so many more of them fit in the same RAM.  whpx guests are
+  never forked and share no pages.  How the two compare in tests per
+  hour on one host has not been measured.
+- The work restores memory snapshots in a loop.  A restore takes about
+  4.4 s on whpx against 1.5 s.
+- A guest with shmrdma or shmnet NICs, or `--ost-pi`, needs a memory
+  snapshot.  whpx refuses it.
+- A host PCI device is passed through to the guest.
+- The run is mostly large sequential I/O.  whpx is no faster there.
+- The result must not depend on an experimental backend.  No CI job
+  runs a whpx guest.
+
+[Performance against nested KVM](#performance-against-nested-kvm) has
+the numbers and [Current limits](#current-limits) the full list of
+what is missing.
+
 ## Setting it up
 
 1. WSL must use mirrored networking, where WSL and Windows share
