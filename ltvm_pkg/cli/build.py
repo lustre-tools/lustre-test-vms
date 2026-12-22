@@ -29,6 +29,8 @@ from ltvm_pkg.artifact_lock import uses_artifacts, using
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    IMAGE_UNKNOWN,
+    KERNEL_UNKNOWN,
     StepTimer,
     _artifact_label,
     _container_status,
@@ -1511,7 +1513,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         # Table output: one row per (target, kernel, variant) image.
         hdr = (
-            f"{'Target':<12} {'Container':<14} {'Kernel':<26} "
+            f"{'Target':<12} {'Container':<14} {'Kernel':<32} "
             f"{'Image-Kernel':<44} {'Variant':<10} {'Image':<14}"
         )
         print(hdr)
@@ -1521,13 +1523,18 @@ def cmd_status(args: argparse.Namespace) -> int:
                 print(f"{name:<12} CONFIG ERROR: {st['error']}")
                 continue
             c = _artifact_label(st["container"])
-            k = _artifact_label(st["kernel"])
+            k = _artifact_label(st["kernel"], KERNEL_UNKNOWN)
             for ims in st["images"]:
-                i = _artifact_label(ims)
+                i = _artifact_label(
+                    ims,
+                    IMAGE_UNKNOWN
+                    if has_recorded_components(ims)
+                    else "inputs not recorded",
+                )
                 image_kernel = ims.get("kernel", "")
                 variant = ims.get("variant", "base")
                 print(
-                    f"{name:<12} {c:<14} {k:<26} "
+                    f"{name:<12} {c:<14} {k:<32} "
                     f"{image_kernel:<44} {variant:<10} {i:<14}"
                 )
                 if explain:

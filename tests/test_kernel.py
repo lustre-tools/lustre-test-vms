@@ -938,8 +938,8 @@ class TestKernelStatus:
         without extra_hash never matched the persisted hash).  Round 18
         over-corrected to always-not-stale, which silently hid genuine
         staleness from the status table.  The right answer is "unknown"
-        -- the CLI then renders ``built (?)`` so the user knows the
-        check was inconclusive.
+        -- the CLI then says the Lustre tree was not compared, so the
+        user knows the check was inconclusive.
         """
         cfg = _make_config(tmp_targets)
         kernel_dir = cfg.kernel_output_dir()

@@ -1281,6 +1281,58 @@ class TestCmdStatusFormat:
         # The single configured target shows up as a row.
         assert "rocky9" in out
 
+    @pytest.mark.parametrize(
+        ("recorded", "image"),
+        [
+            ({"packages": "abc"}, "built (baked-in modules not compared)"),
+            (None, "built (inputs not recorded)"),
+        ],
+    )
+    def test_unknown_staleness_says_what_was_not_compared(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_targets: Path,
+        recorded: dict[str, str] | None,
+        image: str,
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+        from ltvm_pkg import cli as cli_mod
+
+        with (
+            patch.object(cfg, "TARGETS_DIR", tmp_targets / "targets"),
+            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
+            patch.object(
+                cfg,
+                "TARGETS_YAML",
+                tmp_targets / "targets" / "targets.yaml",
+            ),
+        ):
+            tc = cfg.TargetConfig("rocky9")
+
+        with (
+            patch("ltvm_pkg.cli.list_targets", return_value=["rocky9"]),
+            patch("ltvm_pkg.cli.TargetConfig", return_value=tc),
+            patch(
+                "ltvm_pkg.cli.build.kernel_status",
+                return_value={"built": True, "stale": None},
+            ),
+            patch(
+                "ltvm_pkg.cli.build.image_status",
+                return_value={
+                    "built": True,
+                    "stale": None,
+                    "kernel": "5.14-rhel9.7",
+                    "variant": "base",
+                    "input_components": recorded,
+                },
+            ),
+        ):
+            assert cli_mod.cmd_status(argparse.Namespace(json=False)) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "built (Lustre tree not compared) " in out
+        assert image in out
+        assert "(?)" not in out
+
     def test_status_emits_variant_image_rows(
         self,
         capsys: pytest.CaptureFixture[str],

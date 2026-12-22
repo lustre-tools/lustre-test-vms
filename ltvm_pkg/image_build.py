@@ -1951,7 +1951,7 @@ def image_status(
     # input, so consult those before giving up: a moved package list or
     # Dockerfile is a definite "stale" even here.  Only when they all
     # match do we fall back to the tristate kernel_status uses
-    # (built=True, stale=None -> rendered "built (?)").
+    # (built=True, stale=None).
     stale: bool | None
     if meta.get("with_lustre") or meta.get("mofed_kmods"):
         stale = _stale_by_components(target_config, meta, kernel, variant_name)
