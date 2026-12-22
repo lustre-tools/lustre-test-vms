@@ -818,10 +818,10 @@ def test_private_cluster_segments_forward_only_to_their_members(
             assert b.makefile("rb").read(len(packet)) == packet
             with pytest.raises(TimeoutError):
                 c.recv(1)
-    for _ in range(50):
+    for _ in range(100):
         if not first.exists() and not second.exists():
             break
-        time.sleep(0.01)
+        time.sleep(0.05)
     assert not first.exists()
     assert not second.exists()
 

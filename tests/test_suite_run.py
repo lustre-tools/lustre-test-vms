@@ -227,6 +227,7 @@ class TestRunScript:
         with pytest.raises(ValueError):
             suite_run.run_script(RID, "/x", "sanity", mount_only=True)
 
+    @pytest.mark.skipif(not _bash4(), reason="extglob in [[ ]] needs bash 4")
     def test_a_run_on_a_kept_mount_inherits_what_setup_exported(
         self, tmp_path: Path
     ) -> None:
