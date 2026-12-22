@@ -367,6 +367,28 @@ def seed_source_name(vm: VMInfo) -> None:
         )
 
 
+# The test framework gives mkfs.lustre every address of `hostname -I` as a
+# failover NID, the first one to be tried first.  Lustre does not listen on
+# a cluster fork's management address, so a target would not be found again.
+_HOSTNAME = r"""
+#!/bin/bash
+[[ $* == -I ]] || exec /usr/bin/hostname "$@"
+/usr/bin/hostname -I | sed 's/10\.78\.0\.[0-9]* *//'
+""".lstrip()
+
+
+def hide_management_address(vm: VMInfo) -> None:
+    r = suite_run._ssh(
+        vm.name,
+        "cat > /usr/local/bin/hostname && chmod 755 /usr/local/bin/hostname",
+        stdin=_HOSTNAME,
+    )
+    if r.returncode:
+        raise RuntimeError(
+            f"could not install hostname on {vm.name}: {r.stderr.strip()}"
+        )
+
+
 def _quiesce(vm: VMInfo) -> str:
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         r = suite_run._ssh(
@@ -660,11 +682,15 @@ class Template:
         owner: str,
         wait: int,
         *,
-        start_nodes: contextlib.AbstractContextManager[object] | None = None,
         layout: Layout | None = None,
+        waits: dict[str, float] | None = None,
+        stages: dict[str, float] | None = None,
     ) -> list[VMInfo]:
         """*layout* gives a fork of an unmounted template its own targets,
-        on the first of the template's disks."""
+        on the first of the template's disks.  *waits* and *stages* get the
+        seconds spent waiting, by reason, and in each step."""
+        waits = {} if waits is None else waits
+        stages = {} if stages is None else stages
         for source in self.sources:
             _check_layout(source)
         with contextlib.ExitStack() as stack:
@@ -680,13 +706,23 @@ class Template:
                 self._worker(src, names[src.name], owner, link, budget, layout)
                 for src, budget in zip(self.sources, self.budgets, strict=True)
             ]
+            for vm in vms:
+                if vm.disks_from:
+                    vm.disks_from = names[vm.disks_from]
             record = (
                 replace(
                     cluster,
                     name=name,
                     owner_id=owner,
                     nodes=[
-                        dict(node, name=names[node["name"]])
+                        {
+                            **node,
+                            **{
+                                key: names[node[key]]
+                                for key in ("name", "failover_for")
+                                if key in node
+                            },
+                        }
                         for node in cluster.nodes
                     ],
                 )
@@ -722,30 +758,51 @@ class Template:
                 for vm in vms:
                     vm.save()
 
-            def load(vm: VMInfo) -> None:
+            def overlays(vm: VMInfo) -> None:
                 backing = Path(vm.fork_ram).parent
                 _overlay(vm.overlay_path, backing / ROOT, "qcow2")
                 for i, disk in enumerate(vm.disk_paths(), 1):
-                    _overlay(disk, backing / _disk(i), "raw")
-                qemu_run.launch_qemu(vm, wait_seconds=wait, incoming=True)
+                    if vm.share_disks:
+                        # Formatted disks hold a few MiB each.
+                        _copy_disk(backing / _disk(i), disk, reflink="auto")
+                        disk.chmod(0o644)
+                    else:
+                        _overlay(disk, backing / _disk(i), "raw")
+
+            def load(vm: VMInfo) -> None:
                 _ignore_shared(vm)
                 mem_snapshot_qmp.load_ram(
                     vm,
-                    backing / STATE,
+                    Path(vm.fork_ram).parent / STATE,
                     mapped_ram=False,
                     timeout=_TIMEOUT,
                     alive=lambda: qemu_run.is_running(vm),
                 )
 
-            with start_nodes or contextlib.nullcontext():
+            with _timed(stages, "overlays"):
+                _parallel(vms, overlays)
+            with _timed(stages, "launch"):
+                qemu_run.launch_together(
+                    vms, wait_seconds=wait, incoming=True, waits=waits
+                )
+            stages["launch"] -= sum(waits.values())
+            with _timed(stages, "load"):
                 _parallel(vms, load)
-            mem_snapshot_qmp.resume_all(vms)
+                mem_snapshot_qmp.resume_all(vms)
             if layout is not None:
                 for vm, source in zip(vms, self.sources, strict=True):
                     if vm.disk_size != source.disk_size:
                         _grow_disks(vm)
-            _parallel(vms, _identify)
+            with _timed(stages, "identify"):
+                _parallel(vms, _identify)
             return vms
+
+
+@contextlib.contextmanager
+def _timed(stages: dict[str, float], stage: str) -> Iterator[None]:
+    started = time.monotonic()
+    yield
+    stages[stage] = time.monotonic() - started
 
 
 def _overlay(path: Path, backing: Path, fmt: str) -> None:

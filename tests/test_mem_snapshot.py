@@ -547,7 +547,7 @@ class Host:
         *,
         wait_seconds: int,
         incoming: bool,
-        plan: Any = None,
+        plans: Any = None,
     ) -> None:
         assert incoming
         self.calls.append(("launch", vm.name))

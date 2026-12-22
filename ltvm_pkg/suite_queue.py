@@ -155,9 +155,14 @@ WAIT_LABELS = {
     "share": "fair share",
     "stagger": "create stagger",
     "cluster_lock": "another cluster's create",
+    "launch_lock": "another machine's start",
     "create": "making the VM",
     "unknown": "not broken down",
 }
+
+
+# The share of packing_stagger that a fork holds the next machine for.
+FORK_STAGGER = 0.2
 
 
 def wait_label(reason: str) -> str:
@@ -1263,7 +1268,8 @@ class Queue:
         # Machines being made, per shape.
         self.creating: dict[str, int] = {}
         # One cluster create at a time: two that each got some of their
-        # nodes would wait on each other for memory.
+        # nodes would wait on each other for memory.  A fork starts all of
+        # its nodes or none (qemu_run.launch_together) and needs no turn.
         self.cluster_create = threading.Lock()
         ops.on_child = self.note_child
         for rec in state.get("vms") or []:
@@ -1736,6 +1742,9 @@ class Queue:
                     raise NotOurs(vm)
                 if not cluster_job:
                     vm_fork.seed_source_name(VMInfo.load(vm))
+                elif self.ops.spec(shape).get("failover"):
+                    for name in nodes:
+                        vm_fork.hide_management_address(VMInfo.load(name))
                 stamp = partial / "deployment.json"
                 if self.stopping or not self.ops.deploy(vm, shape, stamp):
                     raise RuntimeError("template deploy did not complete")
@@ -2095,13 +2104,17 @@ class Queue:
             started = time.monotonic()
             spec = self.ops.spec(shape)
             based = bool(job.get("fork_base"))
+            waits: dict[str, float] = {}
+            stages: dict[str, float] = {}
             workers = template.launch(
                 vm,
                 self.ops.owner,
                 int(self.cfg.get("create_wait", 1800)),
-                start_nodes=self.cluster_create if template.cluster else None,
                 layout=suite_fork.layout(spec) if based else None,
+                waits=waits,
+                stages=stages,
             )
+            launched = time.monotonic()
             mounted = {}
             if not based:
                 env = suite_fork.mount_env(spec, job)
@@ -2113,7 +2126,11 @@ class Queue:
                     ),
                     "mounted": run_key(job),
                 }
+                stages["mount"] = time.monotonic() - launched
+            took = time.monotonic() - started - sum(waits.values())
             with self.lock:
+                for reason, secs in waits.items():
+                    self._add_wait(rec, reason, secs)
                 if not based and not template.measured:
                     template.measure_workers(workers)
                     self.log(
@@ -2145,12 +2162,17 @@ class Queue:
                 vcpus=sum(w.vcpus for w in workers),
                 mem=sum(w.mem for w in workers),
                 nodes=len(workers),
-                fork_startup_s=round(time.monotonic() - started, 3),
+                fork_startup_s=round(took, 3),
+                fork_stages={k: round(s, 3) for k, s in stages.items()},
                 fork_working_mb=template.working_mb,
                 **mounted,
             )
             self.save()
-        self.log(f"{vm}: fork ready in {rec['fork_startup_s']:.2f}s")
+        waited = sum(waits.values())
+        self.log(
+            f"{vm}: fork ready in {took:.2f}s"
+            + (f" after waiting {waited:.2f}s" if waited >= 0.01 else "")
+        )
         return True
 
     def check_fork_mount(
@@ -2243,7 +2265,8 @@ class Queue:
         watcher says the host is short, or while another queue is
         further below its fair share of the host, and start creates
         packing_stagger seconds apart, so a batch of guests does not
-        boot, deploy and format at once."""
+        boot, deploy and format at once.  A fork (it has *budgets*) does
+        none of that and holds the next one for FORK_STAGGER of it."""
         kind = self.kind_of(shape)
         self.disk_hold(vm, shape)
         w = self.watch
@@ -2257,15 +2280,16 @@ class Queue:
                         raise Retire(vm)
                     w.changed.wait(mem_watch.POLL_S)
         self.share_hold(vm, shape, budgets)
+        interval = w.packing.stagger * (FORK_STAGGER if budgets else 1)
         if self.fork_scheduling:
-            self.stagger_scheduled_create(vm, w.packing.stagger)
+            self.stagger_scheduled_create(vm, interval)
             return
         with self.stagger:
             pause = self.next_create - now()
             if pause > 0:
                 with self.held(vm, "stagger"):
                     time.sleep(pause)
-            self.next_create = now() + w.packing.stagger
+            self.next_create = now() + interval
 
     def stagger_scheduled_create(self, vm: str, interval: float) -> None:
         with self.lock:
@@ -7842,9 +7866,11 @@ def plan_forks(
     for job in pending:
         shape = job_shape(job)
         spec = specs.get(shape) or suite_shape.single_default(cfg)
-        reason = snapshot_shape_refusal(cfg, spec) or suite_fork.job_problem(
-            cfg, spec, job
-        )
+        # A template is saved with each target on its primary, and a fork
+        # runs one job.
+        reason = snapshot_shape_refusal(
+            cfg, {**spec, "failover": ""}
+        ) or suite_fork.job_problem(cfg, spec, job)
         if reason:
             job["fork_reason"] = reason
             ordinary.append(reason)

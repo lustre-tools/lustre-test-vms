@@ -63,6 +63,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -101,6 +102,12 @@ DEFAULT_CPU_TARGET = 0.85
 DEFAULT_POOLED_CPU_PSI = 20.0
 DEFAULT_POOLED_VCPU_RATIO = 8.0
 CPU_WINDOW_S = 2.0
+# How old a PSS that admission counts may be.  The kernel walks the whole
+# guest for one (30 ms each on a busy Sookie), and admission wants every
+# fork's under the host's launch lock.  An old one errs to the safe side:
+# what the guest has grown since is out of MemAvailable and is still
+# counted as growth to come.
+PSS_AGE_S = 10.0
 
 PSI_PATH = Path("/proc/pressure/memory")
 MEMINFO = Path("/proc/meminfo")
@@ -306,6 +313,20 @@ def pss_mb(pid: int) -> int | None:
         return None
     m = re.search(r"^Pss:\s+(\d+) kB", text, re.M)
     return int(m.group(1)) // 1024 if m else None
+
+
+_pss: dict[int, tuple[float, int | None]] = {}
+_pss_lock = threading.Lock()
+
+
+def recent_pss_mb(pid: int) -> int | None:
+    """pss_mb, or what this process read at most PSS_AGE_S ago."""
+    with _pss_lock:
+        at, held = _pss.get(pid, (-math.inf, None))
+        if time.monotonic() - at > PSS_AGE_S:
+            held = pss_mb(pid)
+            _pss[pid] = (time.monotonic(), held)
+        return held
 
 
 def rss_mb(pid: int) -> int | None:

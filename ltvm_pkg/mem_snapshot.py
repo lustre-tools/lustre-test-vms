@@ -1093,7 +1093,7 @@ def _restore(
                 vm,
                 wait_seconds=wait_seconds,
                 incoming=True,
-                plan=staged.plans.get(vm.name) if staged else None,
+                plans=staged.plans if staged else None,
             )
         timings["launch_s"] = round(time.monotonic() - t, 2)
         t = time.monotonic()

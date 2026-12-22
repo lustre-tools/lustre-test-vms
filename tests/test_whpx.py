@@ -2231,6 +2231,65 @@ class TestLaunch:
         qemu_run.launch_qemu(vm)
         assert steps == ["prepare", "network", "admit", "spawn"]
 
+    def test_only_native_vms_of_a_group_use_the_native_path(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import image_store, kernel_store
+
+        ours = [_vm(name=f"co1-w{i}", fork_mb=512) for i in range(2)]
+        native = [_vm(name=f"co1-n{i}", backend="") for i in range(2)]
+        plan = whpx_launch.Launch("whpx", "", "", [], "", {})
+        windows: list[Any] = []
+        admitted: list[str] = []
+        preflight: list[str] = []
+        started: list[str] = []
+
+        def admit(*vms: VMInfo) -> None:
+            admitted.extend(vm.name for vm in vms)
+
+        monkeypatch.setattr(Path, "exists", _returns(True))
+        monkeypatch.setattr(qemu_run, "is_running", _returns(False))
+        monkeypatch.setattr(qemu_run, "is_macos", _returns(False))
+        monkeypatch.setattr(qemu_run, "_running_vms", _returns([]))
+        monkeypatch.setattr(image_store, "check_backing", _returns(None))
+        monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
+        monkeypatch.setattr(qemu_run, "_launch_lock", nullcontext)
+        monkeypatch.setattr(qemu_run, "_memory_shortfall", admit)
+        monkeypatch.setattr(qemu_run, "_cpu_shortfall", _returns(None))
+        monkeypatch.setattr(qemu_run, "_share_shortfall", _returns(None))
+        monkeypatch.setattr(
+            qemu_run, "_shmrdma_preflight", lambda vm: preflight.append(vm.name)
+        )
+        monkeypatch.setattr(
+            qemu_run, "_start_qemu", lambda vm, **_kw: started.append(vm.name)
+        )
+        monkeypatch.setattr(
+            whpx_launch,
+            "launch",
+            lambda vm, **kw: windows.append((vm.name, kw)),
+        )
+        qemu_run.launch_together(
+            [ours[0], native[0], ours[1], native[1]],
+            wait_seconds=7,
+            incoming=False,
+            plans={"co1-w1": plan},
+        )
+        common = {"wait_seconds": 7, "incoming": False}
+        assert windows == [
+            ("co1-w0", {**common, "plan": None}),
+            ("co1-w1", {**common, "plan": plan}),
+        ]
+        assert admitted == preflight == started == ["co1-n0", "co1-n1"]
+        assert [vm.fork_mb for vm in ours] == [512, 512]
+
+        windows.clear()
+        admitted.clear()
+        qemu_run.launch_qemu(ours[1], incoming=True, plans={"co1-w1": plan})
+        assert windows == [
+            ("co1-w1", {"wait_seconds": 0, "incoming": True, "plan": plan})
+        ]
+        assert admitted == []
+
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="requires OpenSSL")
 def test_qmp_tls_authenticates_both_peers_and_requires_saved_files(

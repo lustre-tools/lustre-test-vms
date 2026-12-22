@@ -160,8 +160,6 @@ def job_problem(
     opts = _create_opts(cfg, spec)
     if problem := whpx_create.fork_problem(opts):
         return problem
-    if spec.get("failover"):
-        return "failover"
     if cluster and (cfg.get("interop") or spec.get("selinux")):
         return "mixed node builds"
     env = mount_env(spec, job)

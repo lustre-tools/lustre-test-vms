@@ -1,7 +1,7 @@
 """Starts a WHPX guest: a Windows QEMU launched from WSL2.
 
-qemu_run.launch_qemu checks what every backend shares (the overlay, its
-image, the kernel) and hands a WHPX VM to launch() here. The command
+qemu_run.launch_together checks what every backend shares (the overlay, its
+image, the kernel) and hands its WHPX VMs to launch_ours() here. The command
 line is separate from the native one in qemu_run._start_qemu: a change
 there does not reach WHPX guests.
 """
@@ -135,6 +135,25 @@ def _shortfall(
     if room is None or room.ok:
         return None
     return f"no room for WHPX RAM backing: {room.reason}", True
+
+
+def launch_ours(
+    vms: list[VMInfo],
+    wait_seconds: int,
+    incoming: bool,
+    plans: dict[str, Launch],
+) -> list[VMInfo]:
+    """Start the WHPX VMs of *vms* one by one and return the others.
+    Unlike a native cluster fork, a group can be left partly started."""
+    for vm in vms:
+        if vm.backend:
+            launch(
+                vm,
+                wait_seconds=wait_seconds,
+                incoming=incoming,
+                plan=plans.get(vm.name),
+            )
+    return [vm for vm in vms if not vm.backend]
 
 
 def launch(
