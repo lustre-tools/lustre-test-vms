@@ -179,17 +179,45 @@ class TestTags:
 
 
 class TestRefusals:
-    def test_vhost_user_and_shared_memory_devices(self, vmdir: Path) -> None:
-        vm = _vm(
-            "co1-a",
-            shmrdma="auto",
-            p2pmem="64M",
-            nvme_sizes=[GB],
-            nics=[NicSpec.parse("shmnet")],
-        )
+    def test_devices_that_cannot_be_saved(self, vmdir: Path) -> None:
+        vm = _vm("co1-a", p2pmem="64M", nvme_sizes=[GB])
         why = " ".join(ms.unsupported(vm))
-        for word in ("shmrdma", "shmnet", "p2pmem", "NVMe"):
+        for word in ("p2pmem", "NVMe"):
             assert word in why
+
+    def test_shmrdmad_devices_need_a_daemon_that_saves_them(
+        self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import shmlink
+
+        nics = [NicSpec.parse("shmnet"), NicSpec.parse("shmrdma:net=o2ib1")]
+        vm = _vm("co1-a", shmrdma="auto", nics=nics)
+        assert ms.unsupported(vm) == []
+        blocked: list[str] = []
+        faults: dict[str, dict[str, str]] = {}
+        monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
+        monkeypatch.setattr(ms, "run_state", lambda vm: "running")
+        monkeypatch.setattr(ms.qmp, "migration_blockers", lambda vm: blocked)
+        monkeypatch.setattr(shmlink, "rules", lambda vm: faults)
+        assert ms.refusals([vm], single=False) == []
+        blocked.append("vhost-user backend lacks VHOST_F_LOG_ALL")
+        (why,) = ms.refusals([vm], single=False)
+        assert "cannot save its devices" in why and blocked[0] in why
+        blocked.clear()
+        faults["eth1"] = {"down": "1"}
+        (why,) = ms.refusals([vm], single=False)
+        assert "eth1 has a link fault" in why
+
+    def test_the_daemon_state_format_must_match(self, vmdir: Path) -> None:
+        from ltvm_pkg import shmrdma
+
+        src = (shmrdma.SRC_DIR / "daemon" / "state.c").read_text()
+        assert f"#define ST_FORMAT\t{shmrdma.STATE_FORMAT}\t" in src
+        vm = _vm("co1-a", nics=[NicSpec.parse("shmrdma:net=o2ib1")])
+        assert ms.effective_of(vm)["shmrdmad_state"] == shmrdma.STATE_FORMAT
+        # a shmnet NIC's state is all in QEMU
+        vm = _vm("co1-a", nics=[NicSpec.parse("shmnet")])
+        assert "shmrdmad_state" not in ms.effective_of(vm)
 
     def test_a_plain_vm_has_nothing_against_it(self, vmdir: Path) -> None:
         assert ms.unsupported(_vm("co1-a", nics=[NicSpec.parse("tcp")])) == []
@@ -715,7 +743,7 @@ class TestCli:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        vm = _vm("co1-a", shmrdma="auto")
+        vm = _vm("co1-a", p2pmem="64M")
         cluster = ClusterInfo(
             name="co1", nodes=[{"name": "co1-a", "roles": []}]
         )
@@ -725,7 +753,7 @@ class TestCli:
         monkeypatch.setattr(VMInfo, "load", staticmethod(lambda n: vm))
         ns = _parse("cluster", "snapshot", "co1", "t")
         assert ns.func(ns) == 1
-        assert "shmrdma" in capsys.readouterr().err
+        assert "p2pmem" in capsys.readouterr().err
         assert fake.calls == []
 
     def test_vm_memory_flags_route_to_memory_snapshots(

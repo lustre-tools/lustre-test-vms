@@ -134,6 +134,10 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     if vm.host_node >= 0:
         # QEMU names the RAM differently when it binds it to a node.
         out["bound_node"] = bound_node(vm, qemu_binary_for_arch(vm.arch))
+    if vm.shmrdma or any(n.type == "shmrdma" for n in vm.nics):
+        from .shmrdma import STATE_FORMAT
+
+        out["shmrdmad_state"] = STATE_FORMAT
     return out
 
 
@@ -184,14 +188,6 @@ def _field_default(name: str) -> Any:
 def unsupported(vm: VMInfo) -> list[str]:
     """Why *vm*'s state cannot be saved by this version, if it cannot."""
     why = []
-    if vm.shmrdma:
-        why.append("a shmrdma device (vhost-user, state in shmrdmad)")
-    on_switch = [str(n) for n in vm.nics if n.on_switch]
-    if on_switch:
-        why.append(
-            f"shmrdmad NICs {', '.join(on_switch)} (vhost-user, state in "
-            f"shmrdmad)"
-        )
     if vm.p2pmem:
         why.append("--p2pmem (ivshmem on shared memory)")
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
@@ -235,6 +231,36 @@ def run_state(vm: VMInfo) -> str | None:
     return _run_state(vm)
 
 
+def _shmrdmad_problems(vm: VMInfo) -> list[str]:
+    """Why running *vm*'s devices on shmrdmad cannot be saved now."""
+    from . import shmlink
+
+    out = []
+    try:
+        blocked = qmp.migration_blockers(vm)
+    except (RuntimeError, OSError) as e:
+        return [f"{vm.name}: cannot ask QEMU whether it can be saved: {e}"]
+    if blocked:
+        out.append(
+            f"{vm.name}: the shmrdmad it runs on cannot save its devices "
+            f"({'; '.join(blocked)}); an older ltvm started it. Stop the "
+            f"VMs that use it, run `ltvm vm shmrdmad stop`, and start "
+            f"them again"
+        )
+    try:
+        faults = sorted(shmlink.rules(vm))
+    except shmlink.LinkError:
+        faults = []
+    if faults:
+        # The rule stays with the daemon while the guest is rewound.
+        out.append(
+            f"{vm.name}: {', '.join(faults)} has a link fault, which a "
+            f"snapshot does not hold; clear it first (`ltvm vm link "
+            f"{vm.name} {faults[0]} up`)"
+        )
+    return out
+
+
 def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
     """Every reason the snapshot of *vms* is refused, one line each."""
     from .qemu_run import _cluster_nodes, is_running
@@ -254,6 +280,8 @@ def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
                     f"{vm.name}: QEMU reports {state or 'no answer'}, not "
                     f"running; resume it (or wait for whoever paused it)"
                 )
+            elif vm.shared_ram:
+                out += _shmrdmad_problems(vm)
         if single and vm.name in clustered:
             out.append(
                 f"{vm.name}: is a cluster node, and restoring it alone "

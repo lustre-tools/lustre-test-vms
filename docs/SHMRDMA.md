@@ -550,7 +550,8 @@ bash /usr/local/share/shmrdma-provider/build-provider.sh /usr/local/share/shmrdm
 
 ### Limits
 
-- One host; no live migration.
+- One host; no live migration.  Memory snapshots work
+  (docs/CLUSTER_SNAPSHOTS.md, "shmrdma and shmnet").
 - The daemon can read and write all guest memory of the VMs attached
   to it. That is acceptable only because every VM is the user's own.
 - The VMs on one daemon trust each other as hosts on one Ethernet
