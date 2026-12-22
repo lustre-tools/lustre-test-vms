@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import ltvm_pkg.target_config as cfg
 from ltvm_pkg import cli as cli_mod
-from ltvm_pkg.cli import _gh_api
+from ltvm_pkg.cli import EXIT_OK, _gh_api, cmd_target_show, cmd_targets
 from ltvm_pkg.cli.fetch import _republished_at
 
 LIMITED = (
@@ -116,3 +119,30 @@ def test_unchecked_republish_is_said(
     err = capsys.readouterr().err
     assert "republished" in err
     assert "rate limit" in err
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+@pytest.mark.parametrize("command", [cmd_targets, cmd_target_show])
+def test_target_list_and_show_say_why_remote_is_unknown(
+    answers: list[tuple[int, str, str]],
+    calls: Curl,
+    tmp_targets: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: Any,
+    use_json: bool,
+) -> None:
+    monkeypatch.setattr(cfg, "TARGETS_DIR", tmp_targets / "targets")
+    monkeypatch.setattr(
+        cfg, "TARGETS_YAML", tmp_targets / "targets" / "targets.yaml"
+    )
+    monkeypatch.setattr(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts")
+    answers += [LIMITED]
+    args = argparse.Namespace(json=use_json, target="rocky9", arch="x86_64")
+    assert command(args) == EXIT_OK
+    out, err = capsys.readouterr()
+    assert "rate limit" in err
+    assert "GH_TOKEN" in err
+    assert "unreachable" not in out
+    if use_json:
+        assert '"remote_release": "?"' in json.dumps(json.loads(out))
