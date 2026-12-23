@@ -118,8 +118,6 @@ def require_value(key: str, value: str) -> object:
         return number(value, inodes=key.endswith("inodes"))
     elif key in SIZES or key == "memory":
         if SIZE.fullmatch(value):
-            if key == "memory" and value.isdigit():
-                value += "M"
             return number(value)
     elif (key in REMOTE or key == "ipv6") and value in {"true", "false"}:
         return value == "true"

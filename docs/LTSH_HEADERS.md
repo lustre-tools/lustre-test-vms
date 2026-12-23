@@ -136,9 +136,9 @@ at the median. Live guest and network costs remain unmeasured.
 
 Counts, versions, page sizes and NIC counts accept `<`, `<=`, `==`,
 `!=`, `>=` and `>`. A bare value means `>=`. The page-size unit is
-bytes and can have a case-insensitive `K` suffix. A bare memory value
-is in MiB. Bare disk and free-space values are in KiB. Bare inode counts
-are numbers of inodes. Memory and backing sizes accept the
+bytes and can have a case-insensitive `K` suffix. Bare memory,
+disk and free-space values are in KiB. Bare inode counts are numbers of
+inodes. Memory and backing sizes accept the
 case-insensitive binary prefixes K, M, G and T, with optional B or iB.
 The free-space and free-inode checks also accept a trailing i without B,
 and B, i or iB without a prefix. Versions accept dots, underscore tags

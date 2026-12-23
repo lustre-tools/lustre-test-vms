@@ -216,7 +216,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     if "remote_nodes" in req:
         out.remote_nodes = Count.parse("remote_nodes", req["remote_nodes"])
     if "memory" in req:
-        out.memory = -(-_size("memory", req["memory"], "M") // (1 << 20))
+        out.memory = -(-_size("memory", req["memory"], "K") // (1 << 20))
     if "nics" in req:
         out.nics = Count.parse("nics", req["nics"])
     for key in _SIZE_KEYS:

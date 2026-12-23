@@ -22,7 +22,7 @@ def test_header_defaults_and_overrides(tmp_path: Path) -> None:
 # requires:
 #   mdtcount: '>= 2'
 #   ostcount: 08
-#   memory: 2GiB
+#   memory: 2097152
 #   fstype: [ldiskfs, zfs]
 # fills: [ost]
 # subtests:

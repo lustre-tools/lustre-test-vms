@@ -46,7 +46,7 @@ _REQUIREMENTS = {
     "remote_nodes": ("'== 0'", "1"),
     "failover": ("[]", "[mds]"),
     "ipv6": ("false", "true"),
-    "memory": ("2GiB", "2098m"),
+    "memory": ("2097152", "2098m"),
     "target_size": ("1gib", "2g"),
     "mdt_size": ("1024M", "2048M"),
     "ost_size": ("1048576", "1048577"),
