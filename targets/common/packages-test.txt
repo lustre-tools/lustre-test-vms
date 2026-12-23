@@ -67,6 +67,10 @@ perl-Test-Harness
 cvs
 # iptables      sanity-lnet 239 drops LNet connections with it
 iptables
+# samba, cifs-utils  parallel-scale-cifs: the MDS serves the file system
+#               over SMB and the clients mount it
+samba
+cifs-utils
 # lz4, lzop     sanity-compr 1007 and 1008 probe for lz4, lzop and gzip
 #               and only test the compression types whose userspace
 #               tool is present (lzop is the CLI for lzo).  Without

@@ -14,8 +14,5 @@ epel-release
 python3.11
 python3.11-pyyaml
 
-# parallel-scale-cifs: the MDS serves the file system over SMB
-# (`service smb`, smbpasswd) and the clients mount it
-samba
-cifs-utils
+# `service`, which parallel-scale-cifs runs
 initscripts-service

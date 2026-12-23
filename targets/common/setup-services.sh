@@ -34,3 +34,14 @@ if [[ -f /etc/krb5.conf.d/kcm_default_ccache ]]; then
 	sed -i 's/^[[:space:]]*default_ccache_name/#&/' \
 		/etc/krb5.conf.d/kcm_default_ccache
 fi
+
+# parallel-scale-cifs starts Samba itself, with `service smb`.  Debian and
+# Ubuntu enable the daemons on install and name the unit smbd.
+# One at a time: a missing unit makes systemctl skip the others.
+for unit in smbd nmbd smb nmb samba-ad-dc winbind; do
+	systemctl disable "$unit" 2>/dev/null || true
+done
+if [[ -f /usr/lib/systemd/system/smbd.service ]]; then
+	ln -sf /usr/lib/systemd/system/smbd.service \
+		/etc/systemd/system/smb.service
+fi

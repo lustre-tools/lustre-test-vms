@@ -288,6 +288,8 @@ targets:
         CONFIG_XEN_PVH: y
         # NFS export for multi-client clusters.
         CONFIG_NFSD: m
+        # parallel-scale-cifs
+        CONFIG_CIFS: m
         # PCI P2PDMA, for --p2pmem
         CONFIG_MEMORY_HOTPLUG: y
         CONFIG_MEMORY_HOTREMOVE: y
@@ -373,6 +375,8 @@ targets:
       - 6.8-ubuntu2404
       config: &ubuntu2404_config
         CONFIG_PVH: y
+        # parallel-scale-cifs
+        CONFIG_CIFS: m
         # PCI P2PDMA, for --p2pmem, as Ubuntu's own kernel has it
         CONFIG_MEMORY_HOTPLUG: y
         CONFIG_MEMORY_HOTREMOVE: y
@@ -507,6 +511,8 @@ targets:
       available:
       - 7.0-ubuntu2604
       config: &ubuntu2604_config
+        # parallel-scale-cifs
+        CONFIG_CIFS: m
         CONFIG_PVH: y
         # PCI P2PDMA, for --p2pmem, as Ubuntu's own kernel has it
         CONFIG_MEMORY_HOTPLUG: y
