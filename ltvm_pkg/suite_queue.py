@@ -3454,6 +3454,9 @@ class Queue:
             att["counts"] = summary["counts"]
             if requested:
                 stats = summary.get("timewarp", {})
+                # A map of every subtest; timewarp.json keeps it.
+                if isinstance(stats.get("guard"), dict):
+                    stats["guard"].pop("tests", None)
                 att["timewarp"] = (
                     stats
                     if collected and stats.get("run_id") == att["run_id"]
