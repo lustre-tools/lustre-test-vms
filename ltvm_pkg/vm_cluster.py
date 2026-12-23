@@ -1755,11 +1755,13 @@ def _deploy_one_node(
     userspace_only: bool = False,
     need_zfs: bool = False,
     zfs_arc_max: str | None = None,
+    e2fsprogs: str | None = None,
 ) -> tuple[str, int, str]:
     """Deploy Lustre to one cluster node.
 
     ``need_zfs`` refuses a node that has no ZFS to run its targets on.
-    ``zfs_arc_max`` is --zfs-arc-max (deploy.configure_zfs_arc).
+    ``zfs_arc_max`` is --zfs-arc-max (deploy.configure_zfs_arc) and
+    ``e2fsprogs`` --e2fsprogs, which a Debian family node goes without.
 
     Returns (node_name, returncode, output_message).
 
@@ -1816,6 +1818,15 @@ def _deploy_one_node(
             userspace_only=userspace_only,
             zfs_arc_max=zfs_arc_max,
         )
+        if e2fsprogs:
+            from ltvm_pkg.e2fsprogs import OS_FAMILIES
+            from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
+
+            if os_family in OS_FAMILIES:
+                now = install_e2fsprogs(vm, e2fsprogs)
+                print(f"    {node_name}: installed {now} from {e2fsprogs}")
+            else:
+                print(f"    {node_name}: keeps its e2fsprogs (no packages)")
         return node_name, 0, "ok"
     except RuntimeError as e:
         return node_name, 1, str(e)
@@ -2508,6 +2519,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             ("--zfs-version", "zfs_version"),
             ("--zfs-source", "zfs_source"),
             ("--dkms", "dkms"),
+            ("--e2fsprogs", "e2fsprogs"),
             ("--configure", "configure"),
             ("--force-compat", "force_compat"),
         )
@@ -2691,6 +2703,15 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             die(f"--zfs-arc-max: {e}")
     if zfs_source:
         zfs_source = str(Path(zfs_source).expanduser().resolve())
+    e2fsprogs = getattr(args, "e2fsprogs", None)
+    if e2fsprogs:
+        from ltvm_pkg.e2fsprogs import E2fsprogsError
+        from ltvm_pkg.e2fsprogs import check as check_e2fsprogs
+
+        try:
+            e2fsprogs = check_e2fsprogs(e2fsprogs)
+        except E2fsprogsError as e:
+            die(str(e))
     dkms = bool(getattr(args, "dkms", False))
     ship_zfs = (
         bool(getattr(args, "zfs", False))
@@ -2908,6 +2929,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     userspace_only=userspace_only,
                     need_zfs=(userspace_only and on_zfs and node.is_server),
                     zfs_arc_max=zfs_arc_max,
+                    e2fsprogs=e2fsprogs,
                 ),
                 success_verb="deployed",
                 failure_verb="FAILED",

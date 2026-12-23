@@ -353,6 +353,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
             zfs_version=args.zfs_version,
             zfs_source=getattr(args, "zfs_source", None),
             dkms=getattr(args, "dkms", False),
+            e2fsprogs=getattr(args, "e2fsprogs", None),
             zfs_arc_max=getattr(args, "zfs_arc_max", None),
             fstype=args.fstype,
             mdt_fstype=getattr(args, "mdt_fstype", None),

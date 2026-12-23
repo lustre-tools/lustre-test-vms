@@ -3090,6 +3090,14 @@ def build_parser() -> argparse.ArgumentParser:
         "build always runs when this is given.",
     )
     sp.add_argument(
+        "--e2fsprogs",
+        default=None,
+        metavar="BUILD",
+        help="Install this e2fsprogs over the image's own: a directory of "
+        "RPMs, a Whamcloud release (1.47.4-wc2), a Jenkins build "
+        "(e2fsprogs-reviews/1612) or the URL of a page linking the RPMs",
+    )
+    sp.add_argument(
         "--fstype",
         choices=FSTYPES,
         default=None,
@@ -3745,6 +3753,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cap on the ZFS ARC of each ZFS node: auto (default: a "
         "quarter of the node's memory, at least 640M), off, a size or "
         "a share of memory (30%%), as for deploy-lustre",
+    )
+    cdpl.add_argument(
+        "--e2fsprogs",
+        default=None,
+        metavar="BUILD",
+        help="Install this e2fsprogs over the image's own on every node "
+        "with RPM packages, as for deploy-lustre: a directory of RPMs, a "
+        "release (1.47.4-wc2), a Jenkins build (e2fsprogs-reviews/1612) or "
+        "a URL",
     )
     cdpl.add_argument(
         "--fstype",

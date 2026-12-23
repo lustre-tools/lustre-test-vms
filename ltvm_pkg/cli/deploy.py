@@ -564,6 +564,16 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         except ValueError as e:
             return _error(f"--zfs-arc-max: {e}", use_json)
 
+    e2fsprogs = getattr(args, "e2fsprogs", None)
+    if e2fsprogs:
+        from ltvm_pkg.e2fsprogs import E2fsprogsError
+        from ltvm_pkg.e2fsprogs import check as check_e2fsprogs
+
+        try:
+            e2fsprogs = check_e2fsprogs(e2fsprogs)
+        except E2fsprogsError as e:
+            return _error(str(e), use_json)
+
     # --userspace-only ships no modules, so it cannot install ZFS.  It
     # can still pin --fstype zfs on a VM that has ZFS already, which
     # deploy_to_vm checks.
@@ -859,6 +869,12 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 lnet_required=bool(args.mount),
                 zfs_arc_max=zfs_arc_max,
             )
+            if e2fsprogs:
+                from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
+
+                now = install_e2fsprogs(vm, e2fsprogs)
+                if not use_json:
+                    print(f"  Installed {now} from {e2fsprogs}")
         except RuntimeError as e:
             return _error(str(e), use_json)
 

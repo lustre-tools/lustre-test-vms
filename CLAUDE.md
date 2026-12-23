@@ -498,6 +498,21 @@ and later wait about 2 s on a cleanly unmounted target where earlier
 ones waited about 11 s (LU-19784), which every test that remounts an
 MMP target pays.
 
+`--e2fsprogs BUILD` (`deploy-lustre`, `cluster deploy`) installs
+another build over it, after Lustre and before anything is formatted,
+as Autotest's e2fsprogs-reviews sessions do on servers and clients: a
+directory of RPMs, a Whamcloud release (`1.47.4-wc2`), a Jenkins build
+(`e2fsprogs-reviews/1612`, whose run for the node's distro and arch
+is used) or the URL of a page that links the RPMs
+([ltvm_pkg/e2fsprogs.py](ltvm_pkg/e2fsprogs.py)).  Review builds keep
+the release's version, so the install is checked by package header
+digest.  It stays on the VM through later deploys.  RPM families only:
+a cluster's Debian and Ubuntu nodes keep their own, and a single one is
+refused.  Lustre itself still builds against the build container's
+e2fsprogs.  Autotest's two groups are conf-sanity, and sanity with mmp:
+`ltvm suite queue conf-sanity sanity mmp --deploy-opt=--e2fsprogs=B
+--cluster-deploy-opt=--e2fsprogs=B`.
+
 The shmrdma guest driver (`shmrdma/kmod/`) is built per kernel in the
 build container (`ltvm_pkg/shmrdma.py`; for a cross-arch image it is
 cross-compiled there with `ARCH=`/`CROSS_COMPILE=`, against an overlay
