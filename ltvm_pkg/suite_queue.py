@@ -73,6 +73,7 @@ from . import (
     fork_net,
     host_dump,
     launch_waits,
+    ltsh_preflight,
     ltsh_queue,
     mem_packing,
     mem_pool,
@@ -916,6 +917,15 @@ class Ops:
             else None
         )
         timewarp = suite_run.is_timewarp_run_id(run_id)
+        options: dict[str, Any] = {}
+        if checks := job.get("header_checks"):
+            options["header_checks"] = {
+                t: req for t, req in checks.items() if not only or t in only
+            }
+        if fills_targets(job):
+            options["reformat_after"] = True
+            reuse = False
+            fork_mount = None
         try:
             suite_run.start(
                 self._t(vm),
@@ -932,12 +942,14 @@ class Ops:
                 timewarp_budget=self.cfg.get("timewarp_budget")
                 if timewarp
                 else None,
-                keep_mounted=keeps_mounted(self.cfg, spec),
+                keep_mounted=not fills_targets(job)
+                and keeps_mounted(self.cfg, spec),
                 reuse=reuse,
                 fork_mount=fork_mount,
                 random_seed=seed,
                 random_record=order_rec,
                 census=bool(self.cfg.get("wait_census")),
+                **options,
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -1177,14 +1189,23 @@ def run_key(job: dict[str, Any]) -> list[Any]:
     return [job["suite"], sorted(job.get("env") or [])]
 
 
+def fills_targets(job: dict[str, Any]) -> bool:
+    return bool(job.get("fills") or job.get("reformat"))
+
+
 def mark_fresh(
     jobs: list[dict[str, Any]],
     headers: dict[str, dict[str, suite_needs.Needs]] | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> None:
     """Mark the single-VM jobs SUBTEST_NEEDS moved subtests with a
     memory floor to: they run on a VM that has run no other job, since
     sanity 51f ran out of memory on ZFS after 470 other subtests on the
     same VM and passed on a fresh one."""
+    config = cfg or {}
+    default = config.get("shapes", {}).get(
+        config.get("default_shape", "single"), {}
+    )
     for j in jobs:
         needs = (headers or {}).get(j["suite"], {})
         tests = j.get("tests") or []
@@ -1197,7 +1218,7 @@ def mark_fresh(
             j.get("placed")
             and j["kind"] == suite_shape.SINGLE
             and any(
-                bool(needs[t].memory)
+                needs[t].vm_memory > default.get("mem", 0)
                 if t in needs and "memory" in needs[t].fields
                 else suite_shape.memory_floor(j["suite"], t)
                 for t in tests
@@ -2529,7 +2550,11 @@ class Queue:
         # Before the attempt counts as running, so the memory watcher
         # leaves a restore or a snapshot alone.
         try:
-            start = self.snapshot_start(vm, job, att)
+            start = (
+                None
+                if fills_targets(job)
+                else self.snapshot_start(vm, job, att)
+            )
         except RestoreLost as e:
             return self.restore_lost(vm, job, str(e))
         with self.lock:
@@ -2542,7 +2567,11 @@ class Queue:
         with self.lock:
             rec = self.live_record(vm)
             if start is None:
-                reuse = bool(rec and rec.get("mounted") == run_key(job))
+                reuse = bool(
+                    not fills_targets(job)
+                    and rec
+                    and rec.get("mounted") == run_key(job)
+                )
             else:
                 reuse = start
             if rec is not None:
@@ -3372,6 +3401,9 @@ class Queue:
         )
         if requested and verdict == "done" and status and status.rc == 125:
             verdict = "cleanup-failed" if ran else "setup-fail"
+        if verdict == "done" and dest and (dest / "reformat-error").is_file():
+            verdict = "cleanup-failed"
+            self.log(f"{vm}: {job['id']} could not reformat the filled targets")
         if requested and not collected and verdict == "done":
             verdict = "collection-failed"
         if (
@@ -3455,6 +3487,7 @@ class Queue:
                 not crashed
                 and not fails
                 and att["rc"] == 0
+                and not fills_targets(job)
                 and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
             )
             state = (
@@ -6101,14 +6134,14 @@ def mandatory_report(
     those that do not meet the queue's --require; None for a queue
     without mandatory subtests.  *results* is job_results by job id."""
     rec = must_run_record(state)
-    if not rec or not rec.get("subtests"):
+    if not rec:
         return None
     mode = (state.get("config") or {}).get(
         "require"
     ) or suite_require.DEFAULT_MODE
     cache = dict(results or {})
     tests: list[dict[str, Any]] = []
-    for m in rec["subtests"]:
+    for m in rec.get("subtests", ()):
         name = m["subtest"]
         for tag in m.get("jobs") or []:
             runs = [
@@ -6145,6 +6178,28 @@ def mandatory_report(
                     "why": m.get("reasons") or [],
                 }
             )
+    if job is None:
+        excluded = (state.get("config") or {}).get("header_exclusions", ())
+        for wanted in rec.get("not_planned", ()):
+            for row in excluded:
+                if (
+                    row["suite"] != wanted["suite"]
+                    or row["subtest"] != wanted["name"]
+                ):
+                    continue
+                entry = suite_require.outcome(
+                    row["subtest"],
+                    [{"status": row["status"], "error": row["reason"]}],
+                )
+                tests.append(
+                    {
+                        "suite": row["suite"],
+                        "tag": row["tag"],
+                        **entry,
+                        "jobs": [],
+                        "why": wanted.get("reasons") or [],
+                    }
+                )
     if not tests:
         return None
     report = {"require": mode, **suite_require.tally(tests)}
@@ -6175,17 +6230,16 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     check_placed = bool((state.get("config") or {}).get("placed_skips_fail"))
     busy: dict[str, float] = {}
     results: dict[str, dict[str, dict[str, Any]]] = {}
-    for job in state["jobs"]:
-        res = results[job["id"]] = job_results(qdir, job)
-        missing = not_run(job, res)
-        label = job_label(job, res, missing)
-        tag = job.get("tag", job["suite"])
-        s = suites.setdefault(
+
+    def bucket(
+        tag: str, suite: str, shape: str, env: list[str]
+    ) -> dict[str, Any]:
+        return suites.setdefault(
             tag,
             {
-                "suite": job["suite"],
-                "env": job["env"],
-                "shape": job_shape(job),
+                "suite": suite,
+                "env": env,
+                "shape": shape,
                 "pass": 0,
                 "fail": 0,
                 "skip": 0,
@@ -6195,6 +6249,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 "jobs_failed": 0,
             },
         )
+
+    for job in state["jobs"]:
+        res = results[job["id"]] = job_results(qdir, job)
+        missing = not_run(job, res)
+        label = job_label(job, res, missing)
+        tag = job.get("tag", job["suite"])
+        s = bucket(tag, job["suite"], job_shape(job), job["env"])
         s["jobs"] += 1
         if label not in ("pass", "fail", "skip"):
             s["jobs_failed"] += 1
@@ -6326,6 +6387,24 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 ],
             }
         )
+    cfg = state.get("config") or {}
+    excluded = cfg.get("header_exclusions") or []
+    for row in excluded:
+        outcome = row["status"].lower()
+        info = bucket(row["tag"], row["suite"], row["shape"], [])
+        info[outcome] += 1
+        if outcome == "fail":
+            failures.append(
+                {
+                    "suite": row["suite"],
+                    "name": f"test_{row['subtest']}"
+                    if row["subtest"] != "(suite)"
+                    else "(suite)",
+                    "status": "FAIL",
+                    "error": row["reason"],
+                    "job": "pre-run",
+                }
+            )
     mandatory = mandatory_report(qdir, state, results)
     for j in jobs_out:
         mine = [
@@ -6403,7 +6482,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     if mandatory:
         out["mandatory"] = mandatory
     reasons = []
-    if not all(j["result"] in ("pass", "skip") for j in jobs_out):
+    if any(row["status"] == "FAIL" for row in excluded) or not all(
+        j["result"] in ("pass", "skip") for j in jobs_out
+    ):
         reasons.append(JOB_FAILED)
     if placed_skips:
         reasons.append(PLACED_SKIPPED)
@@ -6411,7 +6492,34 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         reasons.append(MANDATORY_UNMET)
     out["result"] = "fail" if reasons else "pass"
     out["fail_reasons"] = reasons
-    cfg = state.get("config") or {}
+    preflight = []
+    for job in state["jobs"]:
+        for attempt in job["attempts"]:
+            if not attempt.get("dest"):
+                continue
+            report = qdir / attempt["dest"] / ltsh_preflight.REPORT
+            if report.is_file():
+                for line in report.read_text(errors="replace").splitlines():
+                    parts = line.split("\t", 2)
+                    if len(parts) == 3:
+                        test, key, message = parts
+                        preflight.append(
+                            {
+                                "job": job["id"],
+                                "suite": job["suite"],
+                                "subtest": test,
+                                "field": key,
+                                "message": message,
+                            }
+                        )
+    if preflight:
+        out["header_preflight"] = preflight
+        if cfg.get("verbose_exclusions"):
+            out["verbose_exclusions"] = True
+    if excluded:
+        out["excluded"] = excluded
+        if cfg.get("verbose_exclusions"):
+            out["verbose_exclusions"] = True
     if cfg.get("image_lustre"):
         out["image_lustre"] = cfg["image_lustre"]
     if cfg.get("interop"):
@@ -6616,10 +6724,22 @@ def _cost_line(label: str, c: dict[str, Any]) -> str:
 
 
 def print_summary(summary: dict[str, Any]) -> None:
+    print_exclusions(
+        summary.get("excluded", []),
+        {j["suite"] for j in summary["jobs"]},
+        verbose=bool(summary.get("verbose_exclusions")),
+    )
     print(
         f"queue {summary['queue_dir']}: {len(summary['jobs'])} jobs, "
         f"wall {_fmt(summary['wall_s'])}"
     )
+    if preflight := summary.get("header_preflight"):
+        print(f"  {len(preflight)} deployed-header preflight warnings")
+        if summary.get("verbose_exclusions"):
+            for row in preflight:
+                print(
+                    f"  {row['suite']} {row['subtest']} {row['field']}: {row['message']}"
+                )
     io = summary.get("interop")
     if io:
         print(
@@ -8006,9 +8126,11 @@ def plan_forks(
         spec = specs.get(shape) or suite_shape.single_default(cfg)
         # A template is saved with each target on its primary, and a fork
         # runs one job.
-        reason = snapshot_shape_refusal(
-            cfg, {**spec, "failover": ""}
-        ) or suite_fork.job_problem(cfg, spec, job)
+        reason = snapshot_shape_refusal(cfg, {**spec, "failover": ""}) or (
+            "reformats targets"
+            if fills_targets(job)
+            else suite_fork.job_problem(cfg, spec, job)
+        )
         if reason:
             job["fork_reason"] = reason
             ordinary.append(reason)
@@ -8025,6 +8147,23 @@ def plan_forks(
     return None
 
 
+def print_exclusions(
+    rows: list[dict[str, str]], suites: set[str], *, verbose: bool = False
+) -> None:
+    for status, label in (("SKIP", "skips"), ("FAIL", "failures")):
+        found = [row for row in rows if row["status"] == status]
+        if found:
+            print(f"{len(found)} pre-run {label}")
+            if verbose:
+                for row in found:
+                    print(
+                        f"  {status} {row['tag']} {row['subtest']}: {row['reason']}"
+                    )
+    for suite in dict.fromkeys(row["suite"] for row in rows):
+        if suite not in suites:
+            print(f"{suite}: all selected subtests left out before the run")
+
+
 def print_plan(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
@@ -8033,6 +8172,11 @@ def print_plan(
     cost: dict[str, Any] | None = None,
     projection: dict[str, Any] | None = None,
 ) -> None:
+    print_exclusions(
+        cfg.get("header_exclusions", []),
+        {j["suite"] for j in jobs},
+        verbose=bool(cfg.get("verbose_exclusions")),
+    )
     ops = Ops(cfg, Path("."))
     show_start = any(job.get("fork_group") for job in jobs)
     for j in suite_plan.deal_order(jobs):
@@ -8105,7 +8249,9 @@ def print_plan(
         timeline = projection["timeline"]
         step = max(1, math.ceil(projection["finish_s"] / 600)) * 60
         i = 0
-        for at in range(0, max(1, projection["finish_s"]), step):
+        for at in (
+            range(0, max(1, projection["finish_s"]), step) if timeline else ()
+        ):
             while i + 1 < len(timeline) and timeline[i + 1]["at_s"] <= at:
                 i += 1
             print(
@@ -8421,7 +8567,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             own = cfg["shapes"][spec.shape or suite_shape.SINGLE]
             if cfg["ssk_problem"] and not own.get("ssk"):
                 no_ssk.setdefault(f"{spec.suite} {test}")
-        return headers.omit(spec, test)
+        shape = cfg["shapes"][spec.shape or cfg["default_shape"]]
+        slow = not (
+            cfg.get("slow") or shape.get("slow") or "SLOW=yes" in spec.env
+        ) and bool(needs and needs.fills and test in slow_subtests(spec.suite))
+        return headers.check(spec, test, slow=slow)
 
     def place_subtest(
         spec: suite_plan.SuiteSpec, test: str
@@ -8433,7 +8583,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             no_zfs.setdefault(f"{spec.suite} {test}")
         if needs and needs.header:
             name = headers.placed[(spec.tag, test)]
-            if name == spec.shape and not needs.memory:
+            if name == spec.shape:
                 return None
         else:
             name = subtest_shape(spec, test, cfg)
@@ -8456,6 +8606,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             fit.tag: spec.shape or cfg["default_shape"]
             for spec, fit in zip(specs, fitted, strict=True)
         }
+        for spec in fitted[:]:
+            if (
+                spec.suite in headers.problems
+                and suite_plan.list_subtests(tree, spec.suite) is None
+            ):
+                headers.exclude(
+                    spec,
+                    "(suite)",
+                    "\n".join(headers.problems[spec.suite]),
+                    "FAIL",
+                )
+                fitted.remove(spec)
         dial = dial_from_args(args, cfg)
         must_run = must_run_from_args(args, cfg)
 
@@ -8529,7 +8691,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 subtest_shape=place_subtest,
                 left_out=left_out,
                 omit=omit,
-                standalone=headers.standalone,
+                fills=headers.fills,
                 must_run=must_run,
                 keeps_mount=lambda shape: keeps_mounted(
                     cfg, cfg["shapes"][shape]
@@ -8539,8 +8701,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             for j in result:
                 for t in j.get("left_out") or []:
                     slow_out.setdefault(f"{j['suite']} {t}")
-            mark_fresh(result, headers.suites)
-            headers.fresh_jobs(result)
+            mark_fresh(result, headers.suites, cfg)
             fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
 
@@ -8554,15 +8715,25 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         planning.plan_pending_forks(expire=False)
         planning.refresh_resources()
         jobs = cut_for_resources(cut, jobs, planning)
+        headers.job_checks(jobs)
         if (seed := random_seed(cfg)) is not None:
             headers.order_jobs(seed, jobs)
         stray = unclassified(args, specs, tree)
+        if dial:
+            left_by = dial.record.get("left_out_by", {})
+            for spec in fitted:
+                for test in left_by.get(spec.tag, ()):
+                    headers.exclude(spec, test, "left out by the dial")
         if headers.exclusions:
             cfg["header_exclusions"] = headers.exclusions
     except suite_plan.PlanError as e:
         die(str(e))
-    if not jobs:
+    if not jobs and not headers.exclusions:
         die("the selections leave no subtest to run")
+    verbose = bool(getattr(args, "verbose", False))
+    if verbose:
+        cfg["verbose_exclusions"] = True
+    headers.report(verbose=verbose)
     from . import nvme_pi
 
     for j in jobs:
@@ -8587,37 +8758,34 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         die("cluster jobs are planned but --max-clusters is 0")
     for tag, left in stray.items():
         print(
-            f"note: {tag}: {len(left)} subtests in no list of "
-            f"{args.subtests_file}, run on the cluster: {' '.join(left)}",
+            f"note: {tag}: {len(left)} subtests in no list of {args.subtests_file}, "
+            f"run on the cluster" + (f": {' '.join(left)}" if verbose else ""),
             file=sys.stderr,
         )
-    if no_zfs:
-        print(
-            f"note: {len(no_zfs)} ZFS-only subtests will skip, "
-            f"{cfg['zfs_problem']}: {', '.join(no_zfs)}",
-            file=sys.stderr,
-        )
-    if no_rdma:
-        print(
-            f"note: {len(no_rdma)} InfiniBand subtests will skip, "
-            f"{cfg['rdma_problem']}: {', '.join(no_rdma)}",
-            file=sys.stderr,
-        )
-    if no_ssk:
-        print(
-            f"note: {len(no_ssk)} shared key subtests will skip, "
-            f"{cfg['ssk_problem']}: {', '.join(no_ssk)}",
-            file=sys.stderr,
-        )
+    for skipped, kind, problem in (
+        (no_zfs, "ZFS-only", cfg.get("zfs_problem")),
+        (no_rdma, "InfiniBand", cfg.get("rdma_problem")),
+        (no_ssk, "shared key", cfg.get("ssk_problem")),
+    ):
+        if skipped:
+            reason = str(problem).splitlines()[0]
+            print(
+                f"note: {len(skipped)} {kind} subtests will skip, {reason}"
+                + (f": {', '.join(skipped)}" if verbose else ""),
+                file=sys.stderr,
+            )
     if slow_out:
         print(
-            f"note: {len(slow_out)} slow subtests are left out (--slow runs "
-            f"them): {', '.join(slow_out)}",
+            f"note: {len(slow_out)} slow subtests are left out (--slow runs them)"
+            + (f": {', '.join(slow_out)}" if verbose else ""),
             file=sys.stderr,
         )
     needed = must_run.record if must_run else None
     for m in (needed or {}).get("not_planned", []):
-        if suite_plan.ASKED in m["reasons"]:
+        if suite_plan.ASKED in m["reasons"] and not any(
+            e["suite"] == m["suite"] and e["subtest"] in {m["name"], "(suite)"}
+            for e in headers.exclusions
+        ):
             die(
                 f"--must-run {m['suite']}={m['name']}: {m['why']}; queue the "
                 "suite, or widen its selection"
@@ -8640,6 +8808,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             }
             out["plan_cost"] = cost
             out["schedule"] = projection
+            if headers.exclusions:
+                out["excluded"] = headers.exclusions
             if needed:
                 out["must_run"] = needed
             if dial:
@@ -8648,9 +8818,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             print(json.dumps(out, indent=2))
         else:
             print_plan(jobs, cfg, record, needed, cost, projection)
-        return EXIT_OK
+        return (
+            EXIT_ERROR
+            if any(e["status"] == "FAIL" for e in headers.exclusions)
+            else EXIT_OK
+        )
     check_variants(cfg, jobs)
-    if cfg.get("snapshots"):
+    if jobs and cfg.get("snapshots"):
         from .mem_snapshot import host_problems
 
         problems = host_problems()
@@ -8700,6 +8874,10 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         )
     held = _lock(qdir)
     q.save()
+    if headers.exclusions:
+        (qdir / "pre-run-results.json").write_text(
+            json.dumps(headers.exclusions, indent=2) + "\n"
+        )
     if not use_json:
         print_plan(jobs, cfg, record, needed, cost, projection)
     q.log(f"queue in {qdir}")
@@ -8730,7 +8908,8 @@ def _run_held(q: Queue, held: Any) -> int:
             q.cfg.get("target_minutes"),
         )
     try:
-        q.run()
+        if q.jobs():
+            q.run()
     except KeyboardInterrupt as e:
         if isinstance(e, _Stopped):
             q.log("stopped by `ltvm suite queue --stop`")
