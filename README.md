@@ -1187,9 +1187,10 @@ to rerun.
 
 `ltvm suite run co1-clock recovery-small --timewarp --wait` skips
 idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
-Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX.
+Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
+on an aarch64 Rocky 9 or 10 guest on an Apple silicon Mac.
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
-allows tickless idle and disables kernel IBT in this disposable guest.
+allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.
 See [Timewarp](docs/TIMEWARP.md) for the build requirements,
 network holds, timing limits and run counters.

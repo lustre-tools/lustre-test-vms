@@ -14,8 +14,9 @@ import tempfile
 from pathlib import Path
 
 from . import artifact_lock, kernel_store, release_package, shmrdma
+from .host_setup import check_podman_machine_macos, is_macos
 from .target_config import TargetConfig
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo
+from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, accel_for
 from .zfs_build import user_cache_root
 
 SRC = Path(__file__).resolve().parents[1] / "timewarp"
@@ -29,7 +30,7 @@ def tickless_args(args: str) -> str:
             r"[+-]?(?:0[xX])?0+", value
         ):
             raise ValueError(f"--timewarp conflicts with --kernel-args {word}")
-    for required in ("nohz=on", "ibt=off"):
+    for required in ("nohz=on", *(() if is_macos() else ("ibt=off",))):
         key = required.split("=")[0] + "="
         modes = [arg for arg in args.split() if arg.startswith(key)]
         if modes and modes[-1] != required:
@@ -41,17 +42,27 @@ def tickless_args(args: str) -> str:
     return args
 
 
+X86_TARGETS = (
+    "rocky8",
+    "rocky9",
+    "rocky10",
+    "debian13",
+    "mainline",
+    "ubuntu2604-server",
+)
+# Those run under HVF on Apple silicon.
+ARM_TARGETS = ("rocky9", "rocky10")
+
+
 def check_platform(target: str, arch: str) -> None:
-    if (
-        target
-        not in (
-            "rocky8",
-            "rocky9",
-            "rocky10",
-            "debian13",
-            "mainline",
-            "ubuntu2604-server",
-        )
+    if is_macos():
+        if target not in ARM_TARGETS or accel_for(arch) != "hvf":
+            raise RuntimeError(
+                "--timewarp on macOS requires an aarch64 Rocky 9/10 guest "
+                "on Apple silicon"
+            )
+    elif (
+        target not in X86_TARGETS
         or arch != "x86_64"
         or platform.machine() != "x86_64"
         or platform.system() != "Linux"
@@ -78,6 +89,8 @@ def check_guest(vm: VMInfo) -> None:
 
 
 def build(vm: VMInfo) -> Path:
+    from .cli.build import _podman_machine_autostop
+
     kernel = Path(vm.kernel)
     tree = kernel.parent / "build-tree"
     current = kernel_store.current_kernel(kernel.parent)
@@ -106,8 +119,9 @@ def build(vm: VMInfo) -> Path:
     ko = out / "ltvm_timewarp.ko"
     with shmrdma._kmod_lock(out):
         if not ko.is_file():
-            target = TargetConfig(vm.os_id)
+            target = TargetConfig(vm.os_id, arch=vm.arch or None)
             tag = target.container_tag
+            check_podman_machine_macos()
             if not release_package.container_image_id(tag) and not (
                 release_package.load_saved_container(target)
             ):
@@ -137,9 +151,11 @@ def build(vm: VMInfo) -> Path:
                     "M=/src",
                     "modules",
                 ]
-                result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=180
-                )
+                with _podman_machine_autostop() as machine:
+                    result = subprocess.run(
+                        cmd, capture_output=True, text=True, timeout=180
+                    )
+                    machine.success = result.returncode == 0
                 if result.returncode:
                     raise RuntimeError(
                         f"ltvm_timewarp build failed: {result.stdout}{result.stderr}"

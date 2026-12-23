@@ -48,6 +48,7 @@ def command(*args: str) -> str:
 BASE_CLOCKS = {
     "kvm-clock": r"lapic(-deadline)?",
     "hyperv_clocksource_tsc_page": "Hyper-V clockevent",
+    "arch_sys_counter": "arch_sys_timer",
 }
 
 
@@ -59,7 +60,8 @@ def check_source() -> str:
     if source not in BASE_CLOCKS:
         raise RuntimeError(
             f"--timewarp cannot use clocksource {source}; "
-            "use kvm-clock or the Hyper-V reference TSC page"
+            "use kvm-clock, the Hyper-V reference TSC page or, on arm64, "
+            "arch_sys_counter"
         )
     return source
 
@@ -109,7 +111,7 @@ STA_UNSYNC = 0x0040
 
 
 class Timex(ctypes.Structure):
-    # Linux x86_64 adjtimex ABI, including the unused output fields.
+    # The 64-bit Linux adjtimex ABI, including the unused output fields.
     _fields_ = [
         ("modes", ctypes.c_uint),
         ("offset", ctypes.c_long),

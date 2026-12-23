@@ -1031,7 +1031,8 @@ script on every node first (a fail_loc hook, a test of your own).
 docs/FLAKE_FARM.md has the details.
 
 `--timewarp` skips idle guest time on single x86_64 Rocky 8/9/10,
-Debian 13, mainline or Ubuntu 26.04 server VMs. Cluster jobs and single
+Debian 13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10
+VMs on an Apple silicon Mac. Cluster jobs and single
 VMs on unsupported targets or with NVMe PI run in ordinary time. The option defaults to off.
 Try `ltvm suite queue --review --subtests-key split --timewarp
 --lustre-tree <tree> --dry-run` to see the clock mode of each job.

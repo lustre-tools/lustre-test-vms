@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Idle time skipping for a single x86 KVM or Hyper-V test guest. */
+/* Idle time skipping for a single test guest: x86 under KVM or Hyper-V,
+ * arm64 under any hypervisor that gives it the architected timer.
+ */
 #include <linux/blk-mq.h>
 #include <linux/clocksource.h>
 #include <linux/context_tracking_state.h>
@@ -11,11 +13,13 @@
 #include <linux/interrupt.h>
 #include <linux/kprobes.h>
 #include <linux/llist.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/tracepoint.h>
 #include <net/ipv6.h>
 #include <net/sock.h>
+#ifdef CONFIG_X86
 #include <asm/apic.h>
 #include <asm/cpufeature.h>
 #include <asm/irq_vectors.h>
@@ -32,6 +36,7 @@
 #define rdmsrl(msr, val) rdmsrq(msr, val)
 #define wrmsrl(msr, val) wrmsrq(msr, val)
 #endif
+#endif /* CONFIG_X86 */
 
 static struct clocksource *base;
 static ktime_t (*next_event)(void);
@@ -53,9 +58,51 @@ static unsigned long jumps, skipped_ns, longest_ns, packets;
 static unsigned long allowed, lease_end;
 static unsigned int external_connects;
 static bool selected;
+#ifdef CONFIG_X86
 static char *base_clock = "kvm-clock";
 static unsigned int ns_per_cycle = 1;
 static int timer_vector = LOCAL_TIMER_VECTOR;
+
+static u64 real_ns(void)
+{
+	return base->read(base) * ns_per_cycle;
+}
+
+/* The timer vector stays pending through the local STI and HLT. */
+static void raise_timers(void)
+{
+	apic->send_IPI_all(timer_vector);
+}
+
+static void wake_cpus(const struct cpumask *mask)
+{
+	apic->send_IPI_mask(mask, RESCHEDULE_VECTOR);
+}
+#else
+static char *base_clock = "arch_sys_counter";
+static void (*timer_broadcast)(const struct cpumask *mask);
+
+static u64 real_ns(void)
+{
+	return mul_u64_u32_shr(base->read(base), base->mult, base->shift);
+}
+
+/*
+ * The architected timer's own interrupt cannot be raised by software, and
+ * its handler ignores one that comes before the programmed time.  The
+ * kernel's timer broadcast IPI runs the same event handler on its target.
+ * It stays pending through the local WFI.
+ */
+static void raise_timers(void)
+{
+	timer_broadcast(cpu_online_mask);
+}
+
+static void wake_cpus(const struct cpumask *mask)
+{
+	timer_broadcast(mask);
+}
+#endif
 
 enum wall_reason {
 	WALL_BUSY,
@@ -133,11 +180,6 @@ module_param(packets, ulong, 0444);
 module_param(vetoes, ulong, 0444);
 module_param(nudges, ulong, 0444);
 module_param(base_clock, charp, 0);
-
-static u64 real_ns(void)
-{
-	return base->read(base) * ns_per_cycle;
-}
 
 static u64 clock_read(struct clocksource *cs)
 {
@@ -405,10 +447,26 @@ static void ipi_mask(void *data, const struct cpumask *mask, unsigned long site,
 		cpumask_set_cpu(cpu, &pending_work);
 }
 
+#ifdef CONFIG_X86
 static void vector_entry(void *data, int vector)
 {
 	cpumask_set_cpu(raw_smp_processor_id(), &pending_work);
 }
+#else
+static void ipi_raised(void *data, const struct cpumask *mask, const char *reason)
+{
+	ipi_mask(data, mask, 0, NULL);
+}
+
+/*
+ * Newer kernels handle the interrupt that ended a WFI after the idle exit
+ * tracepoint, which is what clears the flag, so only a halted CPU sets it.
+ */
+static void ipi_entered(void *data, const char *reason)
+{
+	activity(raw_smp_processor_id());
+}
+#endif
 
 static void irq_entry(void *data, int irq, struct irqaction *action)
 {
@@ -460,6 +518,11 @@ static enum wall_reason advance(unsigned int cpu, struct cpumask *stale)
 	if (atomic_read(&inflight))
 		return WALL_BLOCK;
 
+	/*
+	 * An interrupt that finishes I/O between these checks must show up in
+	 * one of them, so read the counts above before the CPUs' states.
+	 */
+	smp_rmb();
 	for_each_online_cpu(c) {
 		/* An interrupt can run before the idle exit tracepoint. */
 		if (c != cpu && cpu_rcu_watching(c))
@@ -533,11 +596,10 @@ static void idle(void *data, unsigned int state, unsigned int cpu)
 		wall_update(now, reason);
 	raw_spin_unlock_irqrestore(&idle_lock, flags);
 
-	/* The timer vector stays pending through the local STI and HLT. */
 	if (reason == WALL_JUMP)
-		apic->send_IPI_all(timer_vector);
+		raise_timers();
 	else if (!cpumask_empty(stale))
-		apic->send_IPI_mask(stale, RESCHEDULE_VECTOR);
+		wake_cpus(stale);
 }
 
 static struct hook {
@@ -557,12 +619,20 @@ static struct hook {
 	{ "inet_sock_set_state", tcp_state },
 	{ "irq_handler_entry", irq_entry },
 	{ "softirq_entry", softirq_entry },
+#ifdef CONFIG_X86
 	{ "call_function_entry", vector_entry, NULL, true },
 	{ "call_function_single_entry", vector_entry, NULL, true },
 	{ "reschedule_entry", vector_entry, NULL, true },
 	{ "irq_work_entry", vector_entry, NULL, true },
 	{ "ipi_send_cpu", ipi_cpu },
 	{ "ipi_send_cpumask", ipi_mask },
+#else
+	/* Every IPI passes ipi_raise. */
+	{ "ipi_raise", ipi_raised },
+	{ "ipi_entry", ipi_entered },
+	{ "ipi_send_cpu", ipi_cpu, NULL, true },
+	{ "ipi_send_cpumask", ipi_mask, NULL, true },
+#endif
 	{ "cpu_idle", idle },
 };
 
@@ -602,6 +672,7 @@ static void unhook(int count)
 	}
 }
 
+#ifdef CONFIG_X86
 static DEFINE_PER_CPU(u64, saved_poll_control);
 static bool poll_control;
 
@@ -627,6 +698,51 @@ static void restore_host_haltpoll(void *unused)
 	wrmsrl(MSR_KVM_POLL_CONTROL, this_cpu_read(saved_poll_control));
 }
 
+static void host_haltpoll_off(void)
+{
+	poll_control = host_has_poll_control();
+	if (poll_control)
+		on_each_cpu(disable_host_haltpoll, NULL, 1);
+}
+
+static void host_haltpoll_restore(void)
+{
+	if (poll_control)
+		on_each_cpu(restore_host_haltpoll, NULL, 1);
+}
+
+static int __init find_base(unsigned long (*lookup)(const char *))
+{
+	if (!strcmp(base_clock, "kvm-clock")) {
+		base = (void *)lookup("kvm_clock");
+#ifdef HYPERV_STIMER0_VECTOR
+	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
+		void (**handler)(void) = (void *)lookup("hv_stimer0_handler");
+
+		/* Set only while the synthetic timer has its own vector. */
+		if (!handler || !READ_ONCE(*handler)) {
+			pr_err("ltvm_timewarp: no direct Hyper-V timer interrupt\n");
+			return -EOPNOTSUPP;
+		}
+		base = (void *)lookup("hyperv_cs_tsc");
+		ns_per_cycle = 100;
+		timer_vector = HYPERV_STIMER0_VECTOR;
+#endif
+	}
+	return 0;
+}
+#else
+static void host_haltpoll_off(void) { }
+static void host_haltpoll_restore(void) { }
+
+static int __init find_base(unsigned long (*lookup)(const char *))
+{
+	base = (void *)lookup("clocksource_counter");
+	timer_broadcast = (void *)lookup("tick_broadcast");
+	return timer_broadcast ? 0 : -ENODEV;
+}
+#endif
+
 static int __init clock_init(void)
 {
 	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
@@ -651,22 +767,9 @@ static int __init clock_init(void)
 		return -ENODEV;
 	}
 #endif
-	if (!strcmp(base_clock, "kvm-clock")) {
-		base = (void *)lookup("kvm_clock");
-#ifdef HYPERV_STIMER0_VECTOR
-	} else if (!strcmp(base_clock, "hyperv_clocksource_tsc_page")) {
-		void (**handler)(void) = (void *)lookup("hv_stimer0_handler");
-
-		/* Set only while the synthetic timer has its own vector. */
-		if (!handler || !READ_ONCE(*handler)) {
-			pr_err("ltvm_timewarp: no direct Hyper-V timer interrupt\n");
-			return -EOPNOTSUPP;
-		}
-		base = (void *)lookup("hyperv_cs_tsc");
-		ns_per_cycle = 100;
-		timer_vector = HYPERV_STIMER0_VECTOR;
-#endif
-	}
+	rc = find_base(lookup);
+	if (rc)
+		return rc;
 	next_event = (void *)lookup("tick_nohz_get_next_hrtimer");
 	iowait = (void *)lookup("nr_iowait");
 	running = (void *)lookup("nr_running");
@@ -690,9 +793,7 @@ static int __init clock_init(void)
 	}
 	rc = clocksource_register_hz(&source, NSEC_PER_SEC);
 	if (!rc) {
-		poll_control = host_has_poll_control();
-		if (poll_control)
-			on_each_cpu(disable_host_haltpoll, NULL, 1);
+		host_haltpoll_off();
 		return 0;
 	}
 fail:
@@ -702,8 +803,7 @@ fail:
 
 static void __exit clock_exit(void)
 {
-	if (poll_control)
-		on_each_cpu(restore_host_haltpoll, NULL, 1);
+	host_haltpoll_restore();
 	unhook(ARRAY_SIZE(hooks));
 	clocksource_unregister(&source);
 }

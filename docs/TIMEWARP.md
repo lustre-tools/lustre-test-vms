@@ -10,7 +10,9 @@ for a timer. A busy test may take longer because the clock adds work
 on idle entry, block I/O, network traffic and time reads.
 
 Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
-or Ubuntu 26.04 server guest under Linux KVM or WHPX. Under WHPX,
+or Ubuntu 26.04 server guest under Linux KVM or WHPX, or an aarch64
+Rocky 9 or 10 guest on an Apple silicon Mac
+([macOS](#macos-on-apple-silicon)). Under WHPX,
 mainline and Ubuntu 26.04 server need a kernel built with the Hyper-V
 drivers `targets.yaml` now enables. The measurements below are
 from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
@@ -57,6 +59,30 @@ NVMe PI and shared data disks require ordinary time. `suite run
 clients, external targets, or workloads that rely on time passing at
 the same rate as on the host.
 
+## macOS on Apple silicon
+
+The commands are the same on a Mac. The guest is an aarch64 Rocky 9 or
+Rocky 10 VM under HVF, single VMs only. These parts differ from x86_64:
+
+* The base clock is `arch_sys_counter` and the timer is the architected
+  one, `arch_sys_timer`. There is no kvm-clock to switch to.
+* Software cannot raise the architected timer's interrupt. A jump sends
+  the kernel's timer broadcast IPI (`tick_broadcast`) to every CPU
+  instead, which runs the same timer handler. The module does not load
+  on a kernel without that function.
+* `ibt=off` is an x86 option, so create sets only `nohz=on`.
+* The guest has no host halt polling to turn off.
+* An IPI sets a CPU's pending work flag when it is sent, and again on
+  entry if the CPU was halted. The flag clears before the interrupt that
+  ended the idle is handled, so the checks of the work queues matter
+  more. Stale CPUs are woken with the timer broadcast IPI too.
+* The module is built in the podman machine, which ltvm starts for the
+  build and stops once no ltvm has used it for a while. A queue that
+  built the module counts as using it until the queue ends.
+
+macOS slows down or sleeps when it overheats. Do not run VMs on a
+laptop with its lid closed: the wall times then mean nothing.
+
 ## Build and lifetime
 
 The published images do not need to change. On first use ltvm builds
@@ -74,7 +100,7 @@ per-CPU timer it can use. Under KVM these are kvm-clock and the local
 APIC timer. If a KVM guest booted on the TSC (`[host] clock`), the
 supervisor switches it to kvm-clock for the run and leaves it there.
 Under WHPX the guest uses the Hyper-V reference TSC page and synthetic
-timer. The supervisor checks `/proc/timer_list` for high resolution
+timer, and on a Mac the architected counter and timer. The supervisor checks `/proc/timer_list` for high resolution
 timers using `hrtimer_interrupt` in one-shot mode on every online CPU.
 It refuses active broadcast timers. Use a VM whose idle states leave
 the local timer running, as on the published microVMs. The module rejects
@@ -213,7 +239,7 @@ group after this point. A fatal cleanup error also terminates the group.
 The supervisor waits for the child before publishing completion.
 
 If the supervisor dies, the grant expires after three seconds of
-unmodified guest kvm-clock time. The child inherits the lock, so an
+unmodified base clock time. The child inherits the lock, so an
 orphan blocks a new timewarp run. With no owner, the next timewarp run
 repairs interrupted changes under the lock before touching the layout
 or mounts. The saved target lets cleanup retry a wall step without
@@ -256,7 +282,8 @@ step of one second and never past the runaway guard's ceiling. Intervals shorter
 A required tick, disk timeout or kernel housekeeping timer can still
 be the first event. Each jump clears all idle indications and raises
 the timer interrupt on every CPU, including the caller: the local APIC
-timer vector under KVM, the synthetic timer's own vector under WHPX.
+timer vector under KVM, the synthetic timer's own vector under WHPX, the
+timer broadcast IPI on arm64.
 The module refuses a Hyper-V guest whose synthetic timer has no vector
 of its own (no direct mode). A pending
 interrupt wakes a halted CPU so its ordinary timer handler runs due
@@ -380,7 +407,7 @@ code.
 ## Memory snapshots
 
 For reuse between jobs, take the post-mount snapshot with no suite
-running, kvm-clock selected and host ssh connections closed. Restore it
+running, the base clock selected and host ssh connections closed. Restore it
 before launching the next job. The guest resumes at snapshot time.
 Its wall clock lags the host by the age of the snapshot. Do not step
 the guest clock forward to compensate. A host comparing readings before
@@ -396,8 +423,8 @@ An abandoned timeline's counters do not belong to the restored job.
 
 A restore can also undo an acknowledged clock stop. The restored job
 can jump until the queue reconnects and reissues the saved stop. The
-lease runs on guest kvm-clock, so it does not age while the VM is
-paused. The queue requires a fresh acknowledgement from the restored
+lease runs on the base clock, so under KVM it does not age while the VM
+is paused. The queue requires a fresh acknowledgement from the restored
 run directory.
 
 Each timewarp launch checks actual guest state. It resets an ownerless
@@ -410,12 +437,12 @@ pending wall time correction along with the clock.
 
 A timewarp queue forks its eligible jobs from mounted templates, like
 an ordinary queue. The template is a VM made with `create --timewarp`,
-so it boots with `nohz=on ibt=off`. Its deploy, format and mount run in
+so it boots with `nohz=on` (and `ibt=off` on x86_64). Its deploy, format and mount run in
 ordinary time. It is saved with no module loaded, no supervisor running
 and no `/run/ltvm-timewarp.json`, so it holds no skipped time and no
 grant.
 
-Each worker resumes with kvm-clock and the monotonic clock at the
+Each worker resumes with its base clock and the monotonic clock at the
 template's saved values. The queue then launches the job with the usual
 timewarp supervisor, which takes the guest lock, checks the clock and
 timers, and loads a fresh module with zero counters. The runaway guard

@@ -43,7 +43,8 @@ from timewarp import guest
 guest_side = pytest.mark.skipif(sys.platform != "linux", reason="/proc")
 
 
-def test_switches_are_independent() -> None:
+def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
     parser = ltvm.build_parser()
     for command in (
         ["create", "vm"],
@@ -183,12 +184,19 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "test", "", os_id="rocky9", kernel=str(kernel), kver="test-kernel"
     )
     monkeypatch.setattr(timewarp, "user_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp, "check_podman_machine_macos", lambda: None)
     monkeypatch.setattr(
         timewarp,
         "TargetConfig",
-        lambda _: SimpleNamespace(
+        lambda _, arch: SimpleNamespace(
             container_tag="builder", container_output_dir=lambda: tmp_path
         ),
+    )
+    machine = SimpleNamespace(success=False)
+    monkeypatch.setattr(
+        "ltvm_pkg.cli.build._podman_machine_autostop",
+        lambda: contextlib.nullcontext(machine),
     )
     builds = []
     loads = []
@@ -223,6 +231,7 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(subprocess, "run", run)
     first = timewarp.build(vm)
+    assert machine.success
     assert timewarp.build(vm) == first and len(builds) == 1
     (tree / "Module.symvers").write_text("changed")
     assert timewarp.build(vm) != first and len(builds) == 2
@@ -240,10 +249,26 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_platform(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
     timewarp.check_platform(target, "x86_64")
     with pytest.raises(RuntimeError, match="x86_64"):
         timewarp.check_platform(target, "aarch64")
+
+
+def test_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
+    accel = {"aarch64": "hvf", "x86_64": "tcg"}
+    monkeypatch.setattr(timewarp, "is_macos", lambda: True)
+    monkeypatch.setattr(timewarp, "accel_for", accel.get)
+    timewarp.check_platform("rocky9", "aarch64")
+    for target, arch in (("rocky9", "x86_64"), ("opensuse156", "aarch64")):
+        with pytest.raises(RuntimeError, match="Apple silicon"):
+            timewarp.check_platform(target, arch)
+    accel["aarch64"] = "tcg"
+    with pytest.raises(RuntimeError, match="Apple silicon"):
+        timewarp.check_platform("rocky9", "aarch64")
+    # IBT is an x86 feature.
+    assert timewarp.tickless_args("foo") == "foo nohz=on"
 
 
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
