@@ -39,6 +39,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from . import ltsh_header
+
 # A subtest whose duration nothing knows.  The December run on Sookie
 # averaged 6 s per sanity subtest; most suites run longer ones.
 DEFAULT_SUBTEST_SECONDS = 10.0
@@ -60,11 +62,11 @@ SEEN_MAX = 2000
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 _SUBTEST_RE = re.compile(r"^[0-9A-Za-z_]+$")
+_LTSH_FUNC = ltsh_header.FUNCTION
 _RUN_TEST = re.compile(r"^\s*run_test(?:_must_fail|_should_fail)?\s+(\S+)")
 # A suite that only runs another (parallel-scale-nfsv3.sh runs
 # parallel-scale-nfs.sh): its subtests are that one's.
 _WRAPS = re.compile(r"^\s*\$\{?LUSTRE\}?/tests/([A-Za-z0-9_.-]+)\.sh\b")
-_LTSH_FUNC = re.compile(r"^test_([0-9A-Za-z_]+)\s*\(\)")
 
 
 class PlanError(ValueError):
@@ -419,16 +421,8 @@ def sort_key(name: str) -> str:
 
 def ltsh_subtests(tree: Path, suite: str) -> list[str]:
     """The subtests defined in `<suite>.d/*.ltsh`, in run order."""
-    d = tree / "lustre" / "tests" / f"{suite}.d"
-    names: list[str] = []
-    if not d.is_dir():
-        return names
-    for f in sorted(d.glob("*.ltsh")):
-        for line in f.read_text(errors="replace").splitlines():
-            m = _LTSH_FUNC.match(line)
-            if m and m.group(1) not in names:
-                names.append(m.group(1))
-    return sorted(names, key=sort_key)
+    headers, _ = ltsh_header.read(tree, suite)
+    return sorted(headers, key=lambda name: (sort_key(name), name))
 
 
 def merge_ltsh(script: list[str], files: list[str]) -> list[str]:
@@ -444,11 +438,7 @@ def merge_ltsh(script: list[str], files: list[str]) -> list[str]:
                 nxt += 1
         out.append(name)
     out.extend(files[nxt:])
-    unique: list[str] = []
-    for n in out:
-        if n not in unique:
-            unique.append(n)
-    return unique
+    return list(dict.fromkeys(out))
 
 
 def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
@@ -473,9 +463,10 @@ def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
             return None
         if name not in names:
             names.append(name)
-    if not names and wraps and wraps != suite and _depth < 2:
+    files = ltsh_subtests(tree, suite)
+    if not names and not files and wraps and wraps != suite and _depth < 2:
         return list_subtests(tree, wraps, _depth + 1)
-    merged = merge_ltsh(names, ltsh_subtests(tree, suite))
+    merged = merge_ltsh(names, files)
     return merged or None
 
 
@@ -772,6 +763,8 @@ def plan(
     | None = None,
     left_out: Callable[[SuiteSpec, str], Collection[str]] | None = None,
     must_run: MustRun | None = None,
+    omit: Callable[[SuiteSpec, str], bool] | None = None,
+    standalone: Callable[[str, str], bool] | None = None,
     keeps_mount: Callable[[str], bool] | None = None,
     chunk_by_kind: Mapping[str, float] | None = None,
     wall_factor: Callable[[str, str], float] | None = None,
@@ -806,6 +799,10 @@ def plan(
     jobs are marked placed, so a skip there is reported.  The shape
     sets the subtest's dial cost.
 
+    *omit* removes subtests that fail preflight while retaining them
+    in the source order used to exclude siblings of a bare number.
+    *standalone* keeps a subtest in its own job with full setup time.
+
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
     into auster's options.
@@ -828,6 +825,12 @@ def plan(
         ci,
         shape_tags or {},
     )
+    if omit is not None:
+        for r in resolved:
+            if r.tests is not None:
+                kept = [t for t in r.tests if not omit(r.spec, t)]
+                r.limited |= len(kept) != len(r.tests)
+                r.tests = kept
     if subtest_shape is not None:
         for r in resolved:
             r.isolated = {
@@ -887,10 +890,15 @@ def plan(
         secs, src = r.secs, r.src
         pieces: list[tuple[list[str], tuple[str, str] | None]] = []
         moved: dict[tuple[str, str], list[str]] = {}
+        separate = {
+            t for t in tests if standalone and standalone(spec.suite, t)
+        }
         for t in tests:
+            if t in separate:
+                continue
             if t in r.isolated:
                 moved.setdefault(r.isolated[t], []).append(t)
-        rest = [t for t in tests if t not in r.isolated]
+        rest = [t for t in tests if t not in r.isolated and t not in separate]
         if rest:
             pieces.extend(
                 (piece, None)
@@ -912,6 +920,7 @@ def plan(
                     limits.get(target[1], chunk_seconds) / placed_factor,
                 )
             )
+        pieces.extend(([t], r.isolated.get(t)) for t in tests if t in separate)
         for i, (piece, isolated) in enumerate(pieces):
             n = len(pieces)
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
@@ -951,7 +960,9 @@ def plan(
                     sum(w.values()),
                     _count({t: src[t] for t in piece}),
                     extra,
-                    setup=setup(job_spec, env),
+                    setup=MOUNT_JOB_SECONDS
+                    if piece[0] in separate
+                    else setup(job_spec, env),
                 )
             )
             if out := [t for t in piece if t in r.left_out]:
