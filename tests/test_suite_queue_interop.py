@@ -343,3 +343,138 @@ def test_summary_records_both_trees(tmp_path: Path) -> None:
     assert "interop" not in sq.summarize(
         tmp_path, {**state, "config": {"lustre_tree": "/client"}}
     )
+
+
+class TestRoles:
+    """--server-tree mds=DIR: Autotest's mdsversion, ossversion and so
+    on."""
+
+    @pytest.fixture
+    def older(self, tmp_path: Path) -> Path:
+        return _lustre(tmp_path / "older", "2.16.1", {})
+
+    def _cfg(self, client: Path, *extra: str) -> dict[str, Any]:
+        cfg: dict[str, Any] = sq.config_from_args(
+            _args(client, "sanity", "--target", "rocky8", *extra)
+        )
+        return cfg
+
+    def test_each_role_has_its_own_tree(
+        self, trees: tuple[Path, Path], older: Path
+    ) -> None:
+        client, server = trees
+        cfg = self._cfg(
+            client,
+            *("--server-tree", str(server), "--server-tree", f"oss={older}"),
+            *("--server-target", "rocky9", "--server-target", "oss=rocky8"),
+            *("--server-kernel", "5.14-rhel9.8"),
+            *("--shape", "s=cluster:mds=2,failover=oss"),
+        )
+        io = cfg["interop"]
+        assert io["label"] == "mds2.17.60-oss2.16.1-c2.15.8"
+        assert cfg["default_shape"] == ss.CLUSTER
+        ops = sq.Ops(cfg, client.parent)
+        argv = ops.create_argv("v", "s")
+        pairs = [
+            argv[i + 1] for i, a in enumerate(argv) if a.startswith("--node-")
+        ]
+        assert pairs == [
+            "v-mds1=rocky9",
+            "v-mds1=5.14-rhel9.8",
+            "v-mds2=rocky9",
+            "v-mds2=5.14-rhel9.8",
+            "v-oss1=rocky8",
+        ]
+        deploys = ops.deploy_argvs("v", "s")
+        assert [d[4] for d in deploys] == [str(server), str(older), str(client)]
+        assert [[a for a in d if "--node" in a] for d in deploys] == [
+            ["--node=v-mds1", "--node=v-mds2"],
+            ["--node=v-oss1", "--node=v-oss1f"],
+            ["--node=v-c1", "--node=v-c2"],
+        ]
+        for d in deploys:
+            assert _ltvm().build_parser().parse_args(d).only_nodes
+        lines = sq.interop_lines(cfg)
+        assert lines[0].startswith("interop: MDS 2.17.60_181_ge5c461d from ")
+        assert lines[1].strip() == f"OSS 2.16.1 from {older} on rocky8"
+        assert "clients 2.15.8_22_g27828ab" in lines[2]
+
+    def test_a_role_left_out_runs_the_clients_tree(
+        self, trees: tuple[Path, Path]
+    ) -> None:
+        client, server = trees
+        cfg = self._cfg(client, "--server-tree", f"oss={server}", "--zfs")
+        assert cfg["interop"]["label"] == "mds2.15.8-oss2.17.60-c2.15.8"
+        ops = sq.Ops(cfg, client.parent)
+        first, last = ops.deploy_argvs("v", ss.CLUSTER)
+        assert "--node=v-oss1" in first and "--zfs" in first
+        # The MDS is deployed with the clients, so it brings ZFS too.
+        assert "--node=v-mds1" in last and "--node=v-c1" in last
+        assert "--zfs" in last
+
+    def test_zfs_is_not_asked_of_clients_alone(
+        self, trees: tuple[Path, Path], older: Path
+    ) -> None:
+        client, server = trees
+        cfg = self._cfg(
+            client,
+            *("--server-tree", f"oss={server}", "--zfs"),
+            *("--server-tree", f"mds={older}"),
+        )
+        ops = sq.Ops(cfg, client.parent)
+        got = ["--zfs" in d for d in ops.deploy_argvs("v", ss.CLUSTER)]
+        assert got == [True, True, False]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ("--server-tree", "mds={c}"),
+            ("--server-tree", "mds={s}", "--server-tree", "mds={s}"),
+            ("--server-tree", "{s}", "--server-tree", "oss=/no/such"),
+            ("--server-target", "oss=rocky9"),
+        ],
+    )
+    def test_refused(
+        self, trees: tuple[Path, Path], extra: tuple[str, ...]
+    ) -> None:
+        client, server = trees
+        with pytest.raises(SystemExit):
+            self._cfg(client, *(e.format(c=client, s=server) for e in extra))
+
+    @pytest.mark.parametrize(
+        "suite,role",
+        [("sanity@interop", "oss"), ("sanity@cluster", "mgs")],
+    )
+    def test_a_role_needs_its_own_host(
+        self,
+        trees: tuple[Path, Path],
+        capsys: pytest.CaptureFixture[str],
+        suite: str,
+        role: str,
+    ) -> None:
+        client, server = trees
+        args = _args(
+            client, suite, "--dry-run", "--server-tree", f"{role}={server}"
+        )
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(args)
+        assert f"has no {role} of its own" in capsys.readouterr().err
+
+    def test_headers_see_each_roles_version(
+        self, trees: tuple[Path, Path]
+    ) -> None:
+        from ltvm_pkg import ltsh_header, ltsh_placement
+
+        client, server = trees
+        cfg = self._cfg(client, "--server-tree", f"oss={server}")
+        place = ltsh_placement.Inventory(client, cfg)
+        machine, _ = place.machine(
+            ltsh_header.Header(client / "test_1.ltsh", {}),
+            cfg["shapes"][ss.CLUSTER],
+            {},
+            "rocky8",
+            None,
+        )
+        v = machine.values
+        assert v["mds1_version"] == v["mgs_version"] == v["client_version"]
+        assert v["ost1_version"] != v["mds1_version"]

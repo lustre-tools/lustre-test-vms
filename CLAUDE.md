@@ -2135,6 +2135,7 @@ Every node still gets local.sh, /etc/hosts and pdsh.  `--server-only`
 used to mean only `llmount.sh --server-only` and required `--mount`,
 while still building the tree for every node's target, the client's
 included; with `--mount` it still mounts the servers only.
+`cluster deploy --node VM` (repeatable) does the same for any nodes.
 
 `cluster deploy --image-lustre` (`_deploy_image_lustre`) builds and
 installs nothing: the nodes run the Lustre their images carry.  It runs
@@ -3052,6 +3053,16 @@ there.  Each tree is built once for all the clusters, by the deploy
 build turn.  The plan and summary name both sides, and summary.json's
 `interop` records both trees, targets and versions.  Mounting stays
 with the run's llmountcleanup and auster, from the client.
+
+`--server-tree mds=DIR`, `oss=DIR` and `mgs=DIR` give one role's nodes a
+tree of their own (Autotest's mdsversion and ossversion), and
+`--server-target` and `--server-kernel` take the same `ROLE=`.  A role
+left out runs the plain `--server-tree`, or `--lustre-tree` without one.
+The default shape is then `cluster`, the label names every role
+(`mds2.17.60-oss2.16.1-c2.15.8`), and each tree is one `cluster deploy
+--node ...`, the clients' last (`suite_shape.tree_nodes`).  A shape whose
+servers share a host is refused, and `mgs=` wants `mgs=separate`: an MGS
+beside the MDT runs the MDS's.
 
 **The next job of a suite runs on the Lustre its last one left
 mounted**, as Autotest runs a whole suite on one setup.  Cleanup,

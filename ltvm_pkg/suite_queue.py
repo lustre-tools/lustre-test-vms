@@ -432,9 +432,9 @@ class Ops:
 
     def deploy_argvs(self, name: str, shape: str = "single") -> list[list[str]]:
         """The deploys that put Lustre on a machine, in order.  An
-        interop cluster takes two: its servers from the server tree
-        (which records the backend in the cluster), then its clients
-        from --lustre-tree, whose test scripts run the suite."""
+        interop cluster takes one for each tree: its servers' first
+        (which records the backend in the cluster), and last the
+        clients' --lustre-tree, whose test scripts run the suite."""
         c = self.cfg
         io = c.get("interop")
         if c.get("image_lustre"):
@@ -457,6 +457,16 @@ class Ops:
             def argv(tree: str) -> list[str]:
                 return ["cluster", "deploy", name, "--lustre-tree", tree]
 
+            if io and _named_roles(io):
+                return [
+                    argv(t)
+                    + [f"--node={n}" for n in nodes]
+                    # --zfs is refused where no server is deployed to.
+                    + [*layout, *(fs if serves else []), *opts]
+                    for t, nodes, serves in suite_shape.tree_nodes(
+                        name, self.spec(shape), io, tree
+                    )
+                ]
             if io:
                 return [
                     argv(io["server_tree"])
@@ -6936,10 +6946,18 @@ def print_summary(summary: dict[str, Any]) -> None:
                 )
     io = summary.get("interop")
     if io:
-        print(
-            f"  interop: servers {io.get('server_version') or '?'}, "
-            f"clients {io.get('client_version') or '?'}"
-        )
+        sides = [
+            f"{what} {io[key] or '?'}"
+            for what, key in (
+                ("servers", "server_version"),
+                ("MDS", "mds_version"),
+                ("OSS", "oss_version"),
+                ("MGS", "mgs_version"),
+                ("clients", "client_version"),
+            )
+            if key in io
+        ]
+        print(f"  interop: {', '.join(sides)}")
     print(
         f"  {'suite':<32} {'pass':>5} {'fail':>5} {'skip':>5} "
         f"{'unfin':>5} {'norun':>5}  jobs"
@@ -7347,9 +7365,11 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
     if interop:
         cfg["interop"] = interop
-    default = getattr(args, "default_shape", None) or (
-        suite_shape.INTEROP if interop else suite_shape.SINGLE
-    )
+    default = getattr(args, "default_shape", None)
+    if not default:
+        default = suite_shape.INTEROP if interop else suite_shape.SINGLE
+        if interop and _named_roles(interop):
+            default = suite_shape.CLUSTER
     flags = list(getattr(args, "shape", None) or [])
     defs: list[str] = []
     if getattr(args, "subtests_key", None) == "split" and getattr(
@@ -7392,43 +7412,75 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     return cfg
 
 
+def _by_role(args: argparse.Namespace, what: str) -> dict[str, str]:
+    """`--server-WHAT [ROLE=]VALUE` as {"server_WHAT": VALUE} and, for a
+    role's own, {"mds_WHAT": VALUE}."""
+    out: dict[str, str] = {}
+    for text in getattr(args, f"server_{what}", None) or []:
+        role, eq, value = text.partition("=")
+        if not eq or role not in suite_shape.SERVER_ROLES:
+            role, value = "server", text
+        if not value or f"{role}_{what}" in out:
+            die(f"--server-{what} {text}: one value for each role")
+        out[f"{role}_{what}"] = value
+    return out
+
+
 def interop_from_args(
     args: argparse.Namespace, client_tree: Path
 ) -> dict[str, Any] | None:
     """An interop queue's servers, from --server-tree, --server-target
-    and --server-kernel, with both trees' versions; None without
+    and --server-kernel, with every tree's version; None without
     --server-tree.  The clients are the queue's own (--lustre-tree,
     --target, --kernel): their test scripts run every suite, as in
     Autotest's interop testing."""
     from .lustre_version import release_of, tree_version
 
-    given = getattr(args, "server_tree", None)
-    target = getattr(args, "server_target", None)
-    kernel = getattr(args, "server_kernel", None)
-    if not given:
-        if target or kernel:
+    trees = _by_role(args, "tree")
+    builds = {**_by_role(args, "target"), **_by_role(args, "kernel")}
+    if not trees:
+        if builds:
             die("--server-target and --server-kernel go with --server-tree")
         return None
-    server = Path(os.path.abspath(os.path.expanduser(given)))
-    if not server.is_dir():
-        die(f"--server-tree {server}: no such directory")
-    if server == client_tree:
+    for key, given in trees.items():
+        tree = Path(os.path.abspath(os.path.expanduser(given)))
+        if not tree.is_dir():
+            die(f"--server-tree {tree}: no such directory")
+        trees[key] = str(tree)
+    if set(trees.values()) == {str(client_tree)}:
         die("--server-tree is --lustre-tree; an interop run wants two trees")
-    versions = {
-        "server": tree_version(server),
-        "client": tree_version(client_tree),
+    out: dict[str, Any] = {
+        "server_target": None,
+        "server_kernel": None,
+        **trees,
+        **builds,
+        "client_version": tree_version(client_tree),
     }
-    releases = {k: release_of(v) or "unknown" for k, v in versions.items()}
-    return {
-        "server_tree": str(server),
-        "server_target": target,
-        "server_kernel": kernel,
-        "server_version": versions["server"],
-        "client_version": versions["client"],
-        # What keys the timings: releases, not builds, so the next
-        # commit on either side still finds them.
-        "label": f"s{releases['server']}-c{releases['client']}",
-    }
+    own = [r for r in suite_shape.SERVER_ROLES if f"{r}_tree" in trees]
+    if own:
+        # Every role is named, so the label says what each one runs.
+        own = [r for r in suite_shape.SERVER_ROLES if r != "mgs" or r in own]
+    for role in own or ["server"]:
+        out[f"{role}_version"] = tree_version(
+            suite_shape.role_tree(out, role, client_tree)
+        )
+    # What keys the timings: releases, not builds, so the next commit on
+    # any side still finds them.
+    names = [(r, f"{r}_version") for r in own] or [("s", "server_version")]
+    out["label"] = "-".join(
+        f"{name}{release_of(out[key]) or 'unknown'}"
+        for name, key in [*names, ("c", "client_version")]
+    )
+    return out
+
+
+def _named_roles(interop: dict[str, Any]) -> list[str]:
+    """The server roles an interop queue gives a build of their own."""
+    return [
+        r
+        for r in suite_shape.SERVER_ROLES
+        if any(interop.get(f"{r}_{w}") for w in ("tree", "target", "kernel"))
+    ]
 
 
 def _named_shapes(args: argparse.Namespace) -> set[str]:
@@ -8617,11 +8669,26 @@ def interop_lines(cfg: dict[str, Any]) -> list[str]:
     if not io:
         return []
     client = cfg.get("target") or "create's target"
+    out = []
+    for role, what in (
+        ("server", "servers"),
+        ("mds", "MDS"),
+        ("oss", "OSS"),
+        ("mgs", "MGS"),
+    ):
+        if f"{role}_version" in io:
+            on = suite_shape.own_build(io, role).get("target") or client
+            tree = suite_shape.role_tree(io, role, cfg["lustre_tree"])
+            out.append(
+                f"{what} {io[f'{role}_version'] or '?'} from {tree} on {on}"
+            )
+    out.append(
+        f"clients {io.get('client_version') or '?'} from "
+        f"{cfg['lustre_tree']} on {client}, running the suites"
+    )
     return [
-        f"interop: servers {io.get('server_version') or '?'} from "
-        f"{io['server_tree']} on {io.get('server_target') or client}",
-        f"         clients {io.get('client_version') or '?'} from "
-        f"{cfg['lustre_tree']} on {client}, running the suites",
+        ("interop: " if i == 0 else "         ") + line
+        for i, line in enumerate(out)
     ]
 
 
@@ -9049,6 +9116,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 f"--server-tree runs on clusters; shape {lone[0]} is a single "
                 f"VM (put its suites on a cluster shape)"
             )
+        for shape in sorted({job_shape(j) for j in jobs}):
+            for role in _named_roles(cfg["interop"]):
+                problem = suite_shape.role_problem(cfg["shapes"][shape], role)
+                if problem:
+                    die(f"shape {shape} has no {role} of its own: {problem}")
     if cfg["max_clusters"] == 0 and any(
         j["kind"] == suite_shape.CLUSTER for j in jobs
     ):

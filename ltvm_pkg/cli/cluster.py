@@ -328,8 +328,9 @@ def cmd_cluster_stop(args: argparse.Namespace) -> int:
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:
     """Build and deploy Lustre to every node in a cluster, or to its
-    servers or its pure clients only."""
+    servers, its pure clients or the named nodes only."""
     use_json = args.json
+    only_nodes = getattr(args, "only_nodes", None)
     if args.server_only and args.client_only:
         return _error(
             "--server-only and --client-only exclude each other", use_json
@@ -344,6 +345,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
             mount_timeout=args.mount_timeout,
             server_only=args.server_only,
             client_only=args.client_only,
+            only_nodes=only_nodes,
             userspace_only=args.userspace_only,
             force_compat=args.force_compat,
             configure=args.configure,

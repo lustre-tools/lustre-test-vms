@@ -242,16 +242,11 @@ class Inventory:
         if not cfg.get("image_lustre"):
             if (version := self.lustre(self.tree)) is not None:
                 values["client_version"] = version
-            if (
-                version := self.lustre(
-                    Path(interop.get("server_tree") or self.tree)
-                )
-            ) is not None:
-                values.update(
-                    dict.fromkeys(
-                        ("mds1_version", "ost1_version", "mgs_version"), version
-                    )
-                )
+            mgs = "mgs" if cluster and spec["mgs"] == "separate" else "mds"
+            for facet, role in (("mds1", "mds"), ("ost1", "oss"), ("mgs", mgs)):
+                tree = shape.role_tree(interop, role, self.tree)
+                if (version := self.lustre(tree)) is not None:
+                    values[f"{facet}_version"] = version
         image_path: Path | None
         if image := opts.get("--image"):
             image_path = Path(image)

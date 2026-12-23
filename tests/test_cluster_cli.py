@@ -3318,6 +3318,26 @@ class TestCmdClusterDeployServersOrClients:
         ]
         assert sorted(deployed) == ["co3-c1", "co3-mds", "co3-oss"]
 
+    def test_named_nodes_only(self, tmp_path: Path) -> None:
+        builds, deployed, written = self._deploy(
+            tmp_path, only_nodes=["co3-oss", "co3-c1"]
+        )
+        assert sorted(b[b.index("lustre") + 1] for b in builds) == [
+            "rocky8",
+            "rocky9",
+        ]
+        assert sorted(deployed) == ["co3-c1", "co3-oss"]
+        assert sorted(written) == ["co3-c1", "co3-mds", "co3-oss"]
+
+    def test_named_nodes_refusals(self, tmp_path: Path) -> None:
+        for flags in (
+            {"only_nodes": ["co3-nope"]},
+            {"only_nodes": ["co3-oss"], "server_only": True},
+            {"only_nodes": ["co3-c1"], "zfs": True},
+        ):
+            with pytest.raises(SystemExit):
+                self._deploy(tmp_path, **flags)
+
     def test_both_or_zfs_for_clients_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
             self._deploy(tmp_path, server_only=True, client_only=True)

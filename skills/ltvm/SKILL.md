@@ -1157,6 +1157,10 @@ ltvm suite queue sanity sanityn --lustre-tree ~/lustre-2_15 \
     --max-vms 6 --chunk-minutes 20 --dry-run
 ```
 
+`--server-tree mds=DIR`, `oss=DIR` and `mgs=DIR` (repeatable; the same
+with `--server-target` and `--server-kernel`) give one role's nodes a
+release of their own, on a cluster whose servers are separate hosts.
+
 Its timings are kept apart from same-version runs, under the two
 releases (`interop=s2.17.60-c2.15.8`), and summary.json's `interop`
 names both trees and versions.

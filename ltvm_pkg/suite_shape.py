@@ -113,6 +113,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from . import host_dump, whpx_create
@@ -1057,6 +1058,37 @@ def own_build(
         if not out[w] and (w == "target" or not given.get(f"{role}_target")):
             out[w] = given.get(f"server_{w}")
     return {w: str(v) for w, v in out.items() if v}
+
+
+def role_tree(
+    interop: dict[str, Any], role: str, client_tree: str | Path
+) -> Path:
+    """The Lustre tree that nodes of a server *role* run in an interop
+    queue."""
+    return Path(
+        interop.get(f"{role}_tree") or interop.get("server_tree") or client_tree
+    )
+
+
+def tree_nodes(
+    name: str, shape: dict[str, Any], interop: dict[str, Any], client_tree: str
+) -> list[tuple[str, list[str], bool]]:
+    """Which nodes of cluster *name* run which tree, the clients' last,
+    and whether a server is among them.  A failover partner runs its
+    primary's."""
+    trees = {
+        node: str(role_tree(interop, role, client_tree))
+        for node, role in server_nodes(name, shape)
+    }
+    for pair in failover_pairs(name, shape):
+        partner, _, primary = pair.partition("=")
+        trees[partner] = trees[primary]
+    out: dict[str, list[str]] = {t: [] for t in trees.values()}
+    # Last, where a server runs it too.
+    out[client_tree] = out.pop(client_tree, [])
+    for node in node_names(name, shape):
+        out[trees.get(node, client_tree)].append(node)
+    return [(t, ns, any(n in trees for n in ns)) for t, ns in out.items()]
 
 
 def variant_of(shape: dict[str, Any]) -> str:

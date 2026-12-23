@@ -2595,20 +2595,26 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # local.sh, /etc/hosts and pdsh.
     server_only = bool(getattr(args, "server_only", False))
     client_only = bool(getattr(args, "client_only", False))
-    if server_only and client_only:
-        die("--server-only and --client-only exclude each other")
+    chosen = list(getattr(args, "only_nodes", None) or [])
+    if server_only + client_only + bool(chosen) > 1:
+        die("--server-only, --client-only and --node exclude each other")
     deploy_nodes = nodes
     if server_only:
         deploy_nodes = [n for n in nodes if n.is_server]
     elif client_only:
         # A node that is also a server would lose its server build.
         deploy_nodes = [n for n in nodes if n.is_client and not n.is_server]
+    elif chosen:
+        if unknown := sorted(set(chosen) - {n.name for n in nodes}):
+            die(f"cluster {cluster.name!r} has no node {', '.join(unknown)}")
+        deploy_nodes = [n for n in nodes if n.name in chosen]
     if not deploy_nodes:
         die(
             f"cluster {cluster.name!r} has no "
             f"{'server' if server_only else 'client-only'} nodes to deploy to"
         )
     deploying = {n.name for n in deploy_nodes}
+    to_servers = any(n.is_server for n in deploy_nodes)
     # Before the build, not after it: deploy_to_vm would refuse these.
     try:
         vm_claim.require_no_deploy(sorted(deploying))
@@ -2641,10 +2647,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     print(f"    Build: {build}")
     if len(deploy_nodes) < len(nodes):
         kept = [n.name for n in nodes if n.name not in deploying]
+        which = (
+            "Servers" if server_only else "Clients" if client_only else "Nodes"
+        )
         print(
-            f"    {'Servers' if server_only else 'Clients'} only: "
-            f"{', '.join(sorted(deploying))}; leaving {', '.join(kept)} as "
-            f"they are"
+            f"    {which} only: {', '.join(sorted(deploying))}; leaving "
+            f"{', '.join(kept)} as they are"
         )
 
     # Build Lustre from source before deploying, once per distinct
@@ -2683,17 +2691,18 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "userspace-only deploy ships no kernel modules (--fstype zfs "
             "alone keeps a cluster that already has ZFS on it)"
         )
-    if ship_zfs and client_only:
+    if ship_zfs and not to_servers:
         die(
-            "--zfs ships ZFS for the servers' targets, and --client-only "
-            "deploys to no server"
+            "--zfs ships ZFS for the servers' targets, and "
+            f"{'--client-only' if client_only else '--node'} deploys to no "
+            "server"
         )
     if ship_zfs and fstype is None:
         fstype = "zfs"
     fstype, fstypes = _backends(args, cluster, fstype, os_family)
     on_zfs = "zfs" in (fstype, *fstypes.values())
     # A pure client never mounts a ZFS target.
-    want_zfs = ship_zfs or (on_zfs and not userspace_only and not client_only)
+    want_zfs = ship_zfs or (on_zfs and not userspace_only and to_servers)
     ost_count_arg = getattr(args, "ost_count", None)
     if (fstypes.get("ost", fstype) != "ldiskfs" or ost_count_arg) and any(
         VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()

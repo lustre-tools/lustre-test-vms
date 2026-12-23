@@ -3646,6 +3646,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build for and deploy to the pure client nodes only, leaving "
         "the servers as they are",
     )
+    _cdpl_node = cdpl.add_argument(
+        "--node",
+        dest="only_nodes",
+        action="append",
+        default=None,
+        metavar="VM",
+        help="Build for and deploy to this node only (repeatable), leaving "
+        "the rest as they are",
+    )
+    _cdpl_node.completer = complete_vms  # type: ignore[attr-defined]
     cdpl.add_argument(
         "--userspace-only",
         dest="userspace_only",
@@ -4291,25 +4301,35 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--server-tree",
         dest="server_tree",
+        action="append",
         default=None,
-        metavar="DIR",
+        metavar="[ROLE=]DIR",
         help="Interop run: the servers run this tree's Lustre and the "
         "clients --lustre-tree's, whose test scripts run the suites; every "
         "job runs on a cluster (default shape interop: one server, one "
-        "client), and --max-clusters defaults to --max-vms",
+        "client), and --max-clusters defaults to --max-vms.  mds=DIR, "
+        "oss=DIR and mgs=DIR name the tree of one role's nodes "
+        "(repeatable; default shape cluster); a role left out runs the "
+        "plain DIR, or --lustre-tree without one",
     )
     _sqp_server_target = sqp.add_argument(
         "--server-target",
         dest="server_target",
+        action="append",
         default=None,
-        help="OS target for an interop run's servers (default: --target)",
+        metavar="[ROLE=]TARGET",
+        help="OS target for an interop run's servers (default: --target), "
+        "or for one role's, as in --server-tree",
     )
     _sqp_server_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument(
         "--server-kernel",
         dest="server_kernel",
+        action="append",
         default=None,
-        help="Kernel for an interop run's servers, one of --server-target's",
+        metavar="[ROLE=]KERNEL",
+        help="Kernel for an interop run's servers, one of --server-target's, "
+        "or for one role's, as in --server-tree",
     )
     sqp.add_argument(
         "--vcpus",
