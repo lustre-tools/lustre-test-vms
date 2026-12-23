@@ -720,8 +720,8 @@ Every node's `/etc/hosts` names every member of its cluster, written by
 each other without the host's DNS. A cluster created by an older ltvm
 gets it at its next `cluster deploy`.
 
-With two or more clients, `cluster deploy` mounts the MGS's NFS share
-at `/mnt/shared` on every client and defaults `SHARED_DIRECTORY` to
+With two or more clients, `cluster deploy` mounts the first client's NFS share
+at `/mnt/shared` on every node and defaults `SHARED_DIRECTORY` to
 it. Lustre's sanity-pcc and sanity-hsm suites need this shared path.
 
 A cluster record whose VMs are all gone, because they were destroyed one

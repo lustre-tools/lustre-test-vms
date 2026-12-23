@@ -2224,11 +2224,13 @@ two MDTs, so sanity test_1 does.  The queue's shape settings are `mdt_fs`,
 one way (`mdt_fs=zfs,ost_fs=zfs` is `zfs=1`), so it has one timing key.
 
 With at least two client nodes, every deploy, including
-`--userspace-only`, exports `/export/shared` from the MGS to the
-clients' management addresses and mounts it at `/mnt/shared` via
-`/etc/fstab`. The generated local.sh defaults `SHARED_DIRECTORY` to
-that path only after every client mounts it. This lets sanity-pcc and
-sanity-hsm pass their shared directory check.
+`--userspace-only`, exports `/export/shared` from the first client (`local_node()`) to the
+other nodes' management addresses and mounts it at `/mnt/shared` via
+`/etc/fstab`; on the client itself that path is a symlink. The
+generated local.sh defaults `SHARED_DIRECTORY` to it only after every
+node mounts it. sanity-pcc, sanity-hsm and recovery-*-scale check for
+it, the last on the servers too, which they then power off:
+so the share cannot be on a server.
 
 The generated local.sh defaults `LOAD_MODULES_REMOTE` to true, so the
 framework loads the modules on every node with its own options, and

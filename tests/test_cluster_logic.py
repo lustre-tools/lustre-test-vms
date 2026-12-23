@@ -1276,8 +1276,8 @@ class TestSharedNfs:
             assert not _SETUP_SHARED_NFS(cluster, {})
         ssh.assert_not_called()
 
-    @pytest.mark.parametrize("failed_ip", [None, "10.0.0.1", "10.0.0.4"])
-    def test_exports_before_mounting_all_clients(
+    @pytest.mark.parametrize("failed_ip", [None, "10.0.0.3", "10.0.0.4"])
+    def test_first_client_exports_before_the_others_mount(
         self, failed_ip: str | None, capsys: pytest.CaptureFixture[str]
     ) -> None:
         cluster = self._cluster()
@@ -1291,20 +1291,23 @@ class TestSharedNfs:
         with patch.object(vm_cluster, "run_ssh", side_effect=run) as ssh:
             ready = _SETUP_SHARED_NFS(cluster, ips)
 
-        server, *clients = [c.args for c in ssh.call_args_list]
-        assert server[0] == ips["co2-mgs"]
-        assert shlex.split(server[1])[-1].split() == [
+        server, *others = [c.args for c in ssh.call_args_list]
+        assert server[0] == ips["co2-c1"]
+        *_, exports, link = shlex.split(server[1])
+        assert link == "/mnt/shared"
+        assert exports.split() == [
             "/export/shared",
-            "10.0.0.3(rw,sync,no_root_squash,no_subtree_check)",
+            "10.0.0.1(rw,sync,no_root_squash,no_subtree_check)",
+            "10.0.0.2(rw,sync,no_root_squash,no_subtree_check)",
             "10.0.0.4(rw,sync,no_root_squash,no_subtree_check)",
         ]
         if failed_ip == server[0]:
-            assert not clients
+            assert not others
         else:
-            assert {ip for ip, _ in clients} == {ips["co2-c1"], ips["co2-c2"]}
-            for _, command in clients:
+            assert {ip for ip, _ in others} == set(ips.values()) - {server[0]}
+            for _, command in others:
                 assert shlex.split(command)[-2:] == [
-                    "co2-mgs:/export/shared",
+                    "co2-c1:/export/shared",
                     "/mnt/shared",
                 ]
         assert ready == (failed_ip is None)

@@ -486,8 +486,8 @@ second. `--mdt-placement consecutive` puts each node's MDTs in a run
 instead (mds1 and mds2 on the first node); later deploys keep it.
 
 For clusters with at least two clients, `cluster deploy` exports
-`/export/shared` from the MGS, mounts it at `/mnt/shared` on every
-client with a persistent NFS mount, and sets the default
+`/export/shared` from the first client, mounts it at `/mnt/shared` on
+every other node with a persistent NFS mount, and sets the default
 `SHARED_DIRECTORY` in `cfg/local.sh`. This lets `sanity-pcc` and
 `sanity-hsm` run without a `--env` override. If setup fails, deploy
 warns and leaves the default unset. Rebuild the Ubuntu 26.04 and

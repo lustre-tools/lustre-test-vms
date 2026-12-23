@@ -2165,6 +2165,7 @@ command -v exportfs >/dev/null || {
     exit 1
 }
 install -d -m 1777 "$1"
+[ -L "$3" ] || { rmdir "$3" 2>/dev/null || :; ln -sT "$1" "$3"; }
 mkdir -p /etc/exports.d
 printf '%s\\n' "$2" > /etc/exports.d/ltvm-shared.exports
 systemctl enable --now nfs-server.service
@@ -2213,16 +2214,19 @@ fi
 
 
 def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
-    """Make the test share available on all clients, or warn and omit it."""
-    clients = cluster.client_nodes()
-    if len(clients) < 2:
+    """Make the test share available on all nodes, or warn and omit it.
+
+    The node the suites start on serves it: recovery-*-scale powers the
+    servers off, and parallel-scale-nfsv3 stops the MDS's NFS server."""
+    if len(cluster.client_nodes()) < 2:
         return False
-    server = cluster.mgs_node()
+    server = cluster.local_node()
+    others = [n for n in cluster.get_nodes() if n.name != server.name]
     export_line = " ".join(
         [SHARED_EXPORT]
         + [
             f"{node_ips[n.name]}(rw,sync,no_root_squash,no_subtree_check)"
-            for n in clients
+            for n in others
         ]
     )
 
@@ -2241,7 +2245,7 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
         )
 
     _, rc, output = run_on(
-        server, _NFS_EXPORT_SCRIPT, SHARED_EXPORT, export_line
+        server, _NFS_EXPORT_SCRIPT, SHARED_EXPORT, export_line, SHARED_MOUNT
     )
     if rc:
         print(
@@ -2252,7 +2256,7 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
         return False
 
     failed = _parallel_cluster_op(
-        clients,
+        others,
         lambda n: run_on(
             n, _NFS_MOUNT_SCRIPT, f"{server.name}:{SHARED_EXPORT}", SHARED_MOUNT
         ),
