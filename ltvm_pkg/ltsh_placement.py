@@ -21,6 +21,8 @@ from .vm_state import DEFAULT_TARGET
 
 _MIB = 1 << 20
 _MAX_DISK = 100 << 30
+# Lustre does not format or mount much below this.
+_MIN_DISK = 256 << 20
 _BIN_DIRS = (
     "bin",
     "sbin",
@@ -329,14 +331,19 @@ class Inventory:
             if finding.field not in checks.FREE or finding.status != "unknown":
                 continue
             key = finding.field
-            need = checks.number(
-                header.values[f"requires.{key}"], inodes=key.endswith("inodes")
-            )
+            op, need = checks.free_bound(key, header.values[f"requires.{key}"])
             if key.startswith(("mdt_", "ost_")):
                 targets = 1
             else:
                 counts = result.machine.counts
                 targets = counts["mdts" if key.endswith("inodes") else "osts"]
+            if op in ("<", "<="):
+                if key.endswith("space"):
+                    # A formatted target has less than 4/5 of its device free.
+                    most = need * 1024 * 5 // 4 // targets // _MIB * _MIB
+                    if most >= _MIN_DISK:
+                        want = min(want, most)
+                continue
             if key.endswith("space") and need * 1024 > maximum * targets:
                 result.findings.remove(finding)
                 result.findings.append(
@@ -349,14 +356,16 @@ class Inventory:
                 continue
             # Leave room for filesystem overhead. lfs df remains the
             # authority on a formatted filesystem's available capacity.
+            # An ldiskfs MDT has about half its device free.
             unit_bytes = (16 << 10) if key.endswith("inodes") else 1024
-            estimated = (max(0, need) * unit_bytes * 10 + targets * 9 - 1) // (
-                targets * 9
-            )
+            part = 4 if key == "mdt_free_space" else 9
+            estimated = (
+                max(0, need) * unit_bytes * 10 + targets * part - 1
+            ) // (targets * part)
             want = min(
                 maximum, max(want, (estimated + _MIB - 1) // _MIB * _MIB)
             )
-        if want > shape._disk_bytes(spec["disk"]):
+        if want != shape._disk_bytes(spec["disk"]):
             result.name = shape.register_shape(
                 cfg["shapes"],
                 f"{result.name}-free",

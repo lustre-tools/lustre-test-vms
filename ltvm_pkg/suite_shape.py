@@ -380,6 +380,10 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "24H": MDS2,
         "27N": "mgs",
         "27T": REMOTE,
+        # These fill OST0, and skip above 300000 KiB free an OST.
+        "27m": "disk<=360M",
+        "398k": "disk<=360M",
+        "398l": "disk<=360M",
         "48f": MDS2,
         "51b": "disk>=5G",
         "51c": "disk>=5G",
@@ -388,6 +392,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "78": REMOTE,
         "100": REMOTE,
         "300k": "remote,disk>=5G",
+        "300o": "disk>=1G",
         "300m": "mdts<=1",
         "300ui": "mdts<=1",
         "398c": "mem>=2560",
@@ -405,6 +410,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
     },
     "conf-sanity": {
         "18": "disk>=5G",
+        "111": "disk>=5G",
         "200f": "numa>=2",
         "108a": ZFS,
         "108d": ZFS,

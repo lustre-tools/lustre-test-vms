@@ -141,7 +141,9 @@ disk and free-space values are in KiB. Bare inode counts are numbers of
 inodes. Memory and backing sizes accept the
 case-insensitive binary prefixes K, M, G and T, with optional B or iB.
 The free-space and free-inode checks also accept a trailing i without B,
-and B, i or iB without a prefix. Versions accept dots, underscore tags
+and B, i or iB without a prefix. Free space and
+inodes accept `<`, `<=`, `>=` and `>`: an upper limit on free space gives
+the job small disks. Versions accept dots, underscore tags
 and git-describe forms. Lustre packs the components into four bytes and
 caps each at 255.
 

@@ -121,10 +121,40 @@ def test_fills_free_and_base_exception_in_queue(
     assert jobs["2"]["tests"] == ["2"] and jobs["2"]["reformat"]
     assert not jobs["2"].get("fresh")
     assert not jobs["3"].get("fresh") and not jobs["3"].get("reformat")
-    assert plan["config"]["shapes"][jobs["3"]["shape"]]["disk"] == "2276M"
+    assert plan["config"]["shapes"][jobs["3"]["shape"]]["disk"] == "5120M"
     assert not plan.get("excluded")
     assert "expected skips for 2 subtest" in err
     assert "requirements left to Lustre for 1 subtest" in err
+
+
+@pytest.mark.parametrize(
+    "value,disk",
+    [("'<= 300000'", "366M"), ("'< 1K'", ""), ("'< 1T'", ""), ("'>= 1M'", "")],
+)
+def test_free_space_limit_gives_small_disks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+    disk: str,
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    tree = _tree(
+        tmp_path,
+        {
+            "fileonly.sh": "complete_test 0\n",
+            "fileonly.d/test_1.ltsh": _req("ost_free_space", value, "1"),
+        },
+    )
+    args = ltvm.build_parser().parse_args(
+        "suite queue fileonly --dry-run --no-ci --no-fork --json".split()
+        + ["--lustre-tree", str(tree)]
+    )
+    assert suite_queue.cmd_suite_queue(args) == 0
+    plan = json.loads(capsys.readouterr().out)
+    (job,) = plan["jobs"]
+    shapes = plan["config"]["shapes"]
+    assert shapes[job["shape"]]["disk"] == (disk or shapes["single"]["disk"])
 
 
 def test_ldiskfs_header_places_counts_in_a_zfs_queue(

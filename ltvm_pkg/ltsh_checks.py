@@ -20,6 +20,7 @@ OPS = {
 _OP = r"(<=|>=|==|!=|<|>)"
 COUNT = re.compile(rf"{_OP}?[ \t]*([0-9]+)")
 PAGE = re.compile(rf"{_OP}?[ \t]*([0-9]+)(K?)", re.I)
+_FREE = re.compile(r"(?:(<=|>=|<|>)[ \t]*)?([0-9].*)")
 SIZE = re.compile(r"[0-9]+(?:[KMGT](?:I?B)?)?", re.I)
 _VERSION = re.compile(
     r"v?([0-9]+)[._]([0-9]+)(?:[._]([0-9]+))?(?:[._]([0-9]+))?"
@@ -83,6 +84,14 @@ def number(value: str, *, inodes: bool = False) -> int:
     return ((int(match[1]) << shift) + (1 << 63)) % (1 << 64) - (1 << 63)
 
 
+def free_bound(key: str, value: str) -> tuple[str, int]:
+    """The comparison and the KiB or inodes of a free space field."""
+    match = _FREE.fullmatch(value)
+    if not match:
+        raise ValueError(f"bad requires.{key} {value!r}")
+    return match[1] or ">=", number(match[2], inodes=key.endswith("inodes"))
+
+
 def version_code(value: str) -> int:
     """What test-framework.sh packs into four unsigned bytes."""
     fields = re.findall(r"[0-9]+", value)[:4]
@@ -115,7 +124,7 @@ def require_value(key: str, value: str) -> object:
     elif key in VERSIONS:
         return version_bound(value)
     elif key in FREE:
-        return number(value, inodes=key.endswith("inodes"))
+        return free_bound(key, value)
     elif key in SIZES or key == "memory":
         if SIZE.fullmatch(value):
             return number(value)
@@ -195,7 +204,9 @@ def _holds(key: str, need: object, machine: Machine) -> bool | None:
         return _bound(need, machine.values.get(key))
     if key in VERSIONS or key in {"nics", "remote_nodes"}:
         return _bound(need, machine.values.get(key))
-    if key in SIZES or key in FREE or key == "memory":
+    if key in FREE:
+        return _bound(need, machine.values.get(key))
+    if key in SIZES or key == "memory":
         return _minimum(need, machine.values.get(key))
     if key in REMOTE:
         return not need or machine.remote

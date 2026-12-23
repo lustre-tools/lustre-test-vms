@@ -71,7 +71,7 @@ _REQUIREMENTS = {
     "free_inodes": ("01KI", "2k"),
     "mdt_free_space": ("1024", "1025"),
     "mdt_free_inodes": ("1KB", "1m"),
-    "ost_free_space": ("1024KI", "2Mi"),
+    "ost_free_space": ("'<= 1024KI'", "'< 1M'"),
     "ost_free_inodes": ("1KIB", "2KB"),
     "reason": ("a reason", "another reason"),
 }
