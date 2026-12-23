@@ -248,6 +248,29 @@ def test_a_running_queue_stops_forking_an_edited_tree(
     assert suite_fork.STALE in (queue.qdir / "queue.log").read_text()
 
 
+@pytest.mark.parametrize("gone", ["", "usr"])
+def test_a_staging_that_vanishes_during_the_check_is_not_forked(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    path = fork.publish()
+    assert fork.missing() == []
+    queue, real = fork.queue, staging_sources.needs_refresh
+
+    def vanish(staging: Path, tree: Path) -> bool:
+        answer = real(staging, tree)
+        shutil.rmtree(staging / gone)
+        return answer
+
+    monkeypatch.setattr(staging_sources, "needs_refresh", vanish)
+    monkeypatch.setattr(queue, "gate", lambda *a: None)
+    monkeypatch.setattr(queue, "tear_down", lambda *a: True)
+    monkeypatch.setattr(
+        vm_fork.Template, "launch", lambda *a, **kw: pytest.fail("forked")
+    )
+    assert queue.bring_up_fork("vf1", 1, fork.jobs[0]) is False
+    assert fork_cache.Cache._stale(path, {})
+
+
 @pytest.mark.parametrize("settles", [True, False])
 def test_builder_publishes_only_an_up_to_date_staging(
     fork: _Fork, monkeypatch: pytest.MonkeyPatch, settles: bool
