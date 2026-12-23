@@ -2932,6 +2932,10 @@ The queue uses disk history when available and pooled forecasts for
 standard sparse ldiskfs layouts without history. Custom layouts fall
 back to the standalone `Growth` estimate. The disk watcher tries to
 reclaim idle fork templates before evicting a running job near the floor.
+A machine that outgrows its forecast owes a quarter more than it holds
+(at least 128 MiB, `disk_floor.outgrown`), not its whole virtual disk:
+of 193 machines in one night's queues 32 outgrew it, the largest holding
+6 GiB of 57.  One with no forecast still owes its whole disk.
 A machine let through is marked `disk_admitted` and counts from then,
 so two creates never take the same room.  Once its gates let it through
 (and again after the cluster create lock), a create checks that it

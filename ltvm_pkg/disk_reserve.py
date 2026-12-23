@@ -193,9 +193,16 @@ class Machine:
     ) -> list[tuple[Path, int, list[Path]]]:
         root, data = self.root, self.data
         capacity = self.capacity
+        # With an estimate, one that outgrew it owes a share of what it
+        # holds (disk_floor.outgrown); without, all its disks can hold.
+        estimated = claims is not None and None not in (
+            self.root_estimate,
+            self.data_estimate,
+        )
         if (
             capacity is not None
             and self.base is None
+            and not (alive and estimated)
             and (
                 not alive
                 or disk_floor.allocated(set(roots or ())) > root
@@ -224,10 +231,10 @@ class Machine:
             ),
         ):
             if claims is not None and estimate is not None:
-                if self.base is not None and files:
+                if files:
                     held = disk_floor.allocated(set(files))
                     if held > grow:
-                        estimate = disk_floor.fork_growth(estimate, held)
+                        estimate = disk_floor.outgrown(estimate, held)
                 claims.append(
                     disk_floor.DiskClaim(
                         self.name, path, estimate, limit, files

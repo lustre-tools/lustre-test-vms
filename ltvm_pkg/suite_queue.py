@@ -4953,9 +4953,10 @@ class DiskWatch:
     host's admission lock, counts every other queue's and create's
     reservation, and publishes the queue's own machines as its
     reservation (disk_reserve).  If a measured machine outgrows its
-    reservation it owes the remaining disk capacity.  If real free
-    space approaches the floor, discard a measured machine on that
-    filesystem so its job can restart when there is room."""
+    reservation it owes a quarter more than it holds, or, with no
+    forecast, the remaining disk capacity.  If real free space
+    approaches the floor, discard a measured machine on that filesystem
+    so its job can restart when there is room."""
 
     def __init__(
         self,
@@ -5154,15 +5155,14 @@ class DiskWatch:
         shape = str(rec.get("shape") or "single")
         estimate = rec.get("disk_estimate")
         limit = None
-        forecast = {}
+        forecast: dict[str, Any] = {}
         base = disk_reserve.SharedBase.of(rec)
         if estimate:
             growth = disk_floor.Growth(*estimate)
             limit = disk_floor.Growth(*rec["disk_capacity"])
-            if rec.get("disk_overrun") and base is None:
+            forecast = rec.get("disk_forecast") or {}
+            if rec.get("disk_overrun") and base is None and not forecast:
                 growth = limit
-            else:
-                forecast = rec.get("disk_forecast", {})
         else:
             growth = disk_floor.Growth.of(self.q.ops.spec(shape))
         nodes = tuple(self._nodes(name, shape))
@@ -5172,11 +5172,11 @@ class DiskWatch:
         data_estimate = resource_estimate.Estimate.of(
             forecast.get(resource_estimate.DATA)
         )
-        if base is not None and (held := rec.get("disk_held")):
+        if held := rec.get("disk_held"):
             if root_estimate is not None and held[0] > growth.root:
-                root_estimate = disk_floor.fork_growth(root_estimate, held[0])
+                root_estimate = disk_floor.outgrown(root_estimate, held[0])
             if data_estimate is not None and held[1] > growth.data:
-                data_estimate = disk_floor.fork_growth(data_estimate, held[1])
+                data_estimate = disk_floor.outgrown(data_estimate, held[1])
         snap_dir: Path | None
         if rec.get("template"):
             snap_dir = Path(
@@ -5242,8 +5242,9 @@ class DiskWatch:
             ):
                 rec["disk_overrun"] = True
                 reserve = (
-                    "adjusting fork disk growth from measured allocation"
-                    if disk_reserve.SharedBase.of(rec) is not None
+                    "reserving a share of what it holds"
+                    if rec.get("disk_forecast")
+                    or disk_reserve.SharedBase.of(rec) is not None
                     else "reserving remaining disk capacity"
                 )
                 q.log(

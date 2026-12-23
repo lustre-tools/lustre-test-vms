@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1098,3 +1099,30 @@ def test_fork_overrun_reserves_more_than_held_without_charging_full_disk(
     claims = []
     machine.new(claims)
     assert len(claims) == 2
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_an_overrun_with_a_forecast_owes_a_share_of_what_it_holds(
+    tmp_path: Path, rdir: Path, alive: bool
+) -> None:
+    q = _queue(tmp_path, [], HookOps({}))
+    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    fields = watch._candidate_fields("tt-q1", "single", disk_usage.ORDINARY)
+    assert fields["disk_forecast"]
+    fields.update(disk_overrun=True)
+    machine = watch._machine(fields)
+    data = _write(tmp_path / "data", 64 * M)
+    machine = replace(machine, data=32 * M)
+    assert machine.capacity is not None
+    claims: list[qd.DiskClaim] = []
+    whole = machine.running([], [data], alive, claims)
+    if not alive:
+        assert [size for _, size, _ in whole] == [
+            machine.capacity.root,
+            machine.capacity.data,
+        ]
+        return
+    assert not whole
+    held = qd.allocated([data])
+    assert claims[1].estimate.mean >= held + 128 * M
+    assert claims[1].estimate.mean < machine.capacity.data

@@ -420,9 +420,10 @@ def outlier(
     )
 
 
-def fork_growth(
+def outgrown(
     estimate: resource_estimate.Estimate, held: int
 ) -> resource_estimate.Estimate:
+    """The estimate for a machine that holds more than was expected."""
     mean = max(estimate.mean, held + max(128 * MIB, held // 4))
     return resource_estimate.Estimate(
         mean, estimate.spread, max(mean, estimate.peak)
