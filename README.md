@@ -996,6 +996,15 @@ writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then
 uses the measured memory of that worker with room for growth.
 
+On an Apple silicon Mac aarch64 targets fork too, with ltvm's QEMU. Each
+fork counts at its whole `--mem` there: macOS does not merge equal
+memory, and a guest running tests soon writes to nearly all of its own.
+So forks save a Mac the time to boot, deploy and mount, not memory.
+Templates and forks boot without nested virtualization, which QEMU cannot
+restore reliably. A suite that needs `/dev/kvm` in the guest runs with
+`--no-fork`. Clusters on `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+use ordinary VMs on a Mac.
+
 A `--timewarp` queue forks its jobs too, from templates of its own
 ([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
 forking off.

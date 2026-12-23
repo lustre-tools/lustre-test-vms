@@ -26,6 +26,7 @@ from . import (
     whpx_create,
 )
 from .cli.util import arch_for
+from .host_setup import is_macos
 from .lustre_build import staging_path
 from .nic_spec import NicSpec
 from .vm_state import (
@@ -90,10 +91,19 @@ def split_switch_opts(opts: list[str]) -> tuple[list[str], list[str]]:
     return switch, rest
 
 
+def host_arch() -> str:
+    """The architecture of the guests this host can fork."""
+    return "aarch64" if is_macos() else "x86_64"
+
+
 def host_problem() -> str | None:
-    if accel_for("x86_64") != "kvm":
-        return "the selected accelerator cannot run KVM forks"
-    qemu = qemu_binary_for_arch()
+    arch = host_arch()
+    accel = accel_for(arch)
+    if accel != ("hvf" if is_macos() else "kvm"):
+        return "the selected accelerator cannot run forks"
+    qemu = qemu_binary_for_arch(arch)
+    if accel == "hvf":
+        return _probe(qemu, arch, "HVF")
     try:
         with open(qemu, "rb") as binary:
             with mmap.mmap(
@@ -104,7 +114,11 @@ def host_problem() -> str | None:
                     return "QEMU lacks the private page reporting patch"
     except (OSError, ValueError):
         return "the QEMU executable is unavailable"
+    return _probe(qemu, arch, "KVM")
 
+
+def _probe(qemu: str, arch: str, accel: str) -> str | None:
+    """Why *qemu* cannot start a guest the way a fork is started."""
     commands = (
         {"execute": "qmp_capabilities"},
         {"execute": "query-kvm", "id": "kvm"},
@@ -130,7 +144,8 @@ def host_problem() -> str | None:
                 [
                     qemu,
                     "-machine",
-                    f"{qemu_machine_for_arch()},memory-backend=pc.ram",
+                    f"{qemu_machine_for_arch(arch)},memory-backend=pc.ram",
+                    *(["-cpu", "host"] if accel == "HVF" else []),
                     "-m",
                     "64M",
                     "-no-user-config",
@@ -158,13 +173,14 @@ def host_problem() -> str | None:
             )
         replies = [json.loads(line) for line in result.stdout.splitlines()]
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return "QEMU could not check KVM fork support"
+        return f"QEMU could not check {accel} fork support"
     if result.returncode:
         return (
-            "QEMU could not start a KVM machine with private RAM and networking"
+            f"QEMU could not start a {accel} machine with private RAM and "
+            "networking"
         )
     answers = {r.get("id"): r["return"] for r in replies if "return" in r}
-    if not answers.get("kvm", {}).get("enabled"):
+    if accel == "KVM" and not answers.get("kvm", {}).get("enabled"):
         return "KVM is unavailable"
     if "migration" not in answers:
         return "QEMU cannot migrate device state separately from shared RAM"
@@ -207,6 +223,8 @@ def job_problem(
         return "ZFS mounts"
     if cfg.get("snapshots"):
         return "per-VM snapshots"
+    if is_macos() and (spec.get(suite_shape.RDMA) or shared_ram(opts)):
+        return "shared memory devices on macOS"
     # A cluster fork gets a shmrdmad of its own.
     if not cluster and suite_shape.device_args(spec):
         return "extra devices or boot arguments"
@@ -226,12 +244,15 @@ def job_problem(
     ):
         return "extra network or storage devices"
     for opt in split_switch_opts(opts)[1] if cluster else opts:
+        # Every fork on a Mac runs without nesting.
+        if opt == "--disable-nesting" and is_macos():
+            continue
         if opt not in _LOCAL_CREATE_OPTS:
             return f"create option {opt}"
     if cfg.get("cluster_deploy_opts" if cluster else "deploy_opts"):
         return "custom deployment"
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
-    if arch_for(target, None) != "x86_64":
+    if arch_for(target, None) != host_arch():
         return "guest architecture"
     if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
@@ -330,7 +351,9 @@ def artifacts(
         if target == (cfg.get("target") or DEFAULT_TARGET)
         else None
     )
-    arts = resolve_os_artifacts(target, kernel=kernel, variant=variant)
+    arts = resolve_os_artifacts(
+        target, arch=arch_for(target), kernel=kernel, variant=variant
+    )
     return target, variant, arts
 
 

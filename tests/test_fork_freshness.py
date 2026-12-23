@@ -400,6 +400,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "conf"))
     monkeypatch.setattr(vm_fork, "CHECKOUT", root)
     monkeypatch.setattr(vm_fork, "CPUINFO", root / "cpuinfo")
+    monkeypatch.setattr(vm_fork, "is_macos", lambda: False)
     monkeypatch.setattr(
         os, "uname", lambda: SimpleNamespace(release="6.1", version="#1")
     )
@@ -455,6 +456,7 @@ def test_what_varies_without_mattering_keeps_the_template(
     cache.mkdir()
     (cache / "deploy.pyc").write_text("")
     (host / "ltvm_pkg" / "_build_info.py").write_text("VERSION = 2\n")
+    (host / "ltvm_pkg" / ".DS_Store").write_text("")
     vm_fork.code_id.cache_clear()
     assert fork.missing() == []
 

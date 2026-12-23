@@ -288,9 +288,15 @@ def test_qmp_golden(
 
 # Each fixture's shape and cluster create options.
 FORK_SHAPES = {
-    "single": ("single", []),
-    "cluster": ("cluster", []),
-    "cluster-shmrdma": ("cluster", ["--shmrdma", "--nic=shmnet:net=tcp1"]),
+    "single": (LINUX, "single", []),
+    "cluster": (LINUX, "cluster", []),
+    "cluster-shmrdma": (
+        LINUX,
+        "cluster",
+        ["--shmrdma", "--nic=shmnet:net=tcp1"],
+    ),
+    "single-macos": (MACOS, "single", []),
+    "cluster-macos": (MACOS, "cluster", []),
 }
 
 
@@ -307,9 +313,9 @@ def test_fork_golden(
     from ltvm_pkg import suite_queue, vm_fork
     from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
-    host = make_host(LINUX, tmp_path / "host", monkeypatch)
-    shape, opts = FORK_SHAPES[name]
-    lines = [f"# host: linux, shape: {' '.join([shape, *opts])}"]
+    kind, shape, opts = FORK_SHAPES[name]
+    host = make_host(kind, tmp_path / "host", monkeypatch)
+    lines = [f"# host: {kind.name}, shape: {' '.join([shape, *opts])}"]
 
     def record(what: str) -> None:
         err = capsys.readouterr().err

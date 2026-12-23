@@ -245,6 +245,7 @@ def test_an_rdma_cluster_forks_only_from_a_private_vm_directory(
     cfg = {**CFG, "shapes": shapes, "target": "rocky9"}
     job = {"suite": "sanity", "tests": ["1"], "env": []}
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
     sockets = tmp_path / "v" / "sockets"
     sockets.mkdir(parents=True)
     monkeypatch.setattr(suite_fork.vm_state, "SOCKETS", sockets)

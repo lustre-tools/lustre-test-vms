@@ -102,15 +102,22 @@ def _guest(
     return Guest(target, name, version, page, image, config)
 
 
+def debugfs() -> str | None:
+    """debugfs, which Homebrew keeps off PATH."""
+    return shutil.which("debugfs") or shutil.which(
+        "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
+    )
+
+
 @lru_cache(maxsize=16)
 def _image_commands(image: Path) -> frozenset[str] | None:
     """Use the ext4 image directory entries, without mounting the image."""
-    debugfs = shutil.which("debugfs")
-    if not debugfs:
+    tool = debugfs()
+    if not tool:
         return None
     try:
         result = subprocess.run(
-            [debugfs, "-f", "/dev/stdin", str(image)],
+            [tool, "-f", "/dev/stdin", str(image)],
             input="".join(
                 f"ls -p /{d}\n"
                 for d in (

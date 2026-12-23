@@ -42,6 +42,14 @@ from tests.host_marks import x86_host  # noqa: F401
 _probe_host = suite_fork.host_problem
 
 
+@pytest.fixture(autouse=True)
+def _linux_host(monkeypatch):
+    """Fork x86_64 guests under KVM, whatever the suite runs on."""
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
+    monkeypatch.setattr(vm_fork, "is_macos", lambda: False)
+
+
 @pytest.fixture
 def portable_copy(monkeypatch):
     """Copy disks without GNU cp's options, which only Linux hosts have."""
@@ -78,29 +86,38 @@ def test_mount_check_retries_before_ssh_login(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("accel", "patched", "migration", "problem"),
+    ("macos", "accel", "patched", "migration", "problem"),
     [
-        ("kvm", True, True, None),
-        ("kvm", False, True, "private page reporting patch"),
-        ("kvm", True, False, "migrate device state"),
-        ("hvf", True, True, "accelerator"),
-        ("whpx", True, True, "accelerator"),
+        (False, "kvm", True, True, None),
+        (False, "kvm", False, True, "private page reporting patch"),
+        (False, "kvm", True, False, "migrate device state"),
+        (False, "hvf", True, True, "accelerator"),
+        (False, "whpx", True, True, "accelerator"),
+        (True, "hvf", False, True, None),
+        (True, "hvf", False, False, "migrate device state"),
+        (True, "tcg", False, True, "accelerator"),
     ],
 )
 def test_host_probes_features(
-    tmp_path, monkeypatch, accel, patched, migration, problem
+    tmp_path, monkeypatch, macos, accel, patched, migration, problem
 ):
     qemu = tmp_path / "qemu"
     qemu.write_bytes(
         b"QEMU_TEMPLATE_ANON_RECLAIM\0" if patched else b"ltvm-11.2.0-1"
     )
-    monkeypatch.setattr(suite_fork, "qemu_binary_for_arch", lambda: str(qemu))
+    arches = []
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: macos)
+    monkeypatch.setattr(
+        suite_fork,
+        "qemu_binary_for_arch",
+        lambda arch: arches.append(arch) or str(qemu),
+    )
     monkeypatch.setattr(suite_fork, "accel_for", lambda arch: accel)
     calls = []
 
     def probe(argv, **kwargs):
         calls.append(argv)
-        replies = [{"id": "kvm", "return": {"enabled": True}}]
+        replies = [{"id": "kvm", "return": {"enabled": not macos}}]
         if migration:
             replies.append({"id": "migration", "return": {}})
         return subprocess.CompletedProcess(
@@ -113,20 +130,69 @@ def test_host_probes_features(
         assert found is None
     else:
         assert found is not None and problem in found
-    assert len(calls) == int(patched and accel == "kvm")
+    assert len(calls) == int(
+        accel == "hvf" if macos else patched and accel == "kvm"
+    )
+    assert set(arches) <= {"aarch64" if macos else "x86_64"}
+
+
+def test_a_mac_forks_its_own_guests_without_shared_memory(monkeypatch):
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: True)
+    cfg = {"target": "rocky9"}
+    spec = suite_shape.single_default(cfg)
+    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    assert suite_fork.job_problem(cfg, spec, job) == "guest architecture"
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "aarch64")
+    assert suite_fork.job_problem(cfg, spec, job) is None
+    nested = {**cfg, "create_opts": ["--disable-nesting"]}
+    assert suite_fork.job_problem(nested, spec, job) is None
+    with monkeypatch.context() as linux:
+        linux.setattr(suite_fork, "is_macos", lambda: False)
+        linux.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
+        why = suite_fork.job_problem(nested, spec, job)
+        assert why == "create option --disable-nesting"
+    cluster = {"kind": "cluster"}
+    shared = {**cfg, "cluster_create_opts": ["--shmrdma"]}
+    why = suite_fork.job_problem(shared, cluster, job)
+    assert why == "shared memory devices on macOS"
+
+
+def test_a_mac_clones_disks_and_names_its_cpu(tmp_path, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        out = "machdep.cpu.brand_string: Apple M5\nhw.model: Mac17,2\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(vm_fork, "is_macos", lambda: True)
+    monkeypatch.setattr(vm_fork.subprocess, "run", run)
+    for reflink in ("auto", "never"):
+        vm_fork._copy_disk(tmp_path / "a", tmp_path / "b", reflink=reflink)
+    assert calls == [["cp", "-c", str(tmp_path / "a"), str(tmp_path / "b")]] * 2
+    assert vm_fork._cpu_id() == {
+        "machdep.cpu.brand_string": "Apple M5",
+        "hw.model": "Mac17,2",
+    }
+
+    def stalled(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    # An OSError sends the queue to ordinary VMs.
+    monkeypatch.setattr(vm_fork.subprocess, "run", stalled)
+    with pytest.raises(OSError):
+        vm_fork._cpu_id()
 
 
 @pytest.mark.parametrize(
     ("system", "machine", "target"),
     [
-        ("Darwin", "arm64", None),
-        ("Darwin", "arm64", "rocky9"),
         ("Darwin", "x86_64", "rocky9"),
         ("Linux", "aarch64", None),
         ("Linux", "aarch64", "rocky9"),
     ],
 )
-def test_macos_and_arm64_queues_use_ordinary_vms(
+def test_intel_mac_and_arm64_linux_queues_use_ordinary_vms(
     tmp_path, monkeypatch, system, machine, target
 ):
     scripts = tmp_path / "lustre" / "tests"
@@ -134,6 +200,7 @@ def test_macos_and_arm64_queues_use_ordinary_vms(
     (scripts / "sanity.sh").write_text("test_1() { true; }\n")
     monkeypatch.setattr(platform, "system", lambda: system)
     monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: system == "Darwin")
     monkeypatch.delenv("LTVM_FORCE_TCG", raising=False)
     monkeypatch.setattr(
         suite_fork.subprocess, "run", lambda *a, **kw: pytest.fail("ran QEMU")

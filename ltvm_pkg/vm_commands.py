@@ -5063,6 +5063,17 @@ def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
+def _note_macos_suites() -> None:
+    """Say what `ltvm suite queue` can do on this Mac."""
+    from . import suite_fork
+
+    problem = suite_fork.host_problem()
+    if problem:
+        print(f"note: suite queue boots every VM here, no forks: {problem}")
+    else:
+        print("note: suite queue forks its aarch64 VMs from templates here")
+
+
 def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
     """Report a Mac whose aarch64 QEMU this ltvm has a newer one for."""
     from . import host_setup
@@ -5407,6 +5418,7 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
             found, failed = _check_macos_qemu_release(args.fix)
         issues += found
         fix_failures += failed
+        _note_macos_suites()
     else:
         from ltvm_pkg import image_export
 

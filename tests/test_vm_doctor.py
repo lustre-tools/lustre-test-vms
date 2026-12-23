@@ -88,6 +88,8 @@ def doctor_env(
             "ltvm_pkg.vm_commands._check_completion",
             return_value=([], [], 0),
         ),
+        # It starts the host's QEMU, on a Mac.
+        patch("ltvm_pkg.suite_fork.host_problem", return_value=None),
         patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=False),
         # The host's own QEMU, on a Mac.
         patch("ltvm_pkg.host_setup.qemu_macos_outdated", return_value=None),
@@ -327,6 +329,27 @@ def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
     assert all(call.args == (binary,) for call in check.call_args_list)
     assert ("fixed: installed QEMU" in output) is supported_after_fix
     assert (rc == 0) is supported_after_fix
+
+
+@pytest.mark.parametrize(
+    ("problem", "said"),
+    [
+        (None, "note: suite queue forks its aarch64 VMs"),
+        ("no HVF", "note: suite queue boots every VM here, no forks: no HVF"),
+    ],
+)
+def test_doctor_says_whether_a_mac_can_fork(
+    doctor_env: dict,
+    capsys: pytest.CaptureFixture[str],
+    problem: str | None,
+    said: str,
+) -> None:
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch("ltvm_pkg.suite_fork.host_problem", return_value=problem),
+    ):
+        assert vm_commands.cmd_doctor(_make_args(fix=False)) == 0
+    assert said in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

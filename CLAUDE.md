@@ -2666,6 +2666,22 @@ pending jobs. Timewarp jobs fork as well: the template is mounted in
 ordinary time and each worker loads its own clock module. The create
 options in the template key keep timewarp and ordinary templates apart.
 
+A Linux host forks x86_64 guests and an Apple silicon Mac aarch64 ones
+(`suite_fork.host_arch`), for clusters as for single VMs. On macOS:
+
+- HVF maps the template's RAM file copy-on-write, so ltvm's QEMU needs
+  no patch for it and `host_problem` checks only that a machine starts.
+- A guest with `virtualization=on` hung in 5 of 9 restores, so
+  `accel_options` leaves it out when the VM has `fork_ram`.
+- Saving the GIC's state calls Objective-C in the process `-daemonize`
+  forked, which macOS aborts, so `_start_qemu` sets
+  `OBJC_DISABLE_INITIALIZE_FORK_SAFETY`.
+- There is no PSS, so every budget is the guest's whole `-m`. That is
+  also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
+  recovery-small.
+- Disks are copied with `cp -c`, an APFS clone.
+- Shapes with shared RAM (shmrdma, shmnet) get ordinary VMs.
+
 A job's VMs decide whether it can fork (`suite_fork.job_problem`), not
 what its suite does: in an ordinary run auster also mounts Lustre
 before the suite starts, and a suite that formats, reboots or power
