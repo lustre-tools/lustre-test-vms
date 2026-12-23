@@ -2770,7 +2770,8 @@ is, except that a memory floor at or above the shape's memory still
 gets a job of its own on that shape.  For example, a queue at the
 default memory, ldiskfs or ZFS, runs sanity 51f and 398c in one
 `single-mem2560` job, and a queue at `--mem 2560` in one `single`
-job.  The floors were 3072 MiB under kdump's reserve; at 2560 on a
+job.  A cluster takes only the memory and disk floors, on every node:
+51f ran a 1536 MiB client out of memory.  The floors were 3072 MiB under kdump's reserve; at 2560 on a
 fresh VM 51f and 398c passed with at least 721 MiB available on
 ldiskfs and 496 on ZFS, and sanityn 16k with 1169 and 1092.  A placed job holding a subtest with a memory floor is marked
 `fresh` (`mark_fresh`) and runs only on a VM that has run no other

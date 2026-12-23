@@ -862,16 +862,16 @@ def subtest_shape(
 ) -> str | None:
     """The shape a single-VM subtest's need in SUBTEST_NEEDS puts it on,
     or failing one, the *mdts* its scripts ask for (suite_mdts), added
-    to *shapes* when new; None when it has none, its shape is a
-    cluster, or its shape already meets it.  A memory floor at or above
-    the shape's memory still gives *name* back, so the subtest runs in
-    a job of its own on a fresh VM."""
-    if shapes[name]["kind"] != SINGLE:
-        return None
+    to *shapes* when new; None when it has none, or its shape already
+    meets it.  A cluster takes only the memory and disk floors, on each
+    node.  A memory floor at or above the shape's memory still gives
+    *name* back, so the subtest runs in a job of its own on a fresh VM."""
     table = SUBTEST_NEEDS.get(suite, {})
     if items is None:
         items = parse_need(table.get(test, ""))
-    if not items and test not in table and 2 < mdts <= MAX_MDTS:
+    if shapes[name]["kind"] != SINGLE:
+        items = [i for i in items if i[0] in ("mem", "disk") and i[1] == ">="]
+    elif not items and test not in table and 2 < mdts <= MAX_MDTS:
         items = parse_need(MDT_NEED)
     if not items:
         return None

@@ -1226,10 +1226,11 @@ class TestCommandWithShapes:
         [
             ("single:mem=2048,mgs=1", "chosen-mem2560", 2560),
             ("single:mem=4096,mgs=1", "chosen", 4096),
-            ("cluster:mem=2048", "chosen", 2048),
+            ("cluster:mem=2048", "chosen-mem2560", 2560),
+            ("cluster:mem=4096", "chosen", 4096),
         ],
     )
-    def test_memory_floor_for_selected_single_vm_subtests(
+    def test_memory_floor_for_selected_subtests(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],

@@ -253,3 +253,15 @@ def test_an_rdma_cluster_forks_only_from_a_private_vm_directory(
     why = suite_fork.job_problem(cfg, shapes["o2ib"], job)
     assert why == "a VM directory other users can replace"
     assert suite_fork.job_problem(cfg, shapes["interop"], job) is None
+
+
+def test_a_cluster_node_gets_a_subtests_memory_and_disk() -> None:
+    """sanity 51f holds 100000 files open: a 1536 MiB client dies of it."""
+    shapes = ss.shapes_from_args([], CFG, ["o2ib"])
+    name = ss.subtest_shape("sanity", "51f", "o2ib", shapes)
+    assert name and name != "o2ib"
+    assert shapes[name] == {**shapes["o2ib"], "mem": 2560 + ss.kdump_mem()}
+    name = ss.subtest_shape("sanity", "300k", "o2ib", shapes)
+    assert name and shapes[name] == {**shapes["o2ib"], "disk": "5G"}
+    for test in ("1", "24H", "27T", "300m"):
+        assert ss.subtest_shape("sanity", test, "o2ib", shapes) is None
