@@ -47,13 +47,11 @@ def _unused(header: Header | None) -> dict[str, str]:
     return {
         key: (
             _PENDING
-            if key == "slow"
-            or key.removeprefix("requires.") in ltsh_checks.PENDING
+            if key.removeprefix("requires.") in ltsh_checks.PENDING
             else _METADATA[key]
         )
         for key in header.values
         if key in _METADATA
-        or key == "slow"
         or key.removeprefix("requires.") in ltsh_checks.PENDING
     }
 
@@ -92,7 +90,7 @@ def _row(
             else None,
             parallel=header.parallel,
             state_changes=sorted(header.state_changes),
-            fresh=ltsh_placement.isolated(header),
+            reformat_group=ltsh_placement.isolated(header),
             expect=header.values.get("expect") or "pass",
         )
     if base_exception and not (header and header.errors):
@@ -102,6 +100,14 @@ def _row(
     except (suite_shape.ShapeError, suite_plan.PlanError) as exc:
         return {**row, "result": "cannot place", "reasons": [str(exc)]}
     findings = result.findings
+    if (
+        needs
+        and needs.slow
+        and not inventory.cfg["shapes"][result.name].get("slow")
+        and "SLOW=yes" not in spec.env
+        and not any(f.status == "error" for f in findings)
+    ):
+        findings = [ltsh_checks.Finding("slow", "skip", "skipping SLOW test")]
     blocking = [
         f.reason for f in findings if f.status in {"error", "skip", "skip_env"}
     ]
@@ -109,7 +115,7 @@ def _row(
         f.reason for f in findings if f.status in {"unknown", "pending"}
     ]
     intended_skip = any(
-        f.field in {"always_except", "PARALLEL"} for f in findings
+        f.field in {"always_except", "PARALLEL", "slow"} for f in findings
     )
     outcome = (
         "error"

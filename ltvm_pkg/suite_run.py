@@ -49,6 +49,7 @@ from typing import Any, Concatenate, ParamSpec
 
 from . import (
     ltsh_header,
+    ltsh_preflight,
     mount_state,
     random_order,
     run_record,
@@ -436,6 +437,8 @@ def run_script(
     random_record: dict[str, Any] | None = None,
     census: bool = False,
     trim_targets: bool = False,
+    header_checks: dict[str, dict[str, str]] | None = None,
+    reformat_after: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -522,6 +525,9 @@ def run_script(
     if random_seed is not None:
         lines += random_order.run_lines(d, random_record)
     assigns = env_assignments(env or [])
+    if header_checks:
+        lines += ltsh_preflight.install(d, header_checks)
+        assigns += ltsh_preflight.env(d)
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
     if fork_mount is not None:
         lines += [
@@ -586,10 +592,17 @@ def run_script(
     setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
     if mount_only:
         setup_hooks.append("exit 0")
+    post_format = ""
+    if reformat_after:
+        post_format = (
+            r""" -e '/^echo "Finished at /i\ if ! CLEANUP_DM_DEV=true formatall; then """
+            """echo "ltvm: unable to reformat filled targets" >&2; """
+            f""": > {d}/reformat-error; (( RC )) || RC=1; fi'"""
+        )
     lines.append(
         f"sed -E -e 's|^setup_if_needed[[:space:]]*$|{before_setup}&; "
         + "; ".join(setup_hooks)
-        + f"|'{cleanup_hook} auster > {d}/auster"
+        + f"|'{cleanup_hook}{post_format} auster > {d}/auster"
     )
     if check_pi:
         lines.append(
@@ -1691,6 +1704,8 @@ def start(
     random_seed: int | None = None,
     random_record: dict[str, Any] | None = None,
     census: bool = False,
+    header_checks: dict[str, dict[str, str]] | None = None,
+    reformat_after: bool = False,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
     *census* sets up the wait census on every node first.
@@ -1786,6 +1801,8 @@ def start(
         random_record=random_record,
         census=census,
         trim_targets=trim_targets,
+        header_checks=header_checks,
+        reformat_after=reformat_after,
     )
     if census:
         start_census(t, run_id, libdir)
@@ -1875,6 +1892,7 @@ def deployed_subtests(
     t: SuiteTarget,
     suite: str,
     headers: dict[str, ltsh_header.Header] | None = None,
+    boundaries: set[str] | None = None,
 ) -> list[str] | None:
     """The suite's subtests in run order, read from the test scripts
     deployed on the target (suite_plan.list_subtests), or None when they
@@ -1905,6 +1923,14 @@ def deployed_subtests(
             parse_scripts(r.stdout, tests_dir)
             if headers is not None and not headers:
                 headers.update(ltsh_header.read(tree, name)[0])
+            if boundaries is not None:
+                path = suite_plan.suite_script(tree, name)
+                if path:
+                    boundaries.update(
+                        ltsh_header.script_boundaries(
+                            path.read_text(errors="replace")
+                        )
+                    )
             name = suite_plan.wrapped_suite(tree, name)
         return suite_plan.list_subtests(tree, suite)
 
@@ -2208,12 +2234,13 @@ def _run_suite(args: argparse.Namespace) -> int:
         for key in ("start_at", "stop_at")
         if (bound := chosen[key])
         and bound != "0"
-        and re.fullmatch(r"[0-9]+[a-zA-Z]*", bound)
+        and ltsh_header.SUBTEST.fullmatch(bound)
         and not suite_require.suite_vars(env, args.suite, key.upper())
     }
     headers: dict[str, ltsh_header.Header] = {}
+    boundaries: set[str] = set()
     listed = (
-        deployed_subtests(t, args.suite, headers)
+        deployed_subtests(t, args.suite, headers, boundaries)
         if seed is not None
         else deployed_subtests(t, args.suite)
         if sel or bounds
@@ -2237,7 +2264,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 planned = [
                     n
                     for n in random_order.header_order(
-                        seed, args.suite, listed, headers
+                        seed, args.suite, listed, headers, boundaries
                     )
                     if n in selected
                 ]

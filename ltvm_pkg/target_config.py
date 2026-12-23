@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1861,7 +1862,19 @@ class TargetConfig:
         return "\n".join(parts)
 
 
+@lru_cache(maxsize=8)
+def _target_names(_revision: tuple[tuple[Path, int], ...]) -> tuple[str, ...]:
+    return tuple(_load_registry().get("targets", {}))
+
+
 def list_targets() -> list[str]:
-    """Return names of all targets declared in targets.yaml."""
-    registry = _load_registry()
-    return list(registry.get("targets", {}).keys())
+    """Return the declared names, refreshing when a registry changes."""
+    paths = [TARGETS_YAML, *(d / "targets.yaml" for d in local_target_dirs())]
+    revision = []
+    for path in paths:
+        try:
+            stamp = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            stamp = -1
+        revision.append((path, stamp))
+    return list(_target_names(tuple(revision)))

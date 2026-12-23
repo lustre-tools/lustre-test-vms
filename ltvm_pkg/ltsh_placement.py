@@ -16,7 +16,7 @@ from . import lustre_version, suite_needs, suite_plan
 from . import suite_shape as shape
 from .image_store import current_image
 from .ltsh_header import Header
-from .target_config import LustreMode, TargetConfig, list_targets
+from .target_config import TargetConfig
 from .vm_state import DEFAULT_TARGET
 
 _MIB = 1 << 20
@@ -28,6 +28,8 @@ _BIN_DIRS = (
     "usr/sbin",
     "usr/local/bin",
     "usr/local/sbin",
+    "usr/lib64/openmpi/bin",
+    "usr/lib64/mpi/gcc/openmpi4/bin",
 )
 
 
@@ -190,27 +192,6 @@ class Inventory:
         m = re.match(r"v?(\d+[._]\d+[._]\d+)(?:[._](\d+))?", value)
         return checks.version_code(f"{m[1]}.{m[2] or 0}") if m else None
 
-    def targets(self, spec: dict[str, Any], header: Header) -> list[str]:
-        base = str(
-            spec.get("target") or self.cfg.get("target") or DEFAULT_TARGET
-        )
-        if (
-            spec.get("target")
-            or self.cfg.get("target")
-            or self.cfg.get("kernel")
-            or self.cfg.get("image_lustre")
-            or self.cfg.get("interop")
-            or not (
-                set(header.values)
-                & {
-                    f"requires.{k}"
-                    for k in checks.PAGES | {"linux_version", "tools"}
-                }
-            )
-        ):
-            return [base]
-        return [base, *(name for name in list_targets() if name != base)]
-
     def machine(
         self,
         header: Header,
@@ -305,49 +286,28 @@ class Inventory:
     ) -> Placement:
         cfg = self.cfg
         spec = cfg["shapes"][name]
-        chosen = None
-        base_arch = None
-        for i, target in enumerate(self.targets(spec, header)):
-            kernel = (
-                cfg.get("kernel")
-                if target == (cfg.get("target") or DEFAULT_TARGET)
-                else None
+        target = str(spec.get("target") or cfg.get("target") or DEFAULT_TARGET)
+        kernel = (
+            cfg.get("kernel")
+            if target == (cfg.get("target") or DEFAULT_TARGET)
+            else None
+        )
+        try:
+            machine, guest = self.machine(header, spec, env, target, kernel)
+        except (ValueError, OSError) as exc:
+            return Placement(
+                name,
+                checks.Machine(),
+                [checks.Finding("machine", "unknown", str(exc))],
+                target,
+                str(kernel or ""),
             )
-            try:
-                machine, guest = self.machine(header, spec, env, target, kernel)
-            except (ValueError, OSError) as exc:
-                if i == 0:
-                    raise shape.ShapeError(str(exc)) from exc
-                continue
-            if i and (
-                guest.config.lustre_mode != LustreMode.SERVER_LDISKFS
-                or guest.config.arch != base_arch
-            ):
-                continue
-            base_arch = guest.config.arch
-            findings = checks.evaluate(
-                header, machine, parallel=env.get("PARALLEL") == "yes"
-            )
-            candidate = Placement(name, machine, findings, target, guest.kernel)
-            if chosen is None:
-                chosen = candidate
-            adjustable = checks.PAGES | {"linux_version", "tools"}
-            if any(
-                f.field in adjustable
-                and f.status in {"skip", "skip_env", "unknown"}
-                for f in findings
-            ):
-                continue
-            chosen = candidate
-            if i:
-                spec = {**spec, "target": target}
-                chosen.name = shape.register_shape(
-                    cfg["shapes"], f"{name}-{target}", spec
-                )
-            break
-        assert chosen is not None
-        self._size_free(chosen, header)
-        return chosen
+        findings = checks.evaluate(
+            header, machine, parallel=env.get("PARALLEL") == "yes"
+        )
+        result = Placement(name, machine, findings, target, guest.kernel)
+        self._size_free(result, header)
+        return result
 
     def _size_free(self, result: Placement, header: Header) -> None:
         cfg = self.cfg
@@ -394,10 +354,7 @@ class Inventory:
 
 
 def isolated(header: Header) -> bool:
-    return bool(header.words("fills")) or bool(
-        {k[9:] for k in header.values if k.startswith("requires.")}
-        & checks.FREE
-    )
+    return bool(header.words("fills"))
 
 
 def comparisons(
@@ -485,6 +442,20 @@ def choose(
             spec.shape or original_shape,
             checks.Machine(),
             [checks.Finding("requires", "error", str(exc))],
+            "",
+            "",
+        )
+    if needs and not needs.fstype and needs.fields.intersection(checks.FSTYPES):
+        return Placement(
+            spec.shape or original_shape,
+            checks.Machine(),
+            [
+                checks.Finding(
+                    "fstype",
+                    "skip",
+                    "no common backend meets fstype, mds1_fstype and ost1_fstype",
+                )
+            ],
             "",
             "",
         )
