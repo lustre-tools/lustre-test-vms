@@ -1358,6 +1358,9 @@ class ClusterInfo:
     # The backend the last `cluster deploy` ran it on; "" before that
     # was recorded.
     fstype: str = ""
+    # The backend of the MDTs, OSTs or MGT ("mdt", "ost", "mgt") that it
+    # ran on another one, by --mdt-fstype and the like.
+    fstypes: dict[str, str] = field(default_factory=dict)
     # How the last `cluster deploy` placed MDTs on the MDS hosts: ""
     # for round-robin (Autotest's), "consecutive" for each host's MDTs
     # in a run.
@@ -1386,6 +1389,8 @@ class ClusterInfo:
             data["ost_count"] = self.ost_count
         if self.fstype:
             data["fstype"] = self.fstype
+        if self.fstypes:
+            data["fstypes"] = self.fstypes
         if self.mdt_placement:
             data["mdt_placement"] = self.mdt_placement
         text = json.dumps(data, indent=2) + "\n"
@@ -1422,6 +1427,7 @@ class ClusterInfo:
             ip_family=data.get("ip_family", ""),
             ost_count=int(data.get("ost_count", 0) or 0),
             fstype=str(data.get("fstype", "") or ""),
+            fstypes=dict(data.get("fstypes") or {}),
             mdt_placement=str(data.get("mdt_placement", "") or ""),
         )
 

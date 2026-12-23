@@ -260,15 +260,13 @@ class Inventory:
             if image_path and needs_image(header)
             else None
         )
-        fstype = env.get("FSTYPE") or (
-            "zfs" if shape.on_zfs(cfg, spec) else "ldiskfs"
-        )
+        fs = shape.backends(cfg, spec)
         machine = checks.Machine(
             counts=counts,
             values=values,
             fstypes={
-                "mds1": env.get("MDS1_FSTYPE", fstype),
-                "ost1": env.get("OST1_FSTYPE", fstype),
+                "mds1": env.get("MDS1_FSTYPE", env.get("FSTYPE") or fs["mdt"]),
+                "ost1": env.get("OST1_FSTYPE", env.get("FSTYPE") or fs["ost"]),
             },
             tools=commands,
             remote=cluster,

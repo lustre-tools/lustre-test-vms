@@ -366,6 +366,7 @@ try:
         complete_vms,
         complete_zfs_versions,
     )
+    from ltvm_pkg.deploy import FSTYPES  # noqa: E402
     from ltvm_pkg.nic_spec import (  # noqa: E402
         DEFAULT_SPEED,
         NicSpecError,
@@ -3054,7 +3055,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument(
         "--fstype",
-        choices=["ldiskfs", "zfs"],
+        choices=FSTYPES,
         default=None,
         help="Pin FSTYPE in the VM's cfg/local.sh, which is what "
         "llmount.sh and auster read (default: keep what an earlier "
@@ -3695,11 +3696,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cdpl.add_argument(
         "--fstype",
-        choices=["ldiskfs", "zfs"],
+        choices=FSTYPES,
         default=None,
         help="OSD backend written into the cluster's cfg/local.sh "
-        "(default: the backend of the last deploy, else ldiskfs)",
+        "(default: the backend of the last deploy, else ldiskfs).  wbcfs "
+        "is Lustre's experimental in-memory one: a target is empty again "
+        "after each mount",
     )
+    for _role, _what in (("mdt", "MDTs"), ("ost", "OSTs"), ("mgt", "MGT")):
+        cdpl.add_argument(
+            f"--{_role}-fstype",
+            dest=f"{_role}_fstype",
+            choices=FSTYPES,
+            default=None,
+            help=f"OSD backend of the {_what} where it is not --fstype's, "
+            f"e.g. --fstype ldiskfs --ost-fstype zfs.  Kept by later deploys "
+            f"until one gives --fstype or --zfs",
+        )
     cdpl.add_argument(
         "--ip-family",
         dest="ip_family",

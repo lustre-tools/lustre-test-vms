@@ -77,7 +77,13 @@ _VOLATILE = frozenset(
 # Written back on restore: the disks now hold that deploy.
 _DEPLOY = ("last_deploy", "build_path", "kver")
 # The .cluster fields a deploy records.
-_CLUSTER_DEPLOY = ("ip_family", "ost_count", "fstype", "mdt_placement")
+_CLUSTER_DEPLOY = (
+    "ip_family",
+    "ost_count",
+    "fstype",
+    "fstypes",
+    "mdt_placement",
+)
 
 
 class SnapshotError(Exception):

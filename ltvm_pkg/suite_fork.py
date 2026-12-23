@@ -199,7 +199,7 @@ def job_problem(
     if cluster and (cfg.get("interop") or spec.get("selinux")):
         return "mixed node builds"
     env = mount_env(spec, job)
-    if suite_shape.on_zfs(cfg, spec) or any(
+    if set(suite_shape.backends(cfg, spec).values()) != {"ldiskfs"} or any(
         item == "FSTYPE=zfs" for item in env
     ):
         return "ZFS mounts"

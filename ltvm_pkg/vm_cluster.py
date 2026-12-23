@@ -422,6 +422,7 @@ def generate_local_sh(
     ost_files: OstFilePlan | None = None,
     shared_nfs: bool = False,
     ost_pi: dict[str, str] | None = None,
+    fstypes: dict[str, str] | None = None,
 ) -> str:
     """Generate the cluster block for cfg/local.sh.
 
@@ -434,7 +435,8 @@ def generate_local_sh(
     ``fstype`` selects the OSD backend.  Only this line changes for
     ZFS: the MDSDEV*/OSTDEV* written above are the *vdevs* ZFS builds
     its pools on (test-framework.sh's mdsvdevname/ostvdevname), and the
-    dataset names default to ``$FSNAME-mdt<n>/mdt<n>``.
+    dataset names default to ``$FSNAME-mdt<n>/mdt<n>``.  ``fstypes``
+    names another backend for the "mdt", "ost" or "mgt" targets.
 
     ``lnet`` is the net the MGS runs, from probe_mgs_lnet().  Without
     it, the MGS NID is its mgmt address on tcp.
@@ -450,10 +452,17 @@ def generate_local_sh(
     ``shared_nfs`` means every client has mounted the cluster share.
     """
     from . import nvme_pi
-    from .deploy import env_count, fstype_line, ost_file_path
+    from .deploy import (
+        FSTYPES,
+        env_count,
+        fstype_line,
+        ost_file_path,
+        role_fstype_line,
+    )
 
-    if fstype not in ("ldiskfs", "zfs"):
-        raise ValueError(f"unsupported fstype: {fstype!r}")
+    for fs in (fstype, *(fstypes or {}).values()):
+        if fs not in FSTYPES:
+            raise ValueError(f"unsupported fstype: {fs!r}")
     mgs = cluster.mgs_node()
     if lnet is None:
         lnet = ClusterLnet(nettype="tcp", mgsnid=f"{mgs.ip}@tcp")
@@ -592,6 +601,9 @@ def generate_local_sh(
         lines.append(f"SHARED_DIRECTORY=${{SHARED_DIRECTORY:-{SHARED_MOUNT}}}")
     lines.append("")
 
+    # FSTYPE last: the suite runner records the last one in the file.
+    for role, fs in (fstypes or {}).items():
+        lines.append(role_fstype_line(role, fs))
     lines.append(fstype_line(fstype))
     lines.append("OSTSEQWIDTH=${OSTSEQWIDTH:-0x20000}")
     lines.append("")
@@ -1819,10 +1831,38 @@ def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
         block = read_kept_blocks(ip, os_family).get(CLUSTER_BLOCK_BEGIN, "")
     except (VMNotFound, OSError, RuntimeError, subprocess.SubprocessError):
         return None
-    m = re.search(
-        r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(ldiskfs|zfs)\b", block, re.M
-    )
+    m = re.search(r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(\w+)", block, re.M)
     return m.group(1) if m else None
+
+
+def _backends(
+    args: argparse.Namespace,
+    cluster: ClusterInfo,
+    fstype: str | None,
+    os_family: str,
+) -> tuple[str, dict[str, str]]:
+    """The cluster's FSTYPE, *fstype* or that of its last deploy, and the
+    backend of each kind of target that has another."""
+    given = {
+        role: fs
+        for role in ("mdt", "ost", "mgt")
+        if (fs := getattr(args, f"{role}_fstype", None))
+    }
+    roles = given
+    if fstype is None:
+        roles = {**cluster.fstypes, **given}
+        fstype = (
+            cluster.fstype or _deployed_fstype(cluster, os_family) or "ldiskfs"
+        )
+    mgs = cluster.mgs_node()
+    if "mgt" in given and not mgs.own_mgt:
+        die("--mgt-fstype: this cluster's MGT is MDT0 (see --mdt-fstype)")
+    # The framework tells a wbcfs MDT0 on the MGS's host to be the MGS.
+    if roles.get("mdt", fstype) == "wbcfs" and mgs.own_mgt and mgs.is_mds:
+        die("a wbcfs MDT0 holds the MGT; this cluster's has its own disk")
+    if "wbcfs" in (fstype, *roles.values()) and cluster.failover_partners():
+        die("wbcfs keeps a target in its node's memory: no failover")
+    return fstype, {r: fs for r, fs in roles.items() if fs != fstype}
 
 
 def _write_cluster_local_sh(
@@ -2650,16 +2690,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         )
     if ship_zfs and fstype is None:
         fstype = "zfs"
-    if fstype is None:
-        fstype = cluster.fstype or _deployed_fstype(cluster, os_family)
-    if fstype is None:
-        fstype = "ldiskfs"
+    fstype, fstypes = _backends(args, cluster, fstype, os_family)
+    on_zfs = "zfs" in (fstype, *fstypes.values())
     # A pure client never mounts a ZFS target.
-    want_zfs = ship_zfs or (
-        fstype == "zfs" and not userspace_only and not client_only
-    )
+    want_zfs = ship_zfs or (on_zfs and not userspace_only and not client_only)
     ost_count_arg = getattr(args, "ost_count", None)
-    if (fstype == "zfs" or ost_count_arg) and any(
+    if (fstypes.get("ost", fstype) != "ldiskfs" or ost_count_arg) and any(
         VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()
     ):
         die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
@@ -2844,9 +2880,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     node_families[node.name],
                     zfs_by_node.get(node.name),
                     userspace_only=userspace_only,
-                    need_zfs=(
-                        userspace_only and fstype == "zfs" and node.is_server
-                    ),
+                    need_zfs=(userspace_only and on_zfs and node.is_server),
                     zfs_arc_max=zfs_arc_max,
                 ),
                 success_verb="deployed",
@@ -2906,6 +2940,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             node_families,
             os_family,
             fstype=fstype,
+            fstypes=fstypes,
             lnet=lnet,
             ip_family=ip_family,
             ost_count=ost_count,
@@ -2936,6 +2971,7 @@ def _configure_cluster(
     server_only: bool = False,
     mount: bool = False,
     mount_timeout: int | None = None,
+    fstypes: dict[str, str] | None = None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
@@ -2944,6 +2980,7 @@ def _configure_cluster(
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
+    fstypes = fstypes or {}
     disk_sizes = {}
     ost_pi = {}
     for node in nodes:
@@ -2958,7 +2995,7 @@ def _configure_cluster(
                 nvme_pi.require_devices(vm.ssh_host, node.name, vm.ost_disks)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 die(str(e))
-    if ost_pi and (fstype != "ldiskfs" or ost_count):
+    if ost_pi and (fstypes.get("ost", fstype) != "ldiskfs" or ost_count):
         die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     ssh_opts = SSH_OPTS
     try:
@@ -3017,6 +3054,7 @@ def _configure_cluster(
         ost_files=ost_files,
         shared_nfs=_setup_shared_nfs(cluster, node_ips),
         **({"ost_pi": ost_pi} if ost_pi else {}),
+        **({"fstypes": fstypes} if fstypes else {}),
     )
     print("\n--- Distributing cluster config (local.sh)...")
     print(local_sh)
@@ -3042,11 +3080,13 @@ def _configure_cluster(
         cluster.ip_family != ip_family
         or cluster.ost_count != ost_count
         or cluster.fstype != fstype
+        or cluster.fstypes != fstypes
         or cluster.mdt_placement != recorded_placement
     ):
         cluster.ip_family = ip_family
         cluster.ost_count = ost_count
         cluster.fstype = fstype
+        cluster.fstypes = fstypes
         try:
             cluster.save()
         except OSError as e:
@@ -3065,7 +3105,9 @@ def _configure_cluster(
             targets = sum(n.mdt_disks for n in cluster.mds_nodes()) + (
                 ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
             )
-            timeout = llmount_timeout(targets, zfs=fstype == "zfs")
+            timeout = llmount_timeout(
+                targets, zfs="zfs" in (fstype, *fstypes.values())
+            )
         _run_llmount(
             cluster,
             os_family,

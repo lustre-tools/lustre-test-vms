@@ -1105,7 +1105,11 @@ cluster for the old layout, `cluster:ipv6=1` for NIDs on IPv6), and
 `SUITE@NAME` puts a suite on one.  `selinux=1` boots the clients
 SELinux enforcing (a single VM whole), `ssk=1` runs the jobs with
 `SHARED_KEY=true`, and `target=rocky8` makes the shape's machines on
-that target.
+that target.  A cluster can also have its MGT on a disk of its own
+(`mgs=disk`), other backends for some targets (`ost_fs=zfs`), another
+distro, kernel or image variant on its servers or one role of them
+(`server_variant=selinux`, `oss_target=rocky8`), and run the suites from
+a server (`run_from=mds1`).
 
 Three more need no `--shape`.  `mdt4` is one VM with 4 MDTs, to run a
 whole suite there (`replay-single@mdt4`); `--mdt-disks 4` does the

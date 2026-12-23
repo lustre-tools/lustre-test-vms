@@ -471,7 +471,7 @@ class Ops:
         if self.is_cluster(shape):
             layout = suite_shape.deploy_args(self.spec(shape))
             opts = list(c.get("cluster_deploy_opts") or [])
-            zfs = ["--zfs"] if suite_shape.on_zfs(c, self.spec(shape)) else []
+            fs = suite_shape.backend_args(c, self.spec(shape))
 
             def argv(tree: str) -> list[str]:
                 return ["cluster", "deploy", name, "--lustre-tree", tree]
@@ -479,10 +479,10 @@ class Ops:
             if io:
                 return [
                     argv(io["server_tree"])
-                    + ["--server-only", *layout, *zfs, *opts],
+                    + ["--server-only", *layout, *fs, *opts],
                     argv(tree) + ["--client-only", *layout, *opts],
                 ]
-            return [argv(tree) + layout + zfs + opts]
+            return [argv(tree) + layout + fs + opts]
         single = ["deploy-lustre", name, "--lustre-tree", tree]
         if suite_shape.on_zfs(c, self.spec(shape)):
             single.append("--zfs")
@@ -3406,8 +3406,10 @@ class Queue:
         if verdict == "done" and not crashed and not requested and dest:
             spec = self.ops.spec(job_shape(job))
             # The plan looks under the queue's backend; a shape with its
-            # own has zfs=1 in its tag.
-            fstype = "ldiskfs" if spec.get("zfs") else None
+            # own has it in its tag.
+            fstype = (
+                "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
+            )
             if self.cfg.get("zfs"):
                 fstype = (
                     "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"

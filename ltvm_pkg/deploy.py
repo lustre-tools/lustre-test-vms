@@ -1573,6 +1573,21 @@ FSTYPE_BEGIN = "# --- FSTYPE"
 FSTYPE_END = "# --- END FSTYPE"
 
 
+# What the framework can put a target on.  wbcfs keeps it in memory.
+FSTYPES = ("ldiskfs", "zfs", "wbcfs")
+# The framework's variable for the backend of each kind of target.
+ROLE_FSTYPES = {"mdt": "MDSFSTYPE", "ost": "OSTFSTYPE", "mgt": "MGSFSTYPE"}
+
+
+def role_fstype_line(role: str, fstype: str) -> str:
+    """The backend of the *role* targets where it is not FSTYPE's, unless
+    the environment set that or FSTYPE.  Exported, or a script started
+    from another would take the first one's FSTYPE for the environment's.
+    """
+    var = ROLE_FSTYPES[role]
+    return f"export {var}=${{{var}:-${{_ltvm_env_FSTYPE:-{fstype}}}}}"
+
+
 def fstype_line(fstype: str) -> str:
     """``FSTYPE=fstype``, unless the environment set FSTYPE.
 
@@ -1594,7 +1609,7 @@ def configure_fstype(ip: str, fstype: str, os_family: str = "rhel") -> None:
     test-framework.sh) and derives the dataset names itself, so the
     /dev/vd* mapping configure_test_disks wrote is what ZFS wants too.
     """
-    if fstype not in ("ldiskfs", "zfs"):
+    if fstype not in FSTYPES:
         raise ValueError(f"unsupported fstype: {fstype!r}")
     cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
     script = (

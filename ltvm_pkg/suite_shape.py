@@ -39,7 +39,8 @@ fs3ost_DEV), nics, slow, selinux, zfs, target, numa (NUMA nodes the
 vCPUs and memory are spread over), cgroup1 (1: boot with the memory
 controller on cgroup v1), rdma.  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
-vcpus, mem, disk (per node), mgs (combined: MDT0 holds the MGT; disk: a
+vcpus, mem, disk (per node), mdt_fs, ost_fs, mgt_fs (ldiskfs, zfs or
+wbcfs: another backend for those targets), mgs (combined: MDT0 holds the MGT; disk: a
 disk of its own on the first MDS host, Autotest's combinedmdsmgs=false;
 oss: a disk of its own on the first OSS host; separate: a node of its own),
 failover (mds, oss or mds+oss: a partner for every host of each),
@@ -81,6 +82,12 @@ An interop queue (`suite queue --server-tree`) gives every cluster
 shape an `interop` setting naming its server and client releases, which
 keys the timings apart from same-version runs; no SPEC sets it.
 
+mdt_fs=, ost_fs= and mgt_fs= (cluster only) put the MDTs, the OSTs or an
+MGT of its own on another backend than the queue's: `ost_fs=zfs` in an
+ldiskfs queue is ldiskfs MDTs with ZFS OSTs, Autotest's ostfstype=zfs.
+wbcfs is Lustre's experimental in-memory OSD; `mdt_fs=wbcfs,ost_fs=wbcfs`
+is Autotest's fstype=wbcfs.
+
 A few shapes are named in PRESETS and need no --shape:
 
     ipv6                      Autotest's review-dne-ipv6: 2 MDS hosts
@@ -104,6 +111,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from . import host_dump, whpx_create
+from .deploy import FSTYPES, ROLE_FSTYPES
 from .nvme_pi import layout_problem
 from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
 
@@ -156,6 +164,10 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "ost_pi": "",
     # ZFS targets in a queue whose other machines have ldiskfs (on_zfs).
     "zfs": 0,
+    # The MDTs', OSTs' or MGT's own backend, "" for the machine's.
+    "mdt_fs": "",
+    "ost_fs": "",
+    "mgt_fs": "",
     # LNet on o2ib over a shmrdma device.
     "rdma": 0,
 }
@@ -242,6 +254,9 @@ _LAYOUT = {
         "interop",
         "ost_pi",
         "zfs",
+        "mdt_fs",
+        "ost_fs",
+        "mgt_fs",
         "rdma",
     ),
 }
@@ -481,10 +496,55 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def backends(cfg: dict[str, Any], spec: dict[str, Any]) -> dict[str, str]:
+    """What the MDTs, OSTs and MGT ("mdt", "ost", "mgt") of a machine of
+    shape *spec* are on: its own zfs= or the queue's --zfs, and the
+    shape's *_fs= over that."""
+    zfs = spec.get("zfs") != -1 and (cfg.get("zfs") or spec.get("zfs"))
+    base = "zfs" if zfs else "ldiskfs"
+    return {r: spec.get(f"{r}_fs") or base for r in ROLE_FSTYPES}
+
+
 def on_zfs(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
-    """Are the targets of a machine of shape *spec* ZFS, from the
-    queue's --zfs or the shape's own zfs=1?"""
-    return spec.get("zfs") != -1 and bool(cfg.get("zfs") or spec.get("zfs"))
+    """Does a machine of shape *spec* have a ZFS target?"""
+    return ZFS in backends(cfg, spec).values()
+
+
+def _fold_backends(cfg: dict[str, Any], out: dict[str, Any]) -> None:
+    """One spelling for each set of backends, so one timing key: the
+    MDTs' is the shape's (zfs=), the others' is given where it differs.
+    wbcfs has no such setting, and stays in mdt_fs."""
+    base = backends(cfg, {"zfs": out["zfs"]})["mdt"]
+    have = backends(cfg, out)
+    if out["mgs"] == "combined":
+        have["mgt"] = have["mdt"]
+    if have["mdt"] in (ZFS, "ldiskfs") and have["mdt"] != base:
+        base = have["mdt"]
+        out["zfs"] = 1 if base == ZFS else -1
+    for role, fs in have.items():
+        out[f"{role}_fs"] = "" if fs == base else fs
+    if out["mgs"] == "combined":
+        out["mgt_fs"] = ""
+
+
+def _check_backends(spec: str, out: dict[str, Any], named: set[str]) -> None:
+    given = {r: out[f"{r}_fs"] for r in ROLE_FSTYPES if out[f"{r}_fs"]}
+    for role, fs in given.items():
+        if fs not in FSTYPES:
+            raise ShapeError(
+                f"shape {spec!r}: {role}_fs is {', '.join(FSTYPES)}"
+            )
+    if "mdt" in given and ZFS in named:
+        raise ShapeError(f"shape {spec!r}: give zfs or mdt_fs, not both")
+    if "mgt" in given and out["mgs"] == "combined":
+        raise ShapeError(f"shape {spec!r}: mgt_fs needs an MGT beside MDT0")
+    if "wbcfs" in given.values() and out["failover"]:
+        raise ShapeError(
+            f"shape {spec!r}: wbcfs keeps a target in its node's memory: "
+            f"no failover"
+        )
+    if given.get("mdt") == "wbcfs" and out["mgs"] == "disk":
+        raise ShapeError(f"shape {spec!r}: a wbcfs MDT0 holds the MGT")
 
 
 def set_zfs(spec: dict[str, Any]) -> None:
@@ -554,7 +614,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             raise ShapeError(
                 f"shape {spec!r}: ost_pi excludes failover and fs2"
             )
-        if out["zfs"]:
+        if out["zfs"] or out.get("ost_fs") not in (None, "", "ldiskfs"):
             raise ShapeError(f"shape {spec!r}: ost_pi needs ldiskfs targets")
     if out["rdma"] and (out["nics"] > 1 or out.get("ipv6")):
         raise ShapeError(f"shape {spec!r}: rdma excludes nics and ipv6")
@@ -612,6 +672,9 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             f"shape {spec!r}: servers=combined is one MDS and one OSS on "
             f"one host, with mgs=combined, disk or separate and no failover"
         )
+    named = {w.partition("=")[0] for w in rest.split(",")}
+    _check_backends(spec, out, named)
+    _fold_backends(cfg, out)
     check_disk(spec, out["disk"])
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
         raise ShapeError(f"shape {spec!r}: needs an MDS, an OSS, a client")
@@ -928,6 +991,18 @@ def deploy_args(shape: dict[str, Any]) -> list[str]:
     return out
 
 
+def backend_args(cfg: dict[str, Any], shape: dict[str, Any]) -> list[str]:
+    """`ltvm cluster deploy` options for the backends of a cluster."""
+    have = backends(cfg, shape)
+    mdt = have.pop("mdt")
+    if shape["mgs"] == "combined":
+        del have["mgt"]
+    own = [f"--{r}-fstype={fs}" for r, fs in have.items() if fs != mdt]
+    if own or mdt == "wbcfs":
+        return ["--fstype", mdt, *own]
+    return ["--zfs"] if mdt == ZFS else []
+
+
 def failover_pairs(name: str, shape: dict[str, Any]) -> list[str]:
     """`--failover PARTNER=PRIMARY` values."""
     out = []
@@ -1094,6 +1169,11 @@ def describe(shape: dict[str, Any]) -> str:
         extra += ", cgroup v1"
     if shape.get(RDMA):
         extra += ", o2ib on shmrdma"
+    if shape.get("zfs"):
+        extra += ", ZFS" if shape["zfs"] == 1 else ", ldiskfs"
+    for role, what in (("mdt", "MDTs"), ("ost", "OSTs"), ("mgt", "MGT")):
+        if shape.get(f"{role}_fs"):
+            extra += f", {what} on {shape[f'{role}_fs']}"
     if shape.get("target"):
         extra += f", {shape['target']}"
     if shape.get("server_target"):

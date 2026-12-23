@@ -2148,6 +2148,22 @@ queue --image-lustre` plans from the image's tests, copied out of the
 image file with `debugfs rdump` into `<state>/image-scripts/<hash>/`
 (`image_lustre_from_args`, `scripts_tree`).
 
+**Backends per target kind.**  `cluster deploy --fstype` is every
+target's; `--mdt-fstype`, `--ost-fstype` and `--mgt-fstype` name another
+for those targets (`--fstype ldiskfs --ost-fstype zfs`; `_backends`).
+They become the framework's MDSFSTYPE, OSTFSTYPE and MGSFSTYPE in the
+cluster block, are kept in the cluster record (`fstypes`) and by later
+deploys, and go when one gives `--fstype` or `--zfs`.  ZFS is shipped
+when any target is on it.  FSTYPE in a job's environment still wins, for
+all of them.  `wbcfs` is Lustre's experimental in-memory OSD: it uses no
+disk, a target is empty again after a restart, and MDT0 has to hold the
+MGT where they share a host.  conf-sanity's setup fails on it: the
+framework gives every wbcfs target one label, `wbcfs-target`, and waits
+for an import of that name.  Give it `mdts=1`: a striped mkdir fails on
+two MDTs, so sanity test_1 does.  The queue's shape settings are `mdt_fs`,
+`ost_fs` and `mgt_fs`, and `suite_shape._fold_backends` spells each set
+one way (`mdt_fs=zfs,ost_fs=zfs` is `zfs=1`), so it has one timing key.
+
 With at least two client nodes, every deploy, including
 `--userspace-only`, exports `/export/shared` from the MGS to the
 clients' management addresses and mounts it at `/mnt/shared` via
@@ -3131,7 +3147,7 @@ client:<c>-c2` at 4 vCPU (`--vcpus`), 1536 MB (512 more with `[crash]
 kdump = on`) and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mgs=separate|disk|oss`, `cluster:failover=mds+oss`,
-`cluster:mds=2,mdt_placement=consecutive`,
+`cluster:mds=2,mdt_placement=consecutive`, `cluster:ost_fs=zfs`,
 `cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
 `single:numa=2`, `single:cgroup1=1` (the memory controller on cgroup v1),
