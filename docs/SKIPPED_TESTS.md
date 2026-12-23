@@ -109,7 +109,7 @@ Suite scripts that are in neither list:
 | racer | 2 | Racing operations on one directory |
 | dne_sanity | 1 | Runs other suites at once in different directories |
 | sanity-compr | 4 | Runs other suites on compressed files |
-| sanity-krb5 | 23 | Kerberos; needs a KDC and a GSS build |
+| sanity-krb5 | 23 | Kerberos; run it with `--shape k=cluster:krb5=1 sanity-krb5@k` |
 | sanity-ltsh | 3, and those in `sanity-ltsh.d` | Tests of the `.ltsh` framework |
 | replay-single-lmv | 7 | Old striped directory recovery |
 | dom-performance, lfsck-performance, scrub-performance | 6, 13, 1 | Performance |

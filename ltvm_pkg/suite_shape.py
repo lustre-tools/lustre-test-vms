@@ -41,12 +41,12 @@ controller on cgroup v1), rdma.  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
 vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
 on the first OSS host, with its own disk; separate: a node of its own),
-failover (mds, oss or mds+oss: a partner for the first host of each),
+failover (mds, oss or mds+oss: a partner for every host of each),
 mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
 deploy --mdt-placement`), servers (separate, or combined: the MDS and
 OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
 and one OSS, the MGS combined or separate, no failover), nics, slow,
-ipv6, selinux, ssk, zfs, rdma, target.
+ipv6, selinux, ssk, krb5, zfs, rdma, target, server_target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -70,6 +70,11 @@ as Autotest's review-dne-selinux-ssk groups do; a single VM boots on it
 whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
 Lustre gives 0@lo no flavor).  target names the OS target of the
 shape's machines, in place of the queue's --target (and --kernel).
+server_target (cluster only) names another for the server nodes, as in
+Autotest's sessions with one distro on the clients and another on the
+servers; both run the queue's Lustre tree.  krb5=1 (cluster only) runs
+`ltvm cluster krb5` on the cluster after its deploy: a KDC and keys for
+sanity-krb5 (`sanity-krb5@k` with `--shape k=cluster:krb5=1`).
 
 An interop queue (`suite queue --server-tree`) gives every cluster
 shape an `interop` setting naming its server and client releases, which
@@ -141,7 +146,9 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "ipv6": 0,
     "selinux": 0,
     "ssk": 0,
+    "krb5": 0,
     "target": "",
+    "server_target": "",
     # An interop queue's server/client pair (--server-tree), set from
     # the queue's config, never by a SPEC: it keys the timings.
     "interop": "",
@@ -189,7 +196,9 @@ PRESETS: dict[str, str] = {
         "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
     ),
     INTEROP: REMOTE_SPEC,
-    PI: "single:osts=2,ost_pi=mixed",
+    # One interval: sanity 77f, 77l, 77n and 810 set the first OST's T10
+    # type on every OST, which an OST of the other interval refuses.
+    PI: "single:osts=1,ost_pi=4096",
     MDT4: "single:mdts=4",
     "pi512": "single:osts=1,ost_pi=512",
     "pi4096": "single:osts=1,ost_pi=4096",
@@ -226,7 +235,9 @@ _LAYOUT = {
         "ipv6",
         "selinux",
         "ssk",
+        "krb5",
         "target",
+        "server_target",
         "interop",
         "ost_pi",
         "zfs",
@@ -247,6 +258,7 @@ _INT = {
     "ipv6",
     "selinux",
     "ssk",
+    "krb5",
     "zfs",
     "numa",
     "cgroup1",
@@ -259,6 +271,7 @@ _FLAG = {
     "ipv6",
     "selinux",
     "ssk",
+    "krb5",
     "zfs",
     "cgroup1",
     "rdma",
@@ -559,6 +572,23 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         if not 1 <= out["numa"] <= out["vcpus"]:
             raise ShapeError(f"shape {spec!r}: numa is 1 to the vCPU count")
         return out
+    if out["server_target"]:
+        if not _TARGET_RE.match(str(out["server_target"])):
+            raise ShapeError(
+                f"shape {spec!r}: server_target wants a target name"
+            )
+        if out["interop"]:
+            raise ShapeError(
+                f"shape {spec!r}: an interop queue names its servers' "
+                f"target with --server-target"
+            )
+    if out["krb5"] and out["ssk"]:
+        raise ShapeError(f"shape {spec!r}: krb5 excludes ssk")
+    if out["krb5"] and out["servers"] == "combined":
+        raise ShapeError(
+            f"shape {spec!r}: krb5 needs the MDS and OSS on separate hosts "
+            f"(sanity-krb5 fails with every server on one)"
+        )
     if out["mgs"] not in ("combined", "oss", "separate"):
         raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
     if out["failover"] not in ("", "mds", "oss", "mds+oss"):
@@ -893,7 +923,8 @@ def failover_pairs(name: str, shape: dict[str, Any]) -> list[str]:
     """`--failover PARTNER=PRIMARY` values."""
     out = []
     for role in [r for r in str(shape.get("failover") or "").split("+") if r]:
-        out.append(f"{name}-{role}1f={name}-{role}1")
+        for i in range(1, int(shape[role]) + 1):
+            out.append(f"{name}-{role}{i}f={name}-{role}{i}")
     return out
 
 
@@ -1046,6 +1077,8 @@ def describe(shape: dict[str, Any]) -> str:
         )
     if shape.get("ssk"):
         extra += ", SHARED_KEY=true"
+    if shape.get("krb5"):
+        extra += ", Kerberos"
     if int(shape.get("numa") or 1) > 1:
         extra += f", {shape['numa']} NUMA nodes"
     if shape.get("cgroup1"):
@@ -1054,6 +1087,8 @@ def describe(shape: dict[str, Any]) -> str:
         extra += ", o2ib on shmrdma"
     if shape.get("target"):
         extra += f", {shape['target']}"
+    if shape.get("server_target"):
+        extra += f", servers on {shape['server_target']}"
     if shape.get("interop"):
         extra += f", interop {shape['interop']}"
     if shape["kind"] == SINGLE:

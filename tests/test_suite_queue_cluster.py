@@ -68,9 +68,12 @@ class TestShapes:
             "client:x-c2",
             "client:x-c3",
         ]
-        assert ss.failover_pairs("x", c) == ["x-mds1f=x-mds1"]
-        assert ss.node_names("x", c)[-1] == "x-mds1f"
-        assert ss.size(c)[0] == 8
+        assert ss.failover_pairs("x", c) == [
+            "x-mds1f=x-mds1",
+            "x-mds2f=x-mds2",
+        ]
+        assert ss.node_names("x", c)[-1] == "x-mds2f"
+        assert ss.size(c)[0] == 9
         assert ss.tag(c) == "cluster:mds=2,clients=3,mgs=separate,failover=mds"
         c = ss.parse("cluster:mgs=oss", CFG)
         assert ss.node_specs("x", c)[1] == "mgs+oss:x-oss1:4"

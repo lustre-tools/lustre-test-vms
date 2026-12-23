@@ -562,9 +562,7 @@ def fit(
             )
         if shape.on_zfs(cfg, want):
             raise shape.ShapeError("PI devices require ldiskfs")
-        want["ost_pi"] = want["ost_pi"] or (
-            "mixed" if want["osts"] >= 2 else "512"
-        )
+        want["ost_pi"] = want["ost_pi"] or "4096"
     if mode := want["ost_pi"]:
         if problem := nvme_pi.layout_problem(mode, want["osts"]):
             raise suite_plan.PlanError(f"{suite} shape {name}: {problem}")

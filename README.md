@@ -672,13 +672,12 @@ framework's replay barrier reports a skip. Memory snapshots are
 unavailable for NVMe devices. See the [QEMU NVMe protection documentation](https://www.qemu.org/docs/master/system/devices/nvme.html#end-to-end-data-protection).
 
 Same-version ldiskfs suite queues route the checksum and PI subtests listed in
-`ltvm_pkg/suite_shape.py` to the mixed `pi` preset. Use `SUITE@pi`,
-`SUITE@pi512` or `SUITE@pi4096` to select the shape for a whole suite or
-combine it with `--subtests` to select a range. The `ost_pi` shape
-setting also works with custom single and cluster shapes. Some versions
-of sanity 77l and 77n ask every OSC to use one OST's T10 checksum type.
-Use a uniform interval to run those tests without this mixed-layout
-limitation.
+`ltvm_pkg/suite_shape.py` to the `pi` preset, one OST with 4096-byte
+intervals. Use `SUITE@pi` or `SUITE@pi512` to select the shape for a
+whole suite or combine it with `--subtests` to select a range. The
+`ost_pi` shape setting also works with custom single and cluster shapes.
+sanity 77f, 77l, 77n and 810 set one OST's T10 checksum type on every
+OST, so they fail on a mixed layout.
 
 ```bash
 ltvm suite queue --image-lustre --target rocky9 --subtests sanity=77k..77n sanity

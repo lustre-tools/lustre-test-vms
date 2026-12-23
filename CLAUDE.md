@@ -3123,7 +3123,10 @@ NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
 `single:numa=2`, `single:cgroup1=1` (the memory controller on cgroup v1),
-`cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`, `rdma=1`,
+`cluster:ipv6=1`, `cluster:ssk=1`, `cluster:krb5=1` (`cluster krb5`
+after the deploy, for sanity-krb5),
+`cluster:target=ubuntu2404,server_target=rocky9` (one Lustre tree on two
+distros), and `nics=2`, `slow=1`, `rdma=1`,
 `selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
 on it, `--default-shape` the suites given none.  A single VM's `disk` is its
 disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the

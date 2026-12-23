@@ -127,3 +127,62 @@ def test_rdma_needs_a_private_socket_directory(
     shared.chmod(0o777)
     monkeypatch.setattr(shmrdma, "run_dir", lambda uid, create: shared / "d")
     assert "is writable by other users" in (sq.rdma_shape_problem({}) or "")
+
+
+def test_server_target_is_the_server_nodes_own(tmp_path: Path) -> None:
+    """Autotest runs one distro on the clients and another on the
+    servers, from one Lustre tree."""
+    s = ss.parse("cluster:target=ubuntu2404,server_target=rocky9", CFG)
+    ops = sq.Ops({**CFG, "lustre_tree": "/t", "shapes": {"m": s}}, tmp_path)
+    argv = ops.create_argv("v", "m")
+    assert argv[argv.index("--target") + 1] == "ubuntu2404"
+    at = [i for i, a in enumerate(argv) if a == "--node-target"]
+    assert [argv[i + 1] for i in at] == ["v-mds1=rocky9", "v-oss1=rocky9"]
+    assert len(ops.deploy_argvs("v", "m")) == 1
+    assert ss.tag(s) == "cluster:target=ubuntu2404,server_target=rocky9"
+
+
+def test_krb5_is_set_up_after_the_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shapes = {n: ss.parse(f"cluster:krb5={n}", CFG) for n in "01"}
+    ops = sq.Ops({**CFG, "lustre_tree": "/t", "shapes": shapes}, tmp_path)
+    ran: list[list[str]] = []
+    ok = True
+
+    def run(name: str, argv: list[str], *_: object) -> bool:
+        ran.append(argv[:2])
+        return ok
+
+    monkeypatch.setattr(ops, "_ltvm", run)
+    assert ops.deploy("v", "1")
+    assert ran == [["cluster", "deploy"], ["cluster", "krb5"]]
+    ran.clear()
+    assert ops.deploy("v", "0") and ran == [["cluster", "deploy"]]
+    ran.clear()
+    ok = False
+    assert not ops.deploy("v", "1") and ran == [["cluster", "deploy"]]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "single:krb5=1",
+        "cluster:krb5=1,ssk=1",
+        "cluster:krb5=1,servers=combined",
+        "cluster:server_target=a b",
+    ],
+)
+def test_bad_cluster_settings(spec: str) -> None:
+    with pytest.raises(ss.ShapeError):
+        ss.parse(spec, CFG)
+
+
+def test_an_interop_queue_has_its_own_server_target() -> None:
+    cfg = {**CFG, "interop": {"label": "s2.17-c2.15"}}
+    with pytest.raises(ss.ShapeError, match="--server-target"):
+        ss.parse("cluster:server_target=rocky9", cfg)
+
+
+def test_the_pi_tests_run_on_osts_of_one_interval() -> None:
+    assert ss.PRESETS[ss.PI].endswith("ost_pi=4096")

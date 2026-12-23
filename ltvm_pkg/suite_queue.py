@@ -425,11 +425,14 @@ class Ops:
         return argv
 
     def interop_create_args(self, name: str, s: dict[str, Any]) -> list[str]:
-        """In an interop queue, the server nodes' own target and kernel
-        (`--node-target`, `--node-kernel`); the clients take the queue's
-        (or the shape's) target and kernel."""
-        io = self.cfg.get("interop")
-        if not io or s["kind"] != suite_shape.CLUSTER:
+        """The server nodes' own target and kernel (`--node-target`,
+        `--node-kernel`), in an interop queue or from the shape's
+        server_target; the clients take the queue's (or the shape's)
+        target and kernel."""
+        io = self.cfg.get("interop") or {
+            "server_target": s.get("server_target")
+        }
+        if s["kind"] != suite_shape.CLUSTER:
             return []
         out: list[str] = []
         for node in suite_shape.server_nodes(name, s):
@@ -515,10 +518,10 @@ class Ops:
         env = {deploy.STRIP_MODULES: "1", **self._snapshot_env(shape)}
         if fork_stamp:
             env[vm_fork.DEPLOY_STAMP] = str(fork_stamp)
-        return all(
-            self._ltvm(name, argv, 3600, env)
-            for argv in self.deploy_argvs(name, shape)
-        )
+        argvs = self.deploy_argvs(name, shape)
+        if self.spec(shape).get("krb5"):
+            argvs.append(["cluster", "krb5", name])
+        return all(self._ltvm(name, argv, 3600, env) for argv in argvs)
 
     def nodes(self, name: str, shape: str) -> list[str]:
         """The VMs the machine is made of: a cluster's record, and the

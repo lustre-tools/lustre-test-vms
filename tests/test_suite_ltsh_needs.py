@@ -173,7 +173,7 @@ test_4() { :; }
     fs2 = shapes[jobs["2"]["shape"]]
     assert fs2["fs2"] == 1 and fs2["disk"] == "1024M"
     pi = shapes[jobs["3"]["shape"]]
-    assert pi["ost_pi"] == "mixed" and pi["disk"] == "3072M"
+    assert pi["ost_pi"] == "4096" and pi["disk"] == "3072M"
     assert jobs["4"]["shape"] == "single"
     legacy = shapes[jobs["9"]["shape"]]
     assert legacy["mdts"] == 4 and legacy["osts"] == 4
@@ -352,15 +352,20 @@ test_2() { :; }
 
 
 def test_queue_rejects_invalid_fitted_pi_layout(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setitem(
+        suite_shape.PRESETS, suite_shape.PI, "single:osts=2,ost_pi=mixed"
+    )
     tree = _tree(
         tmp_path,
         {
             "sanity.sh": _script([]),
             "sanity.d/test_77a.ltsh": """\
 # ---
-# summary: keep the legacy mixed PI requirement
+# summary: one OST does not make a mixed PI layout
 # requires:
 #   ostcount: '<= 1'
 # ...
