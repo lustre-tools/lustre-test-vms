@@ -926,8 +926,8 @@ what they hold plus a quarter of the rest of their `-m`
 (`packing_foreign`). A running guest nobody evicts can be counted at
 a share of its `-m` instead of its worst case (`packing_others`, 0 for
 what it holds now). Build containers (`ltvm build`, a deploy that
-rebuilds) count at what they hold plus room to grow to their memory
-limit, or `packing_build_mb` (8 GiB) without one.
+rebuilds) count at `packing_build_mb` (8 GiB), or at what they hold
+plus a quarter once that is more, and never over their memory limit.
 
 What it adds over measured is a watcher in `ltvm suite queue`, which
 reads MemAvailable, memory PSI and swap-out every 2 seconds:

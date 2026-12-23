@@ -620,6 +620,41 @@ class TestReaders:
         assert got["build cccccccccccc"].growth == 4096 - 1024
         assert got["build aaaaaaaaaaaa"].path == str(scope)
 
+    @pytest.mark.parametrize(
+        ("held", "limit", "growth"),
+        [
+            # 47 GB is a peak for 80 jobs at once; it is not charged.
+            (3000, 47104, 8192 - 3000),
+            (3000, 4096, 1096),
+            (12000, 47104, 3000),
+            (12000, 14336, 2336),
+            (12000, None, 3000),
+        ],
+    )
+    def test_a_build_is_charged_for_what_it_holds(
+        self, tmp_path: Path, held: int, limit: int | None, growth: int
+    ) -> None:
+        scope = tmp_path / "cg" / ("libpod-" + "a" * 64 + ".scope")
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("21\n")
+        cache = 9000
+        (scope / "memory.current").write_text(str((held + cache) << 20))
+        (scope / "memory.stat").write_text(
+            f"anon {(held - 300) << 20}\nfile {cache << 20}\n"
+            f"kernel {300 << 20}\nshmem 0\n"
+        )
+        (scope / "memory.max").write_text(
+            "max\n" if limit is None else str(limit << 20)
+        )
+        (tmp_path / "proc" / "21").mkdir(parents=True)
+        (tmp_path / "proc" / "21" / "comm").write_text("make\n")
+        with (
+            patch.object(mem_pool, "PROC", tmp_path / "proc"),
+            patch.object(mem_pool, "CGROUP", tmp_path / "cg"),
+        ):
+            (got,) = mem_pool.builds(8192)
+        assert (got.held, got.growth) == (held, growth)
+
 
 def _running(tmp_vmdir: Path, *specs: tuple[str, int, str]) -> None:  # noqa: F811
     for i, (name, mem, owner) in enumerate(specs):

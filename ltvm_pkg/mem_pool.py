@@ -46,10 +46,13 @@ whether they can be evicted (mem_watch.evictable):
   ``packing_foreign`` of the ``-m`` it has not touched: on Sookie two
   libvirt guests grew to 57 GB one night.
 - A build container (a podman container with a compiler or make in it)
-  may grow to its ``memory.max``, or to ``packing_build_mb`` without
-  one: its worst case, like a guest nobody evicts.  A queue's watcher
-  freezes or kills only the containers its own deploys started.  What
-  every process holds now is already out of MemAvailable.
+  is counted at ``packing_build_mb``, or at what it holds plus a
+  quarter once that is more, and never over its ``memory.max``: that
+  limit is a peak for every job at once, 47 GB for a -j80 kernel build
+  that held 3.5 GB.  Page cache is not held, since MemAvailable counts
+  it as available.  A queue's watcher freezes or kills only the
+  containers its own deploys started.  What every process holds now is
+  already out of MemAvailable.
 
 On 100 GB of room, a host with only ordinary guests admits 46 of
 2.5 GB with KSM merging and 40 without, where the reserved count admits
@@ -739,19 +742,36 @@ def _number(path: Path) -> int | None:
     return int(text) if text.isdigit() else None
 
 
+def _build_hold_mb(scope: Path) -> int:
+    """What *scope* holds that the kernel cannot reclaim, or all of its
+    memory.current where memory.stat cannot be read."""
+    stat = dict(
+        parts
+        for line in _read(scope / "memory.stat").splitlines()
+        if len(parts := line.split()) == 2
+    )
+    try:
+        held = sum(int(stat[key]) for key in ("anon", "kernel", "shmem"))
+    except (KeyError, ValueError):
+        held = _number(scope / "memory.current") or 0
+    return held >> 20
+
+
 def builds(allowance_mb: int) -> list[Tenant]:
     """Running podman containers with a build in them, from cgroup v2:
-    what each holds (memory.current) and may still take (to memory.max,
-    or *allowance_mb* without one)."""
+    what each holds, and may still take (to *allowance_mb*, or a quarter
+    more than it holds when that is higher, within memory.max)."""
     out = []
     for scope in _container_dirs(CGROUP):
         pids = _procs(scope)
         comms = {_read(PROC / str(p) / "comm").strip() for p in pids}
         if not comms & _BUILD_COMMS:
             continue
-        cur = (_number(scope / "memory.current") or 0) >> 20
+        cur = _build_hold_mb(scope)
         cap = _number(scope / "memory.max")
-        top = (cap >> 20) if cap is not None else allowance_mb
+        top = max(allowance_mb, cur + cur // 4)
+        if cap is not None:
+            top = min(top, cap >> 20)
         m = _CONTAINER.match(scope.name)
         out.append(
             Tenant(

@@ -1254,8 +1254,9 @@ builds `mem_pool.Guest`s from `_running_vms` (`evictable` as above,
 `node` when the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
 not in ltvm's VM dir, at their RSS plus `packing_foreign` (0.25) of the
 rest of their `-m`; `builds`: `libpod-*.scope` cgroups whose
-processes include make, cc1, ld or rpmbuild, at `memory.current` plus
-room to `memory.max` or `packing_build_mb`), then `plan()`, whose new
+processes include make, cc1, ld or rpmbuild, at `packing_build_mb` or
+their anon, kernel and shmem memory plus a quarter, whichever is more,
+within `memory.max`), then `plan()`, whose new
 guests are `(mem, kind, unmerged, evictable)`: each evictable guest
 counts at the larger of what it holds now (`held_mb`: RSS less its
 KSM-merged pages times the share of merged pages that are copies,
