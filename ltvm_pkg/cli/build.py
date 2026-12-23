@@ -736,6 +736,11 @@ def _resolve_zfs(
         bool(getattr(args, "zfs", False))
         or bool(getattr(args, "zfs_version", None))
         or bool(source)
+        or (
+            bool(getattr(args, "dkms", False))
+            and tc.lustre_mode != LustreMode.CLIENT
+            and not getattr(args, "disable_server", False)
+        )
     )
     if not want:
         return None, None, None
@@ -1287,6 +1292,19 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
 
         jobs = getattr(args, "jobs", None)
 
+        dkms = bool(getattr(args, "dkms", False))
+        if dkms:
+            from ltvm_pkg import dkms_build
+
+            if getattr(args, "compile_only", False):
+                return _error(
+                    "--dkms replaces the installed modules, and "
+                    "--compile-only installs none",
+                    use_json,
+                )
+            if why := dkms_build.problem(tc.os_family, str(tc.arch)):
+                return _error(why, use_json)
+
         if not use_json:
             _print_target_header(
                 tc,
@@ -1337,6 +1355,7 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                     zfs_version=zfs_version,
                     lnd_dirs=lnd_dirs,
                     compile_only=getattr(args, "compile_only", False),
+                    dkms=dkms,
                 )
         except Exception as e:
             return _error(f"Lustre build failed: {e}", use_json)

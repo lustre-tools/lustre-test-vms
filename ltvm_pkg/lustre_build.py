@@ -803,6 +803,7 @@ def build_lustre(
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
     compile_only: bool = False,
+    dkms: bool = False,
 ) -> BuildResult:
     """Build a Lustre source tree.
 
@@ -831,6 +832,8 @@ def build_lustre(
                     `make install`, nothing written to or locked in
                     the staging dir, so no deploy or image build can
                     pick the result up (``ltvm build check``)
+    dkms:           bool -- replace the staged modules with ones dkms
+                    built from Lustre's DKMS packages (dkms_build)
 
     Raises RuntimeError on build failure.
     """
@@ -904,6 +907,7 @@ def build_lustre(
             zfs_version=zfs_version,
             lnd_dirs=lnd_dirs,
             compile_only=compile_only,
+            dkms=dkms,
         )
 
 
@@ -1531,6 +1535,7 @@ def _build_in_container(
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
     compile_only: bool = False,
+    dkms: bool = False,
 ) -> BuildResult:
     """Build Lustre inside the build container.
 
@@ -2333,8 +2338,23 @@ fi""")
         except (KeyError, OSError):
             pass
 
+    dkms_built: dict[str, object] | None = None
     if not compile_only:
         _verify_install(host_staging, cfg)
+        if dkms:
+            from . import dkms_build
+
+            dkms_built = dkms_build.build(
+                lustre_tree,
+                build_tree,
+                host_staging,
+                container_tag=container_tag,
+                kver=kver,
+                enable_server=enable_server,
+                zfs_src=zfs_src,
+                jobs=jobs,
+                version=version.version,
+            )
 
     # Record per-(target, arch) stamps on the host filesystem so a
     # subsequent build for the OTHER arch sees them as missing and
@@ -2446,6 +2466,8 @@ fi""")
             "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
             # The hardware LNDs built (--lnds), and their pinned deps.
             **({"lnds": lnd_deps.identity(lnds)} if lnds else {}),
+            # The packages the modules came from (--dkms).
+            **({"dkms": dkms_built} if dkms_built else {}),
         },
         indent=2,
     )

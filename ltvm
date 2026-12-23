@@ -1335,6 +1335,14 @@ def build_parser() -> argparse.ArgumentParser:
         "budget)",
     )
     blp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Replace the staged modules, ZFS's too, with ones dkms built "
+        "from Lustre's and ZFS's DKMS packages (RHEL family targets).  "
+        "Implies --zfs for a server build.",
+    )
+    blp.add_argument(
         "--compile-only",
         action="store_true",
         default=False,
@@ -3051,6 +3059,13 @@ def build_parser() -> argparse.ArgumentParser:
         "and ship it.  Implies --zfs.",
     )
     sp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
+        "packages (RHEL family targets).  Implies --zfs.",
+    )
+    sp.add_argument(
         "--zfs-arc-max",
         dest="zfs_arc_max",
         default=None,
@@ -3715,6 +3730,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="Build OpenZFS from this source tree instead of a release, "
         "and ship it (implies --zfs)",
+    )
+    cdpl.add_argument(
+        "--dkms",
+        action="store_true",
+        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
+        "packages (implies --zfs)",
     )
     cdpl.add_argument(
         "--zfs-arc-max",

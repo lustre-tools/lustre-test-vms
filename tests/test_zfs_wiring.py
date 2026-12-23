@@ -725,6 +725,9 @@ class TestCliFlagSemantics:
     def test_zfs_source_implies_zfs(self, deploy) -> None:
         assert deploy(zfs_source="/src/zfs") == (True, "zfs")
 
+    def test_dkms_implies_zfs(self, deploy) -> None:
+        assert deploy(dkms=True) == (True, "zfs")
+
     def test_fstype_zfs_implies_zfs(self, deploy) -> None:
         assert deploy(fstype="zfs") == (True, "zfs")
 

@@ -183,6 +183,7 @@ def _staging_matches_kernel_and_flags(
     want_zfs: bool,
     zfs_version: str | None,
     quiet: bool,
+    want_dkms: bool = False,
 ) -> bool:
     """Was this staging built against the kernel and flags in play now?
 
@@ -251,6 +252,11 @@ def _staging_matches_kernel_and_flags(
                 )
             return False
 
+    if want_dkms and not meta.get("dkms"):
+        if not quiet:
+            print("  Staging was built without DKMS")
+        return False
+
     recorded_cfg = meta.get("configure_sha256")
     if not isinstance(recorded_cfg, str) or not recorded_cfg:
         return False
@@ -267,6 +273,15 @@ def _staging_matches_kernel_and_flags(
     return True
 
 
+def dkms_note(meta: Any) -> str | None:
+    """What a deploy says when it ships modules that dkms built."""
+    built = meta.get("dkms") if isinstance(meta, dict) else None
+    if not built:
+        return None
+    pkgs = [built[k] for k in ("zfs", "package") if built.get(k)]
+    return f"  Shipping DKMS modules: {', '.join(pkgs)}"
+
+
 def staging_is_fresh(
     staging: Path,
     src: Path,
@@ -277,6 +292,7 @@ def staging_is_fresh(
     want_zfs: bool,
     zfs_version: str | None,
     quiet: bool,
+    want_dkms: bool = False,
 ) -> bool:
     """Check if the staging dir is newer than all source files.
 
@@ -307,6 +323,7 @@ def staging_is_fresh(
         want_zfs=want_zfs,
         zfs_version=zfs_version,
         quiet=quiet,
+        want_dkms=want_dkms,
     ):
         return False
     newer = _sources_newer_than(src, stamp, first_only=True)
@@ -517,8 +534,10 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     zfs_source = getattr(args, "zfs_source", None)
     if zfs_source and getattr(args, "zfs_version", None):
         return _error("pass --zfs-version or --zfs-source, not both", use_json)
+    dkms = bool(getattr(args, "dkms", False))
     ship_zfs = (
         bool(getattr(args, "zfs", False))
+        or dkms
         or bool(getattr(args, "zfs_version", None))
         or bool(zfs_source)
     )
@@ -604,6 +623,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             want_zfs=want_zfs,
             zfs_version=zfs_version_arg,
             quiet=use_json,
+            want_dkms=dkms,
         )
 
     if userspace_only:
@@ -710,6 +730,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                         build_cmd += ["--zfs-source", zfs_source]
                     elif zfs_version_arg:
                         build_cmd += ["--zfs-version", zfs_version_arg]
+                if dkms:
+                    build_cmd += ["--dkms"]
                 sudo_user = os.environ.get("SUDO_USER")
                 if sudo_user:
                     build_cmd = ["sudo", "-u", sudo_user] + build_cmd
@@ -809,6 +831,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 )
             if not use_json:
                 print(f"  Shipping ZFS {staged_zfs_version}")
+                if note := dkms_note(staged_meta):
+                    print(note)
         elif want_zfs and not userspace_only:
             return _error(
                 "ZFS was requested but the Lustre staging being deployed "

@@ -883,6 +883,35 @@ every ZFS artifact's input hash), and meta.json records
 `zfs_dir`, deploy's `find_zfs_staging` -- is the release path
 unchanged.
 
+### DKMS
+
+`--dkms` (on `build lustre`, `deploy-lustre`, `cluster
+deploy`; implies `--zfs` for a server build) ships modules
+that dkms built from the packages Autotest's full-zfs-dkms
+installs: zfs-dkms and lustre-all-dkms, or lustre-client-dkms
+for a client-only build.  It is a second step after the
+ordinary Lustre build
+([ltvm_pkg/dkms_build.py](ltvm_pkg/dkms_build.py),
+dkms-build-inner.sh): the packages are made from the same
+sources, dkms builds them for the target's kernel in the
+build container, and the modules replace the staged ones by
+name.  Userspace and the test modules stay the ordinary
+build's.  ZFS's DKMS modules go into the Lustre staging,
+which a deploy streams after the ZFS artifact, so that
+artifact is not changed.  The staging meta records the
+packages under `dkms`, and a deploy prints them.
+
+The staged build decides what a deploy ships, as with ZFS: a
+suite queue on a tree built with `ltvm build lustre --dkms`
+runs the DKMS modules.  A deploy that has to rebuild (an
+edited source) goes back to the ordinary modules unless it
+has `--dkms` itself.  Every DKMS module is shipped; on
+Autotest's nodes the ones kmod-lustre already installed stay.
+A rocky8 build took 15 minutes at 12 jobs, against 2 to 5
+without `--dkms`.  Not covered: installing the packages on
+a node (their dependencies and scriptlets, and dkms's
+autoinstall at boot), and Debian's DKMS packages.
+
 ### Artifact
 
 `kernels/<kver>/zfs/<version>/` holds `src/` (configured

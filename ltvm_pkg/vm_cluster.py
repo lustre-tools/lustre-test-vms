@@ -2313,6 +2313,7 @@ def _cluster_staging_fresh(
     zfs_version: str | None,
     zfs_source: str | None,
     configure: str | None,
+    want_dkms: bool = False,
 ) -> bool:
     """Can cluster deploy ship this staging without a build?
 
@@ -2342,6 +2343,7 @@ def _cluster_staging_fresh(
         want_zfs=want_zfs,
         zfs_version=zfs_version,
         quiet=False,
+        want_dkms=want_dkms,
     )
 
 
@@ -2389,6 +2391,10 @@ def _staged_zfs(
             f"{rebuild_flag(staged_zfs)} --force"
         )
     print(f"    ZFS: {staged_zfs} ({target})")
+    from .cli.deploy import dkms_note
+
+    if note := dkms_note(meta):
+        print(f"  {note}")
     return zfs_staging
 
 
@@ -2501,6 +2507,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             ("--zfs", "zfs"),
             ("--zfs-version", "zfs_version"),
             ("--zfs-source", "zfs_source"),
+            ("--dkms", "dkms"),
             ("--configure", "configure"),
             ("--force-compat", "force_compat"),
         )
@@ -2684,8 +2691,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             die(f"--zfs-arc-max: {e}")
     if zfs_source:
         zfs_source = str(Path(zfs_source).expanduser().resolve())
+    dkms = bool(getattr(args, "dkms", False))
     ship_zfs = (
         bool(getattr(args, "zfs", False))
+        or dkms
         or bool(zfs_version_arg)
         or bool(zfs_source)
     )
@@ -2785,6 +2794,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     zfs_version=zfs_version_arg,
                     zfs_source=zfs_source,
                     configure=getattr(args, "configure", None),
+                    want_dkms=dkms,
                 )
             ):
                 print(
@@ -2826,6 +2836,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     build_cmd += ["--zfs-source", zfs_source]
                 elif zfs_version_arg:
                     build_cmd += ["--zfs-version", zfs_version_arg]
+            if dkms:
+                build_cmd += ["--dkms"]
             sudo_user = os.environ.get("SUDO_USER")
             if sudo_user:
                 build_cmd = ["sudo", "-u", sudo_user] + build_cmd
