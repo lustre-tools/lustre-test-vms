@@ -1154,6 +1154,7 @@ def test_the_guest_finds_each_nic_where_the_fork_has_it():
 def test_a_new_segment_waits_for_the_old_one_to_clean_up(
     socket_dir, monkeypatch
 ):
+    monkeypatch.setattr(fork_net, "SOCKETS", socket_dir)
     lan = socket_dir / ".fn-old" / "s"
     lan.parent.mkdir()
     old = os.open(lan.parent, os.O_RDONLY)
