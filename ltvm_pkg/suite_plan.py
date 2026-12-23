@@ -34,7 +34,7 @@ import os
 import re
 import statistics
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -750,6 +750,7 @@ class _Resolved:
     isolated: dict[str, tuple[str, str]] = field(default_factory=dict)
     must_run: dict[str, list[str]] = field(default_factory=dict)
     variances: dict[str, float] = field(default_factory=dict)
+    left_out: list[str] = field(default_factory=list)
 
     def shape_of(self, test: str | None) -> str:
         placed = self.isolated.get(test or "")
@@ -769,6 +770,7 @@ def plan(
     dial: Dial | None = None,
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
+    left_out: Callable[[SuiteSpec, str], Collection[str]] | None = None,
     must_run: MustRun | None = None,
     keeps_mount: Callable[[str], bool] | None = None,
     chunk_by_kind: Mapping[str, float] | None = None,
@@ -808,6 +810,10 @@ def plan(
     as ONLY and EXCEPT words in the job's env, which the runner turns
     into auster's options.
 
+    *left_out* names the subtests the framework will skip on a shape
+    (those that need SLOW=yes): they stay in their jobs, which list them
+    as left_out, and cost nothing.
+
     *must_run* marks the subtests that run whatever the dial does (see
     mark_must_run; its record is left in must_run.record).  *dial* then
     leaves out others across all the specs at once (see apply_dial), and
@@ -829,6 +835,13 @@ def plan(
                 for t in r.tests or []
                 if (shape := subtest_shape(r.spec, t)) is not None
             }
+    if left_out is not None:
+        for r in resolved:
+            for t in r.tests or []:
+                if t in left_out(r.spec, r.shape_of(t)):
+                    r.left_out.append(t)
+                    r.secs[t], r.src[t] = 0.0, "left-out"
+                    r.variances.pop(t, None)
     if must_run is not None:
         must_run.record = mark_must_run(resolved, must_run, tree)
     if dial is not None:
@@ -941,6 +954,8 @@ def plan(
                     setup=setup(job_spec, env),
                 )
             )
+            if out := [t for t in piece if t in r.left_out]:
+                jobs[-1]["left_out"] = out
             variance = sum(r.variances.get(t, 0.0) for t in piece)
             if multiplier != 1.0:
                 jobs[-1]["wall_factor"] = multiplier

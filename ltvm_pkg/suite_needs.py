@@ -96,6 +96,7 @@ class Needs:
     mgs: str = ""
     fstype: list[str] = field(default_factory=list)
     fills: list[str] = field(default_factory=list)
+    slow: bool = False
     # The header's approximate run time, 0 when it gives none.
     duration: float = 0.0
     fields: frozenset[str] = frozenset()
@@ -151,6 +152,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
         },
         devices=_list("devices", req.get("devices", [])),
         fstype=_fstypes(req),
+        slow=own.get("slow", defaults.get("slow")) in ("true", "yes"),
         fills=_list("fills", own.get("fills", defaults.get("fills", []))),
         fields=frozenset(_PLACEMENT_FIELDS.intersection(req)),
     )

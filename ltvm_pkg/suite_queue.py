@@ -40,6 +40,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -90,6 +91,7 @@ from . import (
     suite_run,
     suite_schedule,
     suite_shape,
+    suite_slow,
     vm_claim,
     vm_fork,
 )
@@ -6330,6 +6332,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "queue_dir": str(qdir),
         "wall_s": round(t_end - started) if started else None,
         "suites": list(suites.values()),
+        "slow_left_out": [
+            f"{job['suite']} {name.removeprefix('test_')}"
+            for job in state["jobs"]
+            for name, r in results[job["id"]].items()
+            if r.get("status") == "SKIP"
+            and str(r.get("error") or "").startswith("skipping SLOW test ")
+        ],
         "suite_tags": list(suites),
         "jobs": jobs_out,
         "failures": [
@@ -6618,6 +6627,8 @@ def print_summary(summary: dict[str, Any]) -> None:
             f"  {tag:<32} {s['pass']:>5} {s['fail']:>5} {s['skip']:>5} "
             f"{s['unfinished']:>5} {s['not_run']:>5}  {s['jobs']}{bad}"
         )
+    if slow := summary.get("slow_left_out"):
+        print(f"  left out without --slow: {', '.join(slow)}")
     print(f"  {'job':<32} {'result':<12} {'est':>7} {'wall':>7}  machine")
     for j in summary["jobs"]:
         vms = ",".join(a["vm"] for a in j["attempts"]) or "-"
@@ -8325,6 +8336,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     headers: dict[str, dict[str, suite_needs.Needs]] = {}
     original_shapes: dict[str, str] = {}
     no_zfs: dict[str, None] = {}
+    slow_out: dict[str, None] = {}
     reported_overrides: set[tuple[str, str]] = set()
     reported_errors: set[tuple[str, str, str | None]] = set()
 
@@ -8418,7 +8430,25 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         def known_seconds(suite: str) -> dict[str, float]:
             """CI's times, and a header's for a subtest CI's lack."""
             ci = {} if args.no_ci else suite_plan.ci_means(suite)
-            return {**suite_needs.durations(tree, suite), **ci}
+            slow = dict.fromkeys(
+                slow_subtests(suite), suite_slow.DEFAULT_SECONDS
+            )
+            return {**slow, **suite_needs.durations(tree, suite), **ci}
+
+        @functools.cache
+        def slow_subtests(suite: str) -> list[str]:
+            return suite_slow.slow_subtests(
+                tree,
+                suite,
+                "zfs" if cfg["zfs"] else "ldiskfs",
+                [t for t, n in headers.get(suite, {}).items() if n.slow],
+            )
+
+        def left_out(spec: suite_plan.SuiteSpec, shape: str) -> list[str]:
+            """What the framework skips there for want of SLOW=yes."""
+            if cfg["shapes"][shape].get("slow") or "SLOW=yes" in spec.env:
+                return []
+            return slow_subtests(spec.suite)
 
         fork_note = None
         fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
@@ -8440,11 +8470,16 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 },
                 dial=dial,
                 subtest_shape=place_subtest,
+                left_out=left_out,
                 must_run=must_run,
                 keeps_mount=lambda shape: keeps_mounted(
                     cfg, cfg["shapes"][shape]
                 ),
             )
+            slow_out.clear()
+            for j in result:
+                for t in j.get("left_out") or []:
+                    slow_out.setdefault(f"{j['suite']} {t}")
             mark_fresh(result, headers)
             fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
@@ -8498,6 +8533,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         print(
             f"note: {len(no_zfs)} ZFS-only subtests will skip, "
             f"{cfg['zfs_problem']}: {', '.join(no_zfs)}",
+            file=sys.stderr,
+        )
+    if slow_out:
+        print(
+            f"note: {len(slow_out)} slow subtests are left out (--slow runs "
+            f"them): {', '.join(slow_out)}",
             file=sys.stderr,
         )
     needed = must_run.record if must_run else None

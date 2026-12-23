@@ -1233,7 +1233,8 @@ ssh co1-single 'cd /usr/lib64/lustre/tests && sudo -E ./auster sanity --only 42a
 ```
 
 auster's `-s` is `SLOW=yes`, not "suite": CI runs `SLOW=no`, so leave it off
-unless the slow tests are the point.
+unless the slow tests are the point.  Through ltvm it is `--slow`, on `suite
+run` and `suite queue`; a queue without it names the subtests it leaves out.
 
 Mount first. Only llmount.sh formats the targets, so on a VM that has
 never been mounted a bare `sanity.sh` fails setup with "has not been

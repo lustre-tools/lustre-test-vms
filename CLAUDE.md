@@ -3079,7 +3079,11 @@ interfaces: above 1, every node gets N `--nic tcp:net=tcp0` NICs, all
 on tcp0, and eth0 carries only ssh (setup-lnet-config.sh takes LNet
 off eth0 once a node has an extra NIC, so one extra NIC alone still
 gives LNet one interface).  `slow=1` runs the shape's jobs with
-`SLOW=yes` (auster `-s`), for subtests a suite leaves out without it;
+`SLOW=yes` (auster `-s`), for subtests a suite leaves out without it, and
+`suite queue --slow` sets it on every shape.  Without it the queue plans
+those subtests at no time and names them (`suite_slow.py`, from
+EXCEPT_SLOW and `slow: true` in an `.ltsh` header), and its summary
+lists those it left out;
 it and `fs2` key their own timings.  `ipv6=1` (clusters only) puts the
 NIDs on IPv6: every node gets the `nics=N` tcp NICs, at least one
 (eth0 has no IPv6 address), and `cluster deploy` runs with

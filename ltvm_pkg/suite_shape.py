@@ -50,7 +50,8 @@ ipv6, selinux, ssk, zfs, target.
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
 carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
-shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
+shape's jobs with SLOW=yes, for subtests a suite leaves out without it;
+`suite queue --slow` sets it on every shape.
 
 A single VM with numa or cgroup1 is an ordinary VM, never a fork.
 
@@ -421,7 +422,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "mgs": 0,
         "fs2": 0,
         "nics": 1,
-        "slow": 0,
+        "slow": int(bool(cfg.get("slow"))),
         "selinux": 0,
         "target": "",
         "ost_pi": "",
@@ -455,6 +456,7 @@ def kdump_mem() -> int:
 def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
     d = {"kind": CLUSTER, **CLUSTER_DEFAULT}
     d["mem"] += kdump_mem()
+    d["slow"] = int(bool(cfg.get("slow")))
     if cfg.get("interop"):
         d["interop"] = str(cfg["interop"]["label"])
     if cfg.get("vcpus"):
@@ -741,6 +743,7 @@ def fit_need(
             "mdts",
             "osts",
             "nics",
+            "slow",
             "target",
             "disk",
             ZFS,
@@ -788,6 +791,8 @@ def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
     every older store holds."""
     kind = str(shape["kind"])
     base = single_default(cfg or {}) if kind == SINGLE else CLUSTER_DEFAULT
+    # A queue's --slow is on every shape, and those times are not CI's.
+    base = {**base, "slow": 0}
     diff = [
         f"{k}={shape[k]}"
         for k in _LAYOUT[kind]

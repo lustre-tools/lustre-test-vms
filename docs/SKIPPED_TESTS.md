@@ -39,10 +39,16 @@ the other OSTs wrote. Add `disk<=320M` for both to
 
 ## SLOW only
 
-26 subtests run only with SLOW=yes: conf-sanity 69, 106, 111, 114;
+28 subtests run only with SLOW=yes: conf-sanity 45, 69, 106, 111, 114;
 replay-dual 21b; replay-ost-single 5; replay-vbr 7a to 7i; sanity 27m, 60i,
-64b, 71, 135, 136, 230d, 300o, 842; sanity-quota 61; sanity-sec 26.
-To do: a separate SLOW run, not part of every review.
+64b, 71, 135, 136, 230d, 300o, 842; sanity-quota 61; sanity-sec 26; sanityn
+33a. On ZFS also sanity 51b, sanity-quota 9 and 12a. A review leaves them
+out on purpose. `--slow` on `suite run` or `suite queue` runs them, and the
+queue names them when it plans without it. sanityn 33a needs two clients as
+well (`sanityn@cluster`).
+
+The list is not kept in ltvm: it is read from EXCEPT_SLOW in the suite
+scripts and from `slow: true` in the `.ltsh` headers (`suite_slow.py`).
 
 ## Always excluded
 
