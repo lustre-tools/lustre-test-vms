@@ -451,6 +451,7 @@ class TestGuestHelpers:
     def test_local_sh_names_the_power_helper(self) -> None:
         text = self._text()
         assert f'POWER_DOWN="{vm_cluster.POWER_HELPER} off"' in text
+        assert "CLIENT_LOADS=(${LOADS:-dd tar dbench iozone})" in text
         assert f'POWER_UP="{vm_cluster.POWER_HELPER} on"' in text
 
     def test_every_helper_has_a_source(self) -> None:

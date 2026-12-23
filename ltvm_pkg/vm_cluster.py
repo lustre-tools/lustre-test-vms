@@ -615,6 +615,8 @@ def generate_local_sh(
     # FAILURE_MODE=HARD calls these with a node name; see ltvm-power.sh.
     lines.append(f'POWER_DOWN="{POWER_HELPER} off"')
     lines.append(f'POWER_UP="{POWER_HELPER} on"')
+    # What recovery-*-scale runs on the clients, as cfg/ncli.sh sets it.
+    lines.append("CLIENT_LOADS=(${LOADS:-dd tar dbench iozone})")
     # A failover partner must reread the partitions before an import;
     # see ltvm-zpool.sh.
     lines.append(f"ZPOOL={ZPOOL_HELPER}")
