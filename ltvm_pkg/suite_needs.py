@@ -144,10 +144,7 @@ def _fstypes(req: dict[str, Any]) -> list[str]:
     lists = [_list(key, req[key]) for key in _FSTYPES if key in req]
     if not lists:
         return []
-    out = [fs for fs in lists[0] if all(fs in other for other in lists)]
-    if not out:
-        raise ValueError("mds1_fstype and ost1_fstype have none in common")
-    return out
+    return [fs for fs in lists[0] if all(fs in other for other in lists)]
 
 
 def _mapping(key: str, value: object) -> dict[str, Any]:
