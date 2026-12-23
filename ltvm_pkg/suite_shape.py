@@ -469,7 +469,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
 def on_zfs(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
     """Are the targets of a machine of shape *spec* ZFS, from the
     queue's --zfs or the shape's own zfs=1?"""
-    return bool(cfg.get("zfs") or spec.get("zfs"))
+    return spec.get("zfs") != -1 and bool(cfg.get("zfs") or spec.get("zfs"))
 
 
 def set_zfs(spec: dict[str, Any]) -> None:
