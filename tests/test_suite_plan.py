@@ -478,6 +478,22 @@ class TestPlan:
         assert len(warp) == 2
         assert sum(sum(j["weights"].values()) for j in warp) == 120
 
+    def test_a_suite_moved_whole_leaves_no_job_behind(
+        self, tmp_path: Path
+    ) -> None:
+        """An empty `only` would run every subtest of the suite."""
+        tree = _tree(tmp_path, {"sanity": _script(["1", "2", "3"])})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            600,
+            selections={"sanity": sp.Selection(["2"])},
+            store=sp.TimingStore(tmp_path / "t.json"),
+            ci=lambda suite: {},
+            subtest_shape=lambda spec, test: ("mdt4", "single"),
+        )
+        assert [(j["shape"], j["only"]) for j in jobs] == [("mdt4", ["2"])]
+
     def test_selection_keeps_order_and_passes_only(
         self, tmp_path: Path
     ) -> None:

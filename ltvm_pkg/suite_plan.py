@@ -935,8 +935,9 @@ def plan(
                 fills and fills(spec.suite, t) and t not in r.left_out
             )
             sections.setdefault((r.isolated.get(t), filling), []).append(t)
-        base = sections.pop((None, False), [])
-        sections = {(None, False): base, **sections}
+        # an empty job would run the whole suite
+        if base := sections.pop((None, False), []):
+            sections = {(None, False): base, **sections}
         for (target, filling), run_ in sections.items():
             shape_name, kind = target or (r.shape_of(None), spec.kind)
             placed_factor = (
