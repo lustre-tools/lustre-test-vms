@@ -20,6 +20,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import ltsh_header
+
 # What subtests change most often and leave a later one to trip over:
 # debugging, fault injection, timeouts, jobid, the client's RPC, grant,
 # checksum, cache and readahead settings, and a few server ones.  Each
@@ -157,52 +159,16 @@ def check(base_file: Path | None, run_dir: Path) -> dict[str, Any]:
     return out
 
 
-def _flow(text: str) -> list[str]:
-    text = text.strip()
-    if text.startswith("[") and text.endswith("]"):
-        return [x.strip() for x in text[1:-1].split(",") if x.strip()]
-    return [text] if text else []
-
-
 def ltsh_modifies(tree: Path, suite: str) -> dict[str, set[str]]:
-    """Each `<suite>.d/*.ltsh` subtest's `modifies:` list, with its
-    file's.  A subtest whose header gives none is left out."""
-    d = tree / "lustre" / "tests" / f"{suite}.d"
-    out: dict[str, set[str]] = {}
-    if not d.is_dir():
-        return out
-    for f in sorted(d.glob("*.ltsh")):
-        whole: set[str] = set()
-        own: dict[str, set[str]] = {}
-        names: list[str] = []
-        sub = None
-        try:
-            lines = f.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            m = re.match(r"^test_([0-9A-Za-z_]+)\s*\(\)", line)
-            if m:
-                names.append(m[1])
-                continue
-            if not line.startswith("#"):
-                continue
-            body = line[1:]
-            indent = len(body) - len(body.lstrip(" "))
-            text = body.strip()
-            m = re.match(r"^([0-9A-Za-z_]+):\s*$", text)
-            if m and indent == 3:
-                sub = m[1]
-            elif text.startswith("modifies:"):
-                vals = set(_flow(text[len("modifies:") :]))
-                if indent <= 1:
-                    whole |= vals
-                elif sub:
-                    own.setdefault(sub, set()).update(vals)
-        for n in names:
-            if whole or n in own:
-                out[n] = whole | own.get(n, set())
-    return out
+    """The declared changes and implicit filesystem state changes."""
+    headers, _ = ltsh_header.read(tree, suite)
+    return {
+        test: declared | header.state_changes
+        for test, header in headers.items()
+        if (declared := set(header.words("modifies")))
+        or header.state_changes
+        or "modifies" in header.values
+    }
 
 
 def suspects(

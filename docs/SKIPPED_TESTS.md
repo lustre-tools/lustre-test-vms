@@ -1,5 +1,8 @@
 # TODO: Skipped tests
 
+Use [Lustre file subtest headers](LTSH_HEADERS.md) to check placement
+from a source tree with `ltvm suite needs`.
+
 Subtests that an ltvm review skips and that we want to run, by what they
 need. The list comes from one review of 2.17.90 (`suite queue --review`,
 rocky9, ldiskfs, 2026-12-22), which skipped 127 of about 4,300 subtests.

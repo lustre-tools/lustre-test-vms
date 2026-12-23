@@ -50,6 +50,13 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return _call("cmd_suite_queue", args)
 
 
+def cmd_suite_needs(args: argparse.Namespace) -> int:
+    """Show a subtest's selected shape and header checks without a VM."""
+    from ltvm_pkg import suite_inspect
+
+    return suite_inspect.command(args)
+
+
 def cmd_suite_flake(args: argparse.Namespace) -> int:
     """Run a subtest until it fails and freeze the failing machine."""
     return _call("cmd_suite_flake", args)

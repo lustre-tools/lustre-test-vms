@@ -21,10 +21,9 @@ from __future__ import annotations
 import functools
 import re
 from pathlib import Path
-from typing import Any
 
-import yaml
-
+from . import ltsh_header
+from .ltsh_checks import require_value
 from .suite_plan import suite_script, wrapped_suite
 
 _FUNC = re.compile(r"^test_([0-9A-Za-z_]+)\s*\(\)")
@@ -80,84 +79,29 @@ def script_needs(text: str) -> dict[str, int]:
     return out
 
 
-def _headers(text: str) -> list[tuple[dict[str, Any], str | None]]:
-    """Each YAML header in an .ltsh file, in order, with the subtest
-    whose function comes next with only comments and blank lines
-    between (None when code or another header comes first)."""
-    out: list[tuple[dict[str, Any], str | None]] = []
-    block: list[str] | None = None
-    pending: dict[str, Any] | None = None
-
-    def settle(test: str | None) -> None:
-        nonlocal pending
-        if pending is not None:
-            out.append((pending, test))
-            pending = None
-
-    for line in text.splitlines():
-        s = line.strip()
-        if block is not None:
-            if s == "# ...":
-                try:
-                    data = yaml.safe_load("\n".join(block))
-                except yaml.YAMLError:
-                    data = None
-                pending = data if isinstance(data, dict) else {}
-                block = None
-            elif s.startswith("#"):
-                block.append(s[2:] if s.startswith("# ") else s[1:])
-            continue
-        if s == "# ---":
-            settle(None)
-            block = []
-        elif m := _FUNC.match(line):
-            settle(m.group(1))
-        elif s and not s.startswith("#"):
-            settle(None)
-    settle(None)
-    return out
-
-
-def _count(requires: Any) -> int | None:
-    if not isinstance(requires, dict):
-        return None
+def _minimum(value: str) -> int | None:
     try:
-        return int(requires["mdtcount"])
-    except (KeyError, TypeError, ValueError):
+        bound = require_value("mdtcount", value)
+    except ValueError:
         return None
+    assert isinstance(bound, tuple)
+    op, raw = bound
+    count = int(raw)
+    if op == ">":
+        return count + 1
+    return count if op in {">=", "=="} else None
 
 
 def ltsh_needs(text: str) -> dict[str, int]:
-    """Subtest -> mdtcount an .ltsh file's headers require of it.  The
-    first header is the file's, whose keys every subtest takes unless
-    its own entry under `subtests:`, or its own header before its
-    function, says otherwise."""
-    names = [
-        m.group(1) for line in text.splitlines() if (m := _FUNC.match(line))
-    ]
-    headers = _headers(text)
-    if not headers:
-        return {}
-    first = headers[0][0]
-    base = _count(first.get("requires"))
-    own: dict[str, int | None] = {}
-    subs = first.get("subtests")
-    if isinstance(subs, dict):
-        for name, sub in subs.items():
-            if isinstance(sub, dict) and "requires" in sub:
-                own[str(name)] = _count(sub["requires"])
-    for data, test in headers[1:]:
-        if test is not None and "requires" in data:
-            own[test] = _count(data["requires"])
-    out = {}
-    for name in names:
-        # A subtest's requires that names no mdtcount keeps the file's.
-        n = own.get(name)
-        if n is None:
-            n = base
-        if n:
-            out[name] = n
-    return out
+    """Legacy MDT minimum hints, for callers that only accept a minimum."""
+    headers, _ = ltsh_header.parse(Path(), text)
+    return {
+        test: need
+        for test, header in headers.items()
+        if not header.errors
+        and (value := header.values.get("requires.mdtcount")) is not None
+        and (need := _minimum(value)) is not None
+    }
 
 
 @functools.lru_cache(maxsize=64)
@@ -168,14 +112,17 @@ def _mdt_needs(tree: str, suite: str) -> dict[str, int]:
         return {}
     text = script.read_text(errors="replace")
     out = script_needs(text)
-    if not out and "run_test" not in text:
+    headers, _ = ltsh_header.read(root, suite)
+    if not headers and not out and "run_test" not in text:
         inner = wrapped_suite(root, suite)
         if inner and inner != suite:
             return _mdt_needs(tree, inner)
-    d = root / "lustre" / "tests" / f"{suite}.d"
-    for f in sorted(d.glob("*.ltsh")) if d.is_dir() else []:
-        for name, n in ltsh_needs(f.read_text(errors="replace")).items():
-            out[name] = max(n, out.get(name, 0))
+    for name, header in headers.items():
+        if header.errors or "requires.mdtcount" not in header.values:
+            continue
+        out.pop(name, None)
+        if (need := _minimum(header.values["requires.mdtcount"])) is not None:
+            out[name] = need
     return out
 
 

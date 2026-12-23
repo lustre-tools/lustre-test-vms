@@ -326,6 +326,7 @@ try:
         cmd_suite_collect,
         cmd_suite_dial,
         cmd_suite_flake,
+        cmd_suite_needs,
         cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
@@ -3979,7 +3980,7 @@ def build_parser() -> argparse.ArgumentParser:
         "suite",
         parents=[common],
         help="Run Lustre test suites on VMs or clusters "
-        "(run/status/collect/queue/flake/dial/timings/waits)",
+        "(run/status/collect/queue/needs/flake/dial/timings/waits)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -4179,6 +4180,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Collect a timewarp run with terminal verification",
     )
     scp.set_defaults(func=cmd_suite_collect)
+
+    snp = suite_sub.add_parser(
+        "needs",
+        parents=[common],
+        help="Inspect subtest requirements and placement",
+    )
+    snp.add_argument(
+        "suite",
+        nargs="?",
+        metavar="SUITE",
+        help="Suite to inspect (default: all)",
+    )
+    snp.add_argument(
+        "subtests",
+        nargs="*",
+        metavar="SUBTEST",
+        help="Names or ranges to inspect",
+    )
+    snp.add_argument(
+        "--lustre-tree", required=True, metavar="DIR", help="Lustre source tree"
+    )
+    snp.add_argument("--zfs", action="store_true", help="Use ZFS by default")
+    snp.add_argument("--target", help="OS target to inspect")
+    snp.add_argument("--kernel", help="Kernel to inspect")
+    snp.add_argument(
+        "--parallel", action="store_true", help="Check PARALLEL=yes"
+    )
+    snp.set_defaults(func=cmd_suite_needs)
 
     sqp = suite_sub.add_parser(
         "queue",

@@ -27,8 +27,8 @@ The order is a sort by sha256 of "SEED:SUITE:NAME" (key), so it does
 not depend on which other subtests run with it: the same seed puts any
 two subtests of a suite in the same order in a whole run, a narrower
 `--only`, a queue job or its retry.  ltvm computes the same order on
-the host (order()) to plan, record and check it.  Order dependencies
-it uncovers are bugs in the suites, not in this.
+the host to plan, record and check it.  With file subtests, only
+contiguous runs declared independent can be shuffled.
 """
 
 from __future__ import annotations
@@ -37,9 +37,11 @@ import hashlib
 import json
 import secrets
 import shlex
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from .ltsh_header import Header
 
 SEED_LIMIT = 10**9
 
@@ -72,33 +74,55 @@ eval "ltvm_ro_run_test () $(declare -f run_test | tail -n +2)"
 eval "ltvm_ro_complete_test () $(declare -f complete_test | tail -n +2)"
 
 run_test() {
+	if [[ -z "$LTSH_RUNNING" && ${#LTSH_QUEUE[@]} -gt 0 ]] &&
+		declare -F ltsh_run_before > /dev/null; then
+		ltsh_run_before "$1"
+	fi
 	LTVM_RO_NAMES+=("$1")
 	LTVM_RO_MSGS+=("$2")
 	LTVM_RO_TYPES+=("${ERROR_TYPE:-}")
 	return 0
 }
 
-ltvm_ro_order() {
-	local i
+ltvm_ro_rows() {
+	local i test group=0
 
 	for ((i = 0; i < ${#LTVM_RO_NAMES[@]}; i++)); do
-		printf '%s %s\n' $i "${LTVM_RO_NAMES[i]}"
-	done | if command -v python3 > /dev/null; then
+		test=${LTVM_RO_NAMES[i]}
+		if (( ${#LTSH_QUEUE[@]} )) &&
+			[[ " ${LTSH_META[$test:keys]} " != *" modifies "* ||
+				" ${LTSH_META[$test:keys]} " != *" observes "* ||
+				-n "${LTSH_META[$test:modifies]// }" ||
+				-n "${LTSH_META[$test:observes]// }" ||
+				-n "${LTSH_META[$test:invalid]}" ||
+				-n "${LTSH_META[$test:fills]}" ||
+				-n "${LTSH_META[$test:fsck]}" ]]; then
+			group=$((group + 1))
+			printf '%s %s %s\n' "$group" "$i" "$test"
+			group=$((group + 1))
+		else
+			printf '%s %s %s\n' "$group" "$i" "$test"
+		fi
+	done
+}
+
+ltvm_ro_order() {
+	ltvm_ro_rows | if command -v python3 > /dev/null; then
 		python3 -c '
 import hashlib, sys
 seed, suite = sys.argv[1:3]
-rows = [r.split(" ", 1) for r in sys.stdin.read().splitlines()]
+rows = [r.split(" ", 2) for r in sys.stdin.read().splitlines()]
 def key(r):
-    k = "%s:%s:%s" % (seed, suite, r[1])
-    return (hashlib.sha256(k.encode()).hexdigest(), int(r[0]))
-print(" ".join(r[0] for r in sorted(rows, key=key)))
+    k = "%s:%s:%s" % (seed, suite, r[2])
+    return (int(r[0]), hashlib.sha256(k.encode()).hexdigest(), int(r[1]))
+print(" ".join(r[1] for r in sorted(rows, key=key)))
 ' "$LTVM_RANDOM_SEED" "$LTVM_RANDOM_SUITE"
 	else
-		while read -r i name; do
-			printf '%s %s\n' $(printf '%s' \
+		while read -r group i name; do
+			printf '%s %s %s\n' "$group" $(printf '%s' \
 				"$LTVM_RANDOM_SEED:$LTVM_RANDOM_SUITE:$name" |
 				sha256sum | cut -c1-64) $i
-		done | LC_ALL=C sort -k1,1 -k2,2n | awk '{ print $2 }'
+		done | LC_ALL=C sort -k1,1n -k2,2 -k3,3n | awk '{ print $3 }'
 	fi
 }
 
@@ -180,6 +204,27 @@ def order(seed: int, suite: str, names: Sequence[str]) -> list[str]:
         enumerate(names), key=lambda r: (key(seed, suite, r[1]), r[0])
     )
     return [n for _, n in rows]
+
+
+def header_order(
+    seed: int,
+    suite: str,
+    natural: Sequence[str],
+    headers: Mapping[str, Header],
+) -> list[str]:
+    """Use the guest hook's shuffle within each independent span."""
+    if not headers:
+        return order(seed, suite, natural)
+    out: list[str] = []
+    batch: list[str] = []
+    for name in natural:
+        if name in headers and headers[name].independent:
+            batch.append(name)
+        else:
+            out.extend(order(seed, suite, batch))
+            batch.clear()
+            out.append(name)
+    return out + order(seed, suite, batch)
 
 
 def env(seed: int, suite: str, run_dir: str) -> list[str]:

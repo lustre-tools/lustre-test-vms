@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Concatenate, ParamSpec
 
 from . import (
+    ltsh_header,
     mount_state,
     random_order,
     run_record,
@@ -1870,7 +1871,11 @@ def parse_scripts(text: str, tests_dir: Path) -> int:
     return len(files)
 
 
-def deployed_subtests(t: SuiteTarget, suite: str) -> list[str] | None:
+def deployed_subtests(
+    t: SuiteTarget,
+    suite: str,
+    headers: dict[str, ltsh_header.Header] | None = None,
+) -> list[str] | None:
     """The suite's subtests in run order, read from the test scripts
     deployed on the target (suite_plan.list_subtests), or None when they
     cannot be read or listed."""
@@ -1898,6 +1903,8 @@ def deployed_subtests(t: SuiteTarget, suite: str) -> list[str] | None:
             if r.returncode != 0:
                 return None
             parse_scripts(r.stdout, tests_dir)
+            if headers is not None and not headers:
+                headers.update(ltsh_header.read(tree, name)[0])
             name = suite_plan.wrapped_suite(tree, name)
         return suite_plan.list_subtests(tree, suite)
 
@@ -1926,13 +1933,51 @@ def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
     try:
         r = _ssh(
             t.exec_node,
-            f"cd {libdir}/tests && cat -- {q}.sh {q}.d/*.ltsh 2>/dev/null"
-            f" | grep -cE {shlex.quote(_MDT_SKIP)}",
+            f"cd {libdir}/tests || exit 1\n"
+            f"set -- {q}.d/*.ltsh\n"
+            "if [[ -f $1 ]]; then\n"
+            + scripts_command(libdir, suite)
+            + "\nelse\n"
+            f"grep -cE {shlex.quote(_MDT_SKIP)} {q}.sh\n"
+            "fi",
             timeout=20,
         )
     except (Unreachable, OSError):
         return None
     n = _int(r.stdout.strip())
+    if r.stdout.lstrip().startswith(_SCRIPT_MARK):
+        import tempfile
+
+        from .ltsh_checks import OPS, require_value
+        from .suite_mdts import script_needs
+
+        with tempfile.TemporaryDirectory(prefix="ltvm-mdts-") as d:
+            tree = Path(d)
+            tests = tree / "lustre" / "tests"
+            tests.mkdir(parents=True)
+            parse_scripts(r.stdout, tests)
+            headers, _ = ltsh_header.read(tree, suite)
+            script = tests / f"{suite}.sh"
+            n = sum(
+                need > vm.mdt_disks
+                for need in script_needs(
+                    script.read_text(errors="replace")
+                    if script.is_file()
+                    else ""
+                ).values()
+            )
+            for header in headers.values():
+                if header.errors or not (
+                    value := header.values.get("requires.mdtcount")
+                ):
+                    continue
+                try:
+                    bound = require_value("mdtcount", value)
+                except ValueError:
+                    continue
+                assert isinstance(bound, tuple)
+                op, count = bound
+                n += not OPS[op](vm.mdt_disks, count)
     if not n:
         return None
     return (
@@ -2166,9 +2211,12 @@ def _run_suite(args: argparse.Namespace) -> int:
         and re.fullmatch(r"[0-9]+[a-zA-Z]*", bound)
         and not suite_require.suite_vars(env, args.suite, key.upper())
     }
+    headers: dict[str, ltsh_header.Header] = {}
     listed = (
-        deployed_subtests(t, args.suite)
-        if sel or bounds or seed is not None
+        deployed_subtests(t, args.suite, headers)
+        if seed is not None
+        else deployed_subtests(t, args.suite)
+        if sel or bounds
         else None
     )
     if listed:
@@ -2180,12 +2228,23 @@ def _run_suite(args: argparse.Namespace) -> int:
     order_rec = None
     if seed is not None:
         names = requested["tests"] if requested else listed
+        planned = None
+        if names is not None:
+            selected = set(names)
+            if not listed:
+                planned = random_order.order(seed, args.suite, names)
+            else:
+                planned = [
+                    n
+                    for n in random_order.header_order(
+                        seed, args.suite, listed, headers
+                    )
+                    if n in selected
+                ]
         order_rec = random_order.record(
             seed,
             args.suite,
-            random_order.order(seed, args.suite, names)
-            if names is not None
-            else None,
+            planned,
             random_order.replay_command(
                 sys.argv[1:], seed, drop=("--results-dir", "--dest")
             ),

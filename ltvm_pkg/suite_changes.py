@@ -28,7 +28,13 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .suite_plan import _LTSH_FUNC, _NAME_RE, _RUN_TEST, _SUBTEST_RE
+from .suite_plan import (
+    _LTSH_FUNC,
+    _NAME_RE,
+    _RUN_TEST,
+    _SUBTEST_RE,
+    list_subtests,
+)
 
 TESTS = "lustre/tests/"
 _DEF = re.compile(
@@ -150,9 +156,16 @@ def _significant(lines: list[str]) -> Counter[str]:
 
 
 def compare_script(
-    ch: Changes, suite: str, path: str, old: str, new: str
+    ch: Changes,
+    suite: str,
+    path: str,
+    old: str,
+    new: str,
+    fragments: dict[str, str] | None = None,
+    listed: list[str] | None = None,
 ) -> None:
     """A suite script's change: its subtests and helpers."""
+
     old_f, old_top = functions(old)
     new_f, new_top = functions(new)
     subtests = set(_run_tests(new_top))
@@ -164,6 +177,9 @@ def compare_script(
             ch.want(suite, n[5:], f"test_{n[5:]} {what} in {path}")
         elif what == "changed":
             users = _uses(new_f, n, subtests)
+            if fragments and listed:
+                touched = set(users) | set(_uses(fragments, n, set(listed)))
+                users = [test for test in listed if test in touched]
             ch.helpers.append(
                 {"file": path, "name": n, "change": what, "users": users}
             )
@@ -342,12 +358,28 @@ def between(tree: Path, old: str, new: str | None = None) -> Changes:
         old_text = read(base, path)
         new_text = read(head if new else None, path)
         m = _SCRIPT.match(path)
+        fragments = (
+            sorted((tree / TESTS / f"{m[1]}.d").glob("*.ltsh")) if m else []
+        )
         if m and (
-            _run_tests(new_text.splitlines())
+            fragments
+            or _run_tests(new_text.splitlines())
             or _run_tests(old_text.splitlines())
         ):
+            bodies = {}
+            for fragment in fragments:
+                text = read(
+                    head if new else None, str(fragment.relative_to(tree))
+                )
+                bodies.update(functions(text)[0])
             compare_script(
-                ch, m.group(1), path[len(TESTS) :], old_text, new_text
+                ch,
+                m[1],
+                path[len(TESTS) :],
+                old_text,
+                new_text,
+                bodies,
+                list_subtests(tree, m[1]) if fragments else None,
             )
         elif path.endswith(".sh") or path.endswith(".bash"):
             compare_library(ch, path[len(TESTS) :], old_text, new_text)
