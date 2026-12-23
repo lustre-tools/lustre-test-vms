@@ -95,8 +95,8 @@ These skip for a good reason on this configuration.
 
 None of these is being added to reviews, but each runs by its name alone:
 `suite queue racer parallel-scale`. The machine and the settings a suite
-needs are in `suite_shape.SUITE_SHAPE` and `SUITE_ENV`. All were run on
-2.17.90, rocky9, in December 2026.
+needs are in `suite_shape.SUITE_SHAPE` and `SUITE_ENV`. The results are
+from 2.17.90, rocky9, in December 2026.
 
 These pass, apart from the subtests named:
 
@@ -116,6 +116,17 @@ These pass, apart from the subtests named:
 | sanity-selinux | a server and a client with SELinux | 5 | 4 needs another SELinux policy |
 | parallel-scale | cluster | 67 | parallel_grouplock is excluded, LU-9429 |
 | parallel-scale-nfsv3, -nfsv4 | cluster | 7 each | compilebench, connectathon (v3), racer_on_nfs are excluded |
+| recovery-mds-scale | cluster, 2 MDS pairs, 3 clients | 8 of the default 30 | |
+
+These start, but have not been seen to finish:
+
+- recovery-oss-scale, recovery-random-scale and recovery-double-scale have
+  the same setup as recovery-mds-scale, and have not been run.
+- parallel-scale-cifs needs an image with Samba. It mounts the clients
+  over SMB and runs compilebench, which took over 13 minutes on a busy
+  host when it was stopped. dbench, fsx and iozone have not been run.
+- dne_sanity runs two copies of sanity at once. In 1792 MB it ran out of
+  memory in 51f; it now gets 3072 MB, and has not been run with that.
 
 These cannot pass without a change to Lustre's tests:
 
