@@ -2532,7 +2532,7 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
 queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
-server VMs, or aarch64 Rocky 9/10 ones under HVF on macOS, off by
+server VMs, or aarch64 Rocky 9/10 ones on arm64 Linux or macOS, off by
 default) skips guest time while every vCPU is
 idle and nothing is in flight, so sleeps and recovery windows cost
 little wall time while the guest sees them pass in full.  The guest
@@ -2667,8 +2667,9 @@ pending jobs. Timewarp jobs fork as well: the template is mounted in
 ordinary time and each worker loads its own clock module. The create
 options in the template key keep timewarp and ordinary templates apart.
 
-A Linux host forks x86_64 guests and an Apple silicon Mac aarch64 ones
-(`suite_fork.host_arch`), for clusters as for single VMs. On macOS:
+A host forks guests of its own arch (`suite_fork.host_arch`): x86_64 or
+aarch64 under KVM on Linux, aarch64 on an Apple silicon Mac, for
+clusters as for single VMs. On macOS:
 
 - HVF maps the template's RAM file copy-on-write, so ltvm's QEMU needs
   no patch for it and `host_problem` checks only that a machine starts.

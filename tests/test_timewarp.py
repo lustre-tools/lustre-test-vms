@@ -45,6 +45,7 @@ guest_side = pytest.mark.skipif(sys.platform != "linux", reason="/proc")
 
 def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
     parser = ltvm.build_parser()
     for command in (
         ["create", "vm"],
@@ -254,6 +255,17 @@ def test_platform(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
     timewarp.check_platform(target, "x86_64")
     with pytest.raises(RuntimeError, match="x86_64"):
         timewarp.check_platform(target, "aarch64")
+
+
+def test_arm64_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
+    timewarp.check_platform("rocky10", "aarch64")
+    for target, arch in (("rocky9", "x86_64"), ("rocky8", "aarch64")):
+        with pytest.raises(RuntimeError, match="Rocky 9/10 one"):
+            timewarp.check_platform(target, arch)
+    assert timewarp.tickless_args("foo") == "foo nohz=on"
 
 
 def test_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -106,6 +106,7 @@ def test_host_probes_features(
         b"QEMU_TEMPLATE_ANON_RECLAIM\0" if patched else b"ltvm-11.2.0-1"
     )
     arches = []
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(suite_fork, "is_macos", lambda: macos)
     monkeypatch.setattr(
         suite_fork,
@@ -134,6 +135,31 @@ def test_host_probes_features(
         accel == "hvf" if macos else patched and accel == "kvm"
     )
     assert set(arches) <= {"aarch64" if macos else "x86_64"}
+
+
+def test_arm64_linux_forks_its_own_guests(tmp_path, monkeypatch):
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.delenv("LTVM_FORCE_TCG", raising=False)
+    qemu = tmp_path / "qemu"
+    qemu.write_bytes(b"QEMU_TEMPLATE_ANON_RECLAIM\0")
+    monkeypatch.setattr(
+        suite_fork,
+        "qemu_binary_for_arch",
+        lambda arch: str(qemu) if arch == "aarch64" else pytest.fail(arch),
+    )
+    probed = []
+    monkeypatch.setattr(suite_fork, "_probe", lambda *a: probed.append(a))
+    assert _probe_host() is None
+    assert probed == [(str(qemu), "aarch64", "KVM")]
+    cfg = {"target": "rocky9"}
+    spec = suite_shape.single_default(cfg)
+    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "aarch64")
+    assert suite_fork.job_problem(cfg, spec, job) is None
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
+    assert suite_fork.job_problem(cfg, spec, job) == "guest architecture"
 
 
 def test_a_mac_forks_its_own_guests_without_shared_memory(monkeypatch):
@@ -187,12 +213,11 @@ def test_a_mac_clones_disks_and_names_its_cpu(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("system", "machine", "target"),
     [
+        ("Darwin", "x86_64", None),
         ("Darwin", "x86_64", "rocky9"),
-        ("Linux", "aarch64", None),
-        ("Linux", "aarch64", "rocky9"),
     ],
 )
-def test_intel_mac_and_arm64_linux_queues_use_ordinary_vms(
+def test_intel_mac_queues_use_ordinary_vms(
     tmp_path, monkeypatch, system, machine, target
 ):
     scripts = tmp_path / "lustre" / "tests"
@@ -514,6 +539,7 @@ def test_a_whpx_vm_with_a_forks_record_does_not_start(
     assert vm.fork_mb == budget
 
 
+@pytest.mark.usefixtures("x86_host")
 def test_timewarp_jobs_can_fork_but_snapshots_cannot(monkeypatch):
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}

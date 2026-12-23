@@ -4145,7 +4145,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip idle guest time during tests (single x86_64 Rocky 8/9/10, "
         "Debian 13, mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky "
-        "9/10 ones on an Apple silicon Mac; requires the "
+        "9/10 ones on arm64 Linux or a Mac; requires the "
         "kernel build tree and build container)",
     )
     srp.add_argument(
@@ -4723,7 +4723,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip idle guest time on single x86_64 Rocky 8/9/10, Debian 13, "
         "mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky 9/10 ones on "
-        "an Apple silicon Mac (requires the kernel build tree "
+        "arm64 Linux or a Mac (requires the kernel build tree "
         "and build container). "
         "Other jobs run in ordinary time",
     )

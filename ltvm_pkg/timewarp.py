@@ -30,7 +30,9 @@ def tickless_args(args: str) -> str:
             r"[+-]?(?:0[xX])?0+", value
         ):
             raise ValueError(f"--timewarp conflicts with --kernel-args {word}")
-    for required in ("nohz=on", *(() if is_macos() else ("ibt=off",))):
+    # A time warp guest has the host's arch, and only x86_64 has IBT.
+    arm = is_macos() or platform.machine() == "aarch64"
+    for required in ("nohz=on", *(() if arm else ("ibt=off",))):
         key = required.split("=")[0] + "="
         modes = [arg for arg in args.split() if arg.startswith(key)]
         if modes and modes[-1] != required:
@@ -50,7 +52,7 @@ X86_TARGETS = (
     "mainline",
     "ubuntu2604-server",
 )
-# Those run under HVF on Apple silicon.
+# aarch64 guests, under KVM or on an Apple silicon Mac under HVF.
 ARM_TARGETS = ("rocky9", "rocky10")
 
 
@@ -61,15 +63,17 @@ def check_platform(target: str, arch: str) -> None:
                 "--timewarp on macOS requires an aarch64 Rocky 9/10 guest "
                 "on Apple silicon"
             )
-    elif (
-        target not in X86_TARGETS
-        or arch != "x86_64"
-        or platform.machine() != "x86_64"
+        return
+    targets = {"x86_64": X86_TARGETS, "aarch64": ARM_TARGETS}
+    if (
+        target not in targets.get(arch, ())
+        or platform.machine() != arch
         or platform.system() != "Linux"
     ):
         raise RuntimeError(
             "--timewarp requires an x86_64 Rocky 8/9/10, Debian 13, "
-            "mainline or Ubuntu 26.04 server KVM guest"
+            "mainline or Ubuntu 26.04 server KVM guest, or an aarch64 "
+            "Rocky 9/10 one"
         )
 
 

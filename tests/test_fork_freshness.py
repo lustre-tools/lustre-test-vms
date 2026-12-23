@@ -504,3 +504,20 @@ def test_the_staging_identity_covers_every_entry(tmp_path: Path) -> None:
         assert ident() == ident()
         assert ident() not in seen[-1:]
         seen.append(ident())
+
+
+def test_an_arm64_linux_host_names_its_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text(
+        "processor\t: 0\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd\n"
+        "CPU implementer\t: 0x41\nCPU part\t: 0xd4f\n\nprocessor\t: 1\n"
+    )
+    monkeypatch.setattr(vm_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(vm_fork, "CPUINFO", cpuinfo)
+    assert vm_fork._cpu_id() == {
+        "Features": "fp asimd",
+        "CPU implementer": "0x41",
+        "CPU part": "0xd4f",
+    }

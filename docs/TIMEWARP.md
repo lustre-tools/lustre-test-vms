@@ -11,8 +11,8 @@ on idle entry, block I/O, network traffic and time reads.
 
 Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
 or Ubuntu 26.04 server guest under Linux KVM or WHPX, or an aarch64
-Rocky 9 or 10 guest on an Apple silicon Mac
-([macOS](#macos-on-apple-silicon)). Under WHPX,
+Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac
+([arm64 hosts](#arm64-hosts)). Under WHPX,
 mainline and Ubuntu 26.04 server need a kernel built with the Hyper-V
 drivers `targets.yaml` now enables. The measurements below are
 from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
@@ -59,10 +59,11 @@ NVMe PI and shared data disks require ordinary time. `suite run
 clients, external targets, or workloads that rely on time passing at
 the same rate as on the host.
 
-## macOS on Apple silicon
+## arm64 hosts
 
-The commands are the same on a Mac. The guest is an aarch64 Rocky 9 or
-Rocky 10 VM under HVF, single VMs only. These parts differ from x86_64:
+The commands are the same on an arm64 Linux host and on an Apple
+silicon Mac. The guest is an aarch64 Rocky 9 or Rocky 10 VM, under KVM
+or HVF, single VMs only. These parts differ from x86_64:
 
 * The base clock is `arch_sys_counter` and the timer is the architected
   one, `arch_sys_timer`. There is no kvm-clock to switch to.
@@ -71,17 +72,17 @@ Rocky 10 VM under HVF, single VMs only. These parts differ from x86_64:
   instead, which runs the same timer handler. The module does not load
   on a kernel without that function.
 * `ibt=off` is an x86 option, so create sets only `nohz=on`.
-* The guest has no host halt polling to turn off.
+* The module has no host halt polling to turn off from the guest.
 * An IPI sets a CPU's pending work flag when it is sent, and again on
   entry if the CPU was halted. The flag clears before the interrupt that
   ended the idle is handled, so the checks of the work queues matter
   more. Stale CPUs are woken with the timer broadcast IPI too.
-* The module is built in the podman machine, which ltvm starts for the
-  build and stops once no ltvm has used it for a while. A queue that
-  built the module counts as using it until the queue ends.
 
-macOS slows down or sleeps when it overheats. Do not run VMs on a
-laptop with its lid closed: the wall times then mean nothing.
+On a Mac the module is built in the podman machine, which ltvm starts
+for the build and stops once no ltvm has used it for a while. A queue
+that built the module counts as using it until the queue ends. macOS
+slows down or sleeps when it overheats. Do not run VMs on a laptop with
+its lid closed: the wall times then mean nothing.
 
 ## Build and lifetime
 
@@ -100,7 +101,7 @@ per-CPU timer it can use. Under KVM these are kvm-clock and the local
 APIC timer. If a KVM guest booted on the TSC (`[host] clock`), the
 supervisor switches it to kvm-clock for the run and leaves it there.
 Under WHPX the guest uses the Hyper-V reference TSC page and synthetic
-timer, and on a Mac the architected counter and timer. The supervisor checks `/proc/timer_list` for high resolution
+timer, and on arm64 the architected counter and timer. The supervisor checks `/proc/timer_list` for high resolution
 timers using `hrtimer_interrupt` in one-shot mode on every online CPU.
 It refuses active broadcast timers. Use a VM whose idle states leave
 the local timer running, as on the published microVMs. The module rejects
@@ -407,7 +408,7 @@ code.
 ## Memory snapshots
 
 For reuse between jobs, take the post-mount snapshot with no suite
-running, the base clock selected and host ssh connections closed. Restore it
+running, kvm-clock selected and host ssh connections closed. Restore it
 before launching the next job. The guest resumes at snapshot time.
 Its wall clock lags the host by the age of the snapshot. Do not step
 the guest clock forward to compensate. A host comparing readings before
@@ -423,8 +424,8 @@ An abandoned timeline's counters do not belong to the restored job.
 
 A restore can also undo an acknowledged clock stop. The restored job
 can jump until the queue reconnects and reissues the saved stop. The
-lease runs on the base clock, so under KVM it does not age while the VM
-is paused. The queue requires a fresh acknowledgement from the restored
+lease runs on guest kvm-clock, so it does not age while the VM is
+paused. The queue requires a fresh acknowledgement from the restored
 run directory.
 
 Each timewarp launch checks actual guest state. It resets an ownerless

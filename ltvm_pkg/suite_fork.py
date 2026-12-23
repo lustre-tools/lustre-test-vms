@@ -6,6 +6,7 @@ import itertools
 import json
 import mmap
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -93,7 +94,9 @@ def split_switch_opts(opts: list[str]) -> tuple[list[str], list[str]]:
 
 def host_arch() -> str:
     """The architecture of the guests this host can fork."""
-    return "aarch64" if is_macos() else "x86_64"
+    if is_macos() or platform.machine() in ("aarch64", "arm64"):
+        return "aarch64"
+    return "x86_64"
 
 
 def host_problem() -> str | None:

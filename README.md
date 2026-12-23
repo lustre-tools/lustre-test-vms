@@ -996,6 +996,8 @@ writes, an isolated network and fresh SSH host keys. Memory admission
 uses the template's measured working set for the first launch, then
 uses the measured memory of that worker with room for growth.
 
+A Linux host forks guests of its own architecture, x86_64 or aarch64.
+
 On an Apple silicon Mac aarch64 targets fork too, with ltvm's QEMU. Each
 fork counts at its whole `--mem` there: macOS does not merge equal
 memory, and a guest running tests soon writes to nearly all of its own.
@@ -1188,7 +1190,7 @@ to rerun.
 `ltvm suite run co1-clock recovery-small --timewarp --wait` skips
 idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
 Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
-on an aarch64 Rocky 9 or 10 guest on an Apple silicon Mac.
+on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac.
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.

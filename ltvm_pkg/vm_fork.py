@@ -236,6 +236,13 @@ _CPU_FIELDS = {
     "stepping",
     "microcode",
     "flags",
+    # arm64's names
+    "CPU implementer",
+    "CPU architecture",
+    "CPU variant",
+    "CPU part",
+    "CPU revision",
+    "Features",
 }
 
 
