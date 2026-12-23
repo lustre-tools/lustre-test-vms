@@ -104,7 +104,14 @@ class QueueHeaders:
             result = ltsh_placement.choose(
                 spec, test, self.inventory, needs, self.original[spec.tag]
             )
-        except (suite_shape.ShapeError, suite_plan.PlanError) as exc:
+        except suite_shape.ShapeError as exc:
+            # No machine here fits, so Lustre's own check says why it skips.
+            self.diagnostics["cannot fit .ltsh requirements"].setdefault(
+                f"{spec.tag} {test}", []
+            ).append(str(exc))
+            self.placed[key] = spec.shape or self.original[spec.tag]
+            return False
+        except suite_plan.PlanError as exc:
             return self.exclude(spec, test, str(exc))
         predictions = {}
         for finding in result.findings:

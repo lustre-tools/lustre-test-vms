@@ -36,6 +36,7 @@ def _plan(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     header: str = HEADER,
+    *options: str,
 ) -> tuple[dict[str, Any], str]:
     tree = _tree(
         tmp_path,
@@ -45,7 +46,9 @@ def _plan(
         },
     )
     argv = ["suite", "queue", "fixture", "--lustre-tree", str(tree)]
-    args = ltvm.build_parser().parse_args([*argv, "--dry-run", "--json"])
+    args = ltvm.build_parser().parse_args(
+        [*argv, *options, "--dry-run", "--json"]
+    )
     assert sq.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     return json.loads(out), err
@@ -77,7 +80,7 @@ def test_without_shared_keys_they_stay_and_are_named(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(sq, "ssk_shape_problem", lambda *_: "no keys here")
-    plan, err = _plan(tmp_path, capsys)
+    plan, err = _plan(tmp_path, capsys, HEADER, "-v")
     assert set(_by_test(plan).values()) == {"single"}
     assert "2 shared key subtests will skip, no keys here" in err
     assert "fixture 2" in err and "fixture 3" in err
@@ -91,7 +94,7 @@ def test_other_security_gets_no_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(sq, "ssk_shape_problem", lambda *_: None)
-    plan, err = _plan(tmp_path, capsys, HEADER.replace("[ssk]", security))
+    plan, err = _plan(tmp_path, capsys, HEADER.replace("[ssk]", security), "-v")
     assert _by_test(plan)["2"] == "single"
     assert ("krb5 needs a cluster with a KDC" in err) == (security == "krb5")
 
