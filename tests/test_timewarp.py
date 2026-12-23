@@ -2951,6 +2951,7 @@ def test_guard_trips_on_a_silent_stall(
         "longest_phase": "sanity test 1",
         "longest_phase_ns": 100 * S,
         "tripped": {"phase": "sanity test 1", "skipped_ns": 100 * S},
+        "tests": {"sanity test 1": 100 * S},
     }
 
 
@@ -3002,7 +3003,23 @@ def test_guard_resets_on_progress(tmp_path: Path, module: FakeModule) -> None:
     assert g.phase == "after recovery-small"
     assert g.record()["longest_phase_ns"] == 99 * S
     assert g.record()["longest_phase"] == "setup"
+    assert g.record()["tests"] == {
+        "recovery-small test 10a": 198 * S,
+        "recovery-small test 10b": 198 * S,
+    }
     assert g.tripped is None
+
+
+def test_guard_charges_the_last_phase_when_the_run_ends(
+    tmp_path: Path, module: FakeModule
+) -> None:
+    g = guest.Guard(tmp_path, 100)
+    g.arm()
+    _write(tmp_path / "out", "== sanity test 1: one ==== 1\n")
+    module.skip(5 * S)
+    assert not g.check()
+    module.skip(7 * S)
+    assert g.record()["tests"] == {"sanity test 1": 7 * S}
 
 
 def test_guard_without_budget(tmp_path: Path, module: FakeModule) -> None:

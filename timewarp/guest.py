@@ -294,6 +294,8 @@ class Guard:
         self.phase = "setup"
         self.longest_ns = 0
         self.longest_phase = ""
+        self.test = ""
+        self.tests: dict[str, int] = {}
         self.tripped: dict[str, Any] | None = None
         with suppress(OSError):
             self.offset = self.out.stat().st_size
@@ -312,6 +314,12 @@ class Guard:
             self.longest_ns = used
             self.longest_phase = self.phase
 
+    def charge(self, used: int) -> None:
+        """Close the current phase.  Its skips go to the subtest it is or
+        follows; those of setup and cleanup are in no subtest."""
+        if self.test:
+            self.tests[self.test] = self.tests.get(self.test, 0) + used
+
     def lines(self) -> list[str]:
         try:
             with self.out.open("rb") as f:
@@ -328,33 +336,43 @@ class Guard:
         if not self.budget_ns or self.tripped:
             return bool(self.tripped)
         progress = None
+        test = self.test
         for line in self.lines():
             for pattern, name in PROGRESS:
                 match = pattern.match(line.rstrip())
                 if match:
                     progress = name(match)
+                    if not progress.startswith("after test "):
+                        test = progress if " test " in progress else ""
                     break
         if progress:
-            self.note(self.used_ns())
+            used = self.used_ns()
+            self.note(used)
+            self.charge(used)
             self.phase = progress
+            self.test = test
             self.arm()
             return False
         used = self.used_ns()
         self.note(used)
         if used < self.budget_ns:
             return False
+        self.charge(used)
         self.tripped = {"phase": self.phase, "skipped_ns": used}
         return True
 
     def record(self) -> dict[str, Any]:
         if self.budget_ns and not self.tripped:
             with suppress(OSError, ValueError):
-                self.note(self.used_ns())
+                used = self.used_ns()
+                self.note(used)
+                self.charge(used)
         return {
             "budget_ns": self.budget_ns,
             "longest_phase": self.longest_phase,
             "longest_phase_ns": self.longest_ns,
             "tripped": self.tripped,
+            "tests": self.tests,
         }
 
 

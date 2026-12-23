@@ -181,6 +181,15 @@ its `skipped_ns`. Use `longest_phase_ns` from passing runs to judge a
 budget. The longest passing subtest seen so far skipped 949 guest
 seconds.
 
+`guard.tests` holds the nanoseconds skipped in each subtest, keyed
+`SUITE test N`, up to the next subtest's banner. A subtest's host time
+is its duration in `results.yml`, which is guest time, less this. The
+supervisor reads the output every half second, so the split between two
+neighbouring subtests is that exact, and one shorter than that can be
+counted with the subtest before it. It is empty with `--timewarp-budget
+0`. A queue keeps it in the job's `timewarp.json` only, not in
+`queue.json`.
+
 ## Stopping a run
 
 The guest owns cleanup even for a detached run or a failed test.
