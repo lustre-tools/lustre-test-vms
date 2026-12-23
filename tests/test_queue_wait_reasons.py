@@ -201,6 +201,22 @@ class TestStatus:
         (h,) = st["held"]
         assert (h["reason"], h["label"]) == ("create", "making the VM")
 
+    def test_a_queue_short_of_room_says_of_what(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        state = _state({"booted": 950.0, "waiting": None})
+        state["short"] = {
+            "reasons": {"disk": "9.0G wanted on /d"},
+            "since": 700.0,
+            "logged": True,
+        }
+        st = sq.queue_status(tmp_path, state, t=1000.0)
+        assert st["short"]["held_s"] == 300
+        sq.print_status(st)
+        out = capsys.readouterr().out
+        assert "no room for another machine for 5m00s" in out
+        assert "disk space: 9.0G wanted on /d" in out
+
     def test_a_booted_machine_is_not_held(self, tmp_path: Path) -> None:
         st = sq.queue_status(
             tmp_path, _state({"booted": 950.0, "waiting": None}), t=1000.0

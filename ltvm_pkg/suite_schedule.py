@@ -112,33 +112,44 @@ class Host:
         return Demand(kind, charge, cores, vcpus, disk, spreads, pooled)
 
     def fits(self, demands: Iterable[Demand]) -> bool:
+        return not self.lacks(demands)
+
+    def lacks(self, demands: Iterable[Demand]) -> dict[str, str]:
+        """What the host is short of for *demands*: a reason (as in
+        suite_queue.WAIT_LABELS, or "limit") and its numbers."""
         items = list(demands)
+        out: dict[str, str] = {}
         kinds = Counter(d.kind for d in items)
-        if any(kinds[kind] > n for kind, n in self.caps.items()):
-            return False
+        for kind, n in self.caps.items():
+            if kinds[kind] > n:
+                out["limit"] = f"{kinds[kind]} {kind} machines, limit {n}"
         mem = sum(d.mem for d in items)
         if self.pool is not None and self.packing is not None:
             mem += mem_pool.margin(
                 (spread for d in items for spread in d.spreads), self.packing
             )
-        return (
-            mem <= self.mem
-            and sum(d.cpu for d in items) <= self.cpu
-            and sum(d.vcpus for d in items) <= self.vcpus
-            and all(
-                sum(d.disk.get(path, 0) for d in items)
-                + disk_floor.pooled_growth(
-                    (
-                        d.disk_claims[path]
-                        for d in items
-                        if path in d.disk_claims
-                    ),
-                    self.disk_k,
-                )
-                <= room
-                for path, room in self.disk.items()
+        if mem > self.mem:
+            out["memory"] = f"{mem} MiB wanted, {self.mem} for this queue"
+        cpu = sum(d.cpu for d in items)
+        vcpus = sum(d.vcpus for d in items)
+        if cpu > self.cpu:
+            out["cpu"] = f"{cpu:.1f} CPUs wanted, {self.cpu:.1f} for this queue"
+        elif vcpus > self.vcpus:
+            out["cpu"] = f"{vcpus} vCPUs wanted, {self.vcpus} for this queue"
+        for path, room in self.disk.items():
+            grow = sum(
+                d.disk.get(path, 0) for d in items
+            ) + disk_floor.pooled_growth(
+                (d.disk_claims[path] for d in items if path in d.disk_claims),
+                self.disk_k,
             )
-        )
+            if grow > room:
+                out["disk"] = (
+                    f"{disk_floor.fmt(grow)} wanted on {path}, "
+                    f"{disk_floor.fmt(room)} for this queue after the floor "
+                    f"and other machines' growth"
+                )
+        return out
 
 
 def host(

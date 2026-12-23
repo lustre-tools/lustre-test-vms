@@ -1183,7 +1183,8 @@ filesystem holding the VM disks keeps `--disk-floor` (default 15G) free
 after the machines have grown, waits otherwise (`ltvm create` refuses,
 or waits under `--wait`, by the same floor for the VM it makes), and resumes its own
 guests QEMU paused on a full disk (io-error) once there is room;
-`--status` shows the free space and any such guests.
+`--status` shows the free space, any such guests, and what the queue is
+short of when it makes no more machines.
 
 ```bash
 ltvm suite queue --status DIR --json   # jobs, work left, finish estimate

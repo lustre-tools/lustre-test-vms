@@ -164,7 +164,10 @@ WAIT_LABELS = {
     "inputs": "the template check",
     "create": "making the VM",
     "unknown": "not broken down",
+    "limit": "the machine limit",
 }
+# How long the scheduler finds no disk for a machine before it says so.
+SHORT_LOG_SECONDS = 60.0
 
 
 def wait_label(reason: str) -> str:
@@ -1347,6 +1350,7 @@ class Queue:
             and any(self.fork_group(job) for job in self.jobs())
         )
         self.capacity: suite_schedule.Host | None = None
+        self.short: dict[str, str] = {}
         self.resource_jobs: dict[
             tuple[str, str, str],
             tuple[disk_reserve.Machine, dict[str, resource_estimate.Estimate]],
@@ -4406,9 +4410,43 @@ class Queue:
             and self.max_of(self.kind_of(job_shape(j))) > 0
             and not self.over_limit(self.kind_of(job_shape(j)))
         ]
-        return suite_schedule.choose(
+        chosen = suite_schedule.choose(
             pending, active, self.capacity, reusable=usable
         )
+        if vm is None:
+            self.short = {}
+            if chosen is None and pending:
+                head = max(pending, key=lambda j: float(j.entry["est"]))
+                self.short = self.capacity.lacks(
+                    [*(a.demand for a in active), head.demand]
+                )
+        return chosen
+
+    def note_short(self) -> None:
+        """Record what keeps the next machine from being made, for
+        --status.  A lack of disk is logged too, once it has lasted: the
+        queue may then sit with few machines, or none."""
+        was = self.state.get("short")
+        if not self.short:
+            if was:
+                self.state["short"] = None
+                self.save()
+            return
+        if was and was["reasons"].keys() == self.short.keys():
+            since, logged = was["since"], was["logged"]
+        else:
+            since, logged = now(), False
+        if (
+            "disk" in self.short
+            and not logged
+            and now() - since >= SHORT_LOG_SECONDS
+        ):
+            self.log(f"no room for another machine: {self.short['disk']}")
+            logged = True
+        entry = {"reasons": self.short, "since": since, "logged": logged}
+        if entry != was:
+            self.state["short"] = entry
+            self.save()
 
     def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
         job["state"] = "assigned"
@@ -4486,6 +4524,7 @@ class Queue:
                         continue
                     self.reserve_job(vm, selected.entry)
                     self.spawn(kind, idx, None)
+                self.note_short()
                 self.threads = [t for t in self.threads if t.is_alive()]
                 if not self.threads:
                     pending = Counter(
@@ -9483,6 +9522,15 @@ def queue_status(
         },
         "pending_set": pending_control(qdir) if alive else None,
         "held": held,
+        "short": (
+            {
+                "reasons": short["reasons"],
+                "since": short["since"],
+                "held_s": round(t - float(short["since"])),
+            }
+            if alive and (short := state.get("short"))
+            else None
+        ),
         "disk": disk_status(cfg, state),
     }
     if target and started and alive:
@@ -9551,6 +9599,10 @@ def print_status(st: dict[str, Any]) -> None:
             f"  {h['machine']} held {_fmt(h['held_s'])} for {h['label']}"
             + (", not yet booted" if h["reason"] == "create" else "")
         )
+    if short := st.get("short"):
+        print(f"  no room for another machine for {_fmt(short['held_s'])}:")
+        for reason, detail in short["reasons"].items():
+            print(f"    {wait_label(reason)}: {detail}")
     lim = st.get("limits") or {}
     if lim:
         single = lim["max_vms"] if lim["max_vms"] is not None else "uncapped"

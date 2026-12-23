@@ -679,6 +679,36 @@ class TestWorkers:
             selected = q.select_job()
             assert selected is not None and selected.entry is head
 
+    def test_a_queue_with_no_disk_for_another_machine_says_so(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        running, waiting = _job("a", ["1"], 60), _job("b", ["1"], 60)
+        q = _queue(
+            tmp_path, [running, waiting], FakeOps({}), resource_target=85
+        )
+        q.capacity = sq.suite_schedule.Host(64000, 64, 64, {"/d": -1}, {})
+        q.vm_record("tt-q1", 1)
+        q.reserve_job("tt-q1", running)
+        t = 1000.0
+        monkeypatch.setattr(sq, "now", lambda: t)
+        log = tmp_path / sq.LOG
+
+        def look() -> str:
+            assert q.select_job() is None
+            q.note_short()
+            return log.read_text() if log.exists() else ""
+
+        assert "no room" not in look()
+        t += sq.SHORT_LOG_SECONDS
+        look()
+        assert look().count("no room for another machine: ") == 1
+        assert q.state["short"]["since"] == 1000.0
+        assert list(q.state["short"]["reasons"]) == ["disk"]
+        q.capacity = sq.suite_schedule.Host(64000, 64, 64, {}, {})
+        assert q.select_job() is not None
+        q.note_short()
+        assert q.state["short"] is None
+
     @pytest.mark.parametrize("state", ["done", "failed"])
     def test_launch_leaves_terminal_job_untouched(
         self, tmp_path: Path, state: str

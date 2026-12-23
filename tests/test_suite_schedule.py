@@ -180,3 +180,16 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
 
     assert cap.mem == int((16384 + 3 * 1024 - 4096) * 0.85)
     assert cap.demand("single", 1, 2048, 4, False, None).mem == 1024
+
+
+def test_what_the_host_lacks_is_named() -> None:
+    host = sched.Host(10, 2, 8, {"/d": 5}, {"cluster": 1})
+    one = sched.Demand("cluster", 6, 1, 4, {"/d": 3})
+    assert host.lacks([one]) == {}
+    assert set(host.lacks([one, one])) == {"limit", "memory", "disk"}
+    assert set(host.lacks([one, one, one])) == {
+        "limit",
+        "memory",
+        "cpu",
+        "disk",
+    }

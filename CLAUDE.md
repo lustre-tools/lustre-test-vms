@@ -2913,7 +2913,9 @@ return their room. A worker waiting to create can retire when above its
 machine cap.
 With no runner, `--set` writes queue.json itself under the runner lock,
 for `--resume`, which still takes `--max-vms` too.  `--status` shows
-`limits` and `pending_set` (asked, not yet taken).
+`limits` and `pending_set` (asked, not yet taken), and `short`: what
+the scheduler lacks for the next machine and since when.  A lack of disk
+also goes to the log once it has lasted a minute.
 
 **Free disk: the floor** ([ltvm_pkg/disk_floor.py](ltvm_pkg/disk_floor.py),
 `DiskWatch`; `ltvm create`'s own check is under VM Management).  On 2026-12-17 a queue at `--max-vms 36` filled Sookie's
