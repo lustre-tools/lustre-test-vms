@@ -217,7 +217,11 @@ def _holds(key: str, need: object, machine: Machine) -> bool | None:
 
 
 def evaluate(
-    header: Header, machine: Machine, *, parallel: bool = False
+    header: Header,
+    machine: Machine,
+    *,
+    parallel: bool = False,
+    actual: bool = False,
 ) -> list[Finding]:
     """Static checks and the start-time checks for which facts are known."""
     if header.errors:
@@ -252,17 +256,19 @@ def evaluate(
             )
             continue
         holds = _holds(key, need, machine)
+        if holds is False and key == "tools" and not actual:
+            holds = None
         if holds is False:
             status = "skip_env" if key == "tools" else "skip"
             why = header.values.get("requires.reason")
-            actual = (
+            available = (
                 machine.values.get(key)
                 if key not in COUNTS
                 else machine.counts.get(COUNTS[key])
             )
             detail = (
-                f" (has {actual})"
-                if actual is not None and key not in VERSIONS
+                f" (has {available})"
+                if available is not None and key not in VERSIONS
                 else ""
             )
             if key == "tools" and machine.tools is not None:

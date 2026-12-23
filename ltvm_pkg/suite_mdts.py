@@ -117,12 +117,21 @@ def _mdt_needs(tree: str, suite: str) -> dict[str, int]:
         inner = wrapped_suite(root, suite)
         if inner and inner != suite:
             return _mdt_needs(tree, inner)
+    fragments: dict[Path, dict[str, int]] = {}
     for name, header in headers.items():
-        if header.errors or "requires.mdtcount" not in header.values:
+        if header.errors:
             continue
-        out.pop(name, None)
-        if (need := _minimum(header.values["requires.mdtcount"])) is not None:
-            out[name] = need
+        if value := header.values.get("requires.mdtcount"):
+            out.pop(name, None)
+            if (need := _minimum(value)) is not None:
+                out[name] = need
+        else:
+            if header.path not in fragments:
+                fragments[header.path] = script_needs(
+                    header.path.read_text(errors="replace")
+                )
+            if need := fragments[header.path].get(name):
+                out[name] = need
     return out
 
 

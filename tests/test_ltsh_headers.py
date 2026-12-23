@@ -103,9 +103,13 @@ def _machine() -> checks.Machine:
 
 
 def _result(
-    header: ltsh_header.Header, machine: checks.Machine, parallel: bool = False
+    header: ltsh_header.Header,
+    machine: checks.Machine,
+    parallel: bool = False,
+    *,
+    actual: bool = False,
 ) -> str:
-    for f in checks.evaluate(header, machine, parallel=parallel):
+    for f in checks.evaluate(header, machine, parallel=parallel, actual=actual):
         if f.status in {"skip", "skip_env", "error", "pending"}:
             return f.status
     return "run"
@@ -124,7 +128,7 @@ def test_every_top_level_field(key: str, value: str) -> None:
     elif key == "always_except":
         assert _result(h, _machine()) == "skip"
     elif key == "fills":
-        assert not h.independent
+        assert h.words("fills") == ["ost"] and not h.hold_order
     elif key == "observes":
         assert h.observes == set()
 
@@ -141,7 +145,7 @@ def test_every_requires_field(key: str, values: tuple[str, str]) -> None:
             if index == 0 or key == "reason"
             else "error"
             if key == "devices"
-            else "skip_env"
+            else "run"
             if key == "tools"
             else "skip"
         )
@@ -410,5 +414,6 @@ def test_matches_real_shell(
     )
     actual = dict(line.split() for line in result.stdout.splitlines())
     assert actual == {
-        name: _result(h, m, parallel) for name, h in headers.items()
+        name: _result(h, m, parallel, actual=True)
+        for name, h in headers.items()
     }

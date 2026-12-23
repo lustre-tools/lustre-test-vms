@@ -27,8 +27,9 @@ The order is a sort by sha256 of "SEED:SUITE:NAME" (key), so it does
 not depend on which other subtests run with it: the same seed puts any
 two subtests of a suite in the same order in a whole run, a narrower
 `--only`, a queue job or its retry.  ltvm computes the same order on
-the host to plan, record and check it.  With file subtests, only
-contiguous runs declared independent can be shuffled.
+the host to plan, record and check it.  File subtests with
+fsck or a non-mounted boundary keep their place.  Explicit suite calls
+to ltsh_run_before replay each pending stretch as they happen.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import hashlib
 import json
 import secrets
 import shlex
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,11 +73,19 @@ LTVM_RO_MSGS=()
 LTVM_RO_TYPES=()
 eval "ltvm_ro_run_test () $(declare -f run_test | tail -n +2)"
 eval "ltvm_ro_complete_test () $(declare -f complete_test | tail -n +2)"
+if declare -F ltsh_run_before > /dev/null; then
+	eval "ltvm_ro_ltsh_before () $(declare -f ltsh_run_before | tail -n +2)"
+	ltsh_run_before() {
+		ltvm_ro_ltsh_before "$@"
+		ltvm_ro_replay
+	}
+fi
+[[ -z "$LTVM_RANDOM_LOG" ]] || : > "$LTVM_RANDOM_LOG"
 
 run_test() {
 	if [[ -z "$LTSH_RUNNING" && ${#LTSH_QUEUE[@]} -gt 0 ]] &&
-		declare -F ltsh_run_before > /dev/null; then
-		ltsh_run_before "$1"
+		declare -F ltvm_ro_ltsh_before > /dev/null; then
+		ltvm_ro_ltsh_before "$1"
 	fi
 	LTVM_RO_NAMES+=("$1")
 	LTVM_RO_MSGS+=("$2")
@@ -90,13 +99,10 @@ ltvm_ro_rows() {
 	for ((i = 0; i < ${#LTVM_RO_NAMES[@]}; i++)); do
 		test=${LTVM_RO_NAMES[i]}
 		if (( ${#LTSH_QUEUE[@]} )) &&
-			[[ " ${LTSH_META[$test:keys]} " != *" modifies "* ||
-				" ${LTSH_META[$test:keys]} " != *" observes "* ||
-				-n "${LTSH_META[$test:modifies]// }" ||
-				-n "${LTSH_META[$test:observes]// }" ||
-				-n "${LTSH_META[$test:invalid]}" ||
-				-n "${LTSH_META[$test:fills]}" ||
-				-n "${LTSH_META[$test:fsck]}" ]]; then
+			[[ -n "${LTSH_META[$test:file]}" &&
+			( -n "${LTSH_META[$test:fsck]}" ||
+				"${LTSH_META[$test:start]:-mounted}" != mounted ||
+				"${LTSH_META[$test:end]:-mounted}" != mounted ) ]]; then
 			group=$((group + 1))
 			printf '%s %s %s\n' "$group" "$i" "$test"
 			group=$((group + 1))
@@ -135,27 +141,30 @@ ltvm_ro_one() {
 ltvm_ro_replay() {
 	local ltvm_ro_i ltvm_ro_list
 
-	# the subtests of $TESTSUITE.d/*.ltsh not taken yet
-	! declare -F ltsh_run_before > /dev/null || ltsh_run_before
+	(( ${#LTVM_RO_NAMES[@]} )) || return 0
 	ltvm_ro_list=$(ltvm_ro_order)
 	echo "ltvm random order, seed $LTVM_RANDOM_SEED:" \
 		"${#LTVM_RO_NAMES[@]} subtests"
 	[[ -z "$LTVM_RANDOM_LOG" ]] ||
 		for ltvm_ro_i in $ltvm_ro_list; do
 			echo ${LTVM_RO_NAMES[ltvm_ro_i]}
-		done > "$LTVM_RANDOM_LOG"
+		done >> "$LTVM_RANDOM_LOG"
 	local LTSH_RUNNING=true
 	for ltvm_ro_i in $ltvm_ro_list; do
 		ltvm_ro_one "${LTVM_RO_NAMES[ltvm_ro_i]}" \
 			"${LTVM_RO_MSGS[ltvm_ro_i]}" \
 			"${LTVM_RO_TYPES[ltvm_ro_i]}"
 	done
+	LTVM_RO_NAMES=()
+	LTVM_RO_MSGS=()
+	LTVM_RO_TYPES=()
 }
 
 # its argument is the seconds before it; the replay is part of them
 complete_test() {
 	local ltvm_ro_start=$SECONDS
 
+	! declare -F ltvm_ro_ltsh_before > /dev/null || ltvm_ro_ltsh_before
 	ltvm_ro_replay
 	ltvm_ro_complete_test $((${1:-0} + SECONDS - ltvm_ro_start))
 }
@@ -211,19 +220,20 @@ def header_order(
     suite: str,
     natural: Sequence[str],
     headers: Mapping[str, Header],
+    boundaries: Collection[str] = (),
 ) -> list[str]:
     """Use the guest hook's shuffle within each independent span."""
-    if not headers:
-        return order(seed, suite, natural)
     out: list[str] = []
     batch: list[str] = []
     for name in natural:
-        if name in headers and headers[name].independent:
-            batch.append(name)
-        else:
+        hold = name in headers and headers[name].hold_order
+        if name in boundaries or hold:
             out.extend(order(seed, suite, batch))
             batch.clear()
+        if hold:
             out.append(name)
+        else:
+            batch.append(name)
     return out + order(seed, suite, batch)
 
 

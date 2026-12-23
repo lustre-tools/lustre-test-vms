@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
 FUNCTION = re.compile(r"^test_([A-Za-z0-9_]+) *\(\)")
-SUBTEST = re.compile(r"[0-9]+[A-Za-z]*")
+SUBTEST = re.compile(r"(?:[0-9]+[A-Za-z]*|[A-Za-z_][A-Za-z0-9_]*)")
+_ORDER = re.compile(r"(?m)^[ \t]*LTSH_ORDER(\+?)=\(")
+_BOUNDARIES = re.compile(
+    r"""(?m)^[ \t]*ltsh_run_before[ \t]+['"]?([0-9A-Za-z_]+)['"]?(?=[ \t#;]|$)"""
+)
+
+
+def script_order(text: str) -> list[str]:
+    """The literal order configured before build_test_filter."""
+    order: list[str] = []
+    for match in _ORDER.finditer(text):
+        words = shlex.shlex(
+            text[match.end() :], posix=True, punctuation_chars="()"
+        )
+        words.whitespace_split = True
+        if not match[1]:
+            order.clear()
+        for word in words:
+            if word == ")":
+                break
+            order.append(word)
+        else:
+            raise ValueError("unterminated array")
+    return order
+
+
+def script_boundaries(text: str) -> set[str]:
+    return set(_BOUNDARIES.findall(text))
+
+
 STATES = {"mounted", "unmounted", "stopped", "formatted"}
 MODIFIES = set(
     "fail_loc tunables config mount format pools layout quota changelog "
@@ -295,12 +325,10 @@ class Header:
         )
 
     @property
-    def independent(self) -> bool:
-        return (
-            not self.errors
-            and self.parallel
-            and not self.values.get("fsck")
-            and not self.words("fills")
+    def hold_order(self) -> bool:
+        return bool(self.values.get("fsck")) or (self.start, self.end) != (
+            "mounted",
+            "mounted",
         )
 
 
@@ -411,10 +439,24 @@ def read(tree: Path, suite: str) -> tuple[dict[str, Header], list[str]]:
                 out[test].errors.append(f"also in {path}")
             else:
                 out[test] = header
+    order: list[str] = []
     for script in (tests / f"{suite}.sh", tests / suite):
         if out and script.is_file():
-            for line in script.read_text(errors="replace").splitlines():
+            text = script.read_text(errors="replace")
+            try:
+                order = script_order(text)
+            except ValueError as exc:
+                errors.append(f"{script}: bad LTSH_ORDER: {exc}")
+            if len(set(order)) != len(order) or any(
+                not re.fullmatch(r"[0-9A-Za-z_]+", name) for name in order
+            ):
+                errors.append(f"{script}: bad or duplicate LTSH_ORDER entry")
+            for line in text.splitlines():
                 if (func := FUNCTION.match(line)) and func[1] in out:
                     out[func[1]].errors.append(f"also in {script}")
             break
+    ranked = set(order)
+    for name, header in out.items():
+        if (ranked or not name[:1].isdigit()) and name not in ranked:
+            header.errors.append("missing from LTSH_ORDER")
     return out, errors
