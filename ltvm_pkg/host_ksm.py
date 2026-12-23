@@ -49,6 +49,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import site_config
@@ -151,11 +152,16 @@ def host_pages() -> int:
     return 0
 
 
-def guest_pages() -> int:
-    """Resident pages of every QEMU on the host, ltvm's or not."""
+def guest_pages(qemus: Iterable[int] | None = None) -> int:
+    """Resident pages of every QEMU on the host, ltvm's or not (*qemus*,
+    when the caller has their pids)."""
     total_kb = 0
     try:
-        pids = [p for p in PROC.iterdir() if p.name.isdigit()]
+        pids = (
+            [p for p in PROC.iterdir() if p.name.isdigit()]
+            if qemus is None
+            else [PROC / str(pid) for pid in qemus]
+        )
     except OSError:
         return 0
     for pid in pids:

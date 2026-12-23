@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from . import shmrdma
+from .priv import ensure_lock_file
 from .vm_state import SOCKETS, nic_ip6
 
 _MAX_FRAME = 1 << 17
@@ -81,21 +82,30 @@ def _wait_ended(directory: Path) -> None:
 @contextlib.contextmanager
 def rejoin(path: Path, *, shared: bool = False) -> Iterator[Path]:
     """The network at *path*, made again if it ended with its last node."""
-    held = _connect(path)
-    if held is not None:
-        # The connection keeps the helper until the node has its own.
-        with held:
+    with contextlib.ExitStack() as stack:
+        # One at a time: another node's start may be making it again.
+        with _rejoin_lock():
+            held = _connect(path)
+            if held is not None:
+                # The connection keeps the helper until the node has its own.
+                stack.enter_context(held)
+            else:
+                _wait_ended(path.parent)
+                path.unlink(missing_ok=True)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                stack.enter_context(_serve(path))
             if shared:
                 shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
-            yield path
-        return
-    _wait_ended(path.parent)
-    path.unlink(missing_ok=True)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    with _serve(path):
-        if shared:
-            shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
         yield path
+
+
+@contextlib.contextmanager
+def _rejoin_lock() -> Iterator[None]:
+    path = SOCKETS / ".fork-net.lock"
+    ensure_lock_file(path)
+    with open(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 @contextlib.contextmanager

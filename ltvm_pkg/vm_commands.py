@@ -2621,6 +2621,7 @@ def _destroy_vm_artifacts(name: str) -> None:
     # The host's crash dumps go with the VM, as /var/crash in its disk did.
     host_dump.remove_all(name)
     targets.append(SOCKETS / f".{name}.info.lock")
+    targets.append(SOCKETS / f".{name}.launch.lock")
 
     sudo_fallback: list[Path] = []
     for f in targets:

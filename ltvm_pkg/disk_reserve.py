@@ -320,17 +320,19 @@ class NodeDisks:
 
 
 def node_disks(name: str) -> NodeDisks | None:
-    """VM *name*'s disk files and whether its QEMU runs; None when there
-    is no such VM."""
+    """VM *name*'s disk files and whether its QEMU runs or is being
+    started; None when there is no such VM."""
+    from . import launch_hold
     from .qemu_run import is_running
     from .vm_state import VMInfo, VMNotFound
 
+    starting = launch_hold.held(name)
     try:
         info = VMInfo.load(name)
     except (VMNotFound, OSError, RuntimeError, ValueError):
         return None
     return NodeDisks(
-        is_running(info),
+        starting or is_running(info),
         [info.overlay_path],
         info.disk_paths() + info.nvme_paths(),
     )

@@ -36,7 +36,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import site_config
+from . import launch_hold, site_config
 from .host_setup import is_macos, is_wsl2
 from .vcpu_pin import cpu_busy, cpu_nodes, format_cpulist, parse_cpulist
 from .vm_state import VMInfo, VMNotFound
@@ -115,25 +115,26 @@ def unsupported() -> str | None:
     return None
 
 
-def wanted(vm: VMInfo) -> bool:
+def wanted(vm: VMInfo, *, note: bool = True) -> bool:
     """Whether *vm* is to be bound on this host.
 
-    A VM that asked for it by name gets a note when the host cannot;
-    one that only inherits ``[host] l3_bind`` does not.
+    With *note*, a VM that asked for it by name gets one when the host
+    cannot; one that only inherits ``[host] l3_bind`` does not.
     """
     on = site_default() if vm.l3_bind is None else vm.l3_bind
     if not on:
         return False
     why = unsupported()
     if why:
-        if vm.l3_bind:
+        if vm.l3_bind and note:
             print(f"note: --l3-bind does nothing here: {why}", file=sys.stderr)
         return False
     return True
 
 
 def group_load(name: str, groups: list[Group], backend: str = "") -> list[int]:
-    """vCPUs of running ltvm VMs other than *name* bound to each group.
+    """vCPUs of ltvm VMs other than *name*, running or being started,
+    bound to each group.
 
     A pinned VM counts against every group its cores are in.
     """
@@ -144,12 +145,15 @@ def group_load(name: str, groups: list[Group], backend: str = "") -> list[int]:
     for peer in VMInfo.all_names():
         if peer == name:
             continue
+        starting = launch_hold.held(peer)
         try:
             vm = VMInfo.load(peer)
         except (VMNotFound, OSError, ValueError):
             continue
         held = vm.l3_cpus or vm.pin_cpus
-        if vm.backend != backend or not held or not is_running(vm):
+        if vm.backend != backend or not held:
+            continue
+        if not starting and not is_running(vm):
             continue
         try:
             cpus = set(parse_cpulist(held))
@@ -218,11 +222,12 @@ def choose(
     return Choice(best, group_node(best))
 
 
-def plan_for(vm: VMInfo) -> Choice | None:
+def plan_for(vm: VMInfo, busy: dict[int, float] | None = None) -> Choice | None:
     """The L3 group *vm* is to be bound to at this start, or None.
 
     Called under the launch lock, so two starts never both count a
-    group before either records it.
+    group before either records it.  *busy* is cpu_busy's answer from
+    before the lock (None: read it now, which sleeps).
     """
     if not wanted(vm):
         return None
@@ -231,7 +236,7 @@ def plan_for(vm: VMInfo) -> Choice | None:
         vm.vcpus,
         groups,
         group_load(vm.name, groups),
-        cpu_busy(LOAD_INTERVAL),
+        cpu_busy(LOAD_INTERVAL) if busy is None else busy,
         cpu_nodes(),
         vm.host_node,
         vm.mem,

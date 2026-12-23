@@ -1302,22 +1302,21 @@ docstring with their data (the design docs'
 `cap` defaults to 4, KSM is not required, and there is no
 reserved-count fallback, which would admit under the watcher's lines.
 
-CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU
-count.  For an evictable guest the launch loop reads
-`mem_packing.cpu_busy()` (the busy share of `/proc/stat` over
-CPU_WINDOW_S, 2 s, taken before the launch lock), and busy times the
-CPUs plus `mem_pool.CPU_PRIORS` for the new guest
-(0.72 single, 0.62 cluster node: mean host CPUs burned by a 4 vCPU
-guest's QEMU while testing on Sookie) must stay within
-`packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10
-must be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat
-at 7 to 13 at 70 to 100% busy), and the vCPU sum under
-`packing_vcpu_ratio`, 8 by default in pooled, a ceiling only
-(256 guests of 4 vCPUs on 128 threads, past the CPU target).  An
-unreadable `/proc/stat` leaves the PSI and ceiling checks.  Any other
-guest skips the busy sample and the PSI check, as the reserved count
-checks no CPU, and is held only to the ceiling.
-`tests/conftest.py` stubs `cpu_busy` to None.
+CPU under pooled is `_pooled_cpu_shortfall`, not measured's vCPU count.
+For an evictable guest the launch loop reads `mem_packing.cpu_busy()`
+(the busy share of `/proc/stat` over CPU_WINDOW_S, 2 s, taken before the
+launch lock, plus what the guests let through since it began are
+expected to burn), and busy times the CPUs plus `mem_pool.CPU_PRIORS`
+for the new guest (0.72 single, 0.62 cluster node: mean host CPUs burned
+by a 4 vCPU guest's QEMU while testing on Sookie) must stay within
+`packing_cpu_target` (0.85) of `host_cpus()`.  CPU PSI some avg10 must
+be under `packing_cpu_psi`, 20 by default in pooled (Sookie sat at 7 to
+13 at 70 to 100% busy), and the vCPU sum under `packing_vcpu_ratio`, 8
+by default in pooled, a ceiling only (256 guests of 4 vCPUs on 128
+threads, past the CPU target).  An unreadable `/proc/stat` leaves the
+PSI and ceiling checks.  Any other guest skips the busy sample and the
+PSI check, as the reserved count checks no CPU, and is held only to the
+ceiling. `tests/conftest.py` stubs `cpu_busy` to None.
 
 The watcher (`QueueWatch`, a thread `Queue._run` starts when the mode
 is pooled) reads `mem_watch.read_host` every POLL_S (2 s) and
@@ -1433,7 +1432,7 @@ the time left).  With no DIR it lists every queue in the registry.
 `since`, `held_s`): `disk`, `memory` (the watcher, or create's own
 memory check), `cpu`, `share` (fair share), `stagger`, `cluster_lock`
 (another ordinary cluster's create), or `create` (making the VM).  A
-fork's `waits` also has `launch_lock` (another machine's start), and
+fork's `waits` also has `launch_lock` (another machine's check), and
 its `fork_startup_s` leaves all of its waits out; `fork_stages` splits
 that time.  The queue's
 gates set `waiting` in the machine's record (`Queue.held`) and add the
@@ -1641,27 +1640,47 @@ free.  The reserved count counts each guest at its `-m`, so under
 whether KSM is on and suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
 at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
 
+**Starts overlap:** `launch_together` takes `_launch_lock` only to check
+for room, take a hold on its VMs
+([ltvm_pkg/launch_hold.py](ltvm_pkg/launch_hold.py)) and record what no
+other start may choose (pinned cores, L3 group, a fork's SSH port).
+QEMU starts outside it.  A hold is a flock on
+`sockets/.<name>.launch.lock` that the starting process keeps until the
+pid is recorded, so a failed or killed start and a host reboot release
+it.  Whatever counts running VMs must count held ones: use
+`_running_vms`, which gives them pid 0, or ask `launch_hold.held` before
+loading the `.info`.  The lock is two files.  `.admit.lock` is exclusive
+for the check.  `.launch.lock` is shared by every start until its pids
+are recorded, because an older ltvm starts QEMU with that one held
+exclusively and knows no holds: it waits until no newer start is under
+way, and newer ones wait for it.  What sleeps or is slow is done before
+the lock: the CPU samples, the forks' PSS and the search of /proc for
+QEMUs (`mem_pool.qemu_pids`).  A bridge address is probed before the
+host-wide address lock is taken (`bridge_addresses.probe`), and again
+under it when the probe is over 30 s old or another create took the
+address.  Remaking an ended fork network has a lock of its own
+(`fork_net.rejoin`), and a whpx start holds the launch lock throughout.
+
 **vCPU pinning:** `--pin` (`create`, `cluster create`; `vm set --pin
 on|off|default` on a stopped VM) is `PIN` in the `.info` (1, 0, or empty
 for the host's `[host] pin = on|off` in /etc/ltvm.conf, off unless set).
 At each start [ltvm_pkg/vcpu_pin.py](ltvm_pkg/vcpu_pin.py) gives every
 vCPU thread a physical core of its own and QEMU's other threads those
-cores' SMT siblings: thread ids from QMP `query-cpus-fast`, the rest from
-`/proc/<pid>/task`, set with `sched_setaffinity` (`sudo taskset -p` for a
-root QEMU).  QEMU starts under `taskset` on the chosen CPUs, so guest
-memory faults in on their node.  Cores are allocated inside
-`_launch_lock`, which every start already holds until its pid is
-recorded: `PIN_CPUS` in a running VM's `.info` holds its cores,
-`kill_qemu` clears it, and a VM whose QEMU is gone (crash, host reboot)
-holds nothing whatever it says.  Among cores no other pinned VM holds,
-it takes the least busy over half a second of `/proc/stat`, on the one
-NUMA node whose best cores are least busy (`--host-node`'s, if set),
-across nodes only when no node has enough, and with too few free starts
-the VM unpinned with a warning.  Unpinned VMs and other processes are
-not kept off pinned cores.  macOS and WSL2: nothing, with a note when the
-VM asked by name.  `ltvm list` shows `pinned=<cpus>`.  On Sookie, with
-the performance governor and a pinned and an unpinned guest side by
-side, the sanity subset of
+cores' SMT siblings: thread ids from QMP `query-cpus-fast`, the rest
+from `/proc/<pid>/task`, set with `sched_setaffinity` (`sudo taskset -p`
+for a root QEMU).  QEMU starts under `taskset` on the chosen CPUs, so
+guest memory faults in on their node.  Cores are allocated and recorded
+inside `_launch_lock`: `PIN_CPUS` in the `.info` of a VM that runs or is
+being started holds its cores, `kill_qemu` clears it, and a VM whose
+QEMU is gone (crash, host reboot) holds nothing whatever it says.  Among
+cores no other pinned VM holds, it takes the least busy over half a
+second of `/proc/stat`, on the one NUMA node whose best cores are least
+busy (`--host-node`'s, if set), across nodes only when no node has
+enough, and with too few free starts the VM unpinned with a warning.
+Unpinned VMs and other processes are not kept off pinned cores.  macOS
+and WSL2: nothing, with a note when the VM asked by name.  `ltvm list`
+shows `pinned=<cpus>`.  On Sookie, with the performance governor and a
+pinned and an unpinned guest side by side, the sanity subset of
 [docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) took 153 s pinned
 against 178 s on 4-vCPU guests (251 host CPU-s against 300), and 185 s
 against 183 s on 2-vCPU ones: pin VMs of 4 vCPUs or more.
@@ -1675,29 +1694,28 @@ empty for the host's `[host] l3_bind = on|off` in /etc/ltvm.conf, on
 unless set).  The groups come from
 `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, less CPUs
 outside ltvm's own affinity.  Inside `_launch_lock` each start takes the
-group with the fewest vCPUs of running ltvm VMs bound to it (`L3_CPUS`
-in their `.info`, which `kill_qemu` clears; a pinned VM counts against
-each group its `PIN_CPUS` touch), then one whose NUMA node has the
-guest's memory free (`MemFree` in the node's sysfs `meminfo`), then the
-least busy over 0.2 s of `/proc/stat`, within `--host-node`'s node if
-set.  QEMU starts under
-`taskset -c <group>` (with `--host-node` and a QEMU without libnuma,
-`numactl --physcpubind --membind`), so every thread, vCPUs included,
-inherits it from the start and guest memory faults in on the group's
-node while that node has free memory (it is not bound there: a full
-node spills to another, as for any process, which is why the choice
-looks at free memory); nothing is moved afterwards.  Not bound: a `--pin` VM (pinning
-is finer and wins), a VM with more vCPUs than a group has CPUs, and
-any VM on macOS, on a host that is itself a VM (`l3_bind.host_is_vm`,
-the `hypervisor` cpuinfo flag: WSL2, cloud, nested) or on a host with
-one group; a note says so only when the VM asked by name.  `ltvm list`
-shows `l3=<cpus>` (`l3_cpus` in `--json`), and the start prints the
-group.  A snapshot restore starts QEMU through the same path, so the
-VM is bound again (`L3_BIND` and `L3_CPUS` are not part of the
-config a restore compares).  On Sookie (16 groups of 4 cores, 8
-threads), with about two 4-vCPU VMs per group running whole suites,
-bound VMs took 9% less QEMU host CPU and 5% less wall time than
-unbound ones, and 16% less CPU bound and tickless
+group with the fewest vCPUs of ltvm VMs bound to it, running or being
+started (`L3_CPUS` in their `.info`, which `kill_qemu` clears; a pinned
+VM counts against each group its `PIN_CPUS` touch), then one whose NUMA
+node has the guest's memory free (`MemFree` in the node's sysfs
+`meminfo`), then the least busy over 0.2 s of `/proc/stat`, within
+`--host-node`'s node if set.  QEMU starts under `taskset -c <group>`
+(with `--host-node` and a QEMU without libnuma, `numactl --physcpubind
+--membind`), so every thread, vCPUs included, inherits it from the start
+and guest memory faults in on the group's node while that node has free
+memory (it is not bound there: a full node spills to another, as for any
+process, which is why the choice looks at free memory); nothing is moved
+afterwards.  Not bound: a `--pin` VM (pinning is finer and wins), a VM
+with more vCPUs than a group has CPUs, and any VM on macOS, on a host
+that is itself a VM (`l3_bind.host_is_vm`, the `hypervisor` cpuinfo
+flag: WSL2, cloud, nested) or on a host with one group; a note says so
+only when the VM asked by name.  `ltvm list` shows `l3=<cpus>`
+(`l3_cpus` in `--json`), and the start prints the group.  A snapshot
+restore starts QEMU through the same path, so the VM is bound again
+(`L3_BIND` and `L3_CPUS` are not part of the config a restore compares).
+On Sookie (16 groups of 4 cores, 8 threads), with about two 4-vCPU VMs
+per group running whole suites, bound VMs took 9% less QEMU host CPU and
+5% less wall time than unbound ones, and 16% less CPU bound and tickless
 ([docs/VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md), which also has
 the sanity 101h repeat that cleared binding as a default: a rare flake
 after 101g's remount, bound or not).
@@ -2602,9 +2620,9 @@ disks grows them all. Each job writes its own `cfg/local.sh` and
 mounts, as on a new VM, which takes about 20 s longer than a mounted
 fork, where a mounted template takes about a minute to build.
 
-The nodes of a cluster fork start under one hold of the launch lock,
-all of them or none (`qemu_run.launch_together`), so clusters come up
-side by side and none waits for memory with half of its nodes up.
+The nodes of a cluster fork are let through as one, all of them or none
+(`qemu_run.launch_together`), so clusters come up side by side and none
+waits for memory with half of its nodes up.
 Admission wants the PSS of every running fork, about 30 ms each on a
 busy host, so `launch_together` reads them before it takes the lock
 (`mem_packing.recent_pss_mb`).

@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import vm_state
+from . import launch_hold, vm_state
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
 
@@ -835,7 +835,8 @@ def vm_sockets(vm: VMInfo, d: Daemon) -> list[str]:
 
 
 def attached_vms(d: Daemon) -> list[str]:
-    """Running VMs of *d*'s user (or root's) that use daemon *d*.
+    """VMs of *d*'s user (or root's), running or being started, that use
+    daemon *d*.
 
     Anyone can write a socket path into a ``.info`` of their own, so
     another user's VM never counts.
@@ -849,6 +850,7 @@ def _attached(d: Daemon) -> list[VMInfo]:
 
     vms = []
     for name in VMInfo.all_names():
+        starting = launch_hold.held(name)
         try:
             vm = VMInfo.load(name)
             owner = os.stat(vm.info_path).st_uid
@@ -856,7 +858,14 @@ def _attached(d: Daemon) -> list[VMInfo]:
             continue
         if owner not in (d.uid, 0):
             continue
-        if vm.shared_ram and vm_uses(vm, d) and is_running(vm):
+        if not vm.shared_ram:
+            continue
+        # A VM being started has yet to record its sockets.
+        if vm_uses(vm, d) and is_running(vm):
+            vms.append(vm)
+        elif starting and {str(d.rdma_socket), str(d.net_socket)} & set(
+            vm_sockets(vm, d)
+        ):
             vms.append(vm)
     return vms
 
@@ -1044,8 +1053,8 @@ def stop_daemon(force: bool = False) -> str:
     from .qemu_run import _launch_lock
 
     d = daemon(create=False)
-    # Under the launch lock: a VM whose launch found the sockets there
-    # (verify_sockets) has no QEMU pid recorded until it is released.  Then the
+    # Under the launch lock, no start can take its hold (launch_hold)
+    # between the count of the daemon's VMs and the kill.  Then the
     # daemon's lock, in the order a launch takes them, so a `vm shmrdmad
     # start` cannot slip a new daemon in before the files are removed.
     with _launch_lock():
@@ -1227,7 +1236,7 @@ def start_for(vm: VMInfo) -> None:
         return
     try:
         if vm.fork_network:
-            # Its network starts it, under the launch lock.
+            # Its network starts it (fork_net.rejoin).
             build_daemon()
             return
         ensure_daemon(daemon_for(vm, create=True))
@@ -1240,7 +1249,7 @@ def verify_sockets(vm: VMInfo) -> list[str]:
     belong to the VM's owner (root's VMs: root or the invoking user), and
     to sit where nobody else could replace it.
 
-    Run under the launch lock, after ``start_for``: a socket given by
+    Run while the VM is held (launch_hold), after ``start_for``: a socket given by
     hand belongs to a daemon run by hand, so it must already be there.
     A QEMU run through sudo is not held back by a socket's 0600 mode,
     so the owner is checked here.

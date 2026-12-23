@@ -7,12 +7,15 @@ import functools
 import ipaddress
 import json
 import logging
+import math
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
@@ -232,6 +235,33 @@ def _answers(address: str, own: frozenset[str] = frozenset()) -> bool:
         return False
 
 
+# When each address was last found free by probe, and for whom.
+_silent: dict[tuple[str, frozenset[str]], float] = {}
+_SILENT_S = 30.0
+
+
+def probe(addresses: list[str], own: frozenset[str] = frozenset()) -> None:
+    """Look for a machine at each of *addresses* before the shared lock
+    is taken: a free address takes a second to say so, and every create
+    and start on the host waits for that lock.  A take in the next
+    _SILENT_S then does not look again."""
+    if not enabled():
+        return
+
+    def look(address: str) -> None:
+        _silent.pop((address, own), None)
+        if not _answers(address, own):
+            _silent[address, own] = time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(look, filter(None, addresses)))
+
+
+def _taken(address: str, own: frozenset[str]) -> bool:
+    at = _silent.pop((address, own), -math.inf)
+    return time.monotonic() - at > _SILENT_S and _answers(address, own)
+
+
 @functools.cache
 def _arping() -> str | None:
     tool = shutil.which("arping")
@@ -317,7 +347,7 @@ class Reservation:
             raise AddressError(f"Invalid bridge address {address!r}") from exc
         if self.root is not None and not self._available(self.root / address):
             return False
-        if address in self.active or _answers(address, self.own):
+        if address in self.active or _taken(address, self.own):
             return False
         if self.root is not None:
             lease = self.root / address
@@ -395,16 +425,17 @@ def release(info: Path, addresses: list[str]) -> None:
 def verify_start(vm: VMInfo) -> None:
     addresses = vm_ips(vm)
     if addresses:
+        probe(addresses, _own_macs(vm))
         with reserve(vm.info_path, _own_macs(vm)) as bridge:
             for address in addresses:
                 if address and not bridge.take(address):
                     raise AddressError(
                         f"IP {address} already used by another VM"
                     )
-            if bridge.check:
-                macs = [vm.mac] + [
-                    mac
-                    for _i, nic, _tap, mac in vm.extra_nics()
-                    if nic.type in NIC_TYPES
-                ]
-                refuse_running("MAC", [mac.lower() for mac in macs])
+        if bridge.check:
+            macs = [vm.mac] + [
+                mac
+                for _i, nic, _tap, mac in vm.extra_nics()
+                if nic.type in NIC_TYPES
+            ]
+            refuse_running("MAC", [mac.lower() for mac in macs])

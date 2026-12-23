@@ -120,6 +120,7 @@ import math
 import os
 import re
 import statistics
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -639,19 +640,61 @@ def qemu_mem_mb(argv: list[str]) -> int:
     return 0
 
 
-def foreign_qemus(ours: set[int], share: float) -> list[Tenant]:
-    """Every QEMU on the host that is not one of the pids *ours*."""
+# What qemu_pids last found: when it read every process, under which
+# /proc, the pids there were and the QEMUs among them.
+_qemus: tuple[float, Path, set[int], set[int]] = (-math.inf, PROC, set(), set())
+_qemus_lock = threading.Lock()
+QEMUS_AGE_S = 10.0
+
+
+def qemu_pids() -> set[int]:
+    """The pid of every QEMU on the host.  Reading each process's
+    command line takes 0.1 s on a busy host, so for QEMUS_AGE_S after
+    that only those of new processes are read."""
+    global _qemus
+    with _qemus_lock:
+        at, proc, seen, qemus = _qemus
+        now = time.monotonic()
+        if proc != PROC or now - at > QEMUS_AGE_S:
+            at, seen, qemus = now, set(), set()
+        pids = {int(name) for name in os.listdir(PROC) if name.isdigit()}
+        found = qemus & pids
+        for pid in pids - seen:
+            argv0 = _read(PROC / str(pid) / "cmdline").split("\0", 1)[0]
+            name = os.path.basename(argv0)
+            if name.startswith("qemu-system") or name == "qemu-kvm":
+                found.add(pid)
+        _qemus = (at, PROC, pids, found)
+    return found
+
+
+def foreign_qemus(
+    ours: set[int],
+    share: float,
+    qemus: Iterable[int] | None = None,
+    starting: Iterable[str] = (),
+) -> list[Tenant]:
+    """Every QEMU on the host (*qemus*, when known) that is not one of
+    the pids *ours* or writes one of the pidfiles *starting*, those of
+    VMs counted before their pid is recorded."""
+    starting = set(starting)
     out = []
-    for d in PROC.iterdir():
-        if not d.name.isdigit() or int(d.name) in ours:
+    for pid in sorted(qemu_pids() if qemus is None else qemus):
+        if pid in ours:
             continue
+        d = PROC / str(pid)
         argv = _read(d / "cmdline").split("\0")
-        if not argv or not os.path.basename(argv[0]).startswith("qemu-system"):
+        if not os.path.basename(argv[0]).startswith("qemu-system"):
+            continue
+        if any(
+            flag == "-pidfile" and value in starting
+            for flag, value in zip(argv, argv[1:])
+        ):
             continue
         mem = qemu_mem_mb(argv)
-        rss = rss_mb(int(d.name))
+        rss = rss_mb(pid)
         name = next(
-            (v for f, v in zip(argv, argv[1:]) if f == "-name"), d.name
+            (v for f, v in zip(argv, argv[1:]) if f == "-name"), str(pid)
         ).split(",")[0]
         out.append(
             Tenant(
@@ -659,7 +702,7 @@ def foreign_qemus(ours: set[int], share: float) -> list[Tenant]:
                 "qemu",
                 rss,
                 int(share * max(0, mem - rss)),
-                cgroup=cgroup_of(int(d.name)),
+                cgroup=cgroup_of(pid),
             )
         )
     return out

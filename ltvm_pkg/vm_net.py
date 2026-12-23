@@ -475,6 +475,16 @@ def _validate_explicit_ip(ip: str) -> None:
         die(f"--ip {ip} is a network/broadcast address")
 
 
+def _candidates(name: str, subnet: str) -> Iterator[str]:
+    """Every address *name* may get in *subnet*, in order of preference.
+
+    From a starting octet that is the name's own, so that a VM created
+    again gets the same address when it is free."""
+    first = int(hashlib.md5(name.encode()).hexdigest()[:4], 16)
+    for delta in range(244):
+        yield f"{subnet}.{(first + delta) % 244 + 10}"
+
+
 @contextmanager
 def alloc_ip(
     name: str,
@@ -507,6 +517,24 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
+    # The addresses it will take, unless another create gets there first.
+    used = _used_ips_by_net(name)
+    bridge_addresses.probe(
+        [
+            next(
+                (
+                    ip
+                    for ip in _candidates(name, subnet_for_nic(idx))
+                    if ip not in used.get(subnet_for_nic(idx), set())
+                ),
+                "",
+            )
+            if idx or not explicit_ip
+            else explicit_ip
+            for idx in range(count)
+            if idx not in private_nics
+        ]
+    )
     with (
         _ip_alloc_lock(),
         bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
@@ -522,23 +550,10 @@ def alloc_ip(
             ips.append(explicit_ip)
             used.setdefault(_net_of(explicit_ip), set()).add(explicit_ip)
 
-        # Deterministic starting octet so ltvm create returns a stable
-        # IP for the same name across re-creates (matches pre-multi-IP
-        # behaviour).  Scan forward until we find a free octet on this
-        # NIC's network.
-        base_octet = (
-            int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % 244
-        ) + 10
         for idx in range(len(ips), count):
             subnet = subnet_for_nic(idx)
             taken = used.setdefault(subnet, set())
-            # Wider scan window than 244 deltas is pointless -- the /24
-            # only has 244 usable host addresses -- but we walk the full
-            # range so a heavily-populated host still finds free slots
-            # (including wrap-around past the hash seed).
-            for delta in range(244):
-                octet = ((base_octet - 10 + delta) % 244) + 10
-                ip = f"{subnet}.{octet}"
+            for ip in _candidates(name, subnet):
                 if ip not in taken and (idx in private_nics or bridge.take(ip)):
                     ips.append(ip)
                     taken.add(ip)

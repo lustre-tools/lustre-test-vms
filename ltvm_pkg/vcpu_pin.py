@@ -8,9 +8,10 @@ Sookie it took a 4-vCPU guest's sanity subset from 178 s to 153 s and
 made no difference to a 2-vCPU one (docs/VM_EXIT_OVERHEAD.md).
 
 Cores are allocated under the launch lock that every start already
-takes (``qemu_run._launch_lock``).  A VM holds the CPUs in its
-``PIN_CPUS`` only while its QEMU runs, so a stopped, destroyed or
-crashed VM holds none, and a host reboot frees them all.  Only other
+takes (``qemu_run._launch_lock``), and recorded there.  A VM holds the
+CPUs in its ``PIN_CPUS`` only while it starts (launch_hold) and its QEMU
+runs, so a stopped, destroyed or crashed VM holds none, and a host
+reboot frees them all.  Only other
 pinned ltvm VMs are kept off a VM's cores: unpinned VMs and every other
 process on the host may still run there.  Among the free cores the
 least busy over the last half second are chosen, all on one NUMA node
@@ -34,7 +35,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import site_config
+from . import launch_hold, site_config
 from .host_setup import is_macos, is_wsl2
 from .vm_state import VMInfo, VMNotFound
 
@@ -107,18 +108,18 @@ def unsupported() -> str | None:
     return None
 
 
-def wanted(vm: VMInfo) -> bool:
+def wanted(vm: VMInfo, *, note: bool = True) -> bool:
     """Whether *vm* is to be pinned on this host.
 
-    A VM that asked for it by name gets a note when the host cannot;
-    one that only inherits ``[host] pin`` does not.
+    With *note*, a VM that asked for it by name gets one when the host
+    cannot; one that only inherits ``[host] pin`` does not.
     """
     on = site_default() if vm.pin is None else vm.pin
     if not on:
         return False
     why = unsupported()
     if why:
-        if vm.pin:
+        if vm.pin and note:
             print(f"note: --pin does nothing here: {why}", file=sys.stderr)
         return False
     return True
@@ -198,18 +199,22 @@ def cpu_busy(interval: float = LOAD_INTERVAL) -> dict[int, float]:
 
 
 def held_cpus(name: str, backend: str = "") -> set[int]:
-    """CPUs that running pinned VMs other than *name* hold."""
+    """CPUs that pinned VMs other than *name* hold, running or being
+    started."""
     from .qemu_run import is_running
 
     held: set[int] = set()
     for peer in VMInfo.all_names():
         if peer == name:
             continue
+        starting = launch_hold.held(peer)
         try:
             vm = VMInfo.load(peer)
         except (VMNotFound, OSError, ValueError):
             continue
-        if vm.backend != backend or not vm.pin_cpus or not is_running(vm):
+        if vm.backend != backend or not vm.pin_cpus:
+            continue
+        if not starting and not is_running(vm):
             continue
         try:
             held.update(parse_cpulist(vm.pin_cpus))
@@ -276,18 +281,24 @@ def choose(
     return plan(least(free), -1)
 
 
-def plan_for(vm: VMInfo) -> Plan | None:
+def plan_for(vm: VMInfo, busy: dict[int, float] | None = None) -> Plan | None:
     """The cores *vm* is to be pinned to at this start, or None.
 
     Called under the launch lock, so no other start can take the same
-    cores before this one records them.  Too few free cores starts the
+    cores before this one records them.  *busy* is cpu_busy's answer
+    from before the lock (None: read it now, which sleeps).  Too few free cores starts the
     VM unpinned, with a warning, rather than not at all.
     """
     if not wanted(vm):
         return None
     held = held_cpus(vm.name)
     got = choose(
-        vm.vcpus, host_cores(), cpu_nodes(), held, cpu_busy(), vm.host_node
+        vm.vcpus,
+        host_cores(),
+        cpu_nodes(),
+        held,
+        cpu_busy() if busy is None else busy,
+        vm.host_node,
     )
     if isinstance(got, str):
         print(
@@ -368,6 +379,7 @@ def apply(vm: VMInfo, plan: Plan) -> bool:
             f"failed: {e}",
             file=sys.stderr,
         )
+        vm.update_pin_cpus("")
         return False
     if len(vcpu_tids) != len(plan.vcpu_cpus):
         print(
@@ -375,6 +387,7 @@ def apply(vm: VMInfo, plan: Plan) -> bool:
             f"{len(vcpu_tids)} vCPU threads for {len(plan.vcpu_cpus)} cores",
             file=sys.stderr,
         )
+        vm.update_pin_cpus("")
         return False
     ok = all(
         _set_affinity(tid, plan.rest)

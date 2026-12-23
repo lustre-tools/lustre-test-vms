@@ -35,6 +35,7 @@ from . import (
     host_dump,
     host_ksm,
     l3_bind,
+    launch_hold,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -559,11 +560,14 @@ def _memory_vms(skip: str = "") -> list[VMInfo]:
 
 
 def _running_vms(skip: str = "") -> list[VMInfo]:
-    """Every running ltvm VM but ``skip``."""
+    """Every running ltvm VM but ``skip``, and those being started
+    (launch_hold), which have pid 0."""
     running: list[VMInfo] = []
     for name in VMInfo.all_names():
         if name == skip:
             continue
+        # Before the load: see launch_hold.
+        starting = launch_hold.held(name)
         try:
             other = VMInfo.load(name)
         except VMNotFound:
@@ -586,7 +590,17 @@ def _running_vms(skip: str = "") -> list[VMInfo]:
             continue
         if is_running(other):
             running.append(other)
+        elif starting:
+            other.pid = 0
+            running.append(other)
     return running
+
+
+def _cgroup_of(vm: VMInfo) -> str:
+    """The cgroup of *vm*'s QEMU, or the one it is about to start in."""
+    if vm.pid:
+        return mem_pool.cgroup_of(vm.pid)
+    return _guest_cgroup(vm) or mem_pool.cgroup_of(os.getpid())
 
 
 def working_mb(vm: VMInfo) -> int:
@@ -689,7 +703,7 @@ def _within_limits(
     extra = mem_pool.QEMU_EXTRA_MB
     inside = [
         (
-            mem_pool.cgroup_of(o.pid),
+            _cgroup_of(o),
             up + min(extra, max(0, want + extra - (resident_mb(o.pid) or 0))),
         )
         for o, want, up in growth
@@ -858,17 +872,22 @@ def pooled_room(
 def pooled_inputs(
     packing: mem_packing.Packing, skip: str = ""
 ) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
-    """What pooled packing counts: every running ltvm guest but *skip*,
-    the other QEMUs and build containers, and whether KSM merges."""
+    """What pooled packing counts: every ltvm guest running or being
+    started but *skip*, the other QEMUs and build containers, and
+    whether KSM merges."""
     counters = mem_pool.ksm_counters()
     nodes = _cluster_nodes()
     guests = []
     pids = {os.getpid()}
+    starting = []
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
     forecasts: dict[Path, dict[str, mem_watch.Forecast]] = {}
     for o in _memory_vms(skip=skip):
-        pids.add(o.pid)
+        if o.pid:
+            pids.add(o.pid)
+        else:
+            starting.append(str(o.pid_path))
         evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
         forecast = (
             mem_watch.forecasts(o.owner_id, forecasts).get(o.name)
@@ -885,19 +904,22 @@ def pooled_inputs(
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
                 evict,
                 o.unmerged_ram,
-                now - float(o.last_boot or now),
+                now - float(o.last_boot or now) if o.pid else 0.0,
                 o.owner_id or "",
-                reclaim=guest_reclaim.booted_with(o.pid),
+                reclaim=guest_reclaim.booted_with(o.pid)
+                if o.pid
+                else guest_reclaim.expected(o),
                 memory=forecast.memory if forecast else None,
                 cpu=forecast.cpu if forecast else None,
                 forked=bool(forecast and forecast.forked),
-                cgroup=mem_pool.cgroup_of(o.pid),
+                cgroup=_cgroup_of(o),
             )
         )
-    tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
-        packing.build_mb
-    )
-    guests_mb = host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") >> 20
+    qemus = mem_pool.qemu_pids()
+    tenants = mem_pool.foreign_qemus(
+        pids, packing.foreign, qemus, starting
+    ) + mem_pool.builds(packing.build_mb)
+    guests_mb = host_ksm.guest_pages(qemus) * os.sysconf("SC_PAGE_SIZE") >> 20
     return guests, tenants, mem_pool.ksm_merging(counters, guests_mb)
 
 
@@ -966,7 +988,7 @@ def fill_queues(
 
 def _cluster_started(vm: VMInfo) -> bool:
     """Whether another node of the queue machine *vm* is part of (named
-    by queue_share.MACHINE_ENV) already runs."""
+    by queue_share.MACHINE_ENV) already runs or is being started."""
     machine = os.environ.get(queue_share.MACHINE_ENV, "")
     if not machine or machine == vm.name:
         return False
@@ -1269,6 +1291,32 @@ def _cpu_shortfall(
     return _Shortfall("\n".join(lines), vcpus <= limit)
 
 
+def _expected_cpus(vm: VMInfo, evictable: bool) -> float:
+    """The host CPUs *vm* is expected to burn, under pooled packing."""
+    forecast = (
+        mem_watch.forecasts(vm.owner_id).get(vm.name) if evictable else None
+    )
+    if forecast is not None and forecast.cpu is not None:
+        return min(forecast.cpu.mean, vm.vcpus)
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    return mem_pool.CPU_PRIORS[kind]
+
+
+def _with_new_guests(busy: float, since: float, skip: str) -> float:
+    """The host's *busy* share with what the guests started after the
+    time *since*, when it was sampled, are expected to burn."""
+    new = [
+        vm
+        for vm in _running_vms(skip=skip)
+        if not vm.pid or int(vm.last_boot or 0) >= int(since)
+    ]
+    burn = sum(
+        _expected_cpus(vm, mem_watch.evictable(vm.owner_id, vm.name))
+        for vm in new
+    )
+    return busy + burn / mem_packing.host_cpus()
+
+
 def _pooled_cpu_shortfall(
     vm: VMInfo,
     packing: mem_packing.Packing,
@@ -1284,16 +1332,7 @@ def _pooled_cpu_shortfall(
     count, so only the ceiling holds it: the running guests' vCPUs
     under packing_vcpu_ratio times the CPUs, far above the others."""
     cpus = mem_packing.host_cpus()
-    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
-    forecast = (
-        mem_watch.forecasts(vm.owner_id).get(vm.name) if evictable else None
-    )
-    cpu = forecast.cpu if forecast else None
-    expect = (
-        min(cpu.mean, vm.vcpus)
-        if cpu is not None
-        else mem_pool.CPU_PRIORS[kind]
-    )
+    expect = _expected_cpus(vm, evictable)
     vcpus = sum(v.vcpus for v in (vm, *others))
     # A host too small for all of a cluster's nodes takes them when idle.
     if expect * (1 + len(others)) <= packing.cpu_target * cpus:
@@ -1331,15 +1370,30 @@ def _pooled_cpu_shortfall(
 
 @contextmanager
 def _launch_lock() -> Iterator[None]:
-    """Serialise the memory check with the launch it lets through.
+    """Serialise the check for room with the count of what it lets
+    through.
 
     Two launches that each find room in the same free memory would
     otherwise both start and overcommit the host, and memory freed by a
     stopping VM wakes every waiting ``--wait`` at once.  Held until the
-    new QEMU's pid is recorded, which is when ``is_running`` counts it,
-    and its pinned cores (vcpu_pin), which no other start may take.
+    new VMs are (launch_hold), with the CPUs they take recorded, or
+    their pids are.
+
+    Two files, for an older ltvm in the same VM directory.  It starts
+    its QEMU under ``.launch.lock`` alone and knows no holds, so every
+    start shares that one (_older_kept_out) until its pids are recorded.
     """
-    path = vm_state.VM_DIR / ".launch.lock"
+    with _older_kept_out(), _flock(".admit.lock", fcntl.LOCK_EX):
+        yield
+
+
+def _older_kept_out() -> contextlib.AbstractContextManager[None]:
+    return _flock(".launch.lock", fcntl.LOCK_SH)
+
+
+@contextmanager
+def _flock(name: str, mode: int) -> Iterator[None]:
+    path = vm_state.VM_DIR / name
     ensure_dir(path.parent)
     try:
         ensure_lock_file(path)
@@ -1350,7 +1404,7 @@ def _launch_lock() -> Iterator[None]:
     except PermissionError:
         fh = open(path)
     with fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        fcntl.flock(fh, mode)
         try:
             yield
         finally:
@@ -2173,10 +2227,75 @@ def _launchable(vm: VMInfo, incoming: bool) -> bool:
 
 
 def _read_working_sets() -> None:
-    """Read what every fork holds before the launch lock is taken, for
-    the memory check under it."""
+    """Read what every fork holds, and find the host's QEMUs, before the
+    launch lock is taken, for the memory check under it."""
     for vm in _running_vms():
         working_mb(vm)
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        mem_pool.qemu_pids()
+
+
+@dataclass(frozen=True)
+class _Place:
+    """The host CPUs a VM's QEMU goes on."""
+
+    pin: vcpu_pin.Plan | None = None
+    l3: l3_bind.Choice | None = None
+
+
+def _cpu_loads(vms: Sequence[VMInfo]) -> dict[int, float]:
+    """Each CPU's load, where the placement of *vms* needs it."""
+    if any(vcpu_pin.wanted(vm, note=False) for vm in vms):
+        return vcpu_pin.cpu_busy()
+    if any(l3_bind.wanted(vm, note=False) for vm in vms):
+        return vcpu_pin.cpu_busy(l3_bind.LOAD_INTERVAL)
+    return {}
+
+
+def _refuse_started(vms: Sequence[VMInfo]) -> None:
+    """Refuse a VM another ltvm started since _launchable looked."""
+    for vm in vms:
+        with contextlib.suppress(VMNotFound):
+            if is_running(VMInfo.load(vm.name)):
+                die(f"VM '{vm.name}' is already running")
+
+
+def _claim(vm: VMInfo, loads: dict[int, float]) -> _Place:
+    """Choose what no other start may choose too, and record it, under
+    the launch lock with *vm* held."""
+    pin = vcpu_pin.plan_for(vm, loads)
+    l3 = l3_bind.plan_for(vm, loads) if pin is None else None
+    pin_cpus = vcpu_pin.format_cpulist(pin.cpus) if pin else ""
+    l3_cpus = vcpu_pin.format_cpulist(l3.cpus) if l3 else ""
+    fields = {}
+    if vm.pid:
+        # Of a QEMU that is gone: with 0, is_running finds the new one by
+        # its pidfile if this process dies before it records the pid.
+        vm.pid = 0
+        fields["PID"] = "0"
+    if pin_cpus != vm.pin_cpus:
+        vm.pin_cpus = fields["PIN_CPUS"] = pin_cpus
+    if l3_cpus != vm.l3_cpus:
+        vm.l3_cpus = fields["L3_CPUS"] = l3_cpus
+    if vm.fork_ram:
+        vm.ssh_port = _free_port(
+            {o.ssh_port for o in _running_vms(skip=vm.name) if not o.pid}
+        )
+        fields["SSH_PORT"] = str(vm.ssh_port)
+    if fields:
+        vm._update_fields(fields)
+    return _Place(pin, l3)
+
+
+def _free_port(taken: set[int]) -> int:
+    """A free TCP port but *taken*, which starting QEMUs have yet to bind."""
+    while True:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = int(listener.getsockname()[1])
+        if port not in taken:
+            return port
 
 
 def launch_together(
@@ -2210,6 +2329,7 @@ def launch_together(
     try:
         while True:
             since = time.monotonic()
+            sampled = time.time()
             # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
             # only a guest a suite queue may evict is held to it.
             packing = mem_packing.settings()
@@ -2219,31 +2339,51 @@ def launch_together(
                 and all(mem_watch.evictable(v.owner_id, v.name) for v in vms)
             )
             busy = None
+            loads: dict[int, float] = {}
             if evict:
                 reader = threading.Thread(target=_read_working_sets)
                 reader.start()
+                placer = threading.Thread(
+                    target=lambda out=loads: out.update(_cpu_loads(vms))
+                )
+                placer.start()
                 busy = mem_packing.cpu_busy()
                 reader.join()
+                placer.join()
             else:
                 _read_working_sets()
+                loads.update(_cpu_loads(vms))
             asked = time.monotonic()
             if held_for:
                 _add_wait(waits, held_for, asked - since)
-            with _launch_lock():
-                _add_wait(waits, "launch_lock", time.monotonic() - asked)
-                reason = "memory"
-                shortfall = _memory_shortfall(vm, *others)
-                if shortfall is None:
-                    reason = "cpu"
-                    shortfall = _cpu_shortfall(vm, busy, evict, others)
-                if shortfall is None:
-                    reason = "share"
-                    shortfall = _share_shortfall(vm, busy, evict, others)
+            with contextlib.ExitStack() as holds:
+                with _launch_lock():
+                    _add_wait(waits, "launch_lock", time.monotonic() - asked)
+                    reason = "memory"
+                    shortfall = _memory_shortfall(vm, *others)
+                    if shortfall is None:
+                        if busy is not None:
+                            busy = _with_new_guests(busy, sampled, vm.name)
+                        reason = "cpu"
+                        shortfall = _cpu_shortfall(vm, busy, evict, others)
+                    if shortfall is None:
+                        reason = "share"
+                        shortfall = _share_shortfall(vm, busy, evict, others)
+                    if shortfall is None:
+                        holds.enter_context(_older_kept_out())
+                        try:
+                            holds.enter_context(
+                                launch_hold.hold(v.name for v in vms)
+                            )
+                        except launch_hold.Starting as exc:
+                            die(str(exc))
+                        _refuse_started(vms)
+                        places = [_claim(v, loads) for v in vms]
                 if shortfall is None:
                     if held_for:
                         launch_waits.note(vm.name, None)
                         held_for = None
-                    for v in vms:
+                    for v, place in zip(vms, places, strict=True):
                         with (
                             fork_net.rejoin(
                                 Path(v.fork_network), shared=v.shared_ram
@@ -2255,6 +2395,7 @@ def launch_together(
                                 v,
                                 incoming=incoming,
                                 ram=(ram or {}).get(v.name),
+                                place=place,
                             )
                     return
             if reason != held_for:
@@ -2575,9 +2716,14 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
 
 
 def _start_qemu(
-    vm: VMInfo, *, incoming: bool = False, ram: Path | None = None
+    vm: VMInfo,
+    *,
+    incoming: bool = False,
+    ram: Path | None = None,
+    place: _Place = _Place(),
 ) -> None:
-    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
+    """Launch QEMU for ``vm``, held (launch_hold) with its memory
+    admitted.  Other VMs start at the same time."""
     try:
         bridge_addresses.verify_start(vm)
     except bridge_addresses.AddressError as exc:
@@ -2749,10 +2895,6 @@ def _start_qemu(
         machine = f"{machine},memory-backend=ram0"
     if vm.fork_ram:
         machine += ",memory-backend=pc.ram"
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            vm.ssh_port = listener.getsockname()[1]
-        vm._update_fields({"SSH_PORT": str(vm.ssh_port)})
     machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
@@ -3001,8 +3143,7 @@ def _start_qemu(
     if incoming:
         qemu_args += ["-S", "-incoming", "defer"]
 
-    pin_plan = vcpu_pin.plan_for(vm)
-    l3 = l3_bind.plan_for(vm) if pin_plan is None else None
+    pin_plan, l3 = place.pin, place.l3
     # QEMU's threads inherit the affinity across -daemonize.
     l3_prefix = l3_bind.launch_prefix(l3, vm.host_node, bind_node >= 0)
     if l3_prefix:
@@ -3121,8 +3262,9 @@ def _start_qemu(
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
     elif l3 is not None and l3_prefix:
-        vm.update_l3_cpus(vcpu_pin.format_cpulist(l3.cpus))
         print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
+    elif l3 is not None:
+        vm.update_l3_cpus("")
 
 
 def _pid_alive(pid: int) -> bool:

@@ -2645,7 +2645,7 @@ class TestLaunchWaitsForMemory:
             self._launch(_make_vm(tmp_vmdir), [hopeless], wait_seconds=600)
         assert self.slept == []
 
-    def test_the_check_and_launch_hold_the_lock_and_the_wait_does_not(
+    def test_the_check_holds_the_lock_the_wait_and_the_start_do_not(
         self, tmp_vmdir: Path
     ) -> None:
         events: list[tuple[str, bool]] = []
@@ -2686,23 +2686,31 @@ class TestLaunchWaitsForMemory:
             ("check", True),
             ("sleep", False),
             ("check", True),
-            ("start", True),
+            ("start", False),
         ]
 
-    def test_the_launch_lock_is_one_file_in_the_vm_dir(
+    def test_the_launch_lock_is_two_files_in_the_vm_dir(
         self, tmp_vmdir: Path
     ) -> None:
-        path = tmp_vmdir / ".launch.lock"
+        def refused(name: str, mode: int) -> bool:
+            with open(tmp_vmdir / name) as other:
+                try:
+                    fcntl.flock(other, mode | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+            return False
+
         with qemu_run._launch_lock():
-            with open(path) as other:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with open(path) as other:
-            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert refused(".admit.lock", fcntl.LOCK_EX)
+            # What an older ltvm's launch asks for.
+            assert refused(".launch.lock", fcntl.LOCK_EX)
+            assert not refused(".launch.lock", fcntl.LOCK_SH)
+        assert not refused(".admit.lock", fcntl.LOCK_EX)
+        assert not refused(".launch.lock", fcntl.LOCK_EX)
 
 
 class TestLaunchTogether:
-    """A cluster fork's nodes start under one hold of the launch lock."""
+    """A cluster fork's nodes are let through as one."""
 
     @pytest.fixture(autouse=True)
     def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2751,7 +2759,7 @@ class TestLaunchTogether:
 
         self._budget(monkeypatch, 2000)
         qemu_run.launch_together(nodes, incoming=True)
-        assert self.events[2:] == ["lock", "cl1-n0", "cl1-n1", "unlock"]
+        assert self.events[2:] == ["lock", "unlock", "cl1-n0", "cl1-n1"]
 
     def test_the_live_count_takes_every_node(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
@@ -2776,7 +2784,7 @@ class TestLaunchTogether:
             mem_packing, "pss_mb", lambda pid: self.events.append("pss") or 700
         )
         qemu_run.launch_together(self._nodes(tmp_vmdir), incoming=True)
-        assert self.events == ["pss", "lock", "cl1-n0", "cl1-n1", "unlock"]
+        assert self.events == ["pss", "lock", "unlock", "cl1-n0", "cl1-n1"]
         assert qemu_run.working_mb(fork) == 700
 
     def test_waits_are_split_by_reason(
