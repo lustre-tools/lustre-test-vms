@@ -40,7 +40,7 @@ the field for now, and what behavior belongs in the planner.
 | `end` | Yes | Reports the effective final state and accounts for mount or format changes. | Lustre uses this state to prepare the next subtest. |
 | `expect` | Yes | Reports the result mode. Random order preserves the framework's runner choice. | Lustre runs with its pass, must-fail or should-fail runner. |
 | `slow` | Yes | Plans ordinary slow tests at zero cost with `SLOW=no`. A slow filling subtest receives a pre-run skip when slow tests are disabled. | Pass the queue's slow setting through to Lustre. |
-| `always_except` | Yes | Reports the ticket and excludes the subtest before queueing. A bare ID also excludes its lettered group. | Lustre applies the exception in every configuration. |
+| `always_except` | Yes | Reports the ticket. The subtest is still queued, and Lustre records its skip. A bare ID also covers its lettered group. | Lustre applies the exception in every configuration. |
 | `fsck` | Yes | Reports the requested check and keeps it in framework order. | Lustre checks ldiskfs targets after a passing subtest according to `each` or `last`. This can leave the filesystem stopped. |
 | `modifies` | Yes | Merges lists. Missing means unknown. Mount and format operations declared in the header also affect ordering. | Require explicit absence of shared-state changes before sharing a filesystem in parallel. |
 | `observes` | Yes | Merges lists. Missing means unknown. | Require explicit absence of shared-state reads before sharing a filesystem in parallel. |
@@ -73,10 +73,13 @@ start or end keeps its position within the stretch. Shared-state lists
 affect Lustre's `PARALLEL=yes` check, which requires both lists to be
 given and empty after implicit start and end effects are added.
 
-The queue records pre-run exclusions with status and reason in the
-JSON plan, `pre-run-results.json` and the collected summary. Broken
-headers contribute failures and a nonzero queue exit. Use `-v` for
-per-subtest details in text output.
+No header leaves a subtest out of the queue. One that is expected to
+skip, has a broken header, or needs a machine that cannot be made here
+runs where it would run without a header, so Lustre records the skip or
+the failure. The queue counts these when it plans, and `-v` names them.
+Only a slow subtest that also fills targets is left out without
+`--slow`. It gets a SKIP row in the plan, `pre-run-results.json` and
+the collected summary.
 
 At the first subtest entry point on the mounted guest, the runner asks
 the deployed Lustre framework to check the planned file headers. The

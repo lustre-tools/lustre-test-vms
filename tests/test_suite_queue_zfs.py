@@ -69,7 +69,7 @@ def test_zfs_only_subtests_get_zfs_targets(
     assert "will skip" not in err
 
 
-def test_without_zfs_the_header_subtest_is_excluded(
+def test_without_zfs_the_header_subtest_stays(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -77,9 +77,8 @@ def test_without_zfs_the_header_subtest_is_excluded(
     monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: "no ZFS here")
     plan, err = _plan(tmp_path, capsys)
     assert set(_by_test(plan).values()) == {"single"}
-    assert "2" not in _by_test(plan)
-    assert plan["excluded"][0]["reason"] == "no ZFS here"
-    assert "1 ZFS-only subtests will skip, no ZFS here" in err
+    assert "2" in _by_test(plan) and not plan.get("excluded")
+    assert "2 ZFS-only subtests will skip, no ZFS here" in err
 
 
 def test_a_zfs_queue_keeps_them_in_place(

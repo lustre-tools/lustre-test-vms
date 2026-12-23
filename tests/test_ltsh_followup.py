@@ -43,11 +43,10 @@ def _queue(tree: Path, *args: str) -> Any:
     )
 
 
-def test_exclusions_survive_planning_and_collection(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+def test_no_header_leaves_a_subtest_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Lustre must see them all, so that it records each skip and failure."""
     tree = _tree(
         tmp_path,
         {
@@ -56,63 +55,23 @@ def test_exclusions_survive_planning_and_collection(
             "mixed.sh": "complete_test 0\n",
             "mixed.d/test_1.ltsh": _file("# always_except: LU-1", "1"),
             "mixed.d/test_2.ltsh": _file("# keywords: [fixture]", "2"),
+            "mixed.d/test_3.ltsh": _req("mds1_version", "99.0.0", "3"),
         },
     )
-    args = _queue(tree, "broken", "mixed", "--dry-run", "--json")
-    assert suite_queue.cmd_suite_queue(args) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert [(j["suite"], j["tests"]) for j in report["jobs"]] == [
-        ("mixed", ["2"])
-    ]
-    assert [(r["suite"], r["status"]) for r in report["excluded"]] == [
-        ("broken", "FAIL"),
-        ("mixed", "SKIP"),
-    ]
-    assert "unknown key 'typo'" in report["excluded"][0]["reason"]
-
-    def run(queue: suite_queue.Queue) -> None:
-        assert [j["suite"] for j in queue.jobs()] == ["mixed"]
-        for job in queue.jobs():
-            job["attempts"].append({"vm": "stub", "verdict": "skip"})
-            job["state"] = "done"
-
-    monkeypatch.setattr(suite_queue.Queue, "run", run)
-    monkeypatch.setattr(suite_queue.Ops, "exists", lambda *_: False)
-    qdir = tmp_path / "queue"
-    args = _queue(tree, "broken", "mixed", "--queue-dir", str(qdir), "--json")
-    assert suite_queue.cmd_suite_queue(args) == 1
-    summary = json.loads((qdir / "summary.json").read_text())
-    rows = json.loads((qdir / "pre-run-results.json").read_text())
-    assert summary["excluded"] == rows == report["excluded"]
-    assert summary["failures"][0]["status"] == "FAIL"
-    assert {s["suite"]: (s["fail"], s["skip"]) for s in summary["suites"]} == {
-        "mixed": (0, 1),
-        "broken": (1, 0),
+    args = _queue(tree, "broken", "mixed", "--dry-run", "--json", "-v")
+    assert suite_queue.cmd_suite_queue(args) == 0
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert not report.get("excluded")
+    assert {
+        (j["suite"], t, j["shape"]) for j in report["jobs"] for t in j["tests"]
+    } == {
+        ("broken", "1", "single"),
+        ("mixed", "1", "single"),
+        ("mixed", "2", "single"),
+        ("mixed", "3", "single"),
     }
-    assert summary["result"] == "fail"
-
-
-def test_all_excluded_and_verbose_details(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    tree = _tree(
-        tmp_path,
-        {
-            "empty.sh": "complete_test 0\n",
-            "empty.d/test_1.ltsh": _file("# always_except: LU-1", "1"),
-            "empty.d/test_2.ltsh": _file("# always_except: LU-2", "2"),
-        },
-    )
-    assert suite_queue.cmd_suite_queue(_queue(tree, "empty", "--dry-run")) == 0
-    out = capsys.readouterr().out
-    assert "2 pre-run skips" in out and "all selected subtests left out" in out
-    assert "LU-1" not in out
-    assert (
-        suite_queue.cmd_suite_queue(_queue(tree, "empty", "--dry-run", "-v"))
-        == 0
-    )
-    out = capsys.readouterr().out
-    assert "SKIP empty 1: LU-1" in out and "SKIP empty 2: LU-2" in out
+    assert "unknown key 'typo'" in err and "LU-1" in err
 
 
 def test_named_order_and_range(tmp_path: Path) -> None:
@@ -174,8 +133,8 @@ def test_guest_tools_mpi_and_missing_stays_on_the_target(
     assert suite_queue.cmd_suite_queue(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["jobs"][0]["shape"] == "single"
-    assert report["jobs"][0]["header_checks"] == {"1": {"tools": "unknown"}}
-    assert report["excluded"][0]["subtest"] == "2"
+    assert report["jobs"][0]["header_checks"]["1"] == {"tools": "unknown"}
+    assert report["jobs"][0]["tests"] == ["1", "2"]
     assert all(
         not spec.get("target") for spec in report["config"]["shapes"].values()
     )
@@ -360,12 +319,13 @@ def test_conflicting_backends_skip(
     )
     assert (
         suite_queue.cmd_suite_queue(
-            _queue(tree, "fixture", "--dry-run", "--json")
+            _queue(tree, "fixture", "--dry-run", "--json", "-v")
         )
         == 0
     )
-    row = json.loads(capsys.readouterr().out)["excluded"][0]
-    assert row["status"] == "SKIP" and "ost1_fstype" in row["reason"]
+    out, err = capsys.readouterr()
+    assert json.loads(out)["jobs"][0]["tests"] == ["1"]
+    assert "ost1_fstype" in err
 
 
 def test_deployed_preflight_is_warning_only_and_fast(

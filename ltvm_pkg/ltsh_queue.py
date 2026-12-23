@@ -68,6 +68,16 @@ class QueueHeaders:
             )
         return True
 
+    def leave(
+        self, spec: suite_plan.SuiteSpec, test: str, kind: str, reason: str
+    ) -> bool:
+        """Run it where it always ran, so that Lustre records the outcome."""
+        self.diagnostics[kind].setdefault(f"{spec.tag} {test}", []).append(
+            reason
+        )
+        self.placed[spec.tag, test] = spec.shape or self.original[spec.tag]
+        return False
+
     def check(
         self, spec: suite_plan.SuiteSpec, test: str, *, slow: bool = False
     ) -> bool:
@@ -79,17 +89,17 @@ class QueueHeaders:
         if reason := ltsh_placement.base_exception(
             test, self.suites[spec.suite]
         ):
-            return self.exclude(spec, test, reason)
+            return self.leave(spec, test, "expected skips", reason)
         needs = self.needs(spec.suite, test)
         if needs is None or needs.header is None:
             return False
         header = needs.header
         if header.errors:
-            return self.exclude(
+            return self.leave(
                 spec,
                 test,
+                "header errors",
                 f"{header.path.name}: " + "; ".join(header.errors),
-                "FAIL",
             )
         if slow:
             return self.exclude(spec, test, "skipping SLOW test (use --slow)")
@@ -105,12 +115,9 @@ class QueueHeaders:
                 spec, test, self.inventory, needs, self.original[spec.tag]
             )
         except suite_shape.ShapeError as exc:
-            # No machine here fits, so Lustre's own check says why it skips.
-            self.diagnostics["cannot fit .ltsh requirements"].setdefault(
-                f"{spec.tag} {test}", []
-            ).append(str(exc))
-            self.placed[key] = spec.shape or self.original[spec.tag]
-            return False
+            return self.leave(
+                spec, test, "cannot fit .ltsh requirements", str(exc)
+            )
         except suite_plan.PlanError as exc:
             return self.exclude(spec, test, str(exc))
         predictions = {}
@@ -124,11 +131,11 @@ class QueueHeaders:
             ):
                 status = "unknown"
             if status in {"error", "skip"}:
-                return self.exclude(
+                return self.leave(
                     spec,
                     test,
+                    "header errors" if status == "error" else "expected skips",
                     finding.reason,
-                    "FAIL" if status == "error" else "SKIP",
                 )
             if status in {"unknown", "pending"}:
                 self.diagnostics["requirements left to Lustre"].setdefault(

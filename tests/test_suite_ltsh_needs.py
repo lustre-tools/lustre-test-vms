@@ -174,8 +174,7 @@ test_4() { :; }
     assert fs2["fs2"] == 1 and fs2["disk"] == "1024M"
     pi = shapes[jobs["3"]["shape"]]
     assert pi["ost_pi"] == "mixed" and pi["disk"] == "3072M"
-    assert "4" not in jobs
-    assert out["config"]["header_exclusions"][0]["subtest"] == "4"
+    assert jobs["4"]["shape"] == "single"
     legacy = shapes[jobs["9"]["shape"]]
     assert legacy["mdts"] == 4 and legacy["osts"] == 4
 

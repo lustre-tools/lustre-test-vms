@@ -117,14 +117,13 @@ def test_fills_free_and_base_exception_in_queue(
     out, err = capsys.readouterr()
     plan = json.loads(out)
     jobs = {t: j for j in plan["jobs"] for t in j["tests"]}
-    assert set(jobs) == {"2", "3", "4"}
+    assert set(jobs) == {"1", "1a", "2", "3", "4"}
     assert jobs["2"]["tests"] == ["2"] and jobs["2"]["reformat"]
     assert not jobs["2"].get("fresh")
     assert not jobs["3"].get("fresh") and not jobs["3"].get("reformat")
     assert plan["config"]["shapes"][jobs["3"]["shape"]]["disk"] == "2276M"
-    assert any(
-        "LU-1234 (base subtest 1)" in r["reason"] for r in plan["excluded"]
-    )
+    assert not plan.get("excluded")
+    assert "expected skips for 2 subtest" in err
     assert "requirements left to Lustre for 1 subtest" in err
 
 
