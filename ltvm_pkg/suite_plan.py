@@ -63,6 +63,9 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 _SUBTEST_RE = re.compile(r"^[0-9A-Za-z_]+$")
 _LTSH_FUNC = ltsh_header.FUNCTION
+_LTSH_SUITE = re.compile(
+    r"""(?m)^[ \t]*LTSH_SUITE=['"]?([0-9A-Za-z_.-]+)['"]?(?=[ \t#;]|$)"""
+)
 _RUN_TEST = re.compile(r"^\s*run_test(?:_must_fail|_should_fail)?\s+(\S+)")
 # A suite that only runs another (parallel-scale-nfsv3.sh runs
 # parallel-scale-nfs.sh): its subtests are that one's.
@@ -451,7 +454,12 @@ def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
         return None
     names: list[str] = []
     wraps: str | None = None
-    for line in path.read_text(errors="replace").splitlines():
+    text = path.read_text(errors="replace")
+    try:
+        order = ltsh_header.script_order(text)
+    except ValueError:
+        order = []
+    for line in text.splitlines():
         w = _WRAPS.match(line)
         if w and wraps is None:
             wraps = w.group(1)
@@ -460,14 +468,23 @@ def list_subtests(tree: Path, suite: str, _depth: int = 0) -> list[str] | None:
             continue
         name = m.group(1)
         if not _SUBTEST_RE.match(name):
-            return None
+            if not order:
+                return None
+            names.extend(t for t in order if t not in names)
+            continue
         if name not in names:
             names.append(name)
+    alias = _LTSH_SUITE.search(text)
+    if alias and alias[1] != suite:
+        wraps = alias[1]
     files = ltsh_subtests(tree, suite)
     if not names and not files and wraps and wraps != suite and _depth < 2:
         return list_subtests(tree, wraps, _depth + 1)
-    merged = merge_ltsh(names, files)
-    return merged or None
+    found = list(dict.fromkeys(merge_ltsh(names, files)))
+    if order:
+        rank = {test: i for i, test in enumerate(dict.fromkeys(order))}
+        found.sort(key=lambda t: (rank.get(t, len(rank)), t))
+    return found or None
 
 
 def wrapped_suite(tree: Path, suite: str) -> str | None:
@@ -475,7 +492,10 @@ def wrapped_suite(tree: Path, suite: str) -> str | None:
     path = suite_script(tree, suite)
     if path is None:
         return None
-    for line in path.read_text(errors="replace").splitlines():
+    text = path.read_text(errors="replace")
+    if (alias := _LTSH_SUITE.search(text)) and alias[1] != suite:
+        return alias[1]
+    for line in text.splitlines():
         w = _WRAPS.match(line)
         if w:
             return w.group(1) if w.group(1) != suite else None
@@ -484,7 +504,7 @@ def wrapped_suite(tree: Path, suite: str) -> str | None:
 
 def basetest(name: str) -> str:
     """test-framework.sh's basetest: 56 for 56a; ONLY=56 runs all 56*."""
-    if name[:1].islower():
+    if not name[:1].isdigit():
         return name
     m = re.match(r"[^a-zA-Z]*", name)
     return m.group(0) if m else name
@@ -764,7 +784,7 @@ def plan(
     left_out: Callable[[SuiteSpec, str], Collection[str]] | None = None,
     must_run: MustRun | None = None,
     omit: Callable[[SuiteSpec, str], bool] | None = None,
-    standalone: Callable[[str, str], bool] | None = None,
+    fills: Callable[[str, str], bool] | None = None,
     keeps_mount: Callable[[str], bool] | None = None,
     chunk_by_kind: Mapping[str, float] | None = None,
     wall_factor: Callable[[str, str], float] | None = None,
@@ -801,7 +821,7 @@ def plan(
 
     *omit* removes subtests that fail preflight while retaining them
     in the source order used to exclude siblings of a bare number.
-    *standalone* keeps a subtest in its own job with full setup time.
+    *fills* groups subtests that fill a target into jobs with full setup time.
 
     Where the suite's order cannot be read, the selection goes to auster
     as ONLY and EXCEPT words in the job's env, which the runner turns
@@ -888,40 +908,29 @@ def plan(
         if not tests:
             continue
         secs, src = r.secs, r.src
-        pieces: list[tuple[list[str], tuple[str, str] | None]] = []
-        moved: dict[tuple[str, str], list[str]] = {}
-        separate = {
-            t for t in tests if standalone and standalone(spec.suite, t)
-        }
+        pieces: list[tuple[list[str], tuple[str, str] | None, bool]] = []
+        sections: dict[tuple[tuple[str, str] | None, bool], list[str]] = {}
         for t in tests:
-            if t in separate:
-                continue
-            if t in r.isolated:
-                moved.setdefault(r.isolated[t], []).append(t)
-        rest = [t for t in tests if t not in r.isolated and t not in separate]
-        if rest:
-            pieces.extend(
-                (piece, None)
-                for piece in split(
-                    groups(rest),
-                    secs,
-                    limits.get(spec.kind, chunk_seconds) / factor,
-                )
+            filling = bool(
+                fills and fills(spec.suite, t) and t not in r.left_out
             )
-        for target, run_ in moved.items():
+            sections.setdefault((r.isolated.get(t), filling), []).append(t)
+        base = sections.pop((None, False), [])
+        sections = {(None, False): base, **sections}
+        for (target, filling), run_ in sections.items():
+            shape_name, kind = target or (r.shape_of(None), spec.kind)
             placed_factor = (
-                wall_factor(spec.suite, target[0]) if wall_factor else 1.0
+                wall_factor(spec.suite, shape_name) if wall_factor else 1.0
             )
             pieces.extend(
-                (piece, target)
+                (piece, target, filling)
                 for piece in split(
                     groups(run_),
                     secs,
-                    limits.get(target[1], chunk_seconds) / placed_factor,
+                    limits.get(kind, chunk_seconds) / placed_factor,
                 )
             )
-        pieces.extend(([t], r.isolated.get(t)) for t in tests if t in separate)
-        for i, (piece, isolated) in enumerate(pieces):
+        for i, (piece, isolated, filling) in enumerate(pieces):
             n = len(pieces)
             jid = spec.tag if n == 1 else f"{spec.tag}.{i + 1}of{n}"
             job_spec = (
@@ -961,10 +970,12 @@ def plan(
                     _count({t: src[t] for t in piece}),
                     extra,
                     setup=MOUNT_JOB_SECONDS
-                    if piece[0] in separate
+                    if filling
                     else setup(job_spec, env),
                 )
             )
+            if filling:
+                jobs[-1]["reformat"] = True
             if out := [t for t in piece if t in r.left_out]:
                 jobs[-1]["left_out"] = out
             variance = sum(r.variances.get(t, 0.0) for t in piece)
