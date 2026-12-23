@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -494,3 +495,75 @@ def test_memory_reports_compare_vm_ram(
     assert suite_needs.differences("fixture", "1", needs) == []
     needs.memory = 2560
     assert len(suite_needs.differences("fixture", "1", needs)) == 2
+
+
+def _fit(
+    spec: str, requires: dict[str, object], **cfg: object
+) -> dict[str, Any]:
+    needs = suite_needs._needs({"requires": requires}, {})
+    base = {"kind": "single", **suite_shape.single_default({})}
+    if spec:
+        base = suite_shape.parse(spec, {})
+    config = {"shapes": {"base": base}, **cfg}
+    name = suite_needs.fit("sanity-lnet", "base", needs, config)
+    return config["shapes"][name or "base"]
+
+
+@pytest.mark.parametrize("key", ["remote_mds", "remote_ost", "remote_client"])
+def test_a_remote_server_makes_a_cluster(key: str) -> None:
+    assert _fit("", {key: "true"})["kind"] == "cluster"
+    assert _fit("", {key: "false"})["kind"] == "single"
+    with pytest.raises(ValueError, match=key):
+        _fit("", {key: "1"})
+
+
+@pytest.mark.parametrize(
+    ("spec", "count", "clients"),
+    [
+        ("", "1", 1),
+        ("", "2", 2),
+        ("", "3", 3),
+        ("", "== 2", 2),
+        ("cluster:clients=1", "2", 1),
+        ("cluster:clients=1", "3", 2),
+        ("cluster:clients=1,mgs=separate", "3", 1),
+        ("cluster:clients=3", "2", 3),
+        ("cluster:clients=3", "== 2", 1),
+    ],
+)
+def test_remote_nodes_counts_servers_and_other_clients(
+    spec: str, count: str, clients: int
+) -> None:
+    got = _fit(spec, {"remote_nodes": count})
+    assert (got["kind"], got["clients"]) == ("cluster", clients)
+
+
+def test_remote_nodes_that_no_machine_has_are_refused() -> None:
+    assert _fit("", {"remote_nodes": "== 0"})["kind"] == "single"
+    with pytest.raises(suite_shape.ShapeError, match="remote_nodes"):
+        _fit("cluster:clients=1", {"remote_nodes": "== 1"})
+    with pytest.raises(suite_shape.ShapeError, match="remote_nodes"):
+        _fit("", {"remote_nodes": "3", "clientcount": "== 1"})
+
+
+@pytest.mark.parametrize(
+    ("spec", "kinds", "failover"),
+    [
+        ("", ["mds", "ost"], "mds+oss"),
+        ("", ["mds"], "mds"),
+        ("cluster:failover=mds", ["ost"], "mds+oss"),
+    ],
+)
+def test_failover_gives_the_named_servers_a_partner(
+    spec: str, kinds: list[str], failover: str
+) -> None:
+    got = _fit(spec, {"failover": kinds})
+    assert got["failover"] == failover and got["servers"] == "separate"
+    with pytest.raises(ValueError, match="failover"):
+        _fit("", {"failover": ["oss"]})
+
+
+def test_ipv6_takes_the_nics_that_have_an_address() -> None:
+    got = _fit("", {"ipv6": "true", "nettype": ["tcp"]})
+    assert (got["kind"], got["nics"]) == ("single", 2)
+    assert _fit("", {"ipv6": "false"})["nics"] == 1

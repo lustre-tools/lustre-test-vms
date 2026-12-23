@@ -40,10 +40,15 @@ _FSTYPES = ("fstype", "mds1_fstype", "ost1_fstype")
 # What Lustre calls the PI devices, and what it called them before
 # change 73133.
 _PI = ("t10pi", "pi")
+# Each needs a node besides the client that runs the test.
+_REMOTE_FIELDS = ("remote_client", "remote_mds", "remote_ost")
 _PLACEMENT_FIELDS = {
     *_COUNTS,
     *_SIZE_KEYS,
-    "remote_client",
+    *_REMOTE_FIELDS,
+    "remote_nodes",
+    "failover",
+    "ipv6",
     "memory",
     "nics",
     "devices",
@@ -93,6 +98,12 @@ class Count:
 class Needs:
     counts: dict[str, Count] = field(default_factory=dict)
     remote: bool = False
+    # Clients and servers other than the node running the test.
+    remote_nodes: Count | None = None
+    # Server kinds that need a failover partner: mds, ost.
+    failover: list[str] = field(default_factory=list)
+    # An IPv6 address on the interface, whatever NETTYPE is.
+    ipv6: bool = False
     memory: int = 0
     nics: Count | None = None
     devices: list[str] = field(default_factory=list)
@@ -112,6 +123,23 @@ class Needs:
     def wants_rdma(self) -> bool:
         """Does it need o2ib, where the queue's machines have tcp?"""
         return "o2ib" in self.nettype and "tcp" not in self.nettype
+
+    @property
+    def wants_remote(self) -> bool:
+        """Does it need more than one node?"""
+        return (
+            self.remote
+            or bool(self.failover)
+            or (
+                self.remote_nodes is not None
+                and self.remote_nodes.fit(0, minimum=0) != 0
+            )
+        )
+
+    @property
+    def says_remote(self) -> bool:
+        """Does the header say whether it needs more than one node?"""
+        return not self.fields.isdisjoint((*_REMOTE_FIELDS, "remote_nodes"))
 
     @property
     def ssk(self) -> bool:
@@ -155,6 +183,12 @@ def _mapping(key: str, value: object) -> dict[str, Any]:
     raise ValueError(f"bad {key}: expected a mapping")
 
 
+def _flag(req: dict[str, Any], key: str) -> bool:
+    if req.get(key, "false") not in ("true", "false"):
+        raise ValueError(f"{key} expects true or false")
+    return req.get(key) == "true"
+
+
 def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     req = _mapping("requires", defaults.get("requires", ""))
     req.update(_mapping("requires", own.get("requires", "")))
@@ -176,10 +210,11 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     duration = str(own.get("duration", defaults.get("duration", "")))
     if duration.isdigit():
         out.duration = float(duration)
-    if "remote_client" in req:
-        if req["remote_client"] not in ("true", "false"):
-            raise ValueError("remote_client expects true or false")
-        out.remote = req["remote_client"] == "true"
+    out.remote = any([_flag(req, key) for key in _REMOTE_FIELDS])
+    out.ipv6 = _flag(req, "ipv6")
+    out.failover = _list("failover", req.get("failover", []))
+    if "remote_nodes" in req:
+        out.remote_nodes = Count.parse("remote_nodes", req["remote_nodes"])
     if "memory" in req:
         out.memory = -(-_size("memory", req["memory"], "M") // (1 << 20))
     if "nics" in req:
@@ -194,6 +229,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     for key, values, allowed in (
         ("devices", out.devices, {"pi", "fs2"}),
         ("fills", out.fills, {"mdt", "ost"}),
+        ("failover", out.failover, {"mds", "ost"}),
         ("security", out.security, {"gss", "krb5", "ssk", "none"}),
     ):
         if set(values) - allowed:
@@ -296,7 +332,7 @@ def legacy_items(
         if key == shape.CLUSTER:
             if (
                 value == shape.REMOTE_SPEC.partition(":")[2]
-                and "remote_client" in needs.fields
+                and needs.says_remote
             ):
                 continue
             if (key, op, value) == SSK_ITEM and "security" in needs.fields:
@@ -357,8 +393,8 @@ def differences(suite: str, test: str, needs: Needs) -> list[str]:
         if key == shape.CLUSTER:
             if (
                 value == shape.REMOTE_SPEC.partition(":")[2]
-                and "remote_client" in needs.fields
-                and not needs.remote
+                and needs.says_remote
+                and not needs.wants_remote
             ):
                 out.append("remote_client (subtest true)")
             for setting, bound in _cluster_settings(value).items():
@@ -419,6 +455,30 @@ def _fit_count(
     raise shape.ShapeError(f"cannot satisfy {hosts} and {disks} counts")
 
 
+def remote_nodes(spec: dict[str, Any]) -> int:
+    """The clients and servers besides the client running the test.
+    Failover partners are not counted: the framework lists the active
+    servers."""
+    if spec["kind"] == shape.SINGLE:
+        return 0
+    servers = 1
+    if spec["servers"] == "separate":
+        servers = spec["mds"] + spec["oss"] + (spec["mgs"] == "separate")
+    return int(servers + spec["clients"] - 1)
+
+
+def _fit_remote_nodes(want: dict[str, Any], needs: Needs) -> None:
+    """Add or drop clients until the test has the nodes it asks for."""
+    assert needs.remote_nodes is not None
+    remote = remote_nodes(want)
+    fitted = needs.remote_nodes.fit(remote, minimum=1)
+    clients = 0 if fitted is None else want["clients"] + fitted - remote
+    asked = needs.counts.get("clients", Count(">=", 1))
+    if clients < 1 or asked.fit(clients) != clients:
+        raise shape.ShapeError("cannot satisfy remote_nodes")
+    want["clients"] = clients
+
+
 # The most a header can ask ltvm for.  Lustre's own header tests ask for
 # 1000 servers or a petabyte to see the framework skip them.
 _CEILINGS = {
@@ -461,7 +521,7 @@ def fit(
     if "krb5" in needs.security:
         raise shape.ShapeError("krb5 needs a cluster with a KDC")
     need_cluster = (
-        needs.remote
+        needs.wants_remote
         or needs.ssk
         or any(
             node_count != 1
@@ -503,8 +563,14 @@ def fit(
         if clients is None:
             raise shape.ShapeError("cannot satisfy client count")
         want["clients"] = clients
-        if want["mds"] > 1 or want["oss"] > 1:
+        if want["mds"] > 1 or want["oss"] > 1 or needs.failover:
             want["servers"] = "separate"
+        if needs.failover:
+            kinds = {{"ost": "oss"}.get(k, k) for k in needs.failover}
+            kinds.update(filter(None, want["failover"].split("+")))
+            want["failover"] = "+".join(sorted(kinds))
+        if needs.remote_nodes is not None:
+            _fit_remote_nodes(want, needs)
         if needs.ssk:
             want["ssk"] = 1
     else:
@@ -547,6 +613,9 @@ def fit(
         if nics is None:
             raise shape.ShapeError("cannot satisfy NIC count")
         want["nics"] = nics
+    if needs.ipv6:
+        # Only the NICs of nics=N have one; eth0 has not.
+        want["nics"] = max(want["nics"], 2)
     if needs.sizes:
         size = max(needs.sizes.values())
         if shape._disk_bytes(want["disk"]) < size:

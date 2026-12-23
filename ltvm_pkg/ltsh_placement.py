@@ -221,6 +221,7 @@ class Inventory:
         values = {
             "memory": max(0, int(spec["mem"]) - 128 - shape.kdump_mem()) * 1024,
             "nics": int(spec["nics"]),
+            "remote_nodes": suite_needs.remote_nodes(spec),
             **dict.fromkeys(checks.SIZES, disk),
         }
         interop = cfg.get("interop") or {}
@@ -271,6 +272,10 @@ class Inventory:
             },
             tools=commands,
             remote=cluster,
+            failover=str(spec.get("failover") or "")
+            .replace("oss", "ost")
+            .split("+"),
+            ipv6=int(spec["nics"]) > 1 or bool(spec.get("ipv6")),
             pi=bool(spec.get("ost_pi")),
             fs2=bool(spec.get("fs2")),
             block_mdt=True,
@@ -385,11 +390,8 @@ def comparisons(
     ):
         if key != shape.CLUSTER:
             compare(key, op, value)
-        elif (
-            value == shape.REMOTE_SPEC.partition(":")[2]
-            and "remote_client" in needs.fields
-        ):
-            if needs.remote:
+        elif value == shape.REMOTE_SPEC.partition(":")[2] and needs.says_remote:
+            if needs.wants_remote:
                 same.append("remote_client (subtest true)")
         else:
             for setting, bound in suite_needs._cluster_settings(value).items():

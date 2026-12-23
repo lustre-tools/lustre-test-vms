@@ -49,6 +49,7 @@ FREE = {
     for unit in ("space", "inodes")
 }
 PENDING = {"nettype", "security", "mgs"}
+REMOTE = {"remote_client", "remote_mds", "remote_ost"}
 REQUIRES = {
     *COUNTS,
     *VERSIONS,
@@ -57,7 +58,10 @@ REQUIRES = {
     *SIZES,
     *FREE,
     *PENDING,
-    "remote_client",
+    *REMOTE,
+    "remote_nodes",
+    "failover",
+    "ipv6",
     "memory",
     "nics",
     "devices",
@@ -100,7 +104,7 @@ def version_bound(value: str) -> tuple[str, int]:
 
 def require_value(key: str, value: str) -> object:
     """Decode one value using the same grammar as the framework."""
-    if key in COUNTS or key == "nics":
+    if key in COUNTS or key in {"nics", "remote_nodes"}:
         match = COUNT.fullmatch(value)
         if match and (key != "nics" or value == value.lstrip()):
             return match[1] or ">=", int(match[2])
@@ -117,8 +121,10 @@ def require_value(key: str, value: str) -> object:
             if key == "memory" and value.isdigit():
                 value += "M"
             return number(value)
-    elif key == "remote_client" and value in {"true", "false"}:
+    elif (key in REMOTE or key == "ipv6") and value in {"true", "false"}:
         return value == "true"
+    elif key == "failover" and set(value.split()) <= {"mds", "ost"}:
+        return value.split()
     elif key in FSTYPES or key in {"tools", "nettype"}:
         return value.split()
     elif key == "devices" and set(value.split()) <= {"t10pi", "fs2"}:
@@ -157,6 +163,8 @@ class Machine:
     fstypes: Mapping[str, str] = field(default_factory=dict)
     tools: Collection[str] | None = None
     remote: bool = False
+    failover: Collection[str] = ()
+    ipv6: bool = False
     pi: bool = False
     block_mdt: bool = True
     fs2: bool = False
@@ -187,13 +195,17 @@ def _holds(key: str, need: object, machine: Machine) -> bool | None:
         if machine.clientonly and key != "pagesize":
             return False
         return _bound(need, machine.values.get(key))
-    if key in VERSIONS or key == "nics":
+    if key in VERSIONS or key in {"nics", "remote_nodes"}:
         return _bound(need, machine.values.get(key))
     if key in SIZES or key in FREE or key == "memory":
         return _minimum(need, machine.values.get(key))
-    if key == "remote_client":
+    if key in REMOTE:
         return not need or machine.remote
+    if key == "ipv6":
+        return not need or machine.ipv6
     assert isinstance(need, list)
+    if key == "failover":
+        return set(need) <= set(machine.failover)
     if key == "tools":
         return (
             set(need) <= set(machine.tools)

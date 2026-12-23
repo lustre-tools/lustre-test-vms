@@ -2700,7 +2700,8 @@ SUBTEST_NEEDS wins over a shell guard (recovery-small 145 needs mds2 and
 mds3 on separate hosts, so it goes to `MDS2`).  An `.ltsh` header
 wins over SUBTEST_NEEDS for each field it states
 (`ltvm_pkg/suite_needs.py`): mdtcount, ostcount, mdsnodes, ossnodes,
-clientcount, remote_client, memory, nics, devices, mgs and the target
+clientcount, remote_client, remote_mds, remote_ost, remote_nodes,
+failover, ipv6, memory, nics, devices, mgs and the target
 sizes under `requires:` all place the subtest.  A header whose `fstype`
 (or `mds1_fstype`, `ost1_fstype`) allows only ZFS puts the subtest of an
 ldiskfs queue on a copy of its shape with `zfs=1`, and so does `zfs` in

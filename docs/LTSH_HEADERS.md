@@ -115,6 +115,10 @@ at the median. Live guest and network costs remain unmeasured.
 | `ost1_pagesize` | Yes | Checks the server kernel used by ost1. | Check ost1 when it is available. |
 | `mgs` | Yes | Handled elsewhere, pending. | Fit the MGS placement. |
 | `remote_client` | Yes | Makes a cluster when a separate client is needed. | Keep the client apart from active and passive server hosts. |
+| `remote_mds`, `remote_ost` | Yes | Makes a cluster, whose servers are all apart from the client. | Keep an MDS or OSS apart from the client running the test. |
+| `remote_nodes` | Yes | Makes a cluster and fits its client count. | Count active servers and clients other than the one running the test. |
+| `failover` | Yes | Gives every MDS or OSS a failover partner. | Give mds1 or ost1 a failover node. |
+| `ipv6` | Yes | Gives the VM a second tcp NIC, since those have an IPv6 address. | Give the client's interface an IPv6 address, whatever `NETTYPE` is. |
 | `memory` | Yes | Adds guest and kdump reserves to the minimum. | Size all active guests for the minimum `MemTotal`. |
 | `nics` | Yes | Fits the number of configured LNet interfaces. | Check distinct interfaces excluding loopback after LNet setup. |
 | `devices` | Yes | Fits T10-PI or second-filesystem devices and checks their compatibility. | Verify every OST's PI or the availability of the second filesystem. |
