@@ -10,3 +10,9 @@ epel-release
 # still lists for el8/el9); without it `systemctl enable kdump` in
 # setup-kdump.sh fails on a nonexistent unit.
 kdump-utils
+
+# parallel-scale-cifs: the MDS serves the file system over SMB
+# (`service smb`, smbpasswd) and the clients mount it
+samba
+cifs-utils
+initscripts-service

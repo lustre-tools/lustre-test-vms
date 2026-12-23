@@ -112,6 +112,9 @@ if [[ -z "$CROSS_TRIPLE" ]]; then
 	./configure
 	make -j"$(nproc)"
 	cp src/ior src/mdtest "$PREFIX/bin/"
+	# dom-performance and run_IOR.sh (a recovery-*-scale load) look for
+	# the name IOR had before 3.1.
+	ln -sf ior "$PREFIX/bin/IOR"
 	cd /tmp && rm -rf "ior-${IOR_VERSION}"
 
 	# simul, for parallel-scale
