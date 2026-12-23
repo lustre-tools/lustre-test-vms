@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BASE_VERSION = "0.5"
+BASE_VERSION = "0.8"
 
 # Release and artifact tags (qemu-9.2.2, rocky9-...) live in the same
 # repository; only version tags may name the version.
