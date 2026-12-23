@@ -48,7 +48,8 @@ mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
 deploy --mdt-placement`), servers (separate, or combined: the MDS and
 OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
 and one OSS, any mgs but oss, no failover), nics, slow,
-ipv6, selinux, ssk, krb5, zfs, rdma, target, server_target.
+ipv6, selinux, ssk, krb5, zfs, rdma, target, variant, server_target
+(and _kernel, _variant), and mds_, oss_ and mgs_ with the same.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -72,9 +73,13 @@ as Autotest's review-dne-selinux-ssk groups do; a single VM boots on it
 whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
 Lustre gives 0@lo no flavor).  target names the OS target of the
 shape's machines, in place of the queue's --target (and --kernel).
-server_target (cluster only) names another for the server nodes, as in
-Autotest's sessions with one distro on the clients and another on the
-servers; both run the queue's Lustre tree.  krb5=1 (cluster only) runs
+variant names one of that target's image variants (mofed-24, for the OFA
+stack).  server_target, server_kernel and server_variant (cluster only)
+name another for the server nodes, as in Autotest's sessions with one
+distro on the clients and another on the servers, and mds_, oss_ and
+mgs_ with the same three words for the nodes of one role; all run the
+queue's Lustre tree.  server_variant=selinux is SELinux on the servers,
+and server_variant=base keeps them off the shape's variant.  krb5=1 (cluster only) runs
 `ltvm cluster krb5` on the cluster after its deploy: a KDC and keys for
 sanity-krb5 (`sanity-krb5@k` with `--shape k=cluster:krb5=1`).
 
@@ -137,6 +142,14 @@ KDUMP_MEM = 512
 SINGLE_MDTS = 2
 SINGLE_OSTS = 4
 CLUSTER_MEM = 1536
+# What the server nodes boot where it is not the clients': server_* for
+# every one of them, and mds_*, oss_* and mgs_* over that for the nodes
+# of one role.
+SERVER_ROLES = ("mds", "oss", "mgs")
+BUILD = ("target", "kernel", "variant")
+ROLE_BUILDS = tuple(
+    f"{r}_{w}" for r in ("server", *SERVER_ROLES) for w in BUILD
+)
 CLUSTER_DEFAULT: dict[str, Any] = {
     "mds": 1,
     "oss": 1,
@@ -157,7 +170,8 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "ssk": 0,
     "krb5": 0,
     "target": "",
-    "server_target": "",
+    "variant": "",
+    **dict.fromkeys(ROLE_BUILDS, ""),
     # An interop queue's server/client pair (--server-tree), set from
     # the queue's config, never by a SPEC: it keys the timings.
     "interop": "",
@@ -227,6 +241,7 @@ _LAYOUT = {
         "slow",
         "selinux",
         "target",
+        "variant",
         "ost_pi",
         "zfs",
         "numa",
@@ -250,7 +265,8 @@ _LAYOUT = {
         "ssk",
         "krb5",
         "target",
-        "server_target",
+        "variant",
+        *ROLE_BUILDS,
         "interop",
         "ost_pi",
         "zfs",
@@ -305,6 +321,7 @@ _KEYS = {
         "slow",
         "selinux",
         "target",
+        "variant",
         "ost_pi",
         "zfs",
         "numa",
@@ -314,7 +331,8 @@ _KEYS = {
     CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
-_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# An OS target, kernel or variant.
+_BUILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 # The fewest OSTs a suite needs, raised on any shape it runs on (fit).
 # sanity-ec skips nearly every subtest below 3 OSTs and 58 below 8;
 # Autotest's DNE groups run it with 8.
@@ -485,6 +503,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "slow": int(bool(cfg.get("slow"))),
         "selinux": 0,
         "target": "",
+        "variant": "",
         "ost_pi": "",
         "zfs": 0,
         "numa": 1,
@@ -586,6 +605,52 @@ def check_disk(spec: str, disk: Any) -> None:
         )
 
 
+def _check_builds(spec: str, out: dict[str, Any]) -> None:
+    """Check what a shape's nodes boot: target, variant and the server
+    roles' own."""
+    for key in ("target", "variant", *ROLE_BUILDS):
+        value = str(out.get(key) or "")
+        if not value:
+            continue
+        what = key.rpartition("_")[2]
+        role = key.rpartition("_")[0]
+        if not _BUILD_RE.match(value):
+            raise ShapeError(f"shape {spec!r}: {key} wants a {what} name")
+        if out.get("interop") and role and what != "variant":
+            raise ShapeError(
+                f"shape {spec!r}: an interop queue names its servers' "
+                f"{what} with --server-{what}"
+            )
+        if problem := role_problem(out, role):
+            raise ShapeError(f"shape {spec!r}: {key}: {problem}")
+    if out["variant"] == SELINUX_VARIANT:
+        raise ShapeError(
+            f"shape {spec!r}: SELinux is selinux=1"
+            + (
+                " for the clients, server_variant=selinux for the servers"
+                if out["kind"] == CLUSTER
+                else ""
+            )
+        )
+    if out["variant"] and out["selinux"]:
+        raise ShapeError(
+            f"shape {spec!r}: selinux and variant are two images; the "
+            f"servers' own is server_variant"
+        )
+    if out["variant"] == "base":
+        out["variant"] = ""
+
+
+def role_problem(shape: dict[str, Any], role: str) -> str | None:
+    """Why a cluster of *shape* has no node of *role* ("mds", "oss",
+    "mgs") alone, or None."""
+    if role in ("mds", "oss") and shape["servers"] == "combined":
+        return "the MDS and OSS are one host (server_* sets it)"
+    if role == "mgs" and shape["mgs"] != "separate":
+        return "only mgs=separate gives the MGS a host of its own"
+    return None
+
+
 def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
     """A SPEC (`cluster:clients=3`) resolved against the defaults."""
     kind, _, rest = spec.partition(":")
@@ -620,8 +685,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         raise ShapeError(f"shape {spec!r}: rdma excludes nics and ipv6")
     if kind == SINGLE and out["zfs"] and "mem=" not in rest:
         set_zfs(out)
-    if out["target"] and not _TARGET_RE.match(str(out["target"])):
-        raise ShapeError(f"shape {spec!r}: target wants a target name")
+    _check_builds(spec, out)
     if kind == SINGLE:
         if out["mgs"] not in (0, 1, "0", "1"):
             raise ShapeError(f"shape {spec!r}: mgs is 0 or 1 on a single VM")
@@ -633,16 +697,6 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
         if not 1 <= out["numa"] <= out["vcpus"]:
             raise ShapeError(f"shape {spec!r}: numa is 1 to the vCPU count")
         return out
-    if out["server_target"]:
-        if not _TARGET_RE.match(str(out["server_target"])):
-            raise ShapeError(
-                f"shape {spec!r}: server_target wants a target name"
-            )
-        if out["interop"]:
-            raise ShapeError(
-                f"shape {spec!r}: an interop queue names its servers' "
-                f"target with --server-target"
-            )
     if out["krb5"] and out["ssk"]:
         raise ShapeError(f"shape {spec!r}: krb5 excludes ssk")
     if out["krb5"] and out["servers"] == "combined":
@@ -878,6 +932,7 @@ def fit_need(
             "nics",
             "slow",
             "target",
+            "variant",
             "disk",
             ZFS,
             RDMA,
@@ -970,14 +1025,83 @@ def layout_args(shape: dict[str, Any]) -> list[str]:
     return ["--mgt-disk"] if shape["mgs"] == "disk" else []
 
 
-def server_nodes(name: str, shape: dict[str, Any]) -> list[str]:
-    """The nodes of cluster *name* that hold a server role (failover
-    partners take their primary's target, so they are left out)."""
-    return [
-        s.split(":")[1]
-        for s in node_specs(name, shape)
-        if s.split(":")[0] != "client"
-    ]
+def server_nodes(name: str, shape: dict[str, Any]) -> list[tuple[str, str]]:
+    """The nodes of cluster *name* that hold a server role, each with the
+    role its build goes by: mds, oss, mgs, or server for the MDS and OSS
+    on one host.  Failover partners take their primary's build, so they
+    are left out."""
+    out = []
+    for spec in node_specs(name, shape):
+        words, node = spec.split(":")[:2]
+        roles = [r for r in SERVER_ROLES if r in words.split("+")]
+        if {"mds", "oss"} <= set(roles):
+            roles = ["server"]
+        if roles:
+            out.append((node, roles[0]))
+    return out
+
+
+def own_build(
+    shape: dict[str, Any], role: str, interop: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """The target, kernel and variant that nodes of a server *role* have
+    of their own, by the shape or an interop queue's options.  A role
+    with its own target leaves out server_kernel and server_variant,
+    which name things of another."""
+    given = {
+        **{k: shape.get(k) for k in ROLE_BUILDS},
+        **{k: v for k, v in (interop or {}).items() if k in ROLE_BUILDS and v},
+    }
+    out = {w: given.get(f"{role}_{w}") for w in BUILD}
+    for w in BUILD:
+        if not out[w] and (w == "target" or not given.get(f"{role}_target")):
+            out[w] = given.get(f"server_{w}")
+    return {w: str(v) for w, v in out.items() if v}
+
+
+def variant_of(shape: dict[str, Any]) -> str:
+    """The image variant of a single VM or a cluster's clients."""
+    if shape.get("selinux"):
+        return SELINUX_VARIANT
+    return str(shape.get("variant") or "base")
+
+
+def guests(
+    cfg: dict[str, Any], shape: dict[str, Any]
+) -> dict[str, tuple[str | None, str | None, str]]:
+    """What each kind of node of a machine of *shape* boots, as (target,
+    kernel, variant), None for ltvm's or the target's default: "client"
+    for a single VM and a cluster's clients, then the server roles."""
+    target = shape.get("target") or cfg.get("target")
+    kernel = cfg.get("kernel") if target == cfg.get("target") else None
+    out = {"client": (target, kernel, variant_of(shape))}
+    if shape["kind"] == SINGLE:
+        return out
+    # Cluster-wide, so also the servers' of the same target.
+    common = str(shape.get("variant") or "base")
+    for _, role in server_nodes("x", shape):
+        own = own_build(shape, role, cfg.get("interop"))
+        if own.get("target", target) != target:
+            out[role] = (
+                own["target"],
+                own.get("kernel"),
+                own.get("variant", "base"),
+            )
+        else:
+            out[role] = (
+                target,
+                own.get("kernel", kernel),
+                own.get("variant", common),
+            )
+    return out
+
+
+def mixed_builds(cfg: dict[str, Any], shape: dict[str, Any]) -> bool:
+    """Do the nodes of a machine of *shape* need more than one Lustre
+    build or image?"""
+    return bool(cfg.get("interop")) or any(
+        shape.get(k) for k in ("selinux", *ROLE_BUILDS)
+    )
 
 
 def deploy_args(shape: dict[str, Any]) -> list[str]:
@@ -1061,19 +1185,25 @@ def device_args(shape: dict[str, Any]) -> list[str]:
 SELINUX_VARIANT = "selinux"
 
 
-def variant_args(name: str, shape: dict[str, Any]) -> list[str]:
-    """`--variant`/`--node-variant` options for a machine of *shape*
-    named *name*: with selinux=1, the clients of a cluster (its servers
-    stay on the base image, as in Autotest) or the whole single VM."""
-    if not shape.get("selinux"):
-        return []
+def build_args(
+    name: str, shape: dict[str, Any], interop: dict[str, Any] | None = None
+) -> list[str]:
+    """Create options for what the nodes of a machine of *shape* named
+    *name* boot beyond its target and kernel: the variant, and the server
+    nodes' own target, kernel and variant.  selinux=1 is a cluster's
+    clients alone, as in Autotest."""
     if shape["kind"] == SINGLE:
-        return ["--variant", SELINUX_VARIANT]
-    out: list[str] = []
-    for spec in node_specs(name, shape):
-        roles, node = spec.split(":")[:2]
-        if roles == "client":
-            out += ["--node-variant", f"{node}={SELINUX_VARIANT}"]
+        variant = variant_of(shape)
+        return ["--variant", variant] if variant != "base" else []
+    out = ["--variant", shape["variant"]] if shape.get("variant") else []
+    if shape.get("selinux"):
+        for spec in node_specs(name, shape):
+            roles, node = spec.split(":")[:2]
+            if roles == "client":
+                out += ["--node-variant", f"{node}={SELINUX_VARIANT}"]
+    for node, role in server_nodes(name, shape):
+        for what, value in own_build(shape, role, interop).items():
+            out += [f"--node-{what}", f"{node}={value}"]
     return out
 
 
@@ -1176,8 +1306,17 @@ def describe(shape: dict[str, Any]) -> str:
             extra += f", {what} on {shape[f'{role}_fs']}"
     if shape.get("target"):
         extra += f", {shape['target']}"
-    if shape.get("server_target"):
-        extra += f", servers on {shape['server_target']}"
+    if shape.get("variant"):
+        extra += f", {shape['variant']} image"
+    for role, what in (
+        ("server", "servers"),
+        ("mds", "MDS"),
+        ("oss", "OSS"),
+        ("mgs", "MGS"),
+    ):
+        own = [str(shape.get(f"{role}_{w}") or "") for w in BUILD]
+        if any(own):
+            extra += f", {what} on {' '.join(filter(None, own))}"
     if shape.get("interop"):
         extra += f", interop {shape['interop']}"
     if shape["kind"] == SINGLE:

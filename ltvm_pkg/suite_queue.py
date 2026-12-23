@@ -389,8 +389,7 @@ class Ops:
             ]
             argv += self._common_create(s) + nics + pi
             argv += suite_shape.device_args(s)
-            argv += suite_shape.variant_args(name, s)
-            argv += self.interop_create_args(name, s)
+            argv += suite_shape.build_args(name, s, c.get("interop"))
             if c.get("no_ksm"):
                 argv.append("--no-ksm")
             argv += list(c.get("cluster_create_opts") or [])
@@ -419,7 +418,7 @@ class Ops:
             argv += ["--disk-size", str(disk)]
         argv += self._common_create(s) + nics + pi
         argv += suite_shape.device_args(s)
-        argv += suite_shape.variant_args(name, s)
+        argv += suite_shape.build_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
         if self.timewarp_for(shape):
@@ -427,24 +426,6 @@ class Ops:
         argv += list(c.get("create_opts") or [])
         argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
-
-    def interop_create_args(self, name: str, s: dict[str, Any]) -> list[str]:
-        """The server nodes' own target and kernel (`--node-target`,
-        `--node-kernel`), in an interop queue or from the shape's
-        server_target; the clients take the queue's (or the shape's)
-        target and kernel."""
-        io = self.cfg.get("interop") or {
-            "server_target": s.get("server_target")
-        }
-        if s["kind"] != suite_shape.CLUSTER:
-            return []
-        out: list[str] = []
-        for node in suite_shape.server_nodes(name, s):
-            if io.get("server_target"):
-                out += ["--node-target", f"{node}={io['server_target']}"]
-            if io.get("server_kernel"):
-                out += ["--node-kernel", f"{node}={io['server_kernel']}"]
-        return out
 
     def deploy_argv(self, name: str, shape: str = "single") -> list[str]:
         return self.deploy_argvs(name, shape)[0]
@@ -7464,36 +7445,40 @@ def _named_shapes(args: argparse.Namespace) -> set[str]:
 
 
 def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
-    """Refuse, before any machine is made, a queue whose selinux shapes
-    boot on a variant the target lacks or has not built."""
+    """Refuse, before any machine is made, a queue whose shapes name an
+    image variant, or a server's own target or kernel, that is not
+    declared or not built."""
     from .cli.util import arch_for
     from .target_config import TargetConfig
     from .vm_state import DEFAULT_TARGET, resolve_os_artifacts
 
-    ops = Ops(cfg, Path("."))
     for name in sorted({job_shape(j) for j in jobs}):
-        s = ops.spec(name)
-        if not s.get("selinux"):
-            continue
-        target = ops.target_of(s) or DEFAULT_TARGET
-        variant = suite_shape.SELINUX_VARIANT
-        try:
-            TargetConfig(target).variant(variant)
-        except (ValueError, FileNotFoundError) as e:
-            die(f"shape {name}: {e}")
-        kernel = None if ops._own_target(s) else cfg.get("kernel")
-        try:
-            resolve_os_artifacts(
-                target,
-                arch=arch_for(target, None),
-                kernel=kernel,
-                variant=variant,
-            )
-        except FileNotFoundError:
-            die(
-                f"shape {name}: {target} has no {variant} image; build it "
-                f"with `ltvm build image {target} --variant {variant}`"
-            )
+        guests = suite_shape.guests(cfg, cfg["shapes"][name])
+        plain = guests["client"][:2]
+        for target, kernel, variant in sorted(set(guests.values()), key=str):
+            if variant == "base" and (target, kernel) == plain:
+                continue
+            target = target or DEFAULT_TARGET
+            try:
+                TargetConfig(target).variant(variant)
+            except (ValueError, FileNotFoundError) as e:
+                die(f"shape {name}: {e}")
+            try:
+                resolve_os_artifacts(
+                    target,
+                    arch=arch_for(target, None),
+                    kernel=kernel,
+                    variant=variant,
+                )
+            except FileNotFoundError:
+                option = f" --variant {variant}" if variant != "base" else ""
+                which = f" for {kernel}" if kernel else ""
+                if kernel:
+                    option += f" --kernel {kernel}"
+                die(
+                    f"shape {name}: {target} has no {variant} image{which}; "
+                    f"build it with `ltvm build image {target}{option}`"
+                )
 
 
 def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:

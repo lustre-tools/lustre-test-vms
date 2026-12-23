@@ -202,9 +202,7 @@ class Inventory:
     ) -> tuple[checks.Machine, Guest]:
         cfg = self.cfg
         opts = _opts(cfg, spec)
-        variant = opts.get("--variant") or (
-            shape.SELINUX_VARIANT if spec.get("selinux") else "base"
-        )
+        variant = opts.get("--variant") or shape.variant_of(spec)
         guest = _guest(
             target, opts.get("--kernel", kernel), opts.get("--arch"), variant
         )
@@ -225,16 +223,20 @@ class Inventory:
             **dict.fromkeys(checks.SIZES, disk),
         }
         interop = cfg.get("interop") or {}
-        server = guest
-        if interop.get("server_target") or interop.get("server_kernel"):
-            server = _guest(
-                interop.get("server_target") or target,
-                interop.get("server_kernel"),
-            )
         if guest.page is not None:
             values["pagesize"] = guest.page
-        if server.page is not None:
-            values.update(mds1_pagesize=server.page, ost1_pagesize=server.page)
+        for facet, role in (("mds1", "mds"), ("ost1", "oss")):
+            server = guest
+            if cluster:
+                if spec["servers"] == "combined":
+                    role = "server"
+                own = shape.own_build(spec, role, interop)
+                if own.get("target") or own.get("kernel"):
+                    server = _guest(
+                        own.get("target") or target, own.get("kernel")
+                    )
+            if server.page is not None:
+                values[f"{facet}_pagesize"] = server.page
         if guest.version is not None:
             values["linux_version"] = guest.version
         if not cfg.get("image_lustre"):

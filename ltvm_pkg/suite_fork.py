@@ -196,7 +196,7 @@ def job_problem(
     opts = _create_opts(cfg, spec)
     if problem := whpx_create.fork_problem(opts):
         return problem
-    if cluster and (cfg.get("interop") or spec.get("selinux")):
+    if cluster and suite_shape.mixed_builds(cfg, spec):
         return "mixed node builds"
     env = mount_env(spec, job)
     if set(suite_shape.backends(cfg, spec).values()) != {"ldiskfs"} or any(
@@ -314,7 +314,7 @@ def artifacts(
 ) -> tuple[str, str, OSArtifacts]:
     """The target and variant of a shape's guests, and what they boot."""
     target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
-    variant = suite_shape.SELINUX_VARIANT if spec.get("selinux") else "base"
+    variant = suite_shape.variant_of(spec)
     kernel = (
         cfg.get("kernel")
         if target == (cfg.get("target") or DEFAULT_TARGET)

@@ -575,7 +575,7 @@ class TestSelinuxShapes:
         assert argv[2] == "rocky9"
         assert ss.tag(ops.spec("se"), CFG) == "single:selinux=1"
         assert ss.env(ops.spec("se")) == []
-        assert ss.variant_args("q1", ops.spec("single")) == []
+        assert ss.build_args("q1", ops.spec("single")) == []
 
     def test_a_shape_on_the_queues_own_target_keeps_its_kernel(self) -> None:
         ops = self._ops("se=cluster:selinux=1,target=rocky9")

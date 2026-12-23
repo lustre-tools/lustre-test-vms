@@ -543,6 +543,7 @@ def fit(
             "slow",
             "selinux",
             "target",
+            "variant",
             "ost_pi",
             shape.ZFS,
             shape.RDMA,

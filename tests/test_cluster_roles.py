@@ -276,3 +276,117 @@ def test_headers_are_checked_against_each_backend(tmp_path: Path) -> None:
         None,
     )
     assert machine.fstypes == {"mds1": "ldiskfs", "ost1": "zfs"}
+
+
+def _node_options(argv: list[str]) -> dict[str, list[str]]:
+    ltvm.build_parser().parse_args(argv)
+    return {
+        w: _options(argv, f"--node-{w}")
+        for w in ("target", "kernel", "variant")
+    }
+
+
+def test_each_server_role_has_its_own_build() -> None:
+    ops = _ops(
+        "cluster:mds=2,mgs=separate,target=ubuntu2404,server_target=rocky9,"
+        "server_kernel=5.14-rhel9.9,oss_target=rocky8,mds_kernel=5.14-rhel9.8,"
+        "mgs_variant=selinux"
+    )
+    argv = ops.create_argv("v", "s")
+    assert _options(argv, "--target") == ["ubuntu2404"]
+    assert _node_options(argv) == {
+        "target": [
+            "v-mgs=rocky9",
+            "v-mds1=rocky9",
+            "v-mds2=rocky9",
+            "v-oss1=rocky8",
+        ],
+        # Not the OSS: the kernel is one of rocky9's.
+        "kernel": [
+            "v-mgs=5.14-rhel9.9",
+            "v-mds1=5.14-rhel9.8",
+            "v-mds2=5.14-rhel9.8",
+        ],
+        "variant": ["v-mgs=selinux"],
+    }
+    assert ss.guests(ops.cfg, ops.spec("s")) == {
+        "client": ("ubuntu2404", None, "base"),
+        "mgs": ("rocky9", "5.14-rhel9.9", "selinux"),
+        "mds": ("rocky9", "5.14-rhel9.8", "base"),
+        "oss": ("rocky8", None, "base"),
+    }
+    assert len(ops.deploy_argvs("v", "s")) == 1
+
+
+@pytest.mark.parametrize(
+    "spec,cluster_wide,nodes",
+    [
+        ("selinux=1", [], ["v-c1=selinux", "v-c2=selinux"]),
+        ("server_variant=selinux", [], ["v-mds1=selinux", "v-oss1=selinux"]),
+        ("oss_variant=selinux", [], ["v-oss1=selinux"]),
+        (
+            "selinux=1,mds_variant=selinux",
+            [],
+            ["v-c1=selinux", "v-c2=selinux", "v-mds1=selinux"],
+        ),
+        ("variant=mofed-24", ["mofed-24"], []),
+        (
+            "variant=mofed-24,server_variant=base",
+            ["mofed-24"],
+            ["v-mds1=base", "v-oss1=base"],
+        ),
+    ],
+)
+def test_variants(spec: str, cluster_wide: list[str], nodes: list[str]) -> None:
+    ops = _ops(f"cluster:{spec}")
+    argv = ops.create_argv("v", "s")
+    assert _options(argv, "--variant") == cluster_wide
+    assert _node_options(argv)["variant"] == nodes
+    shape = ops.spec("s")
+    assert ss.tag(shape) == f"cluster:{spec}"
+    assert ss.describe(shape) != ss.describe(ss.parse("cluster", CFG))
+    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    problem = suite_fork.job_problem(CFG, shape, job)
+    assert bool(problem) == bool(nodes)
+
+
+def test_a_single_vm_boots_its_variant() -> None:
+    ops = _ops("single:variant=mofed-24")
+    assert _options(ops.create_argv("v", "s"), "--variant") == ["mofed-24"]
+    assert ss.tag(ops.spec("s"), CFG) == "single:variant=mofed-24"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "cluster:variant=selinux",
+        "cluster:variant=mofed-24,selinux=1",
+        "single:variant=selinux",
+        "single:server_variant=selinux",
+        "cluster:servers=combined,mds_target=rocky9",
+        "cluster:mgs_target=rocky9",
+        "cluster:mgs=disk,mgs_kernel=k",
+        "cluster:oss_kernel=a b",
+    ],
+)
+def test_bad_builds(spec: str) -> None:
+    with pytest.raises(ss.ShapeError):
+        ss.parse(spec, CFG)
+
+
+def test_a_missing_server_image_stops_the_queue_early(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def resolve(target: str, *, kernel: str | None, **_: str) -> None:
+        if kernel == "5.14-rhel9.4":
+            raise FileNotFoundError(target)
+
+    monkeypatch.setattr(vm_state, "resolve_os_artifacts", resolve)
+    job = {"suite": "sanity", "shape": "s", "kind": "cluster"}
+    good = _ops("cluster:mds_kernel=5.14-rhel9.8,target=rocky9")
+    sq.check_variants(good.cfg, [job])
+    bad = _ops("cluster:mds_kernel=5.14-rhel9.4,target=rocky9")
+    with pytest.raises(SystemExit):
+        sq.check_variants(bad.cfg, [job])
+    err = capsys.readouterr().err
+    assert "ltvm build image rocky9 --kernel 5.14-rhel9.4" in err

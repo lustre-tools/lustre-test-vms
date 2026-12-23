@@ -3193,7 +3193,17 @@ lacks the libraries; `ssk_shape_problem` looks for `lgss_sk` in the
 staging, and without it the plan names the subtests that will skip.  `target=NAME`
 makes the shape's machines on that target instead of the queue's
 `--target`, and then leaves out the queue's `--kernel`, which names a
-kernel of the queue's target.  `ipv6`, `selinux`, `ssk` and `target`
+kernel of the queue's target.  `variant=NAME` boots one of that target's
+image variants (`mofed-24`, the OFA stack).  The server nodes take
+`server_target`, `server_kernel` and `server_variant`, and `mds_`, `oss_`
+and `mgs_` with the same words set them for the nodes of one role
+(`suite_shape.own_build`, passed as `--node-target`, `--node-kernel` and
+`--node-variant`): `server_variant=selinux` is enforcing servers,
+`mds_kernel=5.14-rhel9.8,oss_target=rocky8` a mixed server side, and
+`variant=mofed-24,server_variant=base` OFA clients alone.  A role with its
+own target takes no `server_kernel` or `server_variant`.  `mds_` and
+`oss_` need hosts apart, `mgs_` needs `mgs=separate`.  A cluster of mixed
+builds is never a fork.  `ipv6`, `selinux`, `ssk` and `target`
 key their own timings.
 `suite_shape.PRESETS` names shapes a suite may use without `--shape`,
 added to `config.shapes` only when a suite or `--default-shape` names
@@ -3204,8 +3214,8 @@ suite queue sanity@ipv6 sanity-lnet@ipv6` runs that group.
 `dne-selinux-ssk` is
 `cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8`,
 Autotest's review-dne-selinux-ssk-part-1 and -part-2 layout.  Before
-it makes anything, a queue with a selinux shape checks that the
-target declares the variant and that its image is built
+it makes anything, a queue checks that each variant its shapes name, and
+each server's own target and kernel, is declared and has an image
 (`check_variants`), naming the `ltvm build image` to run.
 `servers=combined` puts the MDS
 and OSS roles on one host, `mgs+mds+oss:<c>-srv:<mdts>:<osts>` (or
