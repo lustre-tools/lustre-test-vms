@@ -23,6 +23,7 @@ SPEC is the kind, then settings:
                               file system
     cluster:slow=1            SLOW=yes
     cluster:ipv6=1            LNet on IPv6 NIDs
+    single:numa=2             2 NUMA nodes
     single:zfs=1              ZFS targets, in a queue without --zfs
     cluster:selinux=1,ssk=1   SELinux-enforcing clients, SHARED_KEY=true
     cluster:servers=combined,clients=1
@@ -33,7 +34,9 @@ Single settings: vcpus, mem, disk (per disk; default the queue's
 --disk-size), mdts, osts, mgs (1: a separate MGT, on an
 extra disk the job names as MGSDEV), fs2 (1: three more disks, one
 MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
-fs3ost_DEV), nics, slow, selinux, zfs, target.  Cluster settings: mds, oss,
+fs3ost_DEV), nics, slow, selinux, zfs, target, numa (NUMA nodes the
+vCPUs and memory are spread over), cgroup1 (1: boot with the memory
+controller on cgroup v1).  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
 vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
 on the first OSS host, with its own disk; separate: a node of its own),
@@ -48,6 +51,8 @@ nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
 carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
 shape's jobs with SLOW=yes, for subtests a suite leaves out without it.
+
+A single VM with numa or cgroup1 is an ordinary VM, never a fork.
 
 ipv6=1 (clusters only) puts the NIDs on IPv6, as Autotest's
 review-dne-ipv6 does: each node gets the tcp NICs of nics=N, at least
@@ -192,6 +197,8 @@ _LAYOUT = {
         "target",
         "ost_pi",
         "zfs",
+        "numa",
+        "cgroup1",
     ),
     CLUSTER: (
         "mds",
@@ -229,9 +236,19 @@ _INT = {
     "selinux",
     "ssk",
     "zfs",
+    "numa",
+    "cgroup1",
 }
 # Settings that are 0 or 1.
-_FLAG = {"fs2", "slow", "ipv6", "selinux", "ssk", "zfs"}
+_FLAG = {
+    "fs2",
+    "slow",
+    "ipv6",
+    "selinux",
+    "ssk",
+    "zfs",
+    "cgroup1",
+}
 _KEYS = {
     SINGLE: {
         "vcpus",
@@ -247,6 +264,8 @@ _KEYS = {
         "target",
         "ost_pi",
         "zfs",
+        "numa",
+        "cgroup1",
     },
     CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
@@ -258,6 +277,11 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
 REMOTE = "remote"
 ZFS = "zfs"
+# Needs written as one word: the setting each gives a shape.
+_WORD_NEEDS = {
+    "mgs": ("mgs", "separate"),
+    "cgroup1": ("cgroup1", "1"),
+}
 # MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
 MDS2 = "cluster:mds=2,clients=1"
 # What single-VM subtests need beyond the queue's single VM: a comma
@@ -265,7 +289,8 @@ MDS2 = "cluster:mds=2,clients=1"
 # set on a copy of the job's shape; or a cluster SPEC, whose unnamed
 # settings, MDTs and OSTs per host among them, come from the single VM;
 # remote, alone or with bounds, is a combined server and one client; zfs is
-# ZFS targets, where the Lustre build has them.  The entries are subtests
+# ZFS targets, where the Lustre build has them; mgs a separate MGT;
+# cgroup1 the memory controller on cgroup v1.  The entries are subtests
 # Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
 # DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  One
 # that needs a bigger disk gets 5G, so each group shares a VM.  A
@@ -277,6 +302,7 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
     "recovery-small": {"145": MDS2},
     "sanity": {
         "24H": MDS2,
+        "27N": "mgs",
         "27T": REMOTE,
         "48f": MDS2,
         "51b": "disk>=5G",
@@ -289,6 +315,11 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "300m": "mdts<=1",
         "300ui": "mdts<=1",
         "398c": "mem>=2560",
+        # 411b writes 8 GB over the OSTs; both read cgroup v1 files.
+        "411a": "cgroup1,disk>=5G",
+        "411b": "cgroup1,disk>=5G",
+        # A quarter of the dirty limit has to be 16 4M writes.
+        "411c": "mem>=2560",
         # No floor for 857: after 51f it hits LU-21428's LBUG every time.
         "104c": ZFS,
         "119l": ZFS,
@@ -297,11 +328,15 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "805a": ZFS,
     },
     "conf-sanity": {
+        "18": "disk>=5G",
+        "200f": "numa>=2",
         "108a": ZFS,
         "108d": ZFS,
         "141": ZFS,
         "166": ZFS,
     },
+    "mds-survey": {"2": "mdts<=1"},
+    "sanity-hsm": {"19a": "osts>=6", "19b": "osts>=6"},
     "sanity-lfsck": {"34a": ZFS},
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
@@ -391,6 +426,8 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "target": "",
         "ost_pi": "",
         "zfs": 0,
+        "numa": 1,
+        "cgroup1": 0,
         "disk": str(cfg["disk_size"]).strip().upper()
         if cfg.get("disk_size")
         else "",
@@ -483,6 +520,8 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             check_disk(spec, out["disk"])
         if out["mdts"] < 1 or out["vcpus"] < 1 or out["nics"] < 1:
             raise ShapeError(f"shape {spec!r}: needs an MDT, a vCPU, a NIC")
+        if not 1 <= out["numa"] <= out["vcpus"]:
+            raise ShapeError(f"shape {spec!r}: numa is 1 to the vCPU count")
         return out
     if out["mgs"] not in ("combined", "oss", "separate"):
         raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
@@ -562,7 +601,7 @@ def fit(
     )
 
 
-_NEED_RE = re.compile(r"^(mem|mdts|osts|disk)(>=|<=)([0-9]+[MG]?)$")
+_NEED_RE = re.compile(r"^(mem|mdts|osts|numa|disk)(>=|<=)([0-9]+[MG]?)$")
 
 
 def _disk_bytes(size: str) -> int:
@@ -597,12 +636,16 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
         if item == ZFS:
             out.append((ZFS, "=", "1"))
             continue
+        if item in _WORD_NEEDS:
+            key, value = _WORD_NEEDS[item]
+            out.append((key, "=", value))
+            continue
         m = _NEED_RE.match(item)
         if not m or (m.group(1) == "disk") == m.group(3).isdigit():
             raise ShapeError(
-                f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, "
-                f"disk>=SIZE (or <= for any of them), remote, zfs or a "
-                f"cluster SPEC"
+                f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, numa>=N, "
+                f"disk>=SIZE (or <= for any of them), remote, zfs, mgs, "
+                f"cgroup1 or a cluster SPEC"
             )
         out.append((m.group(1), m.group(2), m.group(3)))
     return out
@@ -670,6 +713,11 @@ def fit_need(
                 set_zfs(want)
                 parts.append(ZFS)
             continue
+        if op == "=":
+            if not want.get(key):
+                want[key] = 1
+                parts.append(key)
+            continue
         have = _need_value(key, want[key])
         bound = _need_value(key, value)
         if key == "mem":
@@ -688,9 +736,17 @@ def fit_need(
         # MDTs and OSTs go on each MDS and OSS host.
         named = {w.partition("=")[0] for w in settings.split(",") if w}
         cluster = parse(f"{CLUSTER}:{settings}", {})
-        for k in ("vcpus", "mdts", "osts", "nics", "target", "disk", ZFS):
+        for k in (
+            "vcpus",
+            "mdts",
+            "osts",
+            "nics",
+            "target",
+            "disk",
+            ZFS,
+        ):
             if k not in named and (k != "disk" or want.get("disk")):
-                cluster[k] = want[k]
+                cluster[k] = want.get(k, 0)
         want = cluster
         if settings == REMOTE_SPEC.partition(":")[2]:
             parts.append(REMOTE)
@@ -820,6 +876,26 @@ def nic_args(shape: dict[str, Any]) -> list[str]:
     return []
 
 
+# systemd puts the memory controller on cgroup v1 with these (el9 and
+# later boot on v2; systemd 256 and 257 need the last to agree).
+CGROUP1_KERNEL_ARGS = (
+    "systemd.unified_cgroup_hierarchy=0 "
+    "systemd.legacy_systemd_cgroup_controller=1 "
+    "SYSTEMD_CGROUP_ENABLE_LEGACY_FORCE=1"
+)
+
+
+def device_args(shape: dict[str, Any]) -> list[str]:
+    """Create options for the NUMA nodes and boot arguments of a
+    machine of *shape*."""
+    out: list[str] = []
+    if int(shape.get("numa") or 1) > 1:
+        out.append(f"--numa-nodes={shape['numa']}")
+    if shape.get("cgroup1"):
+        out.append(f"--kernel-args={CGROUP1_KERNEL_ARGS}")
+    return out
+
+
 SELINUX_VARIANT = "selinux"
 
 
@@ -923,6 +999,10 @@ def describe(shape: dict[str, Any]) -> str:
         )
     if shape.get("ssk"):
         extra += ", SHARED_KEY=true"
+    if int(shape.get("numa") or 1) > 1:
+        extra += f", {shape['numa']} NUMA nodes"
+    if shape.get("cgroup1"):
+        extra += ", cgroup v1"
     if shape.get("target"):
         extra += f", {shape['target']}"
     if shape.get("interop"):

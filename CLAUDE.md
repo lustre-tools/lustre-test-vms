@@ -3063,6 +3063,7 @@ NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:mds=2,mdt_placement=consecutive`,
 `cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
+`single:numa=2`, `single:cgroup1=1` (the memory controller on cgroup v1),
 `cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`,
 `selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
 on it, `--default-shape` the suites given none.  A single VM's `disk` is its

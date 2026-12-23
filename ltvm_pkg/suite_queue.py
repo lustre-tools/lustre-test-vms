@@ -383,6 +383,7 @@ class Ops:
                 str(s["disk"]),
             ]
             argv += self._common_create(s) + nics + pi
+            argv += suite_shape.device_args(s)
             argv += suite_shape.variant_args(name, s)
             argv += self.interop_create_args(name, s)
             if c.get("no_ksm"):
@@ -411,6 +412,7 @@ class Ops:
         if disk:
             argv += ["--disk-size", str(disk)]
         argv += self._common_create(s) + nics + pi
+        argv += suite_shape.device_args(s)
         argv += suite_shape.variant_args(name, s)
         if c.get("no_ksm"):
             argv.append("--no-ksm")
@@ -7166,7 +7168,11 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
         ops = Ops(cfg, Path("."))
         for name in sorted({job_shape(j) for j in jobs}):
             spec = ops.spec(name)
-            if spec["kind"] != suite_shape.SINGLE or spec.get("ost_pi"):
+            if (
+                spec["kind"] != suite_shape.SINGLE
+                or spec.get("ost_pi")
+                or suite_shape.device_args(spec)
+            ):
                 continue
             target = opts.target or ops.target_of(spec) or DEFAULT_TARGET
             try:

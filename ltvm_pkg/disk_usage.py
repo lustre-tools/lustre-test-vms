@@ -98,9 +98,10 @@ def fork_prior(spec: dict[str, Any]) -> dict[str, resource_estimate.Estimate]:
 def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
     """Use the actual shape settings so two queue defaults do not mix."""
     shape = {k: v for k, v in spec.items() if k != "lustre_tree"}
-    # Left out when 0: profiles recorded before the setting have none.
-    if not shape.get("zfs"):
-        shape.pop("zfs", None)
+    # Left out when unset: profiles recorded before a setting have none.
+    for key, unset in (("zfs", 0), ("numa", 1), ("cgroup1", 0)):
+        if shape.get(key, unset) == unset:
+            shape.pop(key, None)
     if suite_shape.uses_snapshots(cfg, spec):
         shape["snapshots"] = True
     cluster = shape["kind"] == suite_shape.CLUSTER

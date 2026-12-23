@@ -202,6 +202,8 @@ def job_problem(
         return "ZFS mounts"
     if cfg.get("snapshots"):
         return "per-VM snapshots"
+    if suite_shape.device_args(spec):
+        return "extra devices or boot arguments"
     if (
         spec.get("ost_pi")
         or spec.get("nvme")

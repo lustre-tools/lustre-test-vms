@@ -3,8 +3,8 @@
 Subtests that an ltvm review skips and that we want to run, by what they
 need. The list comes from one review of 2.17.90 (`suite queue --review`,
 rocky9, ldiskfs, 2026-12-22), which skipped 127 of about 4,300 subtests.
-Whole suites that a review leaves out are not covered. Take an entry out
-once a review runs it.
+The suites that a review leaves out are listed at the end. Move an entry
+to Done once a review runs it.
 
 What a subtest needs belongs in the `requires:` part of its `.ltsh` header,
 where the framework and ltvm both read it. Until a subtest has a header,
@@ -17,13 +17,6 @@ where the framework and ltvm both read it. Until a subtest has a header,
 | InfiniBand (`nettype: o2ib`) | sanity-lnet 180, 313, 314, 315 | Place them on a shmrdma shape |
 | Shared key (`security: ssk`) | sanity-sec 28, 29, 30, 30b, 32, 33, 70, 79, 100 to 106, 200, 201 | Build Lustre with GSS, and run them on a cluster shape with `ssk=1` |
 | GSS (`security: gss`) | sanity-sec 1, 67 | Build Lustre with GSS |
-| 6 OSTs | sanity-hsm 19a, 19b | Add `osts>=6` |
-| Separate MGS | sanity 27N | Use a shape with `mgs=1` |
-| One MDS | mds-survey 2 | Use a shape with one MDT |
-| 2 NUMA nodes | conf-sanity 200f | Create the VM with `--numa-nodes 2`; there is no shape setting for it |
-| Larger targets | conf-sanity 18 (MDT of 2 GB) | Add a disk size |
-| Smaller or emptier OST | sanity 398k, 398l (at most 1.2 GB free) | Use a shape with small OSTs |
-| More memory | sanity 411c (dirty limit too small) | Find how much it needs |
 | 64K pages | sanity-sec 53, sanity-quota 88 (more than 4K) | Needs an aarch64 guest |
 | Client pages larger than the server's | sanity 119s | Needs a cluster of two architectures |
 
@@ -33,8 +26,16 @@ where the framework and ltvm both read it. Until a subtest has a header,
 |---|---|
 | `cvs` | sanity 99 |
 | `iptables` | sanity-lnet 239 |
-| cgroup setup | sanity 411a, 411b |
 | A free loop device on a fork | sanity 54c |
+
+## Waiting for a Lustre fix
+
+sanity 398k and 398l need targets small enough to fill (`disk<=320M`; each
+OST then has 224 MB free). There they run, and fail every time with LU-17068
+("file is not 0 bytes in size", "file is not 1M in size"): a parallel
+O_DIRECT write that gets ENOSPC on one OST still extends the file with what
+the other OSTs wrote. Add `disk<=320M` for both to
+`suite_shape.SUBTEST_NEEDS` when it is fixed.
 
 ## SLOW only
 
@@ -69,3 +70,38 @@ These skip for a good reason on this configuration.
   312, 805a; sanity-lfsck 2i, 34a. They run on a VM with ZFS targets
   (`zfs=1`) when the Lustre build has ZFS (`ltvm build lustre --zfs`).
   Without it, the queue names them when it plans.
+- Machine shapes: sanity-hsm 19a, 19b (6 OSTs); sanity 27N (separate MGS);
+  sanity 411c (2560 MiB: a quarter of the dirty limit has to make 16 write
+  RPCs); sanity 411a, 411b (cgroup v1 and 5G disks: a boot argument, not
+  something missing from the image); mds-survey 2 (one MDT); conf-sanity
+  18 (5G disks), 200f (2 NUMA nodes).
+
+## Suites a review leaves out
+
+Listed only; none of these is being added to reviews.
+
+In Autotest's full groups, but not in a review:
+
+- obdfilter-survey, performance-sanity, sanity-benchmark, parallel-scale,
+  parallel-scale-nfsv3, parallel-scale-nfsv4.
+- sanity-lsnapshot is ZFS only: it skips itself when the MDT or an OST is
+  ldiskfs. A `--zfs` review runs it.
+
+Suite scripts that are in neither list:
+
+| Suite | Subtests | What it is |
+|---|---|---|
+| racer | 2 | Racing operations on one directory |
+| dne_sanity | 1 | Runs other suites at once in different directories |
+| sanity-compr | 4 | Runs other suites on compressed files |
+| sanity-krb5 | 23 | Kerberos; needs a KDC and a GSS build |
+| sanity-ltsh | 3, and those in `sanity-ltsh.d` | Tests of the `.ltsh` framework |
+| replay-single-lmv | 7 | Old striped directory recovery |
+| dom-performance, lfsck-performance, scrub-performance | 6, 13, 1 | Performance |
+| sgpdd-survey, large-lun | 2, 5 | Whole devices; large-lun needs large ones |
+| parallel-scale-cifs | 4 | Needs Samba |
+| recovery-double-scale, recovery-mds-scale, recovery-oss-scale, recovery-random-scale | 1 each | Failover under load, up to 24 hours |
+
+The other scripts in `lustre/tests` (acceptance-small, ha, lockorder, oos,
+oos2, ost_oos, rpc, run-llog, the `run_*`, `setup_*` and llmount scripts)
+have no subtests: they are helpers.
