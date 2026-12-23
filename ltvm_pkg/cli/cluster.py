@@ -229,6 +229,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             node_kernels=node_kernels,
             node_variants=node_variants,
             failover=failover,
+            mgt_disk=getattr(args, "mgt_disk", False),
             vcpus=args.vcpus,
             # mem=None means "let cmd_create resolve the target's
             # default_mem" (rocky10 needs 4096), rather than silently

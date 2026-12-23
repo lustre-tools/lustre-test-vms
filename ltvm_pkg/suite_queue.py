@@ -395,6 +395,7 @@ class Ops:
                 argv.append("--no-ksm")
             argv += list(c.get("cluster_create_opts") or [])
             argv += ["--wait", str(c.get("create_wait", 1800))]
+            argv += suite_shape.layout_args(s)
             argv += suite_shape.node_specs(name, s)
             for pair in suite_shape.failover_pairs(name, s):
                 argv += ["--failover", pair]

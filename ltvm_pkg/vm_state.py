@@ -1307,6 +1307,9 @@ class ClusterNode:
     # For a failover partner (`cluster create --failover`): the node
     # whose disks this one attaches and whose targets it can mount.
     failover_for: str = ""
+    # `cluster create --mgt-disk`: the MGS shares its host with an MDS,
+    # and the MGT is a disk of its own after that host's MDTs.
+    mgt_disk: bool = False
 
     @property
     def is_server(self) -> bool:
@@ -1319,6 +1322,11 @@ class ClusterNode:
     @property
     def is_mgs(self) -> bool:
         return "mgs" in self.roles
+
+    @property
+    def own_mgt(self) -> bool:
+        """True for an MGS whose MGT is a disk of its own, not MDT0."""
+        return self.is_mgs and (self.mgt_disk or not self.is_mds)
 
     @property
     def is_mds(self) -> bool:

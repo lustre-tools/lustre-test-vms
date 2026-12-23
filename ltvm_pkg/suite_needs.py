@@ -584,7 +584,9 @@ def fit(
                 raise shape.ShapeError(f"cannot satisfy {key} count")
             if key in want:
                 want[key] = fitted
-    if needs.mgs and (needs.mgs != "separate" or want["mgs"] != "oss"):
+    if needs.mgs and (
+        needs.mgs != "separate" or want["mgs"] not in ("disk", "oss")
+    ):
         want["mgs"] = (
             int(needs.mgs == "separate")
             if want["kind"] == shape.SINGLE

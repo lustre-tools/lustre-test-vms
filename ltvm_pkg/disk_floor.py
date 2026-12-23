@@ -186,7 +186,7 @@ def data_disks(spec: dict[str, Any]) -> int:
         return int(mdt) + int(ost)
     # Node specs are roles:vm[:disks[:osts]] (cluster create's form): a
     # node with both mds and oss takes `disks` of each, or `osts` OSTs.
-    n = 0
+    n = int(spec["mgs"] in ("disk", "oss"))
     for s in suite_shape.node_specs("x", spec):
         parts = s.split(":")
         roles = set(parts[0].split("+"))

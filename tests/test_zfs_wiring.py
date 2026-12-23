@@ -546,6 +546,7 @@ def _cluster() -> MagicMock:
         ost_disks=0,
         is_mgs=True,
         is_mds=True,
+        own_mgt=False,
     )
     oss = SimpleNamespace(
         name="co2-oss",
@@ -555,6 +556,7 @@ def _cluster() -> MagicMock:
         ost_disks=2,
         is_mgs=False,
         is_mds=False,
+        own_mgt=False,
     )
     c = MagicMock()
     c.name = "co2"

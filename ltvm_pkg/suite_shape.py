@@ -39,13 +39,14 @@ fs3ost_DEV), nics, slow, selinux, zfs, target, numa (NUMA nodes the
 vCPUs and memory are spread over), cgroup1 (1: boot with the memory
 controller on cgroup v1), rdma.  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
-vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
-on the first OSS host, with its own disk; separate: a node of its own),
+vcpus, mem, disk (per node), mgs (combined: MDT0 holds the MGT; disk: a
+disk of its own on the first MDS host, Autotest's combinedmdsmgs=false;
+oss: a disk of its own on the first OSS host; separate: a node of its own),
 failover (mds, oss or mds+oss: a partner for every host of each),
 mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
 deploy --mdt-placement`), servers (separate, or combined: the MDS and
 OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
-and one OSS, the MGS combined or separate, no failover), nics, slow,
+and one OSS, any mgs but oss, no failover), nics, slow,
 ipv6, selinux, ssk, krb5, zfs, rdma, target, server_target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
@@ -589,8 +590,10 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             f"shape {spec!r}: krb5 needs the MDS and OSS on separate hosts "
             f"(sanity-krb5 fails with every server on one)"
         )
-    if out["mgs"] not in ("combined", "oss", "separate"):
-        raise ShapeError(f"shape {spec!r}: mgs is combined, oss or separate")
+    if out["mgs"] not in ("combined", "disk", "oss", "separate"):
+        raise ShapeError(
+            f"shape {spec!r}: mgs is combined, disk, oss or separate"
+        )
     if out["failover"] not in ("", "mds", "oss", "mds+oss"):
         raise ShapeError(f"shape {spec!r}: failover is mds, oss or mds+oss")
     if out["mdt_placement"] not in MDT_PLACEMENTS:
@@ -607,7 +610,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ShapeError(
             f"shape {spec!r}: servers=combined is one MDS and one OSS on "
-            f"one host, with the MGS combined or separate and no failover"
+            f"one host, with mgs=combined, disk or separate and no failover"
         )
     check_disk(spec, out["disk"])
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
@@ -888,7 +891,8 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
         specs += [f"client:{name}-c{i}" for i in range(1, shape["clients"] + 1)]
         return specs
     for i in range(1, shape["mds"] + 1):
-        roles = "mgs+mds" if i == 1 and shape["mgs"] == "combined" else "mds"
+        own = i > 1 or shape["mgs"] not in ("combined", "disk")
+        roles = "mds" if own else "mgs+mds"
         specs.append(f"{roles}:{name}-mds{i}:{shape['mdts']}")
     for i in range(1, shape["oss"] + 1):
         roles = "mgs+oss" if i == 1 and shape["mgs"] == "oss" else "oss"
@@ -896,6 +900,11 @@ def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     for i in range(1, shape["clients"] + 1):
         specs.append(f"client:{name}-c{i}")
     return specs
+
+
+def layout_args(shape: dict[str, Any]) -> list[str]:
+    """`ltvm cluster create` options for what the node specs cannot say."""
+    return ["--mgt-disk"] if shape["mgs"] == "disk" else []
 
 
 def server_nodes(name: str, shape: dict[str, Any]) -> list[str]:
@@ -1109,7 +1118,9 @@ def describe(shape: dict[str, Any]) -> str:
             f"{shape['oss']} OSS x {shape['osts']} OST",
             f"{shape['clients']} clients",
         ]
-    if shape["mgs"] != "combined":
+    if shape["mgs"] == "disk":
+        parts.append("MGT on its own disk")
+    elif shape["mgs"] != "combined":
         parts.append(f"MGS {shape['mgs']}")
     if shape.get("failover"):
         parts.append(f"failover {shape['failover']}")

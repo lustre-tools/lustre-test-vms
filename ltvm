@@ -3317,6 +3317,13 @@ def build_parser() -> argparse.ArgumentParser:
         "Repeat for more pairs.",
     )
     ccp.add_argument(
+        "--mgt-disk",
+        dest="mgt_disk",
+        action="store_true",
+        help="Give the MGS that shares its host with an MDS (mgs+mds) an "
+        "MGT on a disk of its own, instead of MDT0 holding it",
+    )
+    ccp.add_argument(
         "--node-kernel",
         dest="node_kernel",
         action="append",

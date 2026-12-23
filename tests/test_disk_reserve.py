@@ -735,6 +735,7 @@ class TestFileBackedRam:
                 failover_for=None,
                 is_mgs=False,
                 is_mds=False,
+                own_mgt=False,
                 mdt_disks=0,
                 ost_disks=0,
             )

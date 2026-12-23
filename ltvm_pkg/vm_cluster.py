@@ -489,9 +489,10 @@ def generate_local_sh(
         lines.append(f"mgsfailover_HOST={partner_of[mgs.name]}")
     lines.append(f"MGSNID={lnet.mgsnid}")
 
-    combined = mgs.is_mds
-    if not combined:
-        lines.append("MGSDEV=/dev/vdb")
+    if mgs.own_mgt:
+        # After the MDTs where the host has some, so they keep their names.
+        letter = chr(ord("b") + (mgs.mdt_disks if mgs.is_mds else 0))
+        lines.append(f"MGSDEV=/dev/vd{letter}")
     lines.append("")
 
     if mds_list:
@@ -503,8 +504,8 @@ def generate_local_sh(
             lines.append(f"MDSSIZE={mds_kb}")
 
         # MDS disks always start at /dev/vdb on the MDS node: a
-        # combined MGS uses the first MDT, and a separate one has its
-        # disk on its own node.
+        # combined MGS uses the first MDT, and an MGT of its own is
+        # after the MDTs or on another node.
         layout = mdt_layout(mds_list, cluster.mdt_placement)
         for mdt_idx, (mds_node, d) in enumerate(layout, 1):
             lines.append(f"MDSDEV{mdt_idx}=/dev/vd{chr(ord('b') + d)}")
@@ -531,16 +532,10 @@ def generate_local_sh(
             lines.extend(("LTVM_PI_INTERVAL=()", *nvme_pi.FLAKEY_CONFIG))
         ost_idx = 1
         for oss_node in oss_list:
-            disk_offset = 1
-            if oss_node.is_mgs and not oss_node.is_mds:
-                disk_offset = 2
+            # OST disks come after the node's MDTs and its MGT.
+            disk_offset = 1 + int(oss_node.own_mgt)
             if oss_node.is_mds:
-                # If this OSS node is also the MDS, OST disks come
-                # after the MDT disks.  Note: an OSS+MDS+MGS node has
-                # `combined=True` (mgs.is_mds is True for it), so the
-                # extra-MGS-disk offset only applies in the standalone
-                # MGS case which lives on a different node entirely.
-                disk_offset = 1 + oss_node.mdt_disks
+                disk_offset += oss_node.mdt_disks
 
             for d in range(oss_node.ost_disks):
                 mode = (ost_pi or {}).get(oss_node.name)
@@ -691,7 +686,7 @@ def _create_one_node(
     `nics` is an optional list of canonical `--nic` spec strings that get
     applied uniformly to every node; cmd_cluster_create has parsed them.
     """
-    mgs_disk = 1 if (node.is_mgs and not node.is_mds) else 0
+    mgs_disk = int(node.own_mgt)
     # No `sudo` prefix when already root: cluster create requires root, so
     # a nested sudo would reset SUDO_USER to "root" in the child and the
     # child's ~/.ssh bookkeeping would target root's home instead of the
@@ -1045,6 +1040,8 @@ def _print_cluster_plan(
         disks = []
         if node.mdt_disks:
             disks.append(f"{node.mdt_disks} MDT")
+        if node.own_mgt:
+            disks.append("1 MGT")
         if node.ost_disks:
             disks.append(f"{node.ost_disks} OST")
         if node.failover_for:
@@ -1129,8 +1126,7 @@ def _require_cluster_disk(
     for n in node_specs:
         disks = 0
         if not n.failover_for:
-            mgs_disk = 1 if (n.is_mgs and not n.is_mds) else 0
-            disks = n.mdt_disks + mgs_disk + n.ost_disks
+            disks = n.mdt_disks + int(n.own_mgt) + n.ost_disks
         data += disks * size + sum(node_nvme.get(n.name) or [])
     room = room or {}
     data_dir = Path(
@@ -1364,6 +1360,15 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
 
     if not any(n.is_mds for n in node_specs):
         die("cluster needs at least one node with mds role")
+
+    if getattr(args, "mgt_disk", False):
+        mgs = next(n for n in node_specs if n.is_mgs)
+        if not mgs.is_mds:
+            die(
+                f"--mgt-disk: {mgs.name} is no MDS, so its MGT has a disk "
+                f"of its own already"
+            )
+        mgs.mgt_disk = True
 
     ost_pi = getattr(args, "ost_pi", None) or ""
     if ost_pi:
@@ -1687,6 +1692,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 # Only when set, so a cluster without failover keeps
                 # the record an older ltvm reads without a warning.
                 **({"failover_for": n.failover_for} if n.failover_for else {}),
+                **({"mgt_disk": True} if n.mgt_disk else {}),
             }
             for n in node_specs
         ],
@@ -3122,10 +3128,10 @@ _COUNT_MOUNTS = (
 
 def expected_targets(cluster: ClusterInfo, ost_count: int = 0) -> int:
     """How many targets llmount.sh mounts, as the cluster block counts
-    them: the MDTs, the OSTs, and an MGS that is not on the MDS."""
+    them: the MDTs, the OSTs, and an MGT that is not MDT0."""
     mdts = sum(n.mdt_disks for n in cluster.mds_nodes())
     osts = ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-    return mdts + osts + (0 if cluster.mgs_node().is_mds else 1)
+    return mdts + osts + int(cluster.mgs_node().own_mgt)
 
 
 def _check_mounted(
@@ -3517,7 +3523,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "mdt_facets": facets.get(node.name, []),
                             "ost_disks": node.ost_disks,
                             "nvme_sizes": sizes,
-                            "mgs_disk": bool(node.is_mgs and not node.is_mds),
+                            "mgs_disk": node.own_mgt,
                             "failover_for": node.failover_for or None,
                         }
                         for node, (state, sizes) in zip(nodes, states)
@@ -3557,7 +3563,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
             disks += f" ost={node.ost_disks}"
         if sizes:
             disks += f" nvme={nvme_summary(sizes)}"
-        if node.is_mgs and not node.is_mds:
+        if node.own_mgt:
             disks += " mgs=1"
         if node.failover_for:
             disks += f" disks of {node.failover_for}"

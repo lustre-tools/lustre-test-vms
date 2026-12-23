@@ -2097,7 +2097,11 @@ A node spec is `roles:vm[:disks[:osts]]`.  The disk count is the
 node's MDTs or OSTs; a node with both the mds and oss roles takes that
 many of each, or with a fourth field that many OSTs
 (`mgs+mds+oss:co3-srv:2:4`: 2 MDTs, then 4 OSTs, which local.sh names
-after the MDTs).
+after the MDTs).  An MGS alone on its node, or beside an OSS, has the MGT
+on a disk of its own; beside an MDS, MDT0 holds it, unless `cluster create
+--mgt-disk` adds a disk for it after that host's MDTs (`mgt_disk` in the
+cluster record, `ClusterNode.own_mgt`), which is Autotest's
+combinedmdsmgs=false.
 
 A cluster may mix targets (`--node-target VM=TARGET`, and
 `--node-kernel VM=KERNEL` for one of that node's own target's kernels,
@@ -3126,7 +3130,7 @@ burndown layout, `mgs+mds:<c>-mds1:2 oss:<c>-oss1:4 client:<c>-c1
 client:<c>-c2` at 4 vCPU (`--vcpus`), 1536 MB (512 more with `[crash]
 kdump = on`) and 3G disks a node.  `--shape
 NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
-`cluster:mgs=separate|oss`, `cluster:failover=mds+oss`,
+`cluster:mgs=separate|disk|oss`, `cluster:failover=mds+oss`,
 `cluster:mds=2,mdt_placement=consecutive`,
 `cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
