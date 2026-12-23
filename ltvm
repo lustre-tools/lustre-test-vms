@@ -331,6 +331,7 @@ try:
         cmd_suite_run,
         cmd_suite_status,
         cmd_suite_timings,
+        cmd_suite_upgrade,
         cmd_suite_waits,
         cmd_target_archive,
         cmd_target_export,
@@ -342,6 +343,7 @@ try:
         cmd_update,
         cmd_validate,
         cmd_vm_link,
+        cmd_vm_reimage,
         cmd_vm_set,
         cmd_vm_shmrdmad,
         cmd_vm_start,
@@ -2558,6 +2560,25 @@ def build_parser() -> argparse.ArgumentParser:
     _mem_wait_arg(vrp)
     vrp.set_defaults(func=cmd_restore)
 
+    vrip = vm_sub.add_parser(
+        "reimage",
+        parents=[common],
+        help="Give a VM a new root disk from an OS target's image, keeping "
+        "its name, addresses and data disks, and start it",
+    )
+    _vrip_name = vrip.add_argument("name", help="VM name")
+    _vrip_name.completer = complete_vms  # type: ignore[attr-defined]
+    _vrip_target = vrip.add_argument(
+        "--target", required=True, help="OS target whose image it boots"
+    )
+    _vrip_target.completer = complete_targets  # type: ignore[attr-defined]
+    vrip.add_argument(
+        "--kernel",
+        default=None,
+        help="One of the target's kernels (default: the target's default)",
+    )
+    vrip.set_defaults(func=cmd_vm_reimage)
+
     vsetp = vm_sub.add_parser(
         "set",
         parents=[common],
@@ -3773,6 +3794,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mount the servers only, no clients",
     )
     cllm.add_argument(
+        "--no-format",
+        dest="no_format",
+        action="store_true",
+        help="Mount the file system the disks already hold, without "
+        "formatting them",
+    )
+    cllm.add_argument(
         "--timeout",
         type=int,
         default=300,
@@ -4010,7 +4038,7 @@ def build_parser() -> argparse.ArgumentParser:
         "suite",
         parents=[common],
         help="Run Lustre test suites on VMs or clusters "
-        "(run/status/collect/queue/needs/flake/dial/timings/waits)",
+        "(run/status/collect/queue/upgrade/needs/flake/dial/timings/waits)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -4210,6 +4238,94 @@ def build_parser() -> argparse.ArgumentParser:
         help="Collect a timewarp run with terminal verification",
     )
     scp.set_defaults(func=cmd_suite_collect)
+
+    sup = suite_sub.add_parser(
+        "upgrade",
+        parents=[common],
+        help="Move a cluster from one Lustre build to another and back on "
+        "the same disks, testing it after each step",
+        description=(
+            "Make a cluster, then for each step of CHAIN move some nodes to "
+            "the old or the new build, mount the file system the disks "
+            "hold, check the files earlier steps wrote, write more, run the "
+            "suites, and unmount.  Each step is reported apart.  A step "
+            "that cannot move its nodes or mount ends the chain, and the "
+            "steps after it are reported as not run.  Exits 1 unless every "
+            "step passed."
+        ),
+    )
+    sup.add_argument(
+        "chain",
+        help="clean (all old, all new, all old), rolling (all old; the OSS, "
+        "the MDS and each client to new; then back in the opposite order), "
+        "or steps as NODES=old|new,... with NODES all, servers, clients, "
+        "mds, oss, client1... or some joined by + "
+        "(all=old,servers=new,clients=new)",
+    )
+    for _side in ("old", "new"):
+        _sup_tree = sup.add_argument(
+            f"--{_side}",
+            required=True,
+            metavar="DIR",
+            help=f"Lustre tree of the {_side} build",
+        )
+        _sup_tree.completer = complete_directories  # type: ignore[attr-defined]
+        _sup_target = sup.add_argument(
+            f"--{_side}-target",
+            dest=f"{_side}_target",
+            default=None,
+            help="OS target the old build runs on (default: create's)"
+            if _side == "old"
+            else "OS target the new build runs on (default: --old-target); "
+            "a node that changes target or kernel gets a new root disk",
+        )
+        _sup_target.completer = complete_targets  # type: ignore[attr-defined]
+        sup.add_argument(
+            f"--{_side}-kernel",
+            dest=f"{_side}_kernel",
+            default=None,
+            help=f"Kernel of the {_side} build's target (default: "
+            + (
+                "the target's)"
+                if _side == "old"
+                else "the target's, or --old-kernel on the same target)"
+            ),
+        )
+    sup.add_argument(
+        "--suite",
+        dest="suites",
+        action="append",
+        default=None,
+        metavar="SUITE[=SUBTESTS]",
+        help="Suite to run in every step, whole or the subtests given "
+        "('sanity=0a 1 17'); repeatable (default: sanity for rolling, "
+        "none for the others)",
+    )
+    sup.add_argument("--zfs", action="store_true", help="ZFS targets")
+    sup.add_argument(
+        "--shape",
+        default=None,
+        metavar="SPEC",
+        help="The cluster, as for suite queue --shape (default "
+        "cluster:mdts=1,osts=7: an MDS, an OSS and two clients)",
+    )
+    sup.add_argument(
+        "--name", default="ltvmu", help="Cluster name (default ltvmu)"
+    )
+    _sup_dir = sup.add_argument(
+        "--dir",
+        default=None,
+        metavar="DIR",
+        help="Where the report and logs go (default "
+        "./ltvm-suite/upgrade-<time>)",
+    )
+    _sup_dir.completer = complete_directories  # type: ignore[attr-defined]
+    sup.add_argument(
+        "--keep",
+        action="store_true",
+        help="Leave the cluster at the end instead of destroying it",
+    )
+    sup.set_defaults(func=cmd_suite_upgrade)
 
     snp = suite_sub.add_parser(
         "needs",

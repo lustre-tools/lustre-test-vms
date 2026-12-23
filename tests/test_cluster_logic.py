@@ -1343,6 +1343,29 @@ systemctl() { echo "$@" >> calls; }
             "srv:/export/shared shared nfs nofail,_netdev 0 0",
         ]
 
+    def test_a_share_whose_server_was_reimaged_is_mounted_again(
+        self, tmp_path: Path
+    ) -> None:
+        fstab = tmp_path / "fstab"
+        fstab.write_text("srv:/export/shared shared nfs nofail,_netdev 0 0\n")
+        (tmp_path / "mounted").touch()
+        (tmp_path / "stale").touch()
+        script = """
+mount.nfs() { return 0; }
+flock() { return 0; }
+findmnt() { [[ $1 == --fstab ]] || test -f mounted; }
+stat() { ! test -f stale; }
+umount() { echo umount >> calls; rm mounted stale; }
+mount() { echo mount >> calls; touch mounted; }
+timeout() { shift; "$@"; }
+""" + vm_cluster._NFS_MOUNT_SCRIPT.replace(
+            "/etc/fstab", shlex.quote(str(fstab))
+        )
+        cmd = ["bash", "-ec", script, "nfs", "srv:/export/shared", "shared"]
+        for _ in range(2):
+            subprocess.run(cmd, cwd=tmp_path, check=True)
+        assert (tmp_path / "calls").read_text() == "umount\nmount\n"
+
 
 class TestMixedFamilies:
     """Nodes that install Lustre in different places share one cluster

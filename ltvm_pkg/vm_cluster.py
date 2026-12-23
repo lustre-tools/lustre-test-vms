@@ -2178,6 +2178,11 @@ elif findmnt --fstab --mountpoint "$target" >/dev/null; then
     exit 1
 fi
 
+if findmnt -M "$target" >/dev/null &&
+    ! timeout 20s stat -t "$target" >/dev/null 2>&1; then
+    # The server was given a new root disk (`ltvm vm reimage`).
+    umount -f -l "$target"
+fi
 if findmnt -M "$target" >/dev/null; then
     if ! findmnt -M "$target" -S "$source" -t nfs,nfs4 -O rw >/dev/null; then
         echo "$target is already mounted and is not a writable $source" >&2
@@ -3302,6 +3307,7 @@ def _run_llmount(
     server_only: bool = False,
     timeout: int = 300,
     ost_count: int | None = None,
+    no_format: bool = False,
 ) -> None:
     """Run llmount.sh, or with ``cleanup`` llmountcleanup.sh, for the cluster.
 
@@ -3312,7 +3318,7 @@ def _run_llmount(
     llmountcleanup.sh never unmounts, and lustre_rmmod then fails on it.
     A servers-only mount mounts no client, so it runs on the MGS node
     with the servers' own scripts: the clients may hold another Lustre,
-    or none yet.
+    or none yet.  ``no_format`` mounts the targets as the disks hold them.
     """
     from .cluster_failover import require_no_moved_facets
 
@@ -3331,6 +3337,10 @@ def _run_llmount(
             f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} bash -c "
             f"{shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
         )
+
+    if no_format:
+        # The variable, not llmount.sh --no-format, which 2.15 has not.
+        cmd = f"export NOFORMAT=true; {cmd}"
 
     watch = _NodeWatch([n.name for n in cluster.get_nodes()])
     if not cleanup:
@@ -3434,6 +3444,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> None:
         cleanup=args.cleanup,
         server_only=args.server_only,
         timeout=args.timeout,
+        no_format=getattr(args, "no_format", False),
     )
 
 

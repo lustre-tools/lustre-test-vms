@@ -143,6 +143,25 @@ def cmd_vm_set(args: argparse.Namespace) -> int:
     return _vm_call(_set, args, use_json)
 
 
+def cmd_vm_reimage(args: argparse.Namespace) -> int:
+    use_json = args.json
+    names = [args.name]
+    err = _claim_error(names, "reimage", use_json)
+    if err is not None:
+        return err
+    err = _vm_privileges(
+        "ltvm vm reimage needs root for tap setup",
+        use_json,
+        passthrough=_uses_passthrough(names),
+        drop=lambda: _drop_to_vm_owner(names),
+    )
+    if err is not None:
+        return err
+    from ltvm_pkg.vm_commands import cmd_reimage as _reimage
+
+    return _vm_call(_reimage, args, use_json)
+
+
 def cmd_vm_link(args: argparse.Namespace) -> int:
     """Show or change the faults on a VM's links (shmrdmad)."""
     import json

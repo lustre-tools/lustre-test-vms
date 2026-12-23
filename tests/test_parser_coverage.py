@@ -523,6 +523,7 @@ _SUITE_ARGS: dict[str, list[str]] = {
     "timings": ["sanity"],
     "dial": ["--zfs"],
     "waits": ["/runs"],
+    "upgrade": ["clean", "--old", "/old", "--new", "/new"],
 }
 
 

@@ -180,6 +180,7 @@ from ltvm_pkg.cli.suite import (  # noqa: E402
     cmd_suite_run,
     cmd_suite_status,
     cmd_suite_timings,
+    cmd_suite_upgrade,
     cmd_suite_waits,
 )
 from ltvm_pkg.cli.targets import (  # noqa: E402
@@ -206,6 +207,7 @@ from ltvm_pkg.cli.vm import (  # noqa: E402
     cmd_restore,
     cmd_snapshot,
     cmd_vm_link,
+    cmd_vm_reimage,
     cmd_vm_set,
     cmd_vm_shmrdmad,
     cmd_vm_start,
@@ -335,6 +337,7 @@ __all__ = [
     "cmd_suite_collect",
     "cmd_suite_dial",
     "cmd_suite_flake",
+    "cmd_suite_upgrade",
     "cmd_suite_needs",
     "cmd_suite_queue",
     "cmd_suite_run",
@@ -351,6 +354,7 @@ __all__ = [
     "cmd_validate",
     "cmd_vm_set",
     "cmd_vm_link",
+    "cmd_vm_reimage",
     "cmd_vm_shmrdmad",
     "cmd_vm_start",
     "cmd_vm_stop",

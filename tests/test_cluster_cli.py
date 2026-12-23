@@ -1538,6 +1538,16 @@ class TestCmdClusterLlmountBehavior:
             vm_cluster.cmd_cluster_llmount(self._ns())
         assert "root@10.0.0.10" in self.run.call_args.args[0]
 
+    def test_no_format_mounts_what_the_disks_hold(self) -> None:
+        with patch.object(vm_cluster, "_node_state", return_value="up"):
+            vm_cluster.cmd_cluster_llmount(self._ns())
+            assert "NOFORMAT" not in self.run.call_args.args[0][-1]
+            vm_cluster.cmd_cluster_llmount(self._ns(no_format=True))
+        # In the environment: 2.15's llmount.sh ignores --no-format.
+        cmd = self.run.call_args.args[0][-1]
+        assert cmd.startswith("export NOFORMAT=true; ")
+        assert cmd.endswith("bash llmount.sh")
+
     def test_script_failure_is_an_error(self) -> None:
         self.run.return_value = MagicMock(returncode=5)
         with patch.object(vm_cluster, "_node_state", return_value="up"):

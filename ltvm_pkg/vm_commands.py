@@ -1881,6 +1881,30 @@ def _user_can_write(directory: Path) -> bool:
     return os.geteuid() != 0 and os.access(directory, os.W_OK | os.X_OK)
 
 
+def _create_overlay(
+    vm: VMInfo, image: str, overlay: Path, make: Callable[[list[str]], None]
+) -> None:
+    """Make *overlay*, a root disk for *vm* over *image*."""
+    make(
+        [
+            QEMU_IMG,
+            "create",
+            "-f",
+            "qcow2",
+            "-b",
+            whpx.backing_ref(vm, image) if vm.backend else image,
+            "-F",
+            "qcow2" if vm.backend else "raw",
+            str(overlay),
+        ],
+    )
+
+    # Grow the qcow2 virtual disk so the VM has room for Lustre
+    # modules, logs, etc.  The ext4 filesystem is resized on first
+    # boot (rc.local).
+    make([QEMU_IMG, "resize", str(overlay), str(vm.root_size)])
+
+
 def _create_disks(vm: VMInfo, image: str) -> bool:
     """Create overlay + backing disks for *vm*.  On any failure,
     unlink everything already created (best-effort) and re-raise so
@@ -1928,24 +1952,7 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
     disks = data_disks + vm.nvme_paths()
     sizes = [vm.disk_size] * len(data_disks) + vm.nvme_sizes
     try:
-        make(
-            [
-                QEMU_IMG,
-                "create",
-                "-f",
-                "qcow2",
-                "-b",
-                whpx.backing_ref(vm, image) if vm.backend else image,
-                "-F",
-                "qcow2" if vm.backend else "raw",
-                str(vm.overlay_path),
-            ],
-        )
-
-        # Grow the qcow2 virtual disk so the VM has room for Lustre
-        # modules, logs, etc.  The ext4 filesystem is resized on first
-        # boot (rc.local).
-        make([QEMU_IMG, "resize", str(vm.overlay_path), str(vm.root_size)])
+        _create_overlay(vm, image, vm.overlay_path, make)
 
         for disk, size in zip(disks, sizes):
             if vm.backend:
@@ -4161,6 +4168,69 @@ def cmd_restore(args: argparse.Namespace) -> None:
             restore_err = r.stderr
             die(f"restore failed: {r.stderr}")
         print(f"restored {vm.name} to '{args.tag}'")
+
+
+# ── reimage ──────────────────────────────────────────────
+
+
+def cmd_reimage(args: argparse.Namespace) -> None:
+    """Give a VM a new root disk, from another target's image or booting
+    another kernel, and start it.
+
+    It keeps its name, addresses, size and data disks, so a Lustre
+    server moves to another OS release with its targets as they are.
+    Everything on the old root disk goes, its snapshots included.
+    """
+    from . import artifact_lock, mem_snapshot
+    from .target_config import ARTIFACTS_DIR
+
+    name = args.name
+    vm_claim.require(name, "reimage")
+    with _in_hand([name], "reimage"), ExitStack() as held:
+        vm = VMInfo.load(name)
+        _require_manageable(vm, "reimage")
+        _require_signalable(vm, "reimage")
+        if vm.backend or vm.fork_ram:
+            die(f"{name}: only an ordinary QEMU VM can be reimaged")
+        artifacts = ARTIFACTS_DIR / args.target / vm.arch
+        if artifacts.is_dir():
+            held.enter_context(artifact_lock.using(artifacts))
+        # The create options it checks an image against, as the VM has them.
+        args.arch, args.mem, args.variant = vm.arch, vm.mem, vm.variant
+        args.shmrdma, args.host_node = vm.shmrdma, vm.host_node
+        args.p2pmem = vm.p2pmem
+        _, image, kernel, kver, target, variant = _resolve_os_and_kernel(
+            args, vm.nics
+        )
+        _check_root_size_fits(vm.root_size, image)
+
+        overlay = vm.overlay_path
+        fresh = overlay.with_name(f".{overlay.name}.new")
+        as_user = _user_can_write(overlay.parent)
+        make = _checked if as_user else _sudo_checked
+        try:
+            _create_overlay(vm, image, fresh, make)
+            _sync_guests([vm])
+            kill_qemu(vm)
+            make(["mv", "-f", str(fresh), str(overlay)])
+        except BaseException:
+            if fresh.exists():
+                make(["rm", "-f", str(fresh)])
+            raise
+        mem_snapshot.remove_scope(mem_snapshot.VM, name)
+
+        was = f"{vm.os_id} {vm.kver}"
+        vm.image, vm.base_image = image, Path(image).name
+        vm.image_id, vm.kernel_id = _image_id(image), _image_id(kernel)
+        vm.kernel, vm.kver = kernel, kver
+        vm.os_id, vm.variant = target, variant
+        vm.shmrdma_kmod = shmrdma.image_has_kmod(image)
+        vm.last_deploy, vm.build_path = 0, ""
+        if not as_user:
+            _chown_disks_to_sudo_user(vm)
+        vm.save()
+        print(f"{name}: {was} -> {target} {kver}")
+        _start_vms([vm], getattr(args, "wait", 0))
 
 
 # ── set ──────────────────────────────────────────────────

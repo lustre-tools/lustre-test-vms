@@ -370,6 +370,9 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
     use_json = args.json
     if args.cleanup and args.server_only:
         return _error("--server-only has no effect with --cleanup", use_json)
+    no_format = getattr(args, "no_format", False)
+    if args.cleanup and no_format:
+        return _error("--no-format has no effect with --cleanup", use_json)
     with _stdout_to_stderr(use_json):
         rc = _call(
             _handler("cmd_cluster_llmount"),
@@ -378,6 +381,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
                 cleanup=args.cleanup,
                 server_only=args.server_only,
                 timeout=args.timeout,
+                no_format=no_format,
             ),
             use_json,
         )

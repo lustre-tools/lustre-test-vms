@@ -2694,6 +2694,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return run(args)
 
 
+def cmd_suite_upgrade(args: argparse.Namespace) -> int:
+    from . import suite_upgrade
+
+    return suite_upgrade.command(args)
+
+
 def cmd_suite_flake(args: argparse.Namespace) -> int:
     from .suite_flake import cmd_suite_flake as flake
 

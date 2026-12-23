@@ -50,6 +50,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return _call("cmd_suite_queue", args)
 
 
+def cmd_suite_upgrade(args: argparse.Namespace) -> int:
+    """Move a cluster between two Lustre builds, testing each step."""
+    return _call("cmd_suite_upgrade", args)
+
+
 def cmd_suite_needs(args: argparse.Namespace) -> int:
     """Show a subtest's selected shape and header checks without a VM."""
     from ltvm_pkg import suite_inspect
