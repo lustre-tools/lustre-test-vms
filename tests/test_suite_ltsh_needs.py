@@ -126,7 +126,7 @@ test_2() { :; }
 # ---
 # summary: PI
 # requires:
-#   devices: [pi]
+#   devices: [t10pi]
 #   target_size: 3G
 # ...
 test_3() { :; }
@@ -175,7 +175,8 @@ test_4() { :; }
     assert fs2["fs2"] == 1 and fs2["disk"] == "1024M"
     pi = shapes[jobs["3"]["shape"]]
     assert pi["ost_pi"] == "mixed" and pi["disk"] == "3072M"
-    assert shapes[jobs["4"]["shape"]]["disk"] == shapes["single"]["disk"]
+    assert "4" not in jobs
+    assert out["config"]["header_exclusions"][0]["subtest"] == "4"
     legacy = shapes[jobs["9"]["shape"]]
     assert legacy["mdts"] == 4 and legacy["osts"] == 4
 
@@ -291,7 +292,7 @@ test_7() { :; }
     assert inherited["kind"] == "cluster" and inherited["nics"] == 2
     assert inherited["osts"] == 8 and inherited["mem"] == 3072
     notes = captured.err.splitlines()
-    assert len(notes) == 4
+    assert sum("requirements override" in n for n in notes) == 4
     assert any(
         line.startswith("sanity-ec 1:") and "ostcount" in line for line in notes
     )
@@ -322,48 +323,29 @@ def test_count_operators(expr: str, have: int, want: int) -> None:
     assert suite_needs.Count.parse("mdtcount", expr).fit(have) == want
 
 
-def test_bad_header_only_discards_its_own_requirements(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_bad_header_preserves_the_file_error(tmp_path: Path) -> None:
     tree = _tree(
         tmp_path,
         {
             "fixture.d/test_group.ltsh": """\
 # ---
-# requires:
-#   ostcount: 2
 # subtests:
-#   pi_basic:
-#     requires:
-#       mdtcount: 4
-#   2:
-#     requires:
-#       mdtcount: banana
+#   1: valid subtest
 # ...
-test_pi_basic() { :; }
-test_2() { :; }
+test_1() { :; }
 # ---
 # requires:
 #   mdtcount: [3
 # ...
-test_3() { :; }
-# ---
-# requires:
-#   mdtcount: 2
-# ...
-test_1a_x	() { :; }
-""",
+test_2() { :; }
+"""
         },
     )
     needs = suite_needs.read(tree, "fixture")
-    assert set(needs) == {"pi_basic", "1a_x"}
-    assert needs["pi_basic"].counts == {
-        "osts": suite_needs.Count(">=", 2),
-        "mdts": suite_needs.Count(">=", 4),
-    }
-    assert needs["1a_x"].counts["mdts"] == suite_needs.Count(">=", 2)
-    assert "test_group.ltsh: test_2:" in caplog.text
-    assert "test_group.ltsh: test_3:" in caplog.text
+    assert set(needs) == {"1", "2"}
+    for entry in needs.values():
+        assert entry.header is not None
+        assert any("unsupported flow value" in e for e in entry.header.errors)
 
 
 def test_queue_rejects_invalid_fitted_pi_layout(
@@ -423,6 +405,7 @@ def test_header_replaces_only_stated_cluster_settings(
 # ---
 # requires:
 #   mdsnodes: 1
+# summary: one MDS node
 # ...
 test_1() { :; }
 """,
@@ -430,6 +413,7 @@ test_1() { :; }
 # ---
 # requires:
 #   ossnodes: '== 2'
+# summary: two OSS nodes
 # ...
 test_2() { :; }
 """,

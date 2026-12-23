@@ -69,7 +69,7 @@ def test_zfs_only_subtests_get_zfs_targets(
     assert "will skip" not in err
 
 
-def test_without_zfs_in_the_build_they_stay_and_are_named(
+def test_without_zfs_the_header_subtest_is_excluded(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -77,8 +77,9 @@ def test_without_zfs_in_the_build_they_stay_and_are_named(
     monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: "no ZFS here")
     plan, err = _plan(tmp_path, capsys)
     assert set(_by_test(plan).values()) == {"single"}
-    assert "2 ZFS-only subtests will skip, no ZFS here" in err
-    assert "fixture 2" in err and "fixture 3" in err
+    assert "2" not in _by_test(plan)
+    assert "fixture 2: excluded before run: no ZFS here" in err
+    assert "1 ZFS-only subtests will skip, no ZFS here: fixture 3" in err
 
 
 def test_a_zfs_queue_keeps_them_in_place(
@@ -144,7 +145,7 @@ def test_a_header_run_time_reaches_the_plan(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: "no ZFS here")
+    monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: None)
     monkeypatch.setattr(sq.suite_plan, "CI_SCALE", 1.0)
     plan, _ = _plan(tmp_path, capsys)
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
