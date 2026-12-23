@@ -186,3 +186,53 @@ def test_an_interop_queue_has_its_own_server_target() -> None:
 
 def test_the_pi_tests_run_on_osts_of_one_interval() -> None:
     assert ss.PRESETS[ss.PI].endswith("ost_pi=4096")
+
+
+def test_the_o2ib_preset_keeps_a_whole_suite_on_rdma(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = _tree(tmp_path, {"sanity.sh": _script(["1", "24H", "77a"])})
+    text = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
+    args = ltvm.build_parser().parse_args([*text, "--no-ci", "sanity@o2ib"])
+    assert sq.cmd_suite_queue(args) == 0
+    plan = capsys.readouterr().out
+    assert "o2ib (2 VMs (1 server x 2 MDT + 4 OST, 1 client)" in plan
+    assert "pi-rdma (1 VM" in plan
+    assert plan.count("o2ib on shmrdma") == 2
+
+
+@pytest.mark.parametrize(
+    "shape,refused", [("o2ib", True), ("ib", True), ("single", False)]
+)
+def test_an_rdma_shape_is_refused_before_a_machine_is_made(
+    shape: str,
+    refused: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shapes = ss.shapes_from_args(
+        ["ib=single:rdma=1,target=rocky8"], CFG, ["o2ib"]
+    )
+    asked: list[dict[str, Any]] = []
+
+    def problem(cfg: dict[str, Any]) -> str:
+        asked.append(cfg)
+        return "no shmrdma here"
+
+    monkeypatch.setattr(sq, "rdma_shape_problem", problem)
+    cfg = {**CFG, "shapes": shapes, "target": "rocky9", "kernel": "k9"}
+    jobs = [{"shape": shape, "kind": shapes[shape]["kind"]}]
+    if not refused:
+        sq.check_rdma(cfg, jobs)
+        assert not asked
+        return
+    with pytest.raises(SystemExit):
+        sq.check_rdma(cfg, jobs)
+    assert f"shape {shape}: no shmrdma here" in capsys.readouterr().err
+    own = shape == "ib"
+    assert asked == [
+        {
+            "target": "rocky8" if own else "rocky9",
+            "kernel": None if own else "k9",
+        }
+    ]

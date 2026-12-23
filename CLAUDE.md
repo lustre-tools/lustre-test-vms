@@ -3231,7 +3231,11 @@ suite queue sanity@ipv6 sanity-lnet@ipv6` runs that group.
 Autotest's review-dne-selinux-ssk-part-1 and -part-2 layout.  Before
 it makes anything, a queue checks that each variant its shapes name, and
 each server's own target and kernel, is declared and has an image
-(`check_variants`), naming the `ltvm build image` to run.
+(`check_variants`), naming the `ltvm build image` to run.  `o2ib` is
+`cluster:servers=combined,clients=1,rdma=1`, so `sanity@o2ib` runs a
+suite with LNet on o2ib; `check_rdma` refuses it before making anything
+where the host has no shmrdma.  sanity's NVMe PI subtests go to
+`pi-rdma`, a single VM, where Lustre's own traffic is on 0@lo.
 `servers=combined` puts the MDS
 and OSS roles on one host, `mgs+mds+oss:<c>-srv:<mdts>:<osts>` (or
 `mds+oss` beside `mgs=separate`): with `clients=1` that is two VMs, a

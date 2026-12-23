@@ -106,6 +106,11 @@ ltvm vm link co1-d eth2 up
   included).  A
   sender that looks idle in a profile while its peer's `rx_hold_ns`
   climbs is waiting for the peer to post RX buffers.
+- **Test suites.** `ltvm suite queue sanity@o2ib ...` runs a suite on
+  the `o2ib` shape: one server, one client, LNet on o2ib.  `rdma=1` does
+  it for any other shape.  On a single VM LNet carries all of Lustre's
+  own traffic over 0@lo, so `single:rdma=1` has o2ib NIDs but does not
+  exercise o2iblnd.
 - **Forked clusters.** `ltvm suite queue` forks clusters that use the
   daemon (README.md, "Forked suite workers"). Each fork has its own
   daemon, in its network's `/opt/qemu-vms/sockets/.fn-*/` directory.

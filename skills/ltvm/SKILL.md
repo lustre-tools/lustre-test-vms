@@ -1111,9 +1111,11 @@ distro, kernel or image variant on its servers or one role of them
 (`server_variant=selinux`, `oss_target=rocky8`), and run the suites from
 a server (`run_from=mds1`).
 
-Three more need no `--shape`.  `mdt4` is one VM with 4 MDTs, to run a
+Four more need no `--shape`.  `mdt4` is one VM with 4 MDTs, to run a
 whole suite there (`replay-single@mdt4`); `--mdt-disks 4` does the
-same for every single VM.  `ipv6` is Autotest's review-dne-ipv6
+same for every single VM.  `o2ib` runs a suite with LNet on o2ib over
+shmrdma, on one server and one client: `ltvm suite queue sanity@o2ib
+sanity-lnet@o2ib ...`.  `ipv6` is Autotest's review-dne-ipv6
 (2 MDS nodes with 4 MDTs, an OSS with 8 OSTs, 2 clients, LNet on IPv6
 NIDs), so `ltvm suite queue sanity@ipv6 sanity-lnet@ipv6 --max-clusters
 1 ...` runs that group.  `dne-selinux-ssk` is the layout of Autotest's

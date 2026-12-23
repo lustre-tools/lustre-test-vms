@@ -7533,6 +7533,21 @@ def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
                 )
 
 
+def check_rdma(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+    """Refuse, before any machine is made, a queue with a job on an rdma
+    shape this host cannot make."""
+    for name in sorted({job_shape(j) for j in jobs}):
+        s = cfg["shapes"][name]
+        if not s.get(suite_shape.RDMA):
+            continue
+        guests = {g[:2] for g in suite_shape.guests(cfg, s).values()}
+        for target, kernel in sorted(guests, key=str):
+            if problem := rdma_shape_problem(
+                {"target": target, "kernel": kernel}
+            ):
+                die(f"shape {name}: {problem}")
+
+
 def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
     if not cfg.get("timewarp"):
         if cfg.get("timewarp_budget") is not None:
@@ -7669,6 +7684,12 @@ def _legacy_subtest_shape(
             )
         if not shapes[suite_shape.PI].get("ost_pi"):
             raise suite_plan.PlanError("the automatic pi shape requires ost_pi")
+        if shapes[name].get(suite_shape.RDMA):
+            return suite_shape.register_shape(
+                shapes,
+                f"{suite_shape.PI}-{suite_shape.RDMA}",
+                {**shapes[suite_shape.PI], suite_shape.RDMA: 1},
+            )
         return suite_shape.PI
     mdts = 0
     if needs is None or "mdtcount" not in needs.fields:
@@ -9195,6 +9216,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             else EXIT_OK
         )
     check_variants(cfg, jobs)
+    check_rdma(cfg, jobs)
     if jobs and cfg.get("snapshots"):
         from .mem_snapshot import host_problems
 

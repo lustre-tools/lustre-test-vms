@@ -107,6 +107,8 @@ A few shapes are named in PRESETS and need no --shape:
     interop                   the smallest cluster: one server with every
                               MDT and OST, and one client; an interop
                               queue's default
+    o2ib                      the same cluster with LNet on o2ib over
+                              shmrdma
     mdt4                      one VM with 4 MDTs, for the subtests that
                               need more than 2 (the queue sends those
                               in SUBTEST_NEEDS there by itself)
@@ -222,13 +224,14 @@ PI_SUBTESTS = {
     ),
 }
 # Shapes a suite may name without --shape, as SPECs; a --shape of the
-# same name replaces one.  Each is the layout of an Autotest test group.
+# same name replaces one.
 PRESETS: dict[str, str] = {
     "ipv6": "cluster:mds=2,mdts=2,oss=1,osts=8,clients=2,ipv6=1",
     "dne-selinux-ssk": (
         "cluster:mds=2,mdts=2,osts=8,selinux=1,ssk=1,target=rocky8"
     ),
     INTEROP: REMOTE_SPEC,
+    "o2ib": f"{REMOTE_SPEC},rdma=1",
     # One interval: sanity 77f, 77l, 77n and 810 set the first OST's T10
     # type on every OST, which an OST of the other interval refuses.
     PI: "single:osts=1,ost_pi=4096",
