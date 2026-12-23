@@ -466,7 +466,7 @@ SUITE_SHAPE: dict[str, str] = {
     "parallel-scale-nfsv3": CLUSTER,
     "parallel-scale-nfsv4": CLUSTER,
     # Two hosts, each with a partner, for each role the suite fails.
-    # double-scale fails two clients at once only with five of them.
+    # double-scale fails two clients, then two others, if it has five.
     "recovery-double-scale": "cluster:mds=2,clients=5,failover=mds+oss",
     "recovery-mds-scale": "cluster:mds=2,clients=3,failover=mds",
     "recovery-oss-scale": "cluster:oss=2,clients=3,failover=oss",
