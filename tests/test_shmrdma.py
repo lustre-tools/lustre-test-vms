@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -362,6 +363,44 @@ class TestReplaceable:
         assert why == f"{d.resolve()} is writable by other users"
         d.chmod(0o1777)
         assert shmrdma.replaceable(str(d / "s.sock"), {0, os.geteuid()}) is None
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="listxattr")
+    def test_the_owners_private_group(self, tmp_path: Path) -> None:
+        """Ubuntu's umask of 002 leaves ~/.local writable by the user's
+        own group, which holds nobody else."""
+        d = tmp_path / "d"
+        d.mkdir()
+        d.chmod(0o775)
+        gid = os.lstat(d).st_gid
+        me = SimpleNamespace(pw_uid=os.geteuid(), pw_gid=gid, pw_name="me")
+        other = SimpleNamespace(pw_uid=4242, pw_gid=gid, pw_name="other")
+
+        def why(
+            members: list[str],
+            users: list[SimpleNamespace],
+            *,
+            group: str = "me",
+            xattrs: tuple[str, ...] = (),
+        ) -> str | None:
+            g = SimpleNamespace(gr_name=group, gr_mem=members)
+            with (
+                patch("ltvm_pkg.shmrdma.pwd.getpwuid", return_value=me),
+                patch("ltvm_pkg.shmrdma.pwd.getpwall", return_value=users),
+                patch("ltvm_pkg.shmrdma.grp.getgrgid", return_value=g),
+                patch(
+                    "ltvm_pkg.shmrdma.os.listxattr", return_value=list(xattrs)
+                ),
+            ):
+                return shmrdma._dir_problem(str(d), {os.geteuid()})
+
+        assert why([], [me]) is None
+        assert why(["me"], [me]) is None
+        assert why(["other"], [me])
+        assert why([], [me, other])
+        assert why([], [me], group="staff")
+        assert why([], [me], xattrs=("system.posix_acl_access",))
+        d.chmod(0o777)
+        assert why([], [me])
 
     def test_foreign_dir(self, tmp_path: Path) -> None:
         d = tmp_path / "d"
@@ -787,6 +826,27 @@ class TestPrivateDir:
             assert shmrdma.run_dir(os.geteuid()) != d
             # status, stop and doctor look where create would put it
             assert shmrdma.run_dir(os.geteuid(), create=False) != d
+
+    def test_shared_parent_passed_over(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        monkeypatch,
+    ) -> None:
+        """A VM directory under one others can write (LTVM_VM_DIR on a
+        shared disk): verify_sockets refuses a socket there."""
+        shared = tmp_vmdir / "shared"
+        (shared / "v").mkdir(parents=True)
+        shared.chmod(0o777)
+        monkeypatch.setattr(shmrdma.vm_state, "VM_DIR", shared / "v")
+        monkeypatch.setattr(
+            shmrdma, "_state_home", lambda uid: tmp_vmdir / "state"
+        )
+        uid = os.geteuid()
+        first, state = shmrdma._candidate_dirs(uid)
+        first.mkdir(mode=0o700)
+        assert shmrdma.run_dir(uid, create=False) == state
+        assert shmrdma.run_dir(uid) == state
+        assert shmrdma.run_dir(uid) == state
 
     def test_live_daemon_wins(self, tmp_vmdir: Path, monkeypatch) -> None:  # noqa: F811
         monkeypatch.setattr(

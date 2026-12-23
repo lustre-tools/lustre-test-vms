@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import mmap
+import os
 import re
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from . import (
     suite_run,
     suite_shape,
     vm_fork,
+    vm_state,
     whpx_create,
 )
 from .cli.util import arch_for
@@ -208,6 +210,14 @@ def job_problem(
     # A cluster fork gets a shmrdmad of its own.
     if not cluster and suite_shape.device_args(spec):
         return "extra devices or boot arguments"
+    if (
+        cluster
+        and (spec.get(suite_shape.RDMA) or shared_ram(opts))
+        and shmrdma.replaceable(
+            str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
+        )
+    ):
+        return "a VM directory other users can replace"
     if (
         spec.get("ost_pi")
         or spec.get("nvme")

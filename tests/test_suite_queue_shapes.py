@@ -236,3 +236,20 @@ def test_an_rdma_shape_is_refused_before_a_machine_is_made(
             "kernel": None if own else "k9",
         }
     ]
+
+
+def test_an_rdma_cluster_forks_only_from_a_private_vm_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shapes = ss.shapes_from_args([], CFG, ["o2ib", "interop"])
+    cfg = {**CFG, "shapes": shapes, "target": "rocky9"}
+    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
+    sockets = tmp_path / "v" / "sockets"
+    sockets.mkdir(parents=True)
+    monkeypatch.setattr(suite_fork.vm_state, "SOCKETS", sockets)
+    assert suite_fork.job_problem(cfg, shapes["o2ib"], job) is None
+    (tmp_path / "v").chmod(0o777)
+    why = suite_fork.job_problem(cfg, shapes["o2ib"], job)
+    assert why == "a VM directory other users can replace"
+    assert suite_fork.job_problem(cfg, shapes["interop"], job) is None

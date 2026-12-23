@@ -53,7 +53,8 @@ ltvm vm link co1-d eth2 up
   per user, started when a VM that needs it starts. Its sockets, pid
   file and log are in `/opt/qemu-vms/shmrdma-<uid>/`, a 0700 directory
   of the user's (or `~/.local/state/ltvm/shmrdma-<host>/` when that
-  cannot be used), so it survives logout, and a QEMU running as the user or as
+  cannot be used, as with `LTVM_VM_DIR` below a directory a group
+  shares), so it survives logout, and a QEMU running as the user or as
   root can reach it. The sockets are 0600: they hand over guest RAM,
   so no other user may connect, and ltvm only trusts a daemon that runs
   as the user from the binary its pid file names. A QEMU run through
@@ -134,7 +135,8 @@ ltvm vm link co1-d eth2 up
   A start also refuses a socket another user could replace before QEMU
   connects: every directory on its path, symlinks followed, must be
   root's or the VM owner's and not writable by others unless sticky
-  (`/tmp` itself is fine, a shared group-writable directory is not),
+  (`/tmp` itself is fine, a shared group-writable directory is not,
+  one writable by its owner's private group alone is),
   and so must every symlink on it, since its owner can repoint it.
 - **The guest module** is built per kernel in the target's build
   container and baked into the image (`/lib/modules/<kver>/extra/`,

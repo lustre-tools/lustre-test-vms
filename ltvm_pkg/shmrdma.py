@@ -23,6 +23,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import getpass
+import grp
 import hashlib
 import json
 import logging
@@ -493,13 +494,21 @@ def creatable(d: Path) -> bool:
     return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
 
 
+def _parents_safe(d: Path, uid: int) -> bool:
+    """Would verify_sockets take a socket in *d*, once it is made?"""
+    while not os.path.lexists(d.parent):
+        d = d.parent
+    return replaceable(str(d), {0, uid}) is None
+
+
 def run_dir(uid: int, create: bool = True) -> Path:
     """The private directory of *uid*'s daemon: sockets, pid, log, lock.
 
     ``/opt/qemu-vms/shmrdma-<uid>`` (mode 0700, owned by the user), which
     outlives a login and which both a QEMU running as the user and one
     running as root reach; the user's state directory when that one
-    cannot be used, or someone else made it first.
+    cannot be used, someone else made it first, or others can write a
+    directory above it (verify_sockets would refuse its sockets).
 
     Lookup and create agree: a candidate the user owns that holds a live
     daemon wins, then the first the user owns.  Only the user creates
@@ -510,8 +519,10 @@ def run_dir(uid: int, create: bool = True) -> Path:
     cands = _candidate_dirs(uid)
     mine = [d for d in cands if _is_users_dir(d, uid)]
     chosen = next((d for d in mine if Daemon("", uid, d).pid()), None)
-    if chosen is None and mine:
-        chosen = mine[0]
+    if chosen is None:
+        safe = [d for d in cands if _parents_safe(d, uid)]
+        cands = safe or cands
+        chosen = next((d for d in mine if d in cands), None)
     if chosen is not None:
         if create:
             _check_private(chosen, uid)
@@ -1323,9 +1334,10 @@ def replaceable(path: str, uids: set[int]) -> str | None:
     """Why a uid outside *uids* could replace the entry at *path*, or None.
 
     The path is walked as the kernel resolves it.  Every directory on the
-    way must belong to one of *uids* and be writable by nobody else,
-    unless it is sticky; so must every symlink, whose owner can repoint
-    it, before its target is walked in turn.
+    way must belong to one of *uids* and be writable by nobody else
+    (the owner's private group aside), unless it is sticky; so must every
+    symlink, whose owner can repoint it, before its target is walked in
+    turn.
     """
     parts = path.split("/")
     if not path.startswith("/"):
@@ -1375,9 +1387,34 @@ def _dir_problem(d: str, uids: set[int]) -> str | None:
         return f"{d} cannot be checked ({e.strerror})"
     if st.st_uid not in uids:
         return f"{d} belongs to uid {st.st_uid}"
-    if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
-        return f"{d} is writable by other users"
-    return None
+    if st.st_mode & stat.S_ISVTX or not st.st_mode & 0o022:
+        return None
+    if not st.st_mode & 0o002 and _group_is_owners(d, st):
+        return None
+    return f"{d} is writable by other users"
+
+
+def _group_is_owners(d: str, st: os.stat_result) -> bool:
+    """Is *d*'s group its owner's private one, as a umask of 002 (Ubuntu's
+    default) leaves ~/.local?  With an ACL the group bits are its mask,
+    which may let another user write."""
+    try:
+        if "system.posix_acl_access" in os.listxattr(d, follow_symlinks=False):
+            return False
+        owner = pwd.getpwuid(st.st_uid)
+        group = grp.getgrgid(st.st_gid)
+    except (AttributeError, KeyError, OSError):
+        return False  # macOS has no listxattr
+    return (
+        owner.pw_gid == st.st_gid
+        and group.gr_name == owner.pw_name
+        and not set(group.gr_mem) - {owner.pw_name}
+        and all(
+            u.pw_uid == st.st_uid
+            for u in pwd.getpwall()
+            if u.pw_gid == st.st_gid
+        )
+    )
 
 
 def daemon_identity(vm: VMInfo, socks: list[str]) -> str:
