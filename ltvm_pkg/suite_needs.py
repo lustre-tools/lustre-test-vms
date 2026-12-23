@@ -8,14 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from . import nvme_pi, suite_plan
+from . import ltsh_header, nvme_pi, suite_plan
 from . import suite_shape as shape
+from .ltsh_header import Header
 
 log = logging.getLogger(__name__)
 
-_COUNT = re.compile(r"(?:(<=|>=|==|!=|<|>)\s*)?([0-9]+)")
+_COUNT = re.compile(r"(?:(<=|>=|==|!=|<|>))?[ \t]*([0-9]+)")
 _SIZE = re.compile(r"([0-9]+)(?:([KMGT])(?:I?B)?)?", re.I)
 _COUNTS = {
     "mdtcount": "mdts",
@@ -107,6 +106,7 @@ class Needs:
     # The header's approximate run time, 0 when it gives none.
     duration: float = 0.0
     fields: frozenset[str] = frozenset()
+    header: Header | None = None
 
     @property
     def wants_rdma(self) -> bool:
@@ -204,73 +204,37 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     return out
 
 
-def _read_file(path: Path, lines: list[str]) -> dict[str, Needs]:
-    defaults: dict[str, Any] | Exception = {}
-    own: dict[str, Any] | Exception = {}
-    document: list[str] | None = None
-    docs = 0
-    out: dict[str, Needs] = {}
-    for line in [*lines, ""]:
-        comment = line[1:].removeprefix(" ").rstrip()
-        if not line.startswith("#") or comment == "...":
-            if document is not None:
-                try:
-                    data: dict[str, Any] | Exception = _mapping(
-                        "header",
-                        yaml.load("\n".join(document), Loader=yaml.BaseLoader)
-                        or {},
-                    )
-                except (ValueError, yaml.YAMLError) as e:
-                    data = e
-                if docs == 1:
-                    defaults = data
-                else:
-                    own = data
-                document = None
-        elif comment == "---":
-            docs += 1
-            document = []
-        elif document is not None:
-            document.append(comment)
-        if m := suite_plan._LTSH_FUNC.match(line):
-            test = m[1]
-            try:
-                if isinstance(defaults, Exception):
-                    raise defaults
-                if isinstance(own, Exception):
-                    raise own
-                inline = _mapping("subtests", defaults.get("subtests", ""))
-                entry = inline.get(test, "")
-                # A scalar subtest entry is shorthand for its summary.
-                local = {} if isinstance(entry, str) else _mapping(test, entry)
-                out[test] = _needs(defaults, own or local)
-            except (ValueError, yaml.YAMLError) as e:
-                log.warning(
-                    "%s: test_%s: cannot read .ltsh requirements: %s",
-                    path,
-                    test,
-                    e,
-                )
-            own = {}
-        elif line.strip() and not line.startswith("#"):
-            own = {}
+def from_header(header: Header) -> Needs:
+    values: dict[str, Any] = dict(header.values)
+    values["requires"] = {
+        k[9:]: v.replace("\n", " ")
+        for k, v in header.values.items()
+        if k.startswith("requires.")
+    }
+    try:
+        out = _needs({}, values)
+    except ValueError as e:
+        header.errors.append(str(e))
+        out = Needs()
+    out.header = header
     return out
+
+
+def read_with_errors(
+    tree: Path, suite: str
+) -> tuple[dict[str, Needs], list[str]]:
+    headers, errors = ltsh_header.read(tree, suite)
+    return {
+        test: from_header(header) for test, header in headers.items()
+    }, errors
 
 
 def read(tree: Path, suite: str) -> dict[str, Needs]:
     """Read defaults and overrides from the tree selected for the run."""
-    out: dict[str, Needs] = {}
-    for path in sorted(
-        (tree / "lustre" / "tests" / f"{suite}.d").glob("*.ltsh")
-    ):
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError as e:
-            log.warning("%s: cannot read .ltsh requirements: %s", path, e)
-            continue
-        for test, needs in _read_file(path, lines).items():
-            out.setdefault(test, needs)
-    return out
+    needs, errors = read_with_errors(tree, suite)
+    for problem in errors:
+        log.warning("%s", problem)
+    return needs
 
 
 def durations(tree: Path, suite: str) -> dict[str, float]:
@@ -443,8 +407,12 @@ def _fit_count(
         raise shape.ShapeError(f"cannot satisfy {hosts} count")
     # A cluster allocates an equal number of targets to each host.
     have = int(spec[disks])
-    for candidate in (fitted, host_need.fit(1), host_need.fit(disk_need.value)):
-        if candidate is None:
+    most = max(_CEILINGS[hosts], current)
+    if fitted > most:
+        raise shape.ShapeError(f"{hosts}={fitted} is over {most}")
+    candidates = range(1, most + 1)
+    for candidate in sorted(candidates, key=lambda n: (abs(n - fitted), n)):
+        if host_need.fit(candidate) != candidate:
             continue
         per_host = max(1, -(-minimum // candidate))
         count = disk_need.fit(have, minimum=per_host, unit=candidate)
@@ -465,7 +433,7 @@ _CEILINGS = {
     "nics": 8,
     "mem": 16 << 10,
 }
-_DISK_CEILING = 64 << 30
+_DISK_CEILING = 100 << 30
 
 
 def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
@@ -475,7 +443,7 @@ def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
     if shape._disk_bytes(want["disk"]) > max(
         _DISK_CEILING, shape._disk_bytes(base["disk"])
     ):
-        raise shape.ShapeError(f"disk={want['disk']} is over 64G")
+        raise shape.ShapeError(f"disk={want['disk']} is over 100G")
 
 
 def fit(
@@ -559,6 +527,12 @@ def fit(
             if want["kind"] == shape.SINGLE
             else needs.mgs
         )
+    if (
+        needs.fstype == ["ldiskfs"]
+        and cfg.get("zfs")
+        and not cfg.get("image_lustre")
+    ):
+        want["zfs"] = -1
     if (
         needs.fstype
         and "ldiskfs" not in needs.fstype
