@@ -89,7 +89,12 @@ class SuiteSpec:
     belong to this spec alone: a file's entry for it, or its share of a
     split between shapes.  *placed* marks a split's `shapes` list: the
     file put these subtests on this shape, so a skip may mean the shape
-    is too small."""
+    is too small.
+
+    *outer* is set for the inner suite of a subtest that runs another
+    suite (suite_nested): the outer suite and that subtest.  *nested* is
+    the outer suite's own mark: "cut" when the inner suites are specs of
+    their own, "whole" when a subtest still runs one."""
 
     suite: str
     env: list[str] = field(default_factory=list)
@@ -97,13 +102,22 @@ class SuiteSpec:
     kind: str = "single"
     extra: list[Selection] = field(default_factory=list)
     placed: bool = False
+    outer: tuple[str, str] | None = None
+    nested: str = ""
+
+    @property
+    def label(self) -> str:
+        """What reports, selections and the timing store call the suite:
+        sanity-compr/sanity for the sanity that sanity-compr runs."""
+        return "/".join(self.outer) if self.outer else self.suite
 
     @property
     def base_tag(self) -> str:
         """The suite, plus its environment."""
+        name = self.label.replace("/", ".")
         if not self.env:
-            return self.suite
-        parts = [self.suite]
+            return name
+        parts = [name]
         for e in self.env:
             k, _, v = e.partition("=")
             parts.append(re.sub(r"[^A-Za-z0-9._-]", "-", f"{k}-{v}"))
@@ -632,30 +646,35 @@ class TimingStore:
             seen: list[str] = data["seen"]
             fs = data["fstypes"].setdefault(fstype, {})
             for s in suites:
-                rows = [
-                    (subtest_name(t["name"]), int(t["duration"]))
-                    for t in s.get("subtests", [])
-                    if t.get("status")
-                    and t["status"] != "SKIP"
-                    and str(t.get("duration", "")).isdigit()
-                ]
-                if not rows:
-                    continue
-                key = "|".join(
-                    [
-                        s["name"],
-                        str(s.get("submission", "")),
-                        str(len(rows)),
-                        str(sum(d for _, d in rows)),
-                    ]
-                )
-                if key in seen:
-                    continue
-                seen.append(key)
-                suite = fs.setdefault(s["name"], {})
-                for name, d in rows:
-                    suite[name] = (suite.get(name, []) + [d])[-KEEP:]
-                    added += 1
+                by_label: dict[str, list[tuple[str, int]]] = {}
+                for t in s.get("subtests", []):
+                    if (
+                        t.get("status")
+                        and t["status"] != "SKIP"
+                        and str(t.get("duration", "")).isdigit()
+                    ):
+                        label = s["name"]
+                        if t.get("within"):
+                            label += "/" + subtest_name(t["within"])
+                        by_label.setdefault(label, []).append(
+                            (subtest_name(t["name"]), int(t["duration"]))
+                        )
+                for label, rows in by_label.items():
+                    key = "|".join(
+                        [
+                            label,
+                            str(s.get("submission", "")),
+                            str(len(rows)),
+                            str(sum(d for _, d in rows)),
+                        ]
+                    )
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    suite = fs.setdefault(label, {})
+                    for name, d in rows:
+                        suite[name] = (suite.get(name, []) + [d])[-KEEP:]
+                        added += 1
             data["seen"] = seen[-SEEN_MAX:]
             self._write(data)
         return added
@@ -874,7 +893,8 @@ def plan(
 
     def setup(spec: SuiteSpec, env: list[str]) -> float:
         shape = spec.shape or "single"
-        key = (shape, spec.suite, tuple(sorted(env)))
+        suite = spec.outer[0] if spec.outer else spec.suite
+        key = (shape, suite, tuple(sorted(env)))
         if key in mounted:
             return KEPT_MOUNT_JOB_SECONDS
         if keeps_mount is None or keeps_mount(shape):
@@ -988,6 +1008,51 @@ def plan(
     return jobs
 
 
+def narrow(
+    spec: SuiteSpec, listed: list[str] | None, sels: list[Selection]
+) -> tuple[list[str], list[str] | None, bool]:
+    """Apply *sels*, the spec's own extra selections and those in its
+    environment to the suite's run order *listed*.  Returns the
+    environment left, the subtests to run (None: the whole suite, its
+    order unknown) and whether anything selected them."""
+    env, vars_ = _split_selection(spec.env)
+    sels = [*sels, *spec.extra]
+    only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
+    if listed is not None:
+        env, suite_only = _take_suite_only(env, spec.suite)
+        if suite_only:
+            picked = select(listed, only or [], spec.suite)
+            only = picked + framework_only(listed, suite_only)
+    if only is not None or "EXCEPT" in vars_:
+        sels.append(Selection(only, _words(vars_.get("EXCEPT", ""))))
+    if listed is not None and ("START_AT" in vars_ or "STOP_AT" in vars_):
+        span = f"{vars_.get('START_AT', '')}..{vars_.get('STOP_AT', '')}"
+        sels.append(Selection([span]))
+    elif "START_AT" in vars_ or "STOP_AT" in vars_:
+        env += [
+            f"{k}={vars_[k]}" for k in ("START_AT", "STOP_AT") if k in vars_
+        ]
+    limited = bool(sels)
+    tests = listed
+    unexcluded: list[str] = []
+    for sel in sels:
+        # Each against the whole suite, so a strict name is checked
+        # against all its subtests; what they leave is what all keep.
+        got, left = resolve(listed, sel, spec.suite)
+        unexcluded += left
+        if got is not None:
+            keep = set(got)
+            tests = got if tests is None else [t for t in tests if t in keep]
+    if tests is not None and unexcluded:
+        tests = [t for t in tests if t not in set(unexcluded)]
+        unexcluded = []
+    if tests is None:
+        limited = False
+        if unexcluded:
+            env.append("EXCEPT=" + " ".join(unexcluded))
+    return env, tests, limited
+
+
 def _resolve_specs(
     specs: list[SuiteSpec],
     tree: Path,
@@ -1011,53 +1076,23 @@ def _resolve_specs(
             raise PlanError(
                 f"no {spec.suite}.sh in {tree / 'lustre' / 'tests'}"
             )
-        env, vars_ = _split_selection(spec.env)
-        given = selections.get(spec.suite, [])
+        given = selections.get(spec.label, [])
         sels = [given] if isinstance(given, Selection) else list(given)
-        sels += spec.extra
         shape = spec.shape or "single"
         stag = shape_tags.get(shape, "")
-        only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
-        if listed is not None:
-            env, suite_only = _take_suite_only(env, spec.suite)
-            if suite_only:
-                picked = select(listed, only or [], spec.suite)
-                only = picked + framework_only(listed, suite_only)
-        if only is not None or "EXCEPT" in vars_:
-            sels.append(Selection(only, _words(vars_.get("EXCEPT", ""))))
-        if listed is not None and ("START_AT" in vars_ or "STOP_AT" in vars_):
-            span = f"{vars_.get('START_AT', '')}..{vars_.get('STOP_AT', '')}"
-            sels.append(Selection([span]))
-        elif "START_AT" in vars_ or "STOP_AT" in vars_:
-            env += [
-                f"{k}={vars_[k]}" for k in ("START_AT", "STOP_AT") if k in vars_
-            ]
-        limited = bool(sels)
-        tests = listed
-        unexcluded: list[str] = []
-        for sel in sels:
-            # Each against the whole suite, so a strict name is checked
-            # against all its subtests; what they leave is what all keep.
-            got, left = resolve(listed, sel, spec.suite)
-            unexcluded += left
-            if got is not None:
-                keep = set(got)
-                tests = (
-                    got if tests is None else [t for t in tests if t in keep]
-                )
-        if tests is not None and unexcluded:
-            tests = [t for t in tests if t not in set(unexcluded)]
-            unexcluded = []
+        env, tests, limited = narrow(spec, listed, sels)
         if tests == []:
             continue
-        if tests is None:
-            limited = False
-            if unexcluded:
-                env.append("EXCEPT=" + " ".join(unexcluded))
-        local = store.durations(
-            f"{fstype}@{stag}" if stag else fstype, spec.suite
-        )
-        single = store.durations(fstype, spec.suite) if stag else {}
+
+        def known(key: str, spec: SuiteSpec = spec) -> dict[str, list[int]]:
+            """The inner suite's own times where a nested run has none."""
+            return {
+                **store.durations(key, spec.suite),
+                **store.durations(key, spec.label),
+            }
+
+        local = known(f"{fstype}@{stag}" if stag else fstype)
+        single = known(fstype) if stag else {}
         # Asked once per suite, by its first spec.
         if ci and spec.suite not in ci_cache:
             ci_cache[spec.suite] = ci(spec.suite)
@@ -1125,7 +1160,7 @@ def mark_must_run(
     found: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
     for suite in sorted(req.wants):
-        rs = [r for r in resolved if r.spec.suite == suite]
+        rs = [r for r in resolved if r.spec.label == suite]
         listed = rs[0].listed if rs else list_subtests(tree, suite)
         for name, reasons in req.wants[suite].items():
             tests = (
@@ -1152,6 +1187,11 @@ def mark_must_run(
                         tags.append(r.spec.tag)
                         got = r.must_run.setdefault(t, [])
                         got += [x for x in reasons if x not in got]
+                for r in resolved:
+                    if r.spec.outer == (suite, t):
+                        tags.append(r.spec.tag)
+                        for inner in r.tests or []:
+                            r.must_run.setdefault(inner, []).extend(reasons)
                 if tags:
                     prev = next(
                         (
@@ -1355,7 +1395,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         out: dict[str, Any] = {c: None for c in DIAL_TABLE_COLUMNS}
         out.update(
             job_tag=r.spec.tag,
-            suite=r.spec.suite,
+            suite=r.spec.label,
             subtest=t,
             shape=shape,
             est_s=round(secs, 1),
@@ -1371,7 +1411,10 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         if r.tests is None:
             always.append(row(r, None, WHOLE_SUITE))
             continue
-        vals = dial.values.get(r.spec.suite)
+        # The values keep an inner subtest under the outer suite.
+        vals = dial.values.get(
+            r.spec.outer[0] if r.spec.outer else r.spec.suite
+        )
         for t in r.tests:
             if t in r.must_run:
                 v = vals.get(t) if vals else None
@@ -1428,7 +1471,7 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     for rank, ((r, t, v, c), f) in enumerate(zip(order, fit), 1):
         if f:
             decision = KEPT
-        elif dial.rotate and rotated_in(dial.key, r.spec.suite, t, dial.rotate):
+        elif dial.rotate and rotated_in(dial.key, r.spec.label, t, dial.rotate):
             decision = ROTATED_IN
             rotated += 1
         else:
@@ -1580,6 +1623,11 @@ def _job(
     except_: list[str] | None = None,
     setup: float = MOUNT_JOB_SECONDS,
 ) -> dict[str, Any]:
+    nested: dict[str, Any] = {}
+    if spec.outer:
+        nested["outer"] = {"suite": spec.outer[0], "subtest": spec.outer[1]}
+    elif spec.nested == "whole":
+        nested["nested"] = "whole"
     return {
         "id": jid,
         "tag": spec.tag,
@@ -1595,6 +1643,7 @@ def _job(
         "est": round(subtest_seconds + setup),
         "sources": sources,
         "placed": spec.placed,
+        **nested,
         "state": "pending",
         "attempts": [],
     }

@@ -59,6 +59,7 @@ from . import (
     wait_census,
 )
 from .qemu_run import die, is_running
+from .suite_nested import only_var
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
     ssh_endpoint,
@@ -439,8 +440,13 @@ def run_script(
     trim_targets: bool = False,
     header_checks: dict[str, dict[str, str]] | None = None,
     reformat_after: bool = False,
+    outer: tuple[str, str] | None = None,
 ) -> str:
     """The run.sh a suite run executes in the guest.
+
+    *outer*, a suite and its subtest that runs *suite*, runs the
+    subtests from inside that one.  Both selections go in the suites' own
+    ONLY variables, since auster's --only would reach both.
 
     *census* logs its waits (wait_census).
 
@@ -467,8 +473,13 @@ def run_script(
         auster.append("-s")
     if reformat:
         auster.append("-r")
-    auster += ["-H", "-d", f"{d}/logs", suite]
-    if only:
+    auster += ["-H", "-d", f"{d}/logs", outer[0] if outer else suite]
+    selected = []
+    if outer:
+        selected.append(f"{only_var(outer[0])}={outer[1]}")
+        if only:
+            selected.append(f"{only_var(suite)}={only}")
+    elif only:
         auster += ["--only", only]
     if except_:
         auster += ["--except", except_]
@@ -524,7 +535,7 @@ def run_script(
     ]
     if random_seed is not None:
         lines += random_order.run_lines(d, random_record)
-    assigns = env_assignments(env or [])
+    assigns = env_assignments([*(env or []), *selected])
     if header_checks:
         lines += ltsh_preflight.install(d, header_checks)
         assigns += ltsh_preflight.env(d)
@@ -972,7 +983,8 @@ def parse_results(text: str) -> list[dict[str, Any]]:
     is the part worth reading.  A suite that runs another (sanity-compr's
     test_sanity) writes the inner subtests between the outer test's name
     and its status; a status arriving for a subtest that already has one
-    belongs to the outer test still waiting for it.
+    belongs to the outer test still waiting for it.  An inner subtest
+    gets "within", the outer one's name.
     """
     suites: list[dict[str, Any]] = []
     suite: dict[str, Any] | None = None
@@ -984,6 +996,8 @@ def parse_results(text: str) -> list[dict[str, Any]]:
             if cur is not None and "status" not in cur:
                 waiting.append(cur)
             cur = {"name": m.group(1)}
+            if waiting:
+                cur["within"] = waiting[-1]["name"]
             suite["subtests"].append(cur)
             continue
         m = _SUB_FIELD.match(line)
@@ -1706,6 +1720,7 @@ def start(
     census: bool = False,
     header_checks: dict[str, dict[str, str]] | None = None,
     reformat_after: bool = False,
+    outer: tuple[str, str] | None = None,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
     *census* sets up the wait census on every node first.
@@ -1803,6 +1818,7 @@ def start(
         trim_targets=trim_targets,
         header_checks=header_checks,
         reformat_after=reformat_after,
+        outer=outer,
     )
     if census:
         start_census(t, run_id, libdir)

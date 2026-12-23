@@ -58,7 +58,7 @@ class QueueHeaders:
             self.placed[key] = None
             self.exclusions.append(
                 {
-                    "suite": spec.suite,
+                    "suite": spec.label,
                     "tag": spec.tag,
                     "shape": spec.shape or suite_shape.SINGLE,
                     "subtest": test,

@@ -2482,7 +2482,7 @@ local.sh as before, and the user's tree is not touched.  init_test_env
 sources the config after test-framework.sh defined run_test and
 complete_test, so the hook wraps them, for the suite named in
 `LTVM_RANDOM_SUITE` only (`TESTSUITE`; sanity inside sanity-compr keeps
-file order): run_test records the name, message and `ERROR_TYPE`
+file order in `suite run`, and in a queue is the suite shuffled): run_test records the name, message and `ERROR_TYPE`
 (run_test_must_fail), and complete_test, which every suite calls once
 at its end, first takes the `.ltsh` subtests not yet taken
 (ltsh_run_before), then runs every recorded subtest through the
@@ -2762,8 +2762,9 @@ kdump's 512 MiB reserved, 2 of 5 runs at 2560 MiB, none of 5 at 3072,
 2 of 2 at 2048): the crash
 depends on what the lu_site cache holds, and on a fresh 3072 MiB VM it
 crashed in all 12 runs after 51f and in none of 9 without it, on both
-backends.  Cluster jobs ignore the table.  Single-VM sanity-compr jobs
-get 3072 MiB (`SUITE_MEM`) because that suite invokes sanity.
+backends.  Cluster jobs ignore the table.  A single-VM sanity-compr
+job gets 3072 MiB (`SUITE_MEM`) when a suite it invokes was not cut out
+of it (Suites inside a subtest, below).
 
 Jobs default to 40 minutes (`--chunk-minutes`).  Each job pays setup
 and teardown outside its subtests, which the plan carries as the job's
@@ -2817,6 +2818,40 @@ dropped, the command line's refused.  A job runs with `--only` (and
 out, since ONLY=185 runs 185a too); for a suite run whole, the
 selection goes to auster as options, since auster clears those
 variables from the environment.
+
+**Suites inside a subtest** (`suite_nested.py`).  sanity-compr's
+subtests sanity and sanityn, and sanity-dom's, each run that whole
+suite with settings of their own.  The queue cuts the inner suite into
+jobs (`sanity-compr.sanity.3of21`) and leaves the outer suite's other
+subtests in jobs of the outer suite.  A job of an inner suite runs the
+outer subtest through auster, with `SANITY_COMPR_ONLY=sanity` to select
+it and `SANITY_ONLY=...` for the job's share, so the outer script still
+sets the layout and environment.  A plain `--only sanity` would also
+reach sanity-compr's inner suite as `ONLY=sanity`, which then runs
+nothing and passes.
+
+- `find` reads the subtest list from the outer script (sanity-dom's
+  `testlist`), and accepts only the statements it understands.  A
+  subtest with any other statement around the inner run stays whole,
+  and the plan prints a note with the reason.  dne_sanity stays whole:
+  it runs copies of sanity at the same time, which is its test.  So does
+  a list that depends on the server's version when the servers run
+  another Lustre.  sanity-compr's fsx passes a fixed `ONLY`, so it is an
+  ordinary subtest.
+- Needs, headers, PI and memory floors are the inner suite's.  Its
+  `split` entry in a subtests file places its subtests.
+- `--subtests sanity-compr=sanity` and `--except-subtests` select the
+  outer subtest.  `sanity-compr:SANITY_ONLY=0a 1` narrows the inner
+  suite, and replaces sanity-dom's list as it does in the script.
+  `--subtests sanity=...` applies to the plain suite alone.
+- Reports, summary.json and the timing store name the inner suite
+  `sanity-compr/sanity`.  Estimates start from the plain suite's times
+  and use its own once it has them.  A retry goes on from the inner
+  subtest.
+- The outer subtest gets one result over all its jobs (`outer_results`;
+  `nested` in summary.json, and one count in the outer suite's row).  It
+  fails if anything inside failed or did not run, whatever the script
+  returned: sanity-compr's sanityn always returns 0.
 
 The dispatcher reserves the longest job that fits the host resource
 target and gives a blocked head cluster an estimated reservation.

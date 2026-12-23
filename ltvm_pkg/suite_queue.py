@@ -88,6 +88,7 @@ from . import (
     suite_changes,
     suite_fork,
     suite_needs,
+    suite_nested,
     suite_plan,
     suite_require,
     suite_run,
@@ -923,6 +924,14 @@ class Ops:
             options["reformat_after"] = True
             reuse = False
             fork_mount = None
+        if outer := job.get("outer"):
+            options["outer"] = (outer["suite"], outer["subtest"])
+        elif job.get("nested") == "whole" and only:
+            # auster's --only would also reach the suite the subtest runs.
+            env.append(
+                f"{suite_nested.only_var(job['suite'])}={' '.join(only)}"
+            )
+            only = None
         try:
             suite_run.start(
                 self._t(vm),
@@ -1179,11 +1188,19 @@ def stop_child(child: dict[str, Any]) -> bool:
     return True
 
 
+def suite_label(job: dict[str, Any]) -> str:
+    """The job's suite as reports name it (SuiteSpec.label)."""
+    if outer := job.get("outer"):
+        return f"{outer['suite']}/{outer['subtest']}"
+    return str(job["suite"])
+
+
 def run_key(job: dict[str, Any]) -> list[Any]:
     """What two jobs share when one may run on the Lustre the other left
-    mounted: the suite and its environment (the machine fixes the
-    shape)."""
-    return [job["suite"], sorted(job.get("env") or [])]
+    mounted: the suite auster runs and its environment (the machine fixes
+    the shape)."""
+    suite = (job.get("outer") or job)["suite"]
+    return [suite, sorted(job.get("env") or [])]
 
 
 def fills_targets(job: dict[str, Any]) -> bool:
@@ -3359,7 +3376,7 @@ class Queue:
         )
         crashed = bool(att.get("rebooted"))
         rows = (
-            result_rows(dest, timewarp=requested)
+            result_rows(dest, timewarp=requested, nested="outer" in job)
             if dest is not None and (collected or not requested)
             else []
         )
@@ -3391,7 +3408,9 @@ class Queue:
                 dest,
                 fstype,
                 suite_shape.tag(spec, self.cfg),
-                skip=omitted,
+                # The outer subtest took only this job's share of its time.
+                skip=omitted
+                | ({job["outer"]["subtest"]} if "outer" in job else set()),
                 timewarp=False,
             )
         ran = sum(
@@ -4322,7 +4341,8 @@ class Queue:
                 setup += suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
             if not vm:
                 setup -= suite_schedule.BRING_UP[kind]
-        key = (j["suite"], *sorted(j.get("env") or []))
+        suite, env = run_key(j)
+        key = (suite, *env)
         return suite_schedule.Job(
             j,
             shape,
@@ -5827,9 +5847,10 @@ def subname(name: str) -> str:
 
 
 def result_rows(
-    dest: Path, *, timewarp: bool = False
+    dest: Path, *, timewarp: bool = False, nested: bool = False
 ) -> list[tuple[str, str | None]]:
-    """(subtest, status) for every row of the results under *dest*."""
+    """(subtest, status) for every row of the results under *dest*, with
+    *nested* those of the inner suite alone."""
     if not dest.is_dir():
         return []
     return [
@@ -5841,6 +5862,7 @@ def result_rows(
         )
         for s in suite_run.parse_results(p.read_text(errors="replace"))
         for t in s["subtests"]
+        if not nested or t.get("within")
     ]
 
 
@@ -5886,7 +5908,8 @@ def job_order_record(
     assert seed is not None
     planned = run_order(cfg, job, tests)
     replay = None
-    if tests:
+    # `suite run` cannot order the subtests of an inner suite.
+    if tests and "outer" not in job:
         replay = shlex.join(
             [
                 "ltvm",
@@ -6003,8 +6026,10 @@ def prepare_resume(q: Queue) -> None:
 
 
 def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Each subtest's last word over the job's attempts."""
+    """Each subtest's last word over the job's attempts.  In a job of an
+    inner suite, the outer suite's rows are keyed SUITE/NAME."""
     out: dict[str, dict[str, Any]] = {}
+    nested = "outer" in job
     # Siblings a job excluded (--only 75 --except 75a) are recorded as
     # skipped; they are another job's.
     others = set(job.get("except") or []) - set(job.get("tests") or [])
@@ -6024,6 +6049,11 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 for s in suite_run.parse_results(p.read_text(errors="replace")):
                     for t in s["subtests"]:
                         name = subname(t["name"])
+                        label = s["name"]
+                        if nested and t.get("within"):
+                            label = suite_label(job)
+                        elif nested:
+                            name = f"{label}/{name}"
                         if name in excluded:
                             continue
                         if name in protected and t.get("status") in (
@@ -6033,7 +6063,7 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
                             continue
                         if t.get("status") or name not in out:
                             out[name] = {
-                                "suite": s["name"],
+                                "suite": label,
                                 **t,
                                 "job": job["id"],
                             }
@@ -6047,7 +6077,7 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
             "status", True
         ):
             out[stopped] = {
-                "suite": job["suite"],
+                "suite": suite_label(job),
                 "name": f"test_{stopped}",
                 "status": None,
                 "error": f"guest run {att['verdict']} after this subtest started",
@@ -6068,6 +6098,97 @@ def not_run(
     if job["attempts"] and job["attempts"][-1].get("verdict") == "skip":
         skipped.update(job["attempts"][-1].get("only") or job["tests"])
     return [t for t in job["tests"] if t not in results and t not in skipped]
+
+
+def outer_result(
+    job: dict[str, Any], results: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """What a job of an inner suite says of the outer subtest: its own
+    row, but FAIL when anything inside failed, since sanity-compr's
+    sanityn returns 0 whatever happened.  None before the job has run."""
+    missing = not_run(job, results)
+    label = job_label(job, results, missing)
+    if label in ("pending", "running", "not run"):
+        return None
+    test = job["outer"]["subtest"]
+    row = {
+        "suite": job["outer"]["suite"],
+        "name": f"test_{test}",
+        "job": job["id"],
+        "status": "PASS",
+        **results.get(suite_label(job), {}),
+    }
+    bad = [
+        n
+        for n, r in results.items()
+        if "/" not in n and r.get("status") not in ("PASS", "SKIP")
+    ] + missing
+    if bad:
+        row.update(status="FAIL", error=f"failed inside: {' '.join(bad)}")
+    elif label == "skip":
+        row["status"] = "SKIP"
+    elif label != "pass" and row["status"] in ("PASS", "SKIP"):
+        row.update(status="FAIL", error=f"its job ended with {label}")
+    return row
+
+
+def outer_results(
+    jobs: list[dict[str, Any]],
+    results: dict[str, dict[str, dict[str, Any]]],
+    excluded: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Each outer subtest over the jobs its inner suite was cut into (one
+    entry per suite, environment and subtest)."""
+    parts: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for job in jobs:
+        if "outer" in job:
+            key = (suite_label(job), *sorted(job.get("env") or []))
+            parts.setdefault(key, []).append(job)
+    out = []
+    for mine in parts.values():
+        rows = [outer_result(j, results[j["id"]]) for j in mine]
+        ran = [r for r in rows if r]
+        bad = [r for r in ran if r["status"] not in ("PASS", "SKIP")]
+        tags = {j.get("tag") for j in mine}
+        broken = [
+            f"failed before the run: {x['subtest']}"
+            for x in excluded
+            if x["status"] == "FAIL" and x["tag"] in tags
+        ]
+        if bad or broken:
+            status = "FAIL"
+        elif len(ran) < len(rows):
+            status = "not run"
+        elif all(r["status"] == "SKIP" for r in ran):
+            status = "SKIP"
+        else:
+            status = "PASS"
+        out.append(
+            {
+                **mine[0]["outer"],
+                "env": mine[0].get("env") or [],
+                "shape": job_shape(mine[0]),
+                "inner_suite": mine[0]["suite"],
+                "status": status,
+                "duration": sum(
+                    int(r["duration"])
+                    for r in ran
+                    if str(r.get("duration", "")).isdigit()
+                ),
+                "error": "; ".join(
+                    dict.fromkeys(
+                        [
+                            str(r.get("error") or r["status"] or "unfinished")
+                            for r in bad
+                        ]
+                        + broken
+                    )
+                ),
+                "jobs": [j["id"] for j in mine],
+                "failed_jobs": [r["job"] for r in bad],
+            }
+        )
+    return out
 
 
 def job_label(
@@ -6148,7 +6269,11 @@ def mandatory_report(
                 j
                 for j in state["jobs"]
                 if j.get("tag", j["suite"]) == tag
-                and (j.get("tests") is None or name in j["tests"])
+                and (
+                    j.get("tests") is None
+                    or name in j["tests"]
+                    or runs_outer(j, m["suite"], name)
+                )
             ]
             if job is not None and all(j is not job for j in runs):
                 continue
@@ -6156,7 +6281,10 @@ def mandatory_report(
             for j in runs:
                 if j["id"] not in cache:
                     cache[j["id"]] = job_results(qdir, j)
-                if name in cache[j["id"]]:
+                if runs_outer(j, m["suite"], name):
+                    if row := outer_result(j, cache[j["id"]]):
+                        rows.append(row)
+                elif name in cache[j["id"]]:
                     rows.append(cache[j["id"]][name])
             entry = suite_require.outcome(name, rows)
             if not rows and any(
@@ -6207,6 +6335,11 @@ def mandatory_report(
     return report
 
 
+def runs_outer(job: dict[str, Any], suite: str, test: str) -> bool:
+    """Is the job a share of *suite*'s *test*, which runs a suite?"""
+    return job.get("outer") == {"suite": suite, "subtest": test}
+
+
 def mandatory_line(m: dict[str, Any]) -> str:
     return f"{m['tag']} {suite_require.describe(m)}"
 
@@ -6255,13 +6388,18 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         missing = not_run(job, res)
         label = job_label(job, res, missing)
         tag = job.get("tag", job["suite"])
-        s = bucket(tag, job["suite"], job_shape(job), job["env"])
+        s = bucket(tag, suite_label(job), job_shape(job), job["env"])
         s["jobs"] += 1
         if label not in ("pass", "fail", "skip"):
             s["jobs_failed"] += 1
         for name, r in res.items():
             st = r.get("status")
-            if name in FRAMEWORK_STEPS and st in ("PASS", "SKIP"):
+            if "outer" in job and name == suite_label(job):
+                continue  # outer_results
+            if name.rpartition("/")[2] in FRAMEWORK_STEPS and st in (
+                "PASS",
+                "SKIP",
+            ):
                 continue
             if not st:
                 s["unfinished"] += 1
@@ -6273,7 +6411,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 if check_placed and placed_skip(job, r):
                     placed_skips.append(
                         {
-                            "suite": job["suite"],
+                            "suite": suite_label(job),
                             "name": name,
                             "shape": job_shape(job),
                             "error": r.get("error", ""),
@@ -6288,7 +6426,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 s["fail"] += 1
                 failures.append(
                     {
-                        "suite": job["suite"],
+                        "suite": suite_label(job),
                         "name": f"run {att['run_id']}",
                         "status": "results unavailable",
                         "error": f"completed with rc={att.get('rc')}",
@@ -6300,7 +6438,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             # clients for it, say): every placed subtest went unrun.
             placed_skips.append(
                 {
-                    "suite": job["suite"],
+                    "suite": suite_label(job),
                     "name": " ".join(job.get("tests") or []) or "(suite)",
                     "shape": job_shape(job),
                     "error": "the suite skipped itself",
@@ -6311,7 +6449,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         for t in missing:
             failures.append(
                 {
-                    "suite": job["suite"],
+                    "suite": suite_label(job),
                     "name": f"test_{t}",
                     "status": "not run",
                     "job": job["id"],
@@ -6327,7 +6465,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         jobs_out.append(
             {
                 "id": job["id"],
-                "suite": job["suite"],
+                "suite": suite_label(job),
                 "shape": job_shape(job),
                 "result": label,
                 "state": job["state"],
@@ -6405,6 +6543,30 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                     "job": "pre-run",
                 }
             )
+    outers = outer_results(state["jobs"], results, excluded)
+    for o in outers:
+        # Beside the outer suite's other subtests, if any ran.
+        tag = next(
+            (
+                j.get("tag", j["suite"])
+                for j in state["jobs"]
+                if j["suite"] == o["suite"]
+                and "outer" not in j
+                and j["env"] == o["env"]
+            ),
+            suite_plan.SuiteSpec(o["suite"], o["env"]).tag,
+        )
+        info = bucket(tag, o["suite"], o["shape"], o["env"])
+        kind = {"not run": "not_run"}.get(o["status"], o["status"].lower())
+        info[kind] += 1
+        if o["status"] == "FAIL":
+            failures.append(
+                {
+                    **o,
+                    "name": f"test_{o['subtest']}",
+                    "job": ", ".join(o["failed_jobs"]) or "pre-run",
+                }
+            )
     mandatory = mandatory_report(qdir, state, results)
     for j in jobs_out:
         mine = [
@@ -6423,7 +6585,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "wall_s": round(t_end - started) if started else None,
         "suites": list(suites.values()),
         "slow_left_out": [
-            f"{job['suite']} {name.removeprefix('test_')}"
+            f"{suite_label(job)} {name.removeprefix('test_')}"
             for job in state["jobs"]
             for name, r in results[job["id"]].items()
             if r.get("status") == "SKIP"
@@ -6456,6 +6618,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         ],
         "cost": cost,
     }
+    if outers:
+        out["nested"] = outers
     snaps = _snapshot_summary(state)
     if snaps:
         out["snapshots"] = snaps
@@ -6506,7 +6670,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         preflight.append(
                             {
                                 "job": job["id"],
-                                "suite": job["suite"],
+                                "suite": suite_label(job),
                                 "subtest": test,
                                 "field": key,
                                 "message": message,
@@ -7530,7 +7694,11 @@ def fit_shapes(
     for s in specs:
         try:
             name = suite_shape.fit(
-                s.suite, s.shape or cfg["default_shape"], cfg["shapes"]
+                s.suite,
+                s.shape or cfg["default_shape"],
+                cfg["shapes"],
+                # The memory is for the suites it runs, cut out here.
+                suite_mem=s.nested != "cut",
             )
         except suite_shape.ShapeError as e:
             raise suite_plan.PlanError(str(e)) from None
@@ -7562,6 +7730,10 @@ def selections_from_args(
     given a shape (`SUITE@NAME`), runs on that shape or the default.
     The `shapes` lists' specs are marked placed, for the summary's
     check of their skips.
+
+    A subtest that runs another suite becomes a spec of that suite
+    (cut_nested).  A split places its subtests by the inner suite's
+    entry; other files select the outer subtest, not its parts.
     """
     cfg = cfg or {}
     shapes: dict[str, Any] = cfg.get("shapes") or {
@@ -7625,19 +7797,40 @@ def selections_from_args(
                 f"{spec.suite}@{shape}: no such shape (give --shape "
                 f"{shape}=SPEC)"
             )
-        return suite_plan.SuiteSpec(
-            spec.suite,
-            list(spec.env),
-            shape,
-            str(shapes[shape]["kind"]),
-            list(spec.extra) + extra,
-            placed,
+        return replace(
+            spec,
+            shape=shape,
+            kind=str(shapes[shape]["kind"]),
+            extra=list(spec.extra) + extra,
+            placed=placed,
         )
 
+    only = suite_plan.parse_limits(list(args.subtests or []))
+    exclude = suite_plan.parse_limits(
+        list(args.except_subtests or []), "--except-subtests"
+    )
+
+    def file_entry(spec: suite_plan.SuiteSpec) -> list[suite_plan.Selection]:
+        found = files.get(spec.base_tag) or files.get(spec.suite)
+        return [found[1]] if found and not spec.outer else []
+
+    def asked(suite: str) -> list[suite_plan.Selection]:
+        # Strict, apart from the file's: a typo here is refused.
+        if suite not in only and suite not in exclude:
+            return []
+        return [suite_plan.Selection(only.get(suite), exclude.get(suite, []))]
+
+    if tree:
+        given = [
+            part
+            for spec in given
+            for part in cut_nested(
+                spec, tree, asked(spec.suite) + file_entry(spec), cfg
+            )
+        ]
     specs: list[suite_plan.SuiteSpec] = []
     for spec in given:
-        found = files.get(spec.base_tag) or files.get(spec.suite)
-        extra = [found[1]] if found else []
+        extra = file_entry(spec)
         entry = split_by.get(spec.base_tag) or split_by.get(spec.suite)
         if spec.shape is not None or entry is None:
             specs.append(with_shape(spec, spec.shape or default, extra))
@@ -7676,11 +7869,7 @@ def selections_from_args(
                 ),
             )
         )
-    queued = {x.suite for x in specs}
-    only = suite_plan.parse_limits(list(args.subtests or []))
-    exclude = suite_plan.parse_limits(
-        list(args.except_subtests or []), "--except-subtests"
-    )
+    queued = {x.label for x in specs}
     stray = (set(only) | set(exclude)) - queued
     if stray:
         raise suite_plan.PlanError(
@@ -7689,12 +7878,81 @@ def selections_from_args(
         )
     out: dict[str, list[suite_plan.Selection]] = {}
     for name in queued:
-        if name in only or name in exclude:
-            # Strict, apart from the file's: a typo here is refused.
-            out.setdefault(name, []).append(
-                suite_plan.Selection(only.get(name), exclude.get(name, []))
-            )
+        if sels := asked(name):
+            out[name] = sels
     return specs, out
+
+
+def cut_nested(
+    spec: suite_plan.SuiteSpec,
+    tree: Path,
+    sels: list[suite_plan.Selection],
+    cfg: dict[str, Any],
+) -> list[suite_plan.SuiteSpec]:
+    """*spec*, less its selected subtests that run another suite, then a
+    spec for each suite they run (suite_nested).  A subtest that cannot
+    be cut stays, and cfg["nested_whole"] says why."""
+    found = suite_nested.find(tree, spec.suite)
+    if not found:
+        return [spec]
+    listed = suite_plan.list_subtests(tree, spec.suite)
+    env, tests, _ = suite_plan.narrow(spec, listed, sels)
+    cut = []
+    whole = False
+    for n in found:
+        if n.subtest not in (tests or []):
+            continue
+        problem = n.problem
+        if n.versioned and cfg.get("interop"):
+            problem = "what it runs depends on the servers' version"
+        if problem:
+            whole = True
+            cfg.setdefault("nested_whole", {})[f"{spec.suite} {n.subtest}"] = (
+                f"runs {n.suite} whole: {problem}"
+            )
+        else:
+            cut.append(n)
+
+    def selects(item: str, inner: str) -> bool:
+        """An inner suite's own ONLY, which the user may give the outer."""
+        return item.partition("=")[0] in (
+            suite_nested.only_var(inner),
+            suite_nested.only_var(inner, lower=True),
+        )
+
+    def without(items: list[str]) -> list[str]:
+        return [e for e in items if not any(selects(e, n.suite) for n in cut)]
+
+    out = [
+        replace(
+            spec,
+            env=without(spec.env),
+            extra=(
+                [suite_plan.Selection(None, [n.subtest for n in cut])]
+                if cut
+                else []
+            ),
+            nested="whole" if whole else "cut",
+        )
+    ]
+    for n in cut:
+        given = [e for e in env if selects(e, n.suite)]
+        extra = []
+        if n.words is not None and not given:
+            inner = suite_plan.list_subtests(tree, n.suite) or []
+            extra = [
+                suite_plan.Selection(suite_plan.framework_only(inner, n.words))
+            ]
+        out.append(
+            replace(
+                spec,
+                suite=n.suite,
+                env=without(env) + given,
+                extra=extra,
+                outer=(spec.suite, n.subtest),
+            )
+        )
+    return out
 
 
 def with_full(suites: list[str], zfs: bool, review: bool = False) -> list[str]:
@@ -7725,7 +7983,11 @@ def unclassified(
     by = {e.spec.base_tag: e for e in splits.values()}
     out: dict[str, list[str]] = {}
     for spec in specs:
-        if spec.shape != suite_shape.CLUSTER or spec.base_tag in out:
+        if (
+            spec.shape != suite_shape.CLUSTER
+            or spec.base_tag in out
+            or spec.outer
+        ):
             continue
         e = by.get(spec.base_tag) or by.get(spec.suite)
         tests = suite_plan.list_subtests(tree, spec.suite)
@@ -8053,7 +8315,8 @@ def plan_cost(
         mandatory += math.fsum(
             w * gb / 3600
             for t, w in (j.get("weights") or {}).items()
-            if (j["suite"], t) in need
+            if (suite_label(j), t) in need
+            or tuple((j.get("outer") or {}).values()) in need
         )
     subtests = math.fsum(p["subtests"] for p in per.values())
     ranked = (
@@ -8174,7 +8437,7 @@ def print_plan(
 ) -> None:
     print_exclusions(
         cfg.get("header_exclusions", []),
-        {j["suite"] for j in jobs},
+        {suite_label(j) for j in jobs},
         verbose=bool(cfg.get("verbose_exclusions")),
     )
     ops = Ops(cfg, Path("."))
@@ -8558,7 +8821,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             if "rdma_problem" not in cfg:
                 cfg["rdma_problem"] = rdma_shape_problem(cfg)
             if cfg["rdma_problem"]:
-                no_rdma.setdefault(f"{spec.suite} {test}")
+                no_rdma.setdefault(f"{spec.label} {test}")
         if suite_needs.wants_ssk(spec.suite, test, needs):
             if "ssk_problem" not in cfg:
                 cfg["ssk_problem"] = ssk_shape_problem(
@@ -8566,7 +8829,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 )
             own = cfg["shapes"][spec.shape or suite_shape.SINGLE]
             if cfg["ssk_problem"] and not own.get("ssk"):
-                no_ssk.setdefault(f"{spec.suite} {test}")
+                no_ssk.setdefault(f"{spec.label} {test}")
         shape = cfg["shapes"][spec.shape or cfg["default_shape"]]
         slow = not (
             cfg.get("slow") or shape.get("slow") or "SLOW=yes" in spec.env
@@ -8580,7 +8843,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if cfg.get("zfs_problem") and suite_needs.wants_zfs(
             spec.suite, test, needs
         ):
-            no_zfs.setdefault(f"{spec.suite} {test}")
+            no_zfs.setdefault(f"{spec.label} {test}")
         if needs and needs.header:
             name = headers.placed[(spec.tag, test)]
             if name == spec.shape:
@@ -8700,7 +8963,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             slow_out.clear()
             for j in result:
                 for t in j.get("left_out") or []:
-                    slow_out.setdefault(f"{j['suite']} {t}")
+                    slow_out.setdefault(f"{suite_label(j)} {t}")
             mark_fresh(result, headers.suites, cfg)
             fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
@@ -8774,6 +9037,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 + (f": {', '.join(skipped)}" if verbose else ""),
                 file=sys.stderr,
             )
+    for test, why in cfg.get("nested_whole", {}).items():
+        print(f"note: {test} {why}", file=sys.stderr)
     if slow_out:
         print(
             f"note: {len(slow_out)} slow subtests are left out (--slow runs them)"

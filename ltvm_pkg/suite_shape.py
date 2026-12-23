@@ -383,7 +383,8 @@ MDT_NEED = "mdts>=4"
 MAX_MDTS = 4
 BASE_OSTS = 8
 
-# A wrapper inherits ONLY into its child suites, so size the whole wrapper.
+# A suite with subtests that run whole suites, while they are not cut out
+# of it (suite_nested).
 SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
 _SIZE_RE = re.compile(r"^[0-9]+[MG]$")
 

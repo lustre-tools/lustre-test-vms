@@ -985,6 +985,12 @@ ltvm suite queue sanity sanityn@cluster --image-lustre [--target rocky9] ...
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
 ```
 
+A suite inside a subtest (sanity-compr's and sanity-dom's sanity and
+sanityn) is cut into jobs too, reported as `sanity-compr/sanity`, and
+any failure inside fails sanity-compr's `test_sanity`. Select it with
+`--subtests sanity-compr=sanity`, or part of it with
+`sanity-compr:SANITY_ONLY="0a 1"`.
+
 `--image-lustre` instead of `--lustre-tree` runs the Lustre the
 target's image was built with: VMs get no deploy and clusters `cluster
 deploy --image-lustre`.  The plan comes from the image's own test
