@@ -73,6 +73,7 @@ from . import (
     fork_net,
     host_dump,
     launch_waits,
+    ltsh_queue,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -3353,9 +3354,13 @@ class Queue:
             # The plan looks under the queue's backend; a shape with its
             # own has zfs=1 in its tag.
             fstype = "ldiskfs" if spec.get("zfs") else None
+            if self.cfg.get("zfs"):
+                fstype = (
+                    "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
+                )
             suite_run.learn(
                 dest,
-                "zfs" if self.cfg.get("zfs") else fstype,
+                fstype,
                 suite_shape.tag(spec, self.cfg),
                 skip=omitted,
                 timewarp=False,
@@ -5832,6 +5837,9 @@ def run_order(
     seed = random_seed(cfg)
     if seed is None or tests is None:
         return tests
+    if planned := job.get("order"):
+        chosen = set(tests)
+        return [t for t in planned if t in chosen]
     return random_order.order(seed, job["suite"], tests)
 
 
@@ -7348,8 +7356,8 @@ def subtest_shape(
         needs.fstype
         and fstype not in needs.fstype
         and (
-            "zfs" not in needs.fstype
-            or cfg.get("zfs_problem")
+            cfg.get("image_lustre")
+            or ("zfs" in needs.fstype and cfg.get("zfs_problem"))
             or any(v.startswith("FSTYPE=") for v in spec.env)
         )
     ):
@@ -8392,24 +8400,14 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             die(str(e))
     cfg = config_from_args(args)
     tree = Path(str(scripts_tree(cfg)))
-    headers: dict[str, dict[str, suite_needs.Needs]] = {}
-    original_shapes: dict[str, str] = {}
+    headers = ltsh_queue.QueueHeaders(tree, cfg)
     no_zfs: dict[str, None] = {}
     no_rdma: dict[str, None] = {}
     slow_out: dict[str, None] = {}
     no_ssk: dict[str, None] = {}
-    reported_overrides: set[tuple[str, str]] = set()
-    reported_errors: set[tuple[str, str, str | None]] = set()
 
-    def place_subtest(
-        spec: suite_plan.SuiteSpec, test: str
-    ) -> tuple[str, str] | None:
-        shapes = cfg["shapes"]
-        needs = headers.get(spec.suite, {}).get(test)
-        if cfg.get("zfs_problem") and suite_needs.wants_zfs(
-            spec.suite, test, needs
-        ):
-            no_zfs.setdefault(f"{spec.suite} {test}")
+    def omit(spec: suite_plan.SuiteSpec, test: str) -> bool:
+        needs = headers.needs(spec.suite, test)
         if suite_needs.wants_rdma(spec.suite, test, needs):
             if "rdma_problem" not in cfg:
                 cfg["rdma_problem"] = rdma_shape_problem(cfg)
@@ -8418,58 +8416,43 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if suite_needs.wants_ssk(spec.suite, test, needs):
             if "ssk_problem" not in cfg:
                 cfg["ssk_problem"] = ssk_shape_problem(
-                    cfg, shapes[suite_shape.SINGLE]
+                    cfg, cfg["shapes"][suite_shape.SINGLE]
                 )
-            own = shapes[spec.shape or suite_shape.SINGLE]
+            own = cfg["shapes"][spec.shape or suite_shape.SINGLE]
             if cfg["ssk_problem"] and not own.get("ssk"):
                 no_ssk.setdefault(f"{spec.suite} {test}")
-        if needs is None or not needs.fields:
-            name = subtest_shape(spec, test, cfg)
+        return headers.omit(spec, test)
+
+    def place_subtest(
+        spec: suite_plan.SuiteSpec, test: str
+    ) -> tuple[str, str] | None:
+        needs = headers.needs(spec.suite, test)
+        if cfg.get("zfs_problem") and suite_needs.wants_zfs(
+            spec.suite, test, needs
+        ):
+            no_zfs.setdefault(f"{spec.suite} {test}")
+        if needs and needs.header:
+            name = headers.placed[(spec.tag, test)]
+            if name == spec.shape and not needs.memory:
+                return None
         else:
-            label = (spec.suite, test)
-            if label not in reported_overrides:
-                if conflicts := suite_needs.differences(
-                    spec.suite, test, needs
-                ):
-                    print(
-                        f"{spec.suite} {test}: .ltsh requirements override "
-                        f"{', '.join(conflicts)}",
-                        file=sys.stderr,
-                    )
-                reported_overrides.add(label)
-            try:
-                name = subtest_shape(
-                    spec,
-                    test,
-                    cfg,
-                    needs=needs,
-                    original_shape=original_shapes[spec.tag],
-                )
-            except suite_shape.ShapeError as e:
-                error_key = (*label, spec.shape)
-                if error_key not in reported_errors:
-                    print(
-                        f"{spec.suite} {test}: cannot fit .ltsh requirements: {e}",
-                        file=sys.stderr,
-                    )
-                    reported_errors.add(error_key)
-                name = None
+            name = subtest_shape(spec, test, cfg)
         if name is None:
             return None
+        shapes = cfg["shapes"]
         if dial is not None:
             dial.shape_gb[name] = suite_shape.size(shapes[name])[2] / 1024
         return name, str(shapes[name]["kind"])
 
     try:
         specs, selections = selections_from_args(args, cfg)
-        for suite in dict.fromkeys(s.suite for s in specs):
-            headers[suite] = suite_needs.read(tree, suite)
+        headers.load(specs)
         if not cfg.get("zfs"):
             cfg["zfs_problem"] = zfs_shape_problem(
                 cfg, cfg["shapes"][suite_shape.SINGLE]
             )
         fitted = fit_shapes(specs, cfg)
-        original_shapes = {
+        headers.original = {
             fit.tag: spec.shape or cfg["default_shape"]
             for spec, fit in zip(specs, fitted, strict=True)
         }
@@ -8507,7 +8490,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             slow = dict.fromkeys(
                 slow_subtests(suite), suite_slow.DEFAULT_SECONDS
             )
-            return {**slow, **suite_needs.durations(tree, suite), **ci}
+            return {**slow, **headers.durations(suite), **ci}
 
         @functools.cache
         def slow_subtests(suite: str) -> list[str]:
@@ -8515,7 +8498,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 tree,
                 suite,
                 "zfs" if cfg["zfs"] else "ldiskfs",
-                [t for t, n in headers.get(suite, {}).items() if n.slow],
+                [t for t, n in headers.suites.get(suite, {}).items() if n.slow],
             )
 
         def left_out(spec: suite_plan.SuiteSpec, shape: str) -> list[str]:
@@ -8545,6 +8528,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 dial=dial,
                 subtest_shape=place_subtest,
                 left_out=left_out,
+                omit=omit,
+                standalone=headers.standalone,
                 must_run=must_run,
                 keeps_mount=lambda shape: keeps_mounted(
                     cfg, cfg["shapes"][shape]
@@ -8554,7 +8539,8 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             for j in result:
                 for t in j.get("left_out") or []:
                     slow_out.setdefault(f"{j['suite']} {t}")
-            mark_fresh(result, headers)
+            mark_fresh(result, headers.suites)
+            headers.fresh_jobs(result)
             fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
             return result
 
@@ -8568,9 +8554,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         planning.plan_pending_forks(expire=False)
         planning.refresh_resources()
         jobs = cut_for_resources(cut, jobs, planning)
-        for j in jobs if random_seed(cfg) is not None else []:
-            j["order"] = run_order(cfg, j, j.get("only") or j.get("tests"))
-        stray = unclassified(args, specs, Path(str(scripts_tree(cfg))))
+        if (seed := random_seed(cfg)) is not None:
+            headers.order_jobs(seed, jobs)
+        stray = unclassified(args, specs, tree)
+        if headers.exclusions:
+            cfg["header_exclusions"] = headers.exclusions
     except suite_plan.PlanError as e:
         die(str(e))
     if not jobs:
