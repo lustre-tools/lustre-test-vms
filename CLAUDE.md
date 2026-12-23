@@ -3283,7 +3283,7 @@ NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
 `single:numa=2`, `single:cgroup1=1` (the memory controller on cgroup v1),
 `cluster:ipv6=1`, `cluster:ssk=1`, `cluster:krb5=1` (`cluster krb5`
-after the deploy, for sanity-krb5),
+after the deploy; sanity-krb5 gets it by default),
 `cluster:target=ubuntu2404,server_target=rocky9` (one Lustre tree on two
 distros), and `nics=2`, `slow=1`, `rdma=1`,
 `selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite

@@ -79,8 +79,8 @@ on the servers, and mds_, oss_ and mgs_ with the same three words for the
 nodes of one role; all run the queue's Lustre tree.  server_variant=selinux
 is SELinux on the servers, and server_variant=base keeps them off the
 shape's variant.  krb5=1 (cluster only) runs `ltvm cluster krb5` on the
-cluster after its deploy: a KDC and keys for sanity-krb5 (`sanity-krb5@k`
-with `--shape k=cluster:krb5=1`).
+cluster after its deploy: a KDC and keys for sanity-krb5, which gets this
+shape when it names none.
 
 An interop queue (`suite queue --server-tree`) gives every cluster
 shape an `interop` setting naming its server and client releases, which
@@ -464,6 +464,8 @@ SUITE_SHAPE: dict[str, str] = {
     "recovery-mds-scale": "cluster:mds=2,clients=3,failover=mds",
     "recovery-oss-scale": "cluster:oss=2,clients=3,failover=oss",
     "recovery-random-scale": "cluster:mds=2,clients=3,failover=mds",
+    # A KDC and keys; the suite cannot set up without them.
+    "sanity-krb5": "cluster:krb5=1",
     # A remote server: 20d unloads the client's modules before each of
     # its commands, and with servers there waits 40 s in vain.
     "sanity-selinux": f"{REMOTE_SPEC},selinux=1",
