@@ -393,9 +393,9 @@ MatchedIn = Literal[
     # lists.  Distinct from "not_listed": being ahead of the ChangeLog
     # is the point of an upstream target, not a reason to refuse it.
     "upstream_ahead",
-    # The same RHEL minor release as a listed kernel, at another
-    # z-stream update: Rocky stops mirroring a minor release before
-    # Lustre stops refreshing its target.in for it.
+    # The same RHEL minor release or SLES service pack as a listed
+    # kernel, at another z-stream update: Rocky stops mirroring a minor
+    # release before Lustre stops refreshing its target.in for it.
     "which_patch_zstream",
     "changelog_zstream",
     "not_listed",
@@ -451,15 +451,27 @@ def _kver_matches(declared: str, target_kver: str) -> bool:
 # 6.12.0-55.41.1.el10 -> ("6.12.0", "55", "el10"): the GA build number
 # names the RHEL minor release, the rest is its z-stream update.
 _RHEL_KVER_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)(?:\.[\d.]+)?\.(el\d+)$")
+# 6.4.0-150700.53.90 -> ("6.4.0", "150700"): SLES 15 SP7.
+_SLES_KVER_RE = re.compile(r"^(\d+\.\d+\.\d+)-(15\d{2}00)\.[\d.]+$")
 
 
-def _same_rhel_minor(declared: str, target_kver: str) -> bool:
-    a = _RHEL_KVER_RE.match(_normalize_kver(declared))
-    b = _RHEL_KVER_RE.match(_normalize_kver(target_kver))
-    return a is not None and b is not None and a.groups() == b.groups()
+def _same_minor_release(declared: str, target_kver: str) -> bool:
+    """Do both name one RHEL minor release or SLES service pack?"""
+    for rx in (_RHEL_KVER_RE, _SLES_KVER_RE):
+        a = rx.match(_normalize_kver(declared))
+        b = rx.match(_normalize_kver(target_kver))
+        if a and b:
+            return a.groups() == b.groups()
+    return False
 
 
 def _zstream_note(declared: str, kver: str) -> str:
+    if _SLES_KVER_RE.match(kver):
+        return (
+            f"kernel {kver} is the SLES service pack of {declared} at "
+            f"another update, so this normally builds, but it is not the "
+            f"kernel this tree was tested on"
+        )
     return (
         f"kernel {kver} is the RHEL minor release of {declared} at "
         f"another z-stream update; Lustre picks its patches by minor "
@@ -856,7 +868,7 @@ def validate_target(
                         + ")"
                     ),
                 )
-            if _same_rhel_minor(declared, kver):
+            if _same_minor_release(declared, kver):
                 return ValidationResult(
                     status="best_effort",
                     mode=mode,
@@ -1046,7 +1058,7 @@ def validate_target(
                     ),
                 )
         for declared in cl.server_primary + cl.server_best_effort:
-            if _same_rhel_minor(declared, kver):
+            if _same_minor_release(declared, kver):
                 return ValidationResult(
                     status="best_effort",
                     mode=mode,
@@ -1117,7 +1129,7 @@ def validate_target(
                     ),
                 )
         for declared in cl.client_primary + cl.client_best_effort:
-            if _same_rhel_minor(declared, kver):
+            if _same_minor_release(declared, kver):
                 return ValidationResult(
                     status="best_effort",
                     mode=mode,

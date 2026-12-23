@@ -573,15 +573,36 @@ class TestValidateTarget:
             assert r.status == "best_effort"
             assert r.matched_in == "changelog_zstream"
 
-    def test_same_rhel_minor(self) -> None:
-        from ltvm_pkg.lustre_compat import _same_rhel_minor
+    def test_same_minor_release(self) -> None:
+        from ltvm_pkg.lustre_compat import _same_minor_release as same
 
-        assert _same_rhel_minor("6.12.0-55.43.1.el10", "6.12.0-55.41.1.el10_0")
-        assert _same_rhel_minor("4.18.0-553.el8_10", "4.18.0-553.89.1.el8")
-        assert not _same_rhel_minor(
-            "5.14.0-611.13.1.el9", "5.14.0-570.13.1.el9_6"
+        assert same("6.12.0-55.43.1.el10", "6.12.0-55.41.1.el10_0")
+        assert same("4.18.0-553.el8_10", "4.18.0-553.89.1.el8")
+        assert not same("5.14.0-611.13.1.el9", "5.14.0-570.13.1.el9_6")
+        assert same("6.4.0-150700.53.78", "6.4.0-150700.53.90")
+        assert not same("6.4.0-150600.23.78", "6.4.0-150700.53.90")
+        assert not same("6.4.0-150700.53.78", "6.12.0-124.56.1.el10_1")
+
+    def test_a_sles_update_warns_instead_of_refusing(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _make_tree(
+            tmp_path,
+            which_patch=_WP_BASIC,
+            changelog=_CL_PRIMARY.replace(
+                "5.14.0-611.13.1.el9", "6.4.0-150700.53.78"
+            ),
+            target_ins={
+                "6.4-sles15sp7": (
+                    'lnxmaj="6.4"\nlnxmin=".0"\nlnxrel="150700.53.78"\n'
+                )
+            },
         )
-        assert not _same_rhel_minor("6.4.0-150700.53.66", "6.4.0-150700.53.60")
+        tc = _FakeTC("6.4-sles15sp7", LustreMode.CLIENT)
+        bt = self._built(tmp_path, "6.4.0-150700.53.90_lustre-default")
+        r = validate_target(tc, tree, kernel_build_tree=bt)
+        assert (r.status, r.matched_in) == ("best_effort", "changelog_zstream")
+        assert "SLES service pack of 6.4.0-150700.53.78" in r.message
 
     def test_ldiskfs_series_absent(self, tmp_path: Path) -> None:
         tree = _make_tree(
