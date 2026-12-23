@@ -37,6 +37,12 @@ O_DIRECT write that gets ENOSPC on one OST still extends the file with what
 the other OSTs wrote. Add `disk<=320M` for both to
 `suite_shape.SUBTEST_NEEDS` when it is fixed.
 
+conf-sanity 153b fails on the `o2ib` shape: its MGS NIDs are all on tcp and
+the client has only o2ib, so the mount fails ("has no available nets",
+rc = -22). It passes on tcp. A skip for a NETTYPE other than tcp is parked
+in lustre-release-private-bugs, branch `conf-sanity-153b-needs-tcp`; until
+Lustre has it, leave it out with `--except-subtests conf-sanity=153b`.
+
 ## SLOW only
 
 28 subtests run only with SLOW=yes: conf-sanity 45, 69, 106, 111, 114;
