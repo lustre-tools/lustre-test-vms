@@ -50,7 +50,7 @@ CI_SCALE = 0.5
 # suite_shape.SUITE_ENV asks for less.
 OWN_SECONDS: dict[str, dict[str, float]] = {
     "dne_sanity": {"sanity": 7200},
-    "recovery-double-scale": {"pairwise_fail": 2400},
+    "recovery-double-scale": {"pairwise_fail": 2700},
     "recovery-mds-scale": {"failover_mds": 2100},
     "recovery-oss-scale": {"failover_ost": 2100},
     "recovery-random-scale": {"fail_client_mds": 2100},

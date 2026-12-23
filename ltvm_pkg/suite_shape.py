@@ -483,7 +483,6 @@ SUITE_SHAPE: dict[str, str] = {
 _FAILOVERS = (
     "FAILURE_MODE=HARD",
     "DURATION=1800",
-    "SERVER_FAILOVER_PERIOD=180",
     "MINSLEEP=30",
 )
 SUITE_ENV: dict[str, tuple[str, ...]] = {
@@ -494,9 +493,10 @@ SUITE_ENV: dict[str, tuple[str, ...]] = {
     "parallel-scale": ("MPIRUN_OPTIONS=--oversubscribe --wdir /tmp",),
     # 24 hours, a failover every 10 minutes, unless told otherwise.
     "recovery-double-scale": ("FAILURE_MODE=HARD", "FAILOVER_PERIOD=60"),
-    "recovery-mds-scale": _FAILOVERS,
-    "recovery-oss-scale": _FAILOVERS,
-    "recovery-random-scale": _FAILOVERS,
+    "recovery-mds-scale": (*_FAILOVERS, "SERVER_FAILOVER_PERIOD=180"),
+    "recovery-oss-scale": (*_FAILOVERS, "SERVER_FAILOVER_PERIOD=180"),
+    # A round takes 200 s: recovery waits for the client that is down too.
+    "recovery-random-scale": (*_FAILOVERS, "SERVER_FAILOVER_PERIOD=300"),
     # It formats the MDT after a cleanup that removes the dm-flakey
     # device it still names.
     "scrub-performance": ("FLAKEY=false",),
@@ -505,8 +505,8 @@ SUITE_ENV: dict[str, tuple[str, ...]] = {
 # A suite with subtests that run whole suites, while they are not cut out
 # of it (suite_nested).
 SUITE_MEM: dict[str, int] = {
-    # Two copies of sanity at once: 51f opens 20,000 files in each.
-    "dne_sanity": 3072,
+    # Two copies of sanity at once: 51f opens 100,000 files in each.
+    "dne_sanity": 6144,
     "sanity-compr": 3072,
 }
 _SIZE_RE = re.compile(r"^[0-9]+[MG]$")

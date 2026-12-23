@@ -3423,8 +3423,9 @@ in `suite_shape.SUITE_SHAPE` and the settings it needs in `SUITE_ENV`,
 so `suite queue recovery-mds-scale` is enough: parallel-scale and its
 NFS and CIFS variants get a cluster, lfsck-performance and
 scrub-performance SLOW, sanity-selinux the selinux image, and the
-recovery-*-scale suites three clients, failover pairs, HARD failures
-and 30 minutes instead of 24 hours.  `SUITE@SHAPE`, `--default-shape`, a split file's
+recovery-*-scale suites three clients (recovery-double-scale five),
+failover pairs, HARD failures and 30 minutes instead of 24 hours.
+`SUITE@SHAPE`, `--default-shape`, a split file's
 entry and an interop queue each win over the shape, and
 `SUITE:VAR=VAL` (`recovery-mds-scale:DURATION=86400`) over a setting;
 `suite_queue.own_shape` adds the shape to the queue's.  Where the

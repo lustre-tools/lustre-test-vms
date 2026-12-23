@@ -214,7 +214,7 @@ class TestPlan:
     def test_what_stays_whole(self, tree: Path) -> None:
         cfg = _cfg(tree)
         jobs = _plan(tree, "dne_sanity", cfg=cfg)
-        assert jobs["dne_sanity+single-mem3072"]["nested"] == "whole"
+        assert jobs["dne_sanity+single-mem6144"]["nested"] == "whole"
         assert "background" in cfg["nested_whole"]["dne_sanity sanity"]
         # Servers of another version may get another list.
         cfg = _cfg(tree, interop={"server_tree": "x"})

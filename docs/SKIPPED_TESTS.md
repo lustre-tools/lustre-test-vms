@@ -111,22 +111,65 @@ These pass, apart from the subtests named:
 | lfsck-performance | single VM, SLOW | 16 | 6 crashed the MDS once in two runs, LU-15297 |
 | scrub-performance | single VM, SLOW | 2 | Needs FLAKEY=false: it formats a dm-flakey device it has removed |
 | dom-performance | single VM; 5G disks for compbench | 45 | IOR, below |
-| large-lun | single VM | 4 | 2 always ends in a skip on ldiskfs, after its work |
+| large-lun | single VM | 4 | 2 reports a false skip on ldiskfs, below |
 | sanity-lsnapshot | ZFS targets | 4 | 4 fails with an MGS of its own (LU-17209) and skips without |
 | sanity-selinux | a server and a client with SELinux | 5 | 4 needs another SELinux policy |
 | parallel-scale | cluster | 67 | parallel_grouplock is excluded, LU-9429 |
 | parallel-scale-nfsv3, -nfsv4 | cluster | 7 each | compilebench, connectathon (v3), racer_on_nfs are excluded |
-| recovery-mds-scale | cluster, 2 MDS pairs, 3 clients | 8 of the default 30 | |
+| recovery-mds-scale | cluster, 2 MDS pairs, 3 clients | 30 | |
+| recovery-oss-scale | cluster, 2 OSS pairs, 3 clients | 30 | |
+| recovery-double-scale | cluster, 2 MDS pairs, an OSS pair, 5 clients | 49 | With fewer than 5 clients it ends in a skip, before its ninth step |
 
-These start, but have not been seen to finish:
+In the recovery suites every failover pair went over and back. They ran
+with 928 to 1024 MB a node, not the default 1536 MB.
 
-- recovery-oss-scale, recovery-random-scale and recovery-double-scale have
-  the same setup as recovery-mds-scale, and have not been run.
-- parallel-scale-cifs needs an image with Samba. It mounts the clients
-  over SMB and runs compilebench, which took over 13 minutes on a busy
-  host when it was stopped. dbench, fsx and iozone have not been run.
-- dne_sanity runs two copies of sanity at once. In 1792 MB it ran out of
-  memory in 51f; it now gets 3072 MB, and has not been run with that.
+These have failures. "Not explained" means that nobody has found the cause:
+
+- recovery-random-scale failed in both of its runs. In the first, a round
+  took 200 s and the failover period was 180 s; it is now 300 s. In the
+  second, the `tar` load on the client that had been powered off stopped
+  after the client came back. By the script, it could not make its
+  directory. Why is not explained: its log was lost with the VM. A copy
+  converted to .ltsh passed once with 300 s. Autotest
+  failed this test in 50 of 60 runs in the 30 days before, also with
+  "returned 1" (EX-11211); whether for the same reason is not known.
+- parallel-scale-cifs (35 minutes) needs an image with Samba, which no
+  release has yet. compilebench and fsx pass. dbench fails because the test
+  waits for "dbench PID" and rundbench has printed "dbench pid" since
+  LU-15495; the private-bugs branch `cifs-dbench-pid-text` changes the
+  test, and has not been run. iozone failed once with "fsync: Remote I/O
+  error" on one client, not explained.
+- sanity-hsm 40, which a review does run, failed once in one run on a
+  cluster with a remote client: `rm` of the copytool's archive directory
+  said "Directory not empty". Not explained, and not run again. The other
+  170 subtests that ran passed, and so did sanity-pcc (110).
+- dne_sanity runs two copies of sanity at once, on one file system. It has
+  not been seen to finish. With 1792 and 3072 MB it ran out of memory in
+  51f; with 6144 MB both copies passed 51f. That run was stopped by hand
+  after 72 minutes, at 833: 1236 passes, 79 failures and 605 skips, over
+  both copies.
+
+The dne_sanity failures, by what the log shows:
+
+- The two copies collide. 0e and 65o make a directory the other copy has
+  made. 101g, 123d, 232a, 232b, 240, 401ga, 401gb and 820 cannot unmount
+  /mnt/lustre, which is in use. With 3072 MB, 27Ce, 27D and 27G could not
+  make a pool that existed, and 27M found the pool of 27Ia.
+- The test takes its directory to be at the root of the file system, and
+  here it is in dir1 or dir2: 162a, 226c, 247f, 247g, 247h, 413g, 421h.
+- Not explained: 17r, 27Cj, 27E, 27Ia, 27R, 27U, 30d, 33hh, 33i, 39r, 39v,
+  49b, 49c, 56Ee, 56Eg, 56xC, 56xD, 63c, 64g, 105f, 119e, 119k, 119q, 119r,
+  119x, 119y, 123i, 123k, 123l, 130i, 133f, 134a, 134b, 153, 154A, 154dc,
+  154g, 154ga, 160f, 160g, 160h, 160n, 160p, 160s, 160x, 165b, 165e, 170b,
+  204a, 204e, 205b, 238, 413d, 413f.
+
+large-lun 2 has two bugs. It mounts each OST as ldiskfs with
+OST_MOUNT_OPTS, `-o localrecov` by default, which ldiskfs refuses. The
+test does not notice, and llverfs fills the server's root disk. `SUITE_ENV`
+gives it an option ldiskfs takes, and it then does its work on the OSTs. It
+still ends in "No OST with enough space is available", since only the ZFS
+path clears its `skipped`. The private-bugs branch
+`large-lun-2-fills-root` fixes both; with it 2 passes without the setting.
 
 These cannot pass without a change to Lustre's tests:
 
