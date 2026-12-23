@@ -17,6 +17,8 @@ checks, and the legacy values overridden, redundant, or still used.
 It exits nonzero for an invalid header or a requirement it cannot
 place. A planned exception reports `skip`. A missing guest fact or a
 pending feature reports `conditional` with the field and reason.
+The configured OS target and kernel stay fixed. Use `--target` or
+`--kernel` to ask about a different one.
 A script-only subtest reports `no header` and its normal queue placement.
 
 The tables show whether ltvm reads each documented field, what it uses
@@ -33,11 +35,11 @@ the field for now, and what behavior belongs in the planner.
 | `keywords` | Yes | Merges and validates the lists. | Test discovery and search. |
 | `duration` | Yes | Estimates run time when local measurements and enabled CI timings lack the subtest. | Use a positive integer estimate in seconds. |
 | `requires` | Yes | Merges per key and fits or checks the machine as described below. | Place only on a matching machine and report unmet constraints before the run. |
-| `fills` | Yes | A subtest that fills an MDT or OST gets a standalone job on a fresh filesystem. | Provide the declared target kinds to the scheduler. The subtest's own list replaces the default. |
+| `fills` | Yes | Groups filling subtests into jobs that reformat before and after the group. The same VM can run later groups with a new filesystem. | Provide the declared target kinds to the scheduler. The subtest's own list replaces the default. |
 | `start` | Yes | Reports the effective initial state. A free-capacity check requires `mounted`. State changes constrain random and parallel order. | Lustre prepares the filesystem before the body. |
 | `end` | Yes | Reports the effective final state and accounts for mount or format changes. | Lustre uses this state to prepare the next subtest. |
 | `expect` | Yes | Reports the result mode. Random order preserves the framework's runner choice. | Lustre runs with its pass, must-fail or should-fail runner. |
-| `slow` | Yes | Handled elsewhere, pending. | Pass the queue's SLOW option through to Lustre. |
+| `slow` | Yes | Plans ordinary slow tests at zero cost with `SLOW=no`. A slow filling subtest receives a pre-run skip when slow tests are disabled. | Pass the queue's slow setting through to Lustre. |
 | `always_except` | Yes | Reports the ticket and excludes the subtest before queueing. A bare ID also excludes its lettered group. | Lustre applies the exception in every configuration. |
 | `fsck` | Yes | Reports the requested check and keeps it in framework order. | Lustre checks ldiskfs targets after a passing subtest according to `each` or `last`. This can leave the filesystem stopped. |
 | `modifies` | Yes | Merges lists. Missing means unknown. Mount and format operations declared in the header also affect ordering. | Require explicit absence of shared-state changes before sharing a filesystem in parallel. |
@@ -61,13 +63,30 @@ subtest's values first. Every other key, including a list under
 `mounted` when omitted. The effective end defaults to the start, or
 to `stopped` after `start: formatted`.
 
-With file subtests present, seeded random order shuffles contiguous
-spans of subtests that declare both shared-state lists empty and start
-and end mounted. A subtest that changes or reads shared state, has an
-unknown list, fills a target, or requests fsck keeps its place in the
-framework order. Lustre's `PARALLEL=yes` requires both lists to be
-given and empty after adding implicit mount or format effects from
-`start` and `end`. Separate queue guests have separate filesystems.
+Named IDs use the suite's literal `LTSH_ORDER` array for ordering and
+ranges. A file subtest missing from that array fails if the suite has
+an explicit order or the subtest is named.
+
+Seeded random order uses the full shuffle within a suite or between
+its explicit `ltsh_run_before` calls. A test with fsck or a non-mounted
+start or end keeps its position within the stretch. Shared-state lists
+affect Lustre's `PARALLEL=yes` check, which requires both lists to be
+given and empty after implicit start and end effects are added.
+
+The queue records pre-run exclusions with status and reason in the
+JSON plan, `pre-run-results.json` and the collected summary. Broken
+headers contribute failures and a nonzero queue exit. Use `-v` for
+per-subtest details in text output.
+
+At the first subtest entry point on the mounted guest, the runner asks
+the deployed Lustre framework to check the planned file headers. The
+probe uses the suite's PATH and runs the NIC and capacity checks when
+the starting state allows it. It reports disagreements and unknown
+fields in `ltsh-preflight.tsv` and the collected queue summary. The
+diagnostic has a three-second window per job and leaves the selection
+in place. A tree without the header checker proceeds directly. A local
+stubbed run of the real framework with 1,170 headers added about 0.10 s
+at the median. Live guest and network costs remain unmeasured.
 
 ## Requirement keys
 
@@ -82,11 +101,11 @@ given and empty after adding implicit mount or format effects from
 | `ost1_version` | Yes | Compares the planned server Lustre version. | Use the version of the OST build actually deployed. |
 | `mgs_version` | Yes | Compares the planned server Lustre version. | Use the version of the MGS build actually deployed. |
 | `client_version` | Yes | Compares the client tree version. | Use the version of the client build actually deployed. |
-| `linux_version` | Yes | Checks the client kernel and considers another compatible OS target when the target is free to change. | Compare the guest's kernel release with Lustre's four-byte encoding. |
+| `linux_version` | Yes | Checks the client kernel on the chosen target. | Compare the guest's kernel release with Lustre's four-byte encoding. |
 | `fstype` | Yes | Checks both facets and can select a ZFS shape. | Meet the set on mds1 and ost1. |
 | `mds1_fstype` | Yes | Checks mds1. | Meet the set on mds1. A single-backend shape needs a common backend. |
 | `ost1_fstype` | Yes | Checks ost1. | Meet the set on ost1. A single-backend shape needs a common backend. |
-| `nettype` | Yes | Handled elsewhere, pending. | Fit the base LNet network type. |
+| `nettype` | Yes | An o2ib-only subtest can use the queue's shmrdma shape. Other network placement is pending. | Fit the base LNet network type. |
 | `security` | Yes | Handled elsewhere, pending. | Fit GSS, Kerberos or shared-key requirements. |
 | `pagesize` | Yes | Checks the client kernel's page size. | Use the guest architecture and kernel configuration. |
 | `mds1_pagesize` | Yes | Checks the server kernel used by mds1. | Check mds1 when it is available. |
@@ -99,13 +118,13 @@ given and empty after adding implicit mount or format effects from
 | `target_size` | Yes | Fits the existing uniform disk size. | Check backing bytes on every MDT and OST. Per-role machine shapes are handled elsewhere, pending. |
 | `mdt_size` | Yes | Fits the existing uniform disk size. | Check backing bytes on every MDT. Larger MDT device shapes are handled elsewhere, pending. |
 | `ost_size` | Yes | Fits the existing uniform disk size. | Check backing bytes on every OST. Small OST device shapes are handled elsewhere, pending. |
-| `tools` | Yes | Checks executable names in a readable local ext4 image or reports the check as conditional. | Lustre's guest `command -v` controls `skip_env`. |
-| `free_space` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available KiB for the whole mounted filesystem. |
-| `free_inodes` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available inodes for the whole mounted filesystem. |
-| `mdt_free_space` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available KiB on the MDT with the least space. |
-| `mdt_free_inodes` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available inodes on the MDT with the fewest. |
-| `ost_free_space` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available KiB on the OST with the least space. |
-| `ost_free_inodes` | Yes | Estimates disk sizing and requests a fresh filesystem. | Check available inodes on the OST with the fewest. |
+| `tools` | Yes | Checks executable names in a readable local ext4 image, including the MPI directories on the guest's PATH. A missing tool is conditional and stays in the run. | Lustre's guest `command -v` controls `skip_env`. |
+| `free_space` | Yes | Estimates disk sizing for an ordinary job. | Check available KiB for the whole mounted filesystem. |
+| `free_inodes` | Yes | Estimates disk sizing for an ordinary job. | Check available inodes for the whole mounted filesystem. |
+| `mdt_free_space` | Yes | Estimates disk sizing for an ordinary job. | Check available KiB on the MDT with the least space. |
+| `mdt_free_inodes` | Yes | Estimates disk sizing for an ordinary job. | Check available inodes on the MDT with the fewest. |
+| `ost_free_space` | Yes | Estimates disk sizing for an ordinary job. | Check available KiB on the OST with the least space. |
+| `ost_free_inodes` | Yes | Estimates disk sizing for an ordinary job. | Check available inodes on the OST with the fewest. |
 | `reason` | Yes | Includes the reason when reporting a requirement skip. | Explain why the requirement is needed. |
 
 Counts, versions, page sizes and NIC counts accept `<`, `<=`, `==`,
@@ -121,7 +140,7 @@ caps each at 255.
 
 Free space and inodes depend on formatting and actual filesystem use.
 ltvm can rule out a request larger than the backing capacity and can
-size a fresh job with room for overhead. It reports the guest check
+size the job's disks with room for overhead. It reports the guest check
 until Lustre can read `lfs df`. Tool availability may also depend on
 the deployed Lustre build or the guest's PATH. The inspection command
 names any guest fact it cannot establish from the local artifacts.

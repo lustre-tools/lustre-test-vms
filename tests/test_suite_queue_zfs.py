@@ -78,8 +78,8 @@ def test_without_zfs_the_header_subtest_is_excluded(
     plan, err = _plan(tmp_path, capsys)
     assert set(_by_test(plan).values()) == {"single"}
     assert "2" not in _by_test(plan)
-    assert "fixture 2: excluded before run: no ZFS here" in err
-    assert "1 ZFS-only subtests will skip, no ZFS here: fixture 3" in err
+    assert plan["excluded"][0]["reason"] == "no ZFS here"
+    assert "1 ZFS-only subtests will skip, no ZFS here" in err
 
 
 def test_a_zfs_queue_keeps_them_in_place(

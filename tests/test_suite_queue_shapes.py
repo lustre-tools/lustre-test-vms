@@ -99,7 +99,7 @@ def test_o2ib_subtests_go_to_rdma_where_the_host_has_it(
     plan = capsys.readouterr().out
     if problem:
         assert where[test] == "single"
-        assert f"no rdma here: sanity-lnet {test}" in err
+        assert "1 InfiniBand subtests will skip, no rdma here" in err
     else:
         assert where[test] != "single"
         assert "o2ib on shmrdma" in plan

@@ -311,6 +311,24 @@ class TestKeepMounted:
         assert starts == ["sanity.1of2", "sanityn.1of1", "sanity.2of2"]
         assert reused == []
 
+    def test_a_filling_group_reuses_the_vm_without_keeping_either_mount(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            _job("sanity.before", ["1"], 600),
+            _job("sanity.fills", ["2", "3"], 500),
+            _job("sanity.after", ["4"], 400),
+        ]
+        jobs[1].update(fills={"2": ["ost"], "3": ["ost"]}, reformat=True)
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        queue = _queue(tmp_path, jobs, ops, max_vms=1)
+        queue.run()
+        assert len(ops.made) == 1
+        assert not [call for call, _ in ops.calls if call.startswith("reuse")]
+        assert [job["attempts"][0]["start"]["from"] for job in jobs] == [
+            "format"
+        ] * 3
+
     def test_not_after_a_failure(self, tmp_path: Path) -> None:
         jobs = [
             _job("sanity.fail", ["1"], 600),

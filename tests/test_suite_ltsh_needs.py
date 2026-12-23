@@ -159,8 +159,7 @@ test_4() { :; }
     assert suite_queue.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     out = json.loads(captured.out)
-    assert "fixture 1: .ltsh requirements override" in captured.err
-    assert "mdtcount" in captured.err
+    assert ".ltsh requirements override for 1 subtest" in captured.err
     shapes = out["config"]["shapes"]
     jobs = {t: j for j in out["jobs"] for t in j["tests"]}
     cluster = shapes[jobs["1"]["shape"]]
@@ -266,6 +265,7 @@ test_7() { :; }
             str(tree),
             "--dry-run",
             "--no-fork",
+            "-v",
             "--no-ci",
             "--json",
         ]
@@ -292,18 +292,22 @@ test_7() { :; }
     assert inherited["kind"] == "cluster" and inherited["nics"] == 2
     assert inherited["osts"] == 8 and inherited["mem"] == 3072
     notes = captured.err.splitlines()
-    assert sum("requirements override" in n for n in notes) == 4
+    assert any("requirements override for 4 subtest" in n for n in notes)
     assert any(
-        line.startswith("sanity-ec 1:") and "ostcount" in line for line in notes
+        line.lstrip().startswith("sanity-ec 1:") and "ostcount" in line
+        for line in notes
     )
     assert any(
-        line.startswith("sanity-ec 3:") and "ostcount" in line for line in notes
+        line.lstrip().startswith("sanity-ec 3:") and "ostcount" in line
+        for line in notes
     )
     assert any(
-        line.startswith("sanity-ec 4:") and "mdtcount" in line for line in notes
+        line.lstrip().startswith("sanity-ec 4:") and "mdtcount" in line
+        for line in notes
     )
     assert any(
-        line.startswith("sanity-ec 6:") and "memory" in line for line in notes
+        line.lstrip().startswith("sanity-ec 6:") and "memory" in line
+        for line in notes
     )
     assert all("disk" not in line for line in notes)
 
@@ -377,11 +381,11 @@ test_77a() { :; }
             "--json",
         ]
     )
-    with pytest.raises(SystemExit):
-        suite_queue.cmd_suite_queue(args)
-    assert (
-        "--ost-pi mixed requires at least two OSTs" in capsys.readouterr().err
-    )
+    assert suite_queue.cmd_suite_queue(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["jobs"] == []
+    assert out["excluded"][0]["status"] == "SKIP"
+    assert "requires at least two OSTs" in out["excluded"][0]["reason"]
 
 
 def test_header_replaces_only_stated_cluster_settings(
@@ -443,8 +447,7 @@ test_2() { :; }
     assert tuple(placed["1"][k] for k in ("mds", "oss", "clients")) == (1, 3, 4)
     assert tuple(placed["2"][k] for k in ("mds", "oss", "clients")) == (2, 2, 4)
     assert captured.err.splitlines() == [
-        "fixture 1: .ltsh requirements override mdsnodes (subtest >= 2)",
-        "fixture 2: .ltsh requirements override ossnodes (subtest >= 3)",
+        "note: .ltsh requirements override for 2 subtest(s)",
     ]
 
 

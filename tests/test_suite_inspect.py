@@ -46,7 +46,8 @@ def test_needs_cli_header_only_and_redundant_table(
     rows = json.loads(capsys.readouterr().out)["subtests"]
     assert [r["subtest"] for r in rows] == ["1", "2", "11"]
     assert rows[0]["expect"] == "should_fail"
-    assert rows[0]["unused"]["slow"] == "handled elsewhere, pending"
+    assert rows[0]["result"] == "skip"
+    assert rows[0]["reasons"] == ["skipping SLOW test"]
     assert rows[1]["shape"]["mdts"] == 3
     assert rows[1]["tables"]["redundant"]
     assert rows[2]["result"] == "cannot place"
@@ -76,9 +77,9 @@ def test_header_random_order_preserves_barriers(tmp_path: Path) -> None:
     assert names
     for seed in range(4):
         order = random_order.header_order(seed, "s", names, headers)
-        assert order[:2] == random_order.order(seed, "s", ["1", "2"])
-        assert order[2:4] == ["3", "4"]
-        assert order[4:6] == random_order.order(seed, "s", ["5", "6"])
+        assert order[:6] == random_order.order(
+            seed, "s", ["1", "2", "3", "4", "5", "6"]
+        )
         assert order[-1] == "7"
 
 
@@ -117,11 +118,14 @@ def test_fills_free_and_base_exception_in_queue(
     plan = json.loads(out)
     jobs = {t: j for j in plan["jobs"] for t in j["tests"]}
     assert set(jobs) == {"2", "3", "4"}
-    assert jobs["2"]["tests"] == ["2"] and jobs["2"]["fresh"]
-    assert jobs["3"]["tests"] == ["3"] and jobs["3"]["fresh"]
+    assert jobs["2"]["tests"] == ["2"] and jobs["2"]["reformat"]
+    assert not jobs["2"].get("fresh")
+    assert not jobs["3"].get("fresh") and not jobs["3"].get("reformat")
     assert plan["config"]["shapes"][jobs["3"]["shape"]]["disk"] == "2276M"
-    assert "LU-1234 (base subtest 1)" in err
-    assert "check mdt_free_space" in err
+    assert any(
+        "LU-1234 (base subtest 1)" in r["reason"] for r in plan["excluded"]
+    )
+    assert "requirements left to Lustre for 1 subtest" in err
 
 
 def test_ldiskfs_header_places_counts_in_a_zfs_queue(

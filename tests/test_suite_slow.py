@@ -79,7 +79,8 @@ def test_left_out_costs_nothing_and_is_named(
     left = {t for j in jobs for t in j.get("left_out", [])}
     assert left == {"7a", "7b", "12", "90"}
     assert sum(j["sources"].get("left-out", 0) for j in jobs) == 4
-    assert "sanity 7a, sanity 7b, sanity 12, sanity 90" in err
+    assert "4 slow subtests are left out" in err
+    assert "sanity 90" not in err
 
 
 def test_slow_plans_them_with_time(
