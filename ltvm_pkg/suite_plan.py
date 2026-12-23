@@ -39,13 +39,22 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import ltsh_header
+from . import ltsh_header, suite_shape
 
 # A subtest whose duration nothing knows.  The December run on Sookie
 # averaged 6 s per sanity subtest; most suites run longer ones.
 DEFAULT_SUBTEST_SECONDS = 10.0
 # CI's mean scaled to a local run when no local run says better.
 CI_SCALE = 0.5
+# Seconds of subtests CI does not run, or runs for 24 hours where
+# suite_shape.SUITE_ENV asks for less.
+OWN_SECONDS: dict[str, dict[str, float]] = {
+    "dne_sanity": {"sanity": 7200},
+    "recovery-double-scale": {"pairwise_fail": 2400},
+    "recovery-mds-scale": {"failover_mds": 2100},
+    "recovery-oss-scale": {"failover_ost": 2100},
+    "recovery-random-scale": {"fail_client_mds": 2100},
+}
 # What a job costs outside its subtests, measured on Sookie (December
 # 2026).  A suite's first job mounts afresh: llmountcleanup of what the
 # VM ran before, auster -r's format and mount, the final cleanup (22 to
@@ -697,7 +706,8 @@ def ci_means(suite: str) -> dict[str, float]:
             _ci_cache = json.loads(CI_TIMINGS.read_text()).get("suites", {})
         except (OSError, ValueError):
             _ci_cache = {}
-    return {k: float(v) for k, v in _ci_cache.get(suite, {}).items()}
+    own = {t: s / CI_SCALE for t, s in OWN_SECONDS.get(suite, {}).items()}
+    return {k: float(v) for k, v in _ci_cache.get(suite, {}).items()} | own
 
 
 def estimate(
@@ -1016,7 +1026,7 @@ def narrow(
     environment to the suite's run order *listed*.  Returns the
     environment left, the subtests to run (None: the whole suite, its
     order unknown) and whether anything selected them."""
-    env, vars_ = _split_selection(spec.env)
+    env, vars_ = _split_selection(suite_shape.suite_env(spec.suite, spec.env))
     sels = [*sels, *spec.extra]
     only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
     if listed is not None:

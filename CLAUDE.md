@@ -3418,6 +3418,20 @@ spread over its OSS hosts).  The copy is added to the queue's shapes
 and keys its own timings (`single:osts=8`).  `sanity-ec:OSTCOUNT=7`
 still runs fewer, as Autotest's full groups do.
 
+A suite that skips itself on the default single VM names its own shape
+in `suite_shape.SUITE_SHAPE` and the settings it needs in `SUITE_ENV`,
+so `suite queue recovery-mds-scale` is enough: parallel-scale and its
+NFS and CIFS variants get a cluster, lfsck-performance and
+scrub-performance SLOW, sanity-selinux the selinux image, and the
+recovery-*-scale suites three clients, failover pairs, HARD failures
+and 30 minutes instead of 24 hours.  `SUITE@SHAPE`, `--default-shape`, a split file's
+entry and an interop queue each win over the shape, and
+`SUITE:VAR=VAL` (`recovery-mds-scale:DURATION=86400`) over a setting;
+`suite_queue.own_shape` adds the shape to the queue's.  Where the
+target has no selinux image, sanity-selinux runs and skips on the
+default shape, with a note, so a review does not stop for it.
+`suite run` uses neither table: it takes the machine it is given.
+
 `--subtests-key split` reads the cluster subsets file
 (`{suite: {single, cluster, unsure, whole_suite_on_cluster, shapes}}`,
 keys may carry the suite's environment, `sanity-sec:SHARED_KEY=true`)

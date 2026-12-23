@@ -6,11 +6,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import suite_fork
+from ltvm_pkg import suite_fork, suite_plan
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_parser_coverage import ltvm
@@ -265,3 +265,108 @@ def test_a_cluster_node_gets_a_subtests_memory_and_disk() -> None:
     assert name and shapes[name] == {**shapes["o2ib"], "disk": "5G"}
     for test in ("1", "24H", "27T", "300m"):
         assert ss.subtest_shape("sanity", test, "o2ib", shapes) is None
+
+
+class TestSuiteShape:
+    """The shape and environment a suite has by itself."""
+
+    def _jobs(
+        self, tree: Path, capsys: pytest.CaptureFixture[str], *words: str
+    ) -> tuple[list[dict[str, Any]], str]:
+        argv = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
+        args = ltvm.build_parser().parse_args(
+            [*argv, "--no-ci", "--json", *words]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        out = capsys.readouterr()
+        return json.loads(out.out)["jobs"], out.err
+
+    @pytest.mark.parametrize("suite", sorted(ss.SUITE_SHAPE))
+    def test_every_shape_parses_and_registers(self, suite: str) -> None:
+        shapes = ss.shapes_from_args([], CFG)
+        name = ss.suite_shape(suite, shapes, CFG)
+        assert name in shapes
+        assert ss.suite_shape(suite, shapes, CFG) == name
+
+    @pytest.mark.parametrize(
+        ("env", "limit"),
+        [(["DURATION=1800"], 8400), (["DURATION=86400"], 90000), ([], 8400)],
+    )
+    def test_a_longer_duration_raises_the_time_limit(
+        self, env: list[str], limit: int
+    ) -> None:
+        queue = SimpleNamespace(cfg={})
+        job = {"est": 2100, "env": env}
+        assert sq.Queue.job_timeout(cast(sq.Queue, queue), job) == limit
+
+    def test_own_seconds_replace_autotests(self) -> None:
+        means = suite_plan.ci_means("recovery-mds-scale")
+        assert means["failover_mds"] * suite_plan.CI_SCALE == 2100
+
+    def test_a_plain_suite_has_none(self) -> None:
+        assert ss.suite_shape("sanity", {}, CFG) is None
+        assert ss.suite_env("sanity", ["A=1"]) == ["A=1"]
+
+    def test_named_suite_gets_its_shape(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        tree = _tree(tmp_path, {"scrub-performance": _script(["1"])})
+        jobs, _ = self._jobs(tree, capsys, "scrub-performance")
+        assert [j["shape"] for j in jobs] == ["single-slow1"]
+
+    @pytest.mark.parametrize(
+        "words",
+        [
+            ["scrub-performance@single"],
+            ["--default-shape", "single", "scrub-performance"],
+        ],
+    )
+    def test_a_given_shape_wins(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        words: list[str],
+    ) -> None:
+        tree = _tree(tmp_path, {"scrub-performance": _script(["1"])})
+        jobs, _ = self._jobs(tree, capsys, *words)
+        assert [j["shape"] for j in jobs] == ["single"]
+
+    def test_env_defaults_give_way_to_the_suites_own(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        suite = "recovery-mds-scale"
+        tree = _tree(tmp_path, {suite: _script(["failover_mds"])})
+        jobs, _ = self._jobs(tree, capsys, suite)
+        assert "DURATION=1800" in jobs[0]["env"]
+        jobs, _ = self._jobs(tree, capsys, f"{suite}:DURATION=86400")
+        env = jobs[0]["env"]
+        assert [e for e in env if e.startswith("DURATION=")] == [
+            "DURATION=86400"
+        ]
+        assert "FAILURE_MODE=HARD" in env
+
+    @pytest.mark.parametrize("built", [False, True])
+    def test_selinux_suite_without_the_image(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        built: bool,
+    ) -> None:
+        problem = None if built else "no selinux image"
+        monkeypatch.setattr(sq, "variant_problem", lambda c, s: problem)
+        tree = _tree(tmp_path, {"sanity-selinux": _script(["1"])})
+        jobs, err = self._jobs(tree, capsys, "sanity-selinux")
+        assert jobs[0]["shape"].endswith("selinux1" if built else "single")
+        assert ("sanity-selinux will skip" in err) is not built
+
+    def test_no_empty_job_when_every_subtest_has_a_need(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: None)
+        tree = _tree(tmp_path, {"sanity-lsnapshot": _script(["0", "1a"])})
+        jobs, _ = self._jobs(tree, capsys, "sanity-lsnapshot")
+        assert [j["tests"] for j in jobs] == [["0", "1a"]]

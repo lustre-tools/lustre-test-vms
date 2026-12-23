@@ -1578,11 +1578,15 @@ class Queue:
 
     def job_timeout(self, job: dict[str, Any]) -> float:
         """The limit on one attempt: --job-timeout, else four times the
-        estimate and at least an hour more than it."""
+        estimate and at least an hour more than it, or than the DURATION
+        its environment sets (recovery-*-scale)."""
         if self.cfg.get("job_timeout"):
             return float(self.cfg["job_timeout"]) * 60
         est = float(job["est"])
-        return max(4 * est, est + 3600)
+        env = dict(e.split("=", 1) for e in job.get("env") or [] if "=" in e)
+        duration = env.get("DURATION", "")
+        asked = float(duration) if duration.isdigit() else 0.0
+        return max(4 * est, max(est, asked) + 3600)
 
     # -- VMs
 
@@ -7496,41 +7500,63 @@ def _named_shapes(args: argparse.Namespace) -> set[str]:
     return out
 
 
-def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
-    """Refuse, before any machine is made, a queue whose shapes name an
-    image variant, or a server's own target or kernel, that is not
-    declared or not built."""
+def variant_problem(cfg: dict[str, Any], shape: dict[str, Any]) -> str | None:
+    """Why the machines of *shape* cannot boot: an image variant, or a
+    server's own target or kernel, that is not declared or not built."""
     from .cli.util import arch_for
     from .target_config import TargetConfig
     from .vm_state import DEFAULT_TARGET, resolve_os_artifacts
 
+    guests = suite_shape.guests(cfg, shape)
+    plain = guests["client"][:2]
+    for target, kernel, variant in sorted(set(guests.values()), key=str):
+        if variant == "base" and (target, kernel) == plain:
+            continue
+        target = target or DEFAULT_TARGET
+        try:
+            TargetConfig(target).variant(variant)
+        except (ValueError, FileNotFoundError) as e:
+            return str(e)
+        try:
+            resolve_os_artifacts(
+                target,
+                arch=arch_for(target, None),
+                kernel=kernel,
+                variant=variant,
+            )
+        except FileNotFoundError:
+            option = f" --variant {variant}" if variant != "base" else ""
+            which = f" for {kernel}" if kernel else ""
+            if kernel:
+                option += f" --kernel {kernel}"
+            return (
+                f"{target} has no {variant} image{which}; "
+                f"build it with `ltvm build image {target}{option}`"
+            )
+    return None
+
+
+def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+    """Refuse, before any machine is made, a queue whose shapes cannot
+    boot."""
     for name in sorted({job_shape(j) for j in jobs}):
-        guests = suite_shape.guests(cfg, cfg["shapes"][name])
-        plain = guests["client"][:2]
-        for target, kernel, variant in sorted(set(guests.values()), key=str):
-            if variant == "base" and (target, kernel) == plain:
-                continue
-            target = target or DEFAULT_TARGET
-            try:
-                TargetConfig(target).variant(variant)
-            except (ValueError, FileNotFoundError) as e:
-                die(f"shape {name}: {e}")
-            try:
-                resolve_os_artifacts(
-                    target,
-                    arch=arch_for(target, None),
-                    kernel=kernel,
-                    variant=variant,
-                )
-            except FileNotFoundError:
-                option = f" --variant {variant}" if variant != "base" else ""
-                which = f" for {kernel}" if kernel else ""
-                if kernel:
-                    option += f" --kernel {kernel}"
-                die(
-                    f"shape {name}: {target} has no {variant} image{which}; "
-                    f"build it with `ltvm build image {target}{option}`"
-                )
+        if problem := variant_problem(cfg, cfg["shapes"][name]):
+            die(f"shape {name}: {problem}")
+
+
+def own_shape(
+    suite: str, shapes: dict[str, Any], cfg: dict[str, Any]
+) -> str | None:
+    """The shape SUITE_SHAPE gives *suite*, or None when its machines
+    cannot boot: the suite then skips on the default shape, as a review
+    on a host without the image should let it."""
+    name = suite_shape.suite_shape(suite, shapes, cfg)
+    if name is None:
+        return None
+    if problem := variant_problem(cfg, shapes[name]):
+        print(f"note: {suite} will skip: {problem}", file=sys.stderr)
+        return None
+    return name
 
 
 def check_rdma(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
@@ -7848,6 +7874,9 @@ def selections_from_args(
         suite_shape.CLUSTER: {"kind": suite_shape.CLUSTER},
     }
     default = str(cfg.get("default_shape") or suite_shape.SINGLE)
+    own_shapes = not (
+        cfg.get("interop") or getattr(args, "default_shape", None)
+    )
     # An interop queue has no single VMs: a split's single list runs on
     # its default cluster.
     single = default if cfg.get("interop") else suite_shape.SINGLE
@@ -7940,7 +7969,10 @@ def selections_from_args(
         extra = file_entry(spec)
         entry = split_by.get(spec.base_tag) or split_by.get(spec.suite)
         if spec.shape is not None or entry is None:
-            specs.append(with_shape(spec, spec.shape or default, extra))
+            shape = spec.shape
+            if shape is None and own_shapes:
+                shape = own_shape(spec.suite, shapes, cfg)
+            specs.append(with_shape(spec, shape or default, extra))
             continue
         named = [t for names in entry.shapes.values() for t in names]
         if entry.single and not entry.whole:

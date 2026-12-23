@@ -93,29 +93,40 @@ These skip for a good reason on this configuration.
 
 ## Suites a review leaves out
 
-Listed only; none of these is being added to reviews.
+None of these is being added to reviews, but each runs by its name alone:
+`suite queue racer parallel-scale`. The machine and the settings a suite
+needs are in `suite_shape.SUITE_SHAPE` and `SUITE_ENV`. All were run on
+2.17.90, rocky9, in December 2026.
 
-In Autotest's full groups, but not in a review:
+These pass, apart from the subtests named:
 
-- obdfilter-survey, performance-sanity, sanity-benchmark, parallel-scale,
-  parallel-scale-nfsv3, parallel-scale-nfsv4.
-- sanity-lsnapshot is ZFS only: it skips itself when the MDT or an OST is
-  ldiskfs. A `--zfs` review runs it.
+| Suite | Machine | Minutes | Subtests that fail or skip |
+|---|---|---|---|
+| racer | single VM | 11 | |
+| performance-sanity | single VM | 23 | |
+| sanity-benchmark | single VM | 7 | iozone is SLOW only, and passes (4 minutes) |
+| sanity-ltsh | single VM | 3 | 1g, 1h, 1i, 1j and 8b test skipping |
+| mds-survey | single VM, 2 for one MDT | 3 | |
+| obdfilter-survey | single VM; a client and a server for 3a | 3 | 2a, 2b: Lustre removed netdisk |
+| lfsck-performance | single VM, SLOW | 16 | 6 crashed the MDS once in two runs, LU-15297 |
+| scrub-performance | single VM, SLOW | 2 | Needs FLAKEY=false: it formats a dm-flakey device it has removed |
+| dom-performance | single VM; 5G disks for compbench | 45 | IOR, below |
+| large-lun | single VM | 4 | 2 always ends in a skip on ldiskfs, after its work |
+| sanity-lsnapshot | ZFS targets | 4 | 4 fails with an MGS of its own (LU-17209) and skips without |
+| sanity-selinux | a server and a client with SELinux | 5 | 4 needs another SELinux policy |
+| parallel-scale | cluster | 67 | parallel_grouplock is excluded, LU-9429 |
+| parallel-scale-nfsv3, -nfsv4 | cluster | 7 each | compilebench, connectathon (v3), racer_on_nfs are excluded |
 
-Suite scripts that are in neither list:
+These cannot pass without a change to Lustre's tests:
 
-| Suite | Subtests | What it is |
-|---|---|---|
-| racer | 2 | Racing operations on one directory |
-| dne_sanity | 1 | Runs other suites at once in different directories |
-| sanity-compr | 4 | Runs other suites on compressed files |
-| sanity-krb5 | 23 | Kerberos; run it with `--shape k=cluster:krb5=1 sanity-krb5@k` |
-| sanity-ltsh | 3, and those in `sanity-ltsh.d` | Tests of the `.ltsh` framework |
-| replay-single-lmv | 7 | Old striped directory recovery |
-| dom-performance, lfsck-performance, scrub-performance | 6, 13, 1 | Performance |
-| sgpdd-survey, large-lun | 2, 5 | Whole devices; large-lun needs large ones |
-| parallel-scale-cifs | 4 | Needs Samba |
-| recovery-double-scale, recovery-mds-scale, recovery-oss-scale, recovery-random-scale | 1 each | Failover under load, up to 24 hours |
+- replay-single-lmv (7 subtests) is not in `lustre/tests/Makefile.am`, so no
+  build installs it.
+- sgpdd-survey (2) skips: `_check_progs_installed` in test-framework.sh
+  uses a program's path as the name of a variable. With that fixed it
+  passes, on SCSI disks (`tcm_loop` makes them in a VM) with
+  `SGPDD_YES=yes`.
+- dom-performance IOR skips on an MDT below 20 GB, and above that IOR 4
+  refuses its options: `-z` with a transfer as large as the block.
 
 The other scripts in `lustre/tests` (acceptance-small, ha, lockorder, oos,
 oos2, ost_oos, rpc, run-llog, the `run_*`, `setup_*` and llmount scripts)

@@ -411,9 +411,18 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "141": ZFS,
         "166": ZFS,
     },
+    # Not IOR, which skips below 20 GB of MDT: IOR 4 refuses the options
+    # it passes.
+    "dom-performance": {"compbench": "disk>=5G"},
     "mds-survey": {"2": "mdts<=1"},
+    # Only 3a: from a remote client 1a to 1c find no OST and pass.
+    "obdfilter-survey": {"3a": REMOTE},
     "sanity-hsm": {"19a": "osts>=6", "19b": "osts>=6"},
     "sanity-lfsck": {"34a": ZFS},
+    # 4 also wants a separate MGS, where it fails every time (LU-17209).
+    "sanity-lsnapshot": dict.fromkeys(
+        ["0", "1a", "1b", "2", "3a", "3b", "4"], ZFS
+    ),
     "sanity-lnet": {
         "180": f"{REMOTE},{RDMA}",
         "313": f"{REMOTE},{RDMA}",
@@ -440,9 +449,57 @@ MDT_NEED = "mdts>=4"
 MAX_MDTS = 4
 BASE_OSTS = 8
 
+# The shape, as a SPEC, a suite runs on when neither it nor
+# --default-shape names one: suites that skip themselves, or most of
+# their subtests, on the single VM.  A suite with an entry in a split
+# file takes its shapes from there.
+SUITE_SHAPE: dict[str, str] = {
+    "lfsck-performance": "single:slow=1",
+    "parallel-scale": CLUSTER,
+    "parallel-scale-cifs": CLUSTER,
+    "parallel-scale-nfsv3": CLUSTER,
+    "parallel-scale-nfsv4": CLUSTER,
+    # Two hosts, each with a partner, for each role the suite fails.
+    "recovery-double-scale": "cluster:mds=2,clients=3,failover=mds+oss",
+    "recovery-mds-scale": "cluster:mds=2,clients=3,failover=mds",
+    "recovery-oss-scale": "cluster:oss=2,clients=3,failover=oss",
+    "recovery-random-scale": "cluster:mds=2,clients=3,failover=mds",
+    # A remote server: 20d unloads the client's modules before each of
+    # its commands, and with servers there waits 40 s in vain.
+    "sanity-selinux": f"{REMOTE_SPEC},selinux=1",
+    "scrub-performance": "single:slow=1",
+}
+# Settings a suite needs to do anything, unless its own environment
+# (SUITE:VAR=VAL) gives another value.
+_FAILOVERS = (
+    "FAILURE_MODE=HARD",
+    "DURATION=1800",
+    "SERVER_FAILOVER_PERIOD=180",
+    "MINSLEEP=30",
+)
+SUITE_ENV: dict[str, tuple[str, ...]] = {
+    # 2 mounts an OST as ldiskfs with the framework's OST options, and
+    # ldiskfs refuses the default, localrecov.
+    "large-lun": ("REFORMAT=yes", "OST_MOUNT_OPTS=-o errors=remount-ro"),
+    # mib writes its results in the directory it starts in.
+    "parallel-scale": ("MPIRUN_OPTIONS=--oversubscribe --wdir /tmp",),
+    # 24 hours, a failover every 10 minutes, unless told otherwise.
+    "recovery-double-scale": ("FAILURE_MODE=HARD", "FAILOVER_PERIOD=60"),
+    "recovery-mds-scale": _FAILOVERS,
+    "recovery-oss-scale": _FAILOVERS,
+    "recovery-random-scale": _FAILOVERS,
+    # It formats the MDT after a cleanup that removes the dm-flakey
+    # device it still names.
+    "scrub-performance": ("FLAKEY=false",),
+}
+
 # A suite with subtests that run whole suites, while they are not cut out
 # of it (suite_nested).
-SUITE_MEM: dict[str, int] = {"sanity-compr": 3072}
+SUITE_MEM: dict[str, int] = {
+    # Two copies of sanity at once: 51f opens 20,000 files in each.
+    "dne_sanity": 3072,
+    "sanity-compr": 3072,
+}
 _SIZE_RE = re.compile(r"^[0-9]+[MG]$")
 
 
@@ -961,6 +1018,28 @@ def fit_need(
     if not parts:
         return None
     return register_shape(shapes, f"{name}-{'-'.join(parts)}", want)
+
+
+def suite_env(suite: str, env: list[str]) -> list[str]:
+    """*env* after the SUITE_ENV settings of *suite* it does not make."""
+    have = {e.partition("=")[0] for e in env}
+    return [
+        e for e in SUITE_ENV.get(suite, ()) if e.partition("=")[0] not in have
+    ] + env
+
+
+def suite_shape(
+    suite: str, shapes: dict[str, dict[str, Any]], cfg: dict[str, Any]
+) -> str | None:
+    """The name of the shape SUITE_SHAPE gives *suite*, added to *shapes*
+    when new, or None."""
+    spec = SUITE_SHAPE.get(suite)
+    if spec is None:
+        return None
+    kind, _, settings = spec.partition(":")
+    slug = re.sub(r"[^a-z0-9-]+", "", settings.lower().replace(",", "-"))
+    name = f"{kind}-{slug}" if slug else kind
+    return register_shape(shapes, name, parse(spec, cfg))
 
 
 def register_shape(
