@@ -20,14 +20,6 @@ where the framework and ltvm both read it. Until a subtest has a header,
 | 64K pages | sanity-sec 53, sanity-quota 88 (more than 4K) | Needs an aarch64 guest |
 | Client pages larger than the server's | sanity 119s | Needs a cluster of two architectures |
 
-## Waiting for something in the image
-
-| Needs | Subtests |
-|---|---|
-| `cvs` | sanity 99 |
-| `iptables` | sanity-lnet 239 |
-| A free loop device on a fork | sanity 54c |
-
 ## Waiting for a Lustre fix
 
 sanity 398k and 398l need targets small enough to fill (`disk<=320M`; each
@@ -93,6 +85,10 @@ These skip for a good reason on this configuration.
   RPCs); sanity 411a, 411b (cgroup v1 and 5G disks: a boot argument, not
   something missing from the image); mds-survey 2 (one MDT); conf-sanity
   18 (5G disks), 200f (2 NUMA nodes).
+- In the image, once it is rebuilt: `cvs` (sanity 99), `iptables`
+  (sanity-lnet 239), and the loop module with 8 devices, loaded at boot
+  (sanity 54c, which skipped on every VM, not only on forks). An image from
+  before 2026-12-23 still skips the three.
 - InfiniBand: sanity-lnet 180, 313, 314, 315, on a server and a client with
   o2ib over shmrdma (`rdma=1`). Where the host cannot do shmrdma, the queue
   names them when it plans.

@@ -22,6 +22,12 @@ cat > /etc/modprobe.d/no-drm.conf <<'EOF'
 blacklist drm
 EOF
 
+# sanity 54c needs /dev/loop0 and a free loop device.  The module makes no
+# nodes of its own accord on EL kernels.
+mkdir -p /etc/modules-load.d
+echo loop > /etc/modules-load.d/ltvm-loop.conf
+echo "options loop max_loop=8" > /etc/modprobe.d/ltvm-loop.conf
+
 # sssd-kcm's drop-in makes KCM: every user's default ccache, which needs
 # its socket running; keep the distro's keyring default.
 if [[ -f /etc/krb5.conf.d/kcm_default_ccache ]]; then
