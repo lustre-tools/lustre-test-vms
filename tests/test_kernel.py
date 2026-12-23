@@ -696,7 +696,14 @@ class TestEnsureContainerImage:
 
 class TestBuildConfigFragment:
     @pytest.mark.parametrize(
-        "target", ["mainline", "ubuntu2404", "ubuntu2604", "ubuntu2604-server"]
+        "target",
+        [
+            "mainline",
+            "ubuntu2204",
+            "ubuntu2404",
+            "ubuntu2604",
+            "ubuntu2604-server",
+        ],
     )
     def test_whpx_timers_and_balloon_in_defconfig_targets(
         self, target: str

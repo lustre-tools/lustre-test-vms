@@ -192,6 +192,7 @@ with `ltvm target list --all-kernels`.
 | rocky10 | aarch64 | server (ldiskfs) + client | 6.12-rhel10.3 | rhel10.0, 10.1 |
 | rocky10 | x86_64 | server (ldiskfs) + client | 6.12-rhel10.3 | rhel10.0, 10.1, 10.2 |
 | ubuntu2404 | aarch64, x86_64 | client only | 6.8-ubuntu2404 | 6.8-ubuntu2404 |
+| ubuntu2204* | x86_64 | client only | 5.15-ubuntu2204 | no -- build locally |
 | rocky9-64k | aarch64 | server (ldiskfs) + client | 5.14-rhel9.7 | no -- build locally |
 | rocky10-16k* | aarch64 | server (ldiskfs) + client | 6.12-rhel10.2 | no -- build locally |
 | mainline* | x86_64 | server (ldiskfs) + client | see below | no -- build locally |
@@ -223,6 +224,18 @@ Apple Silicon has only the 4K and 16K translation granules, so
 `ubuntu2604` (experimental) is Ubuntu 26.04 with a kernel configured
 for nested KVM, nftables, cgroup-BPF and ext4/XFS project quota: a
 guest for testing services that run their own VMs and firewalls.
+
+`ubuntu2204` (experimental) is Ubuntu 22.04 with its 5.15 kernel, as a
+Lustre client.  Autotest runs it as a b2_15 client of master servers.
+
+**RHEL minor releases.**  `rocky8`, `rocky9` and `rocky10` declare a
+kernel for each minor release (`5.14-rhel9.4`, `5.14-rhel9.6`,
+`6.12-rhel10.1`, ...), which is what stands for RHEL 9.4, 9.6 or 10.1
+in a test: `--kernel 5.14-rhel9.6`.  The userspace stays the target's
+current Rocky one.  Lustre's userspace is built in the matching
+container either way, and what differs between minor releases for
+Lustre is the kernel.  `ltvm build all rocky9 --kernel 5.14-rhel9.6`
+builds one that has no release.
 
 `opensuse156` (experimental) runs SLES 15 kernels (`6.4-sles15sp7`,
 `6.4-sles15sp6`) on an openSUSE Leap 15.6 userspace, as a Lustre

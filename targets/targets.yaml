@@ -371,7 +371,7 @@ targets:
     kernels:
       available:
       - 6.8-ubuntu2404
-      config:
+      config: &ubuntu2404_config
         CONFIG_PVH: y
         # PCI P2PDMA, for --p2pmem, as Ubuntu's own kernel has it
         CONFIG_MEMORY_HOTPLUG: y
@@ -474,6 +474,29 @@ targets:
     os_name: ubuntu
     os_version: '24.04'
     status: working
+  # Ubuntu 22.04 client.  Autotest runs it with b2_15 clients against
+  # master servers; master builds for it too (lustre/ChangeLog lists its
+  # 5.15 kernel).  Configured as ubuntu2404's kernel is.
+  ubuntu2204:
+    container_image: docker.io/library/ubuntu:22.04
+    kernel_deb_source: linux-source-5.15.0
+    kernels:
+      available:
+      - 5.15-ubuntu2204
+      config:
+        <<: *ubuntu2404_config
+        # defconfig has it, and 5.15.0-217's selinuxfs.c does not
+        # compile with it.
+        CONFIG_SECURITY_SELINUX_DISABLE: n
+      arch_config:
+        x86_64: *whpx_x86_config
+      default: 5.15-ubuntu2204
+    lustre:
+      mode: client
+    os_family: debian
+    os_name: ubuntu
+    os_version: '22.04'
+    status: experimental
   # Test bed for services that run their own VMs, containers and
   # firewalls (nested KVM, nftables, cgroup-BPF, quota).  The deb path
   # starts from defconfig, so everything beyond it is listed here.
