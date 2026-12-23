@@ -768,6 +768,26 @@ the same devices is unaffected.
 - lnet_selftest with `check=full` in both directions: no errors.
 - A 256 MB file written on one client and read on the other over o2ib:
   checksums match.
+- Suites on the `o2ib` shape (Lustre 2.17.90, rocky9, Sookie, 2026-12-23):
+
+  | Suite | Pass | Fail | Skip |
+  |---|---|---|---|
+  | sanity-lnet | 130 | 0 | 73 |
+  | lnet-selftest | 7 | 0 | 0 |
+  | sanity | 1127 | 2, and 51f | 52 |
+  | recovery-small | 133 | 0 | 9 |
+  | replay-single | 182 | 0 | 18 |
+  | sanityn | 266 | 0 | 3 |
+  | sanity-sec | 119 | 0 | 27 |
+  | conf-sanity | 252 | 11 | 32 |
+
+  sanity 0d and 255e fail on tcp too. 51f ran the 1536 MiB client out of
+  memory; it passes with the memory floor clusters have since. conf-sanity
+  153b needs tcp. 73c and 73e ran the server out of memory, and the other
+  eight failures (73d, 73f, 73m, 74, 75, 76a to 76c) came after a panic in
+  the same job, which did not finish 76d or reach 77 (SKIPPED_TESTS.md).
+  The 16 replay-single subtests that need 3 or 4 MDTs passed on the same
+  shape with `mdts=4`.
 - `sanity` on a three-node o2ib cluster: 396 passed, 3 failed from the
   cluster's shape (small OSTs, too few MDTs), none from the transport.
 - Guest reboot (the device is reset under a running QEMU) and VM

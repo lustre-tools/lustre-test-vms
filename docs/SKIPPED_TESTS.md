@@ -43,6 +43,12 @@ rc = -22). It passes on tcp. A skip for a NETTYPE other than tcp is parked
 in lustre-release-private-bugs, branch `conf-sanity-153b-needs-tcp`; until
 Lustre has it, leave it out with `--except-subtests conf-sanity=153b`.
 
+conf-sanity 73c and 73e run the `o2ib` shape's 1536 MiB server out of memory.
+73c adds 36 LNet networks, and 73e had added about as many at its panic. The
+memory each o2ib network takes has not been measured, nor have these run on
+a larger server or on a tcp cluster of the same shape. Leave them out of an
+o2ib queue, or their job loses the subtests after them.
+
 ## SLOW only
 
 28 subtests run only with SLOW=yes: conf-sanity 45, 69, 106, 111, 114;
