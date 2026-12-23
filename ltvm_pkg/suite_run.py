@@ -606,7 +606,12 @@ def run_script(
     post_format = ""
     if reformat_after:
         post_format = (
-            r""" -e '/^echo "Finished at /i\ if ! CLEANUP_DM_DEV=true formatall; then """
+            # The suite may have removed its dm-flakey devices in its own shell,
+            # which leaves their names in auster's: go back to the real ones.
+            r""" -e '/^echo "Finished at /i\ if declare -F unexport_dm_dev """
+            r""">/dev/null; then facets=$(get_facets); """
+            r"""for facet in ${facets//,/ }; do unexport_dm_dev $facet; done; fi; """
+            r"""if ! CLEANUP_DM_DEV=true formatall; then """
             """echo "ltvm: unable to reformat filled targets" >&2; """
             f""": > {d}/reformat-error; (( RC )) || RC=1; fi'"""
         )

@@ -409,7 +409,11 @@ def test_filling_job_reformats_after_the_suite(
     base.mkdir()
     (base / "auster").write_text(
         "setup_if_needed() { echo 'before'; }\n"
-        f"formatall() {{ echo 'format'; return {rc}; }}\n"
+        "ost1_dev=/dev/mapper/ost1_flakey mds1_dev=/dev/mapper/mds1_flakey\n"
+        "get_facets() { echo ost1,mds1,mgs; }\n"
+        "unexport_dm_dev() { [[ $1 = mgs ]] || eval ${1}_dev=/dev/$1; }\n"
+        'formatall() { echo "format $ost1_dev $mds1_dev"; '
+        f"return {rc}; }}\n"
         "setup_if_needed\n"
         "echo 'body'\n"
         "RC=0\n"
@@ -432,7 +436,7 @@ def test_filling_job_reformats_after_the_suite(
     assert result.stdout.splitlines() == [
         "before",
         "body",
-        "format",
+        "format /dev/ost1 /dev/mds1",
         "Finished at stub",
     ]
     assert result.returncode == rc
