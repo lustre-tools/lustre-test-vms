@@ -3098,7 +3098,13 @@ clients with `--node-variant <client>=selinux` and leaves its servers on
 the base image, as Autotest's review-dne-selinux-ssk clients are
 enforcing and its servers have SELinux disabled; on a single VM it is
 `--variant selinux`.  `ssk=1` (cluster only) puts `SHARED_KEY=true`
-ahead of the job's own environment (`suite_shape.env`).  `target=NAME`
+ahead of the job's own environment (`suite_shape.env`).  The subtests
+that need shared keys or any GSS (`ssk` in `suite_shape.SUBTEST_NEEDS`,
+or `requires: security: [ssk]` or `gss` in an `.ltsh` header) get
+`cluster:clients=1,ssk=1` by themselves (`SSK_SPEC`), machines no other
+subtest uses.  Every Lustre build has GSS and SSK unless its container
+lacks the libraries; `ssk_shape_problem` looks for `lgss_sk` in the
+staging, and without it the plan names the subtests that will skip.  `target=NAME`
 makes the shape's machines on that target instead of the queue's
 `--target`, and then leaves out the queue's `--kernel`, which names a
 kernel of the queue's target.  `ipv6`, `selinux`, `ssk` and `target`

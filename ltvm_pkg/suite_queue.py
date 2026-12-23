@@ -7200,25 +7200,47 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
     cfg["timewarp_shapes"] = eligible
 
 
-def zfs_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
-    """Why this queue cannot give a machine like *spec* ZFS targets.  The
-    build must have ZFS already, or a deploy would rebuild it mid-queue."""
-    from .lustre_build import read_staging_meta, staging_path
+def _own_staging(cfg: dict[str, Any], spec: dict[str, Any]) -> Path | str:
+    """The staged build a machine like *spec* gets, or why there is none."""
+    from .lustre_build import staging_path
 
     if cfg.get("interop") or cfg.get("image_lustre"):
         return "the queue does not deploy one build of its own"
     try:
         target, variant, arts = suite_fork.artifacts(cfg, spec)
-        staging = staging_path(
+        return staging_path(
             Path(cfg["lustre_tree"]),
             target,
             arch=arts.arch,
             kernel=arts.kernel.parent.name,
             variant=variant,
         )
-        meta = read_staging_meta(staging)
     except (OSError, RuntimeError, ValueError) as e:
         return str(e)
+
+
+def ssk_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """Why this queue cannot run shared keys on a machine like *spec*.
+    Lustre's configure turns GSS and SSK on by itself when it finds their
+    libraries, which every build container has, so a build still to be
+    made counts as having them."""
+    staging = _own_staging(cfg, spec)
+    if isinstance(staging, str):
+        return staging
+    if staging.is_dir() and not (staging / "usr/sbin/lgss_sk").exists():
+        return "the Lustre build has no shared key support (lgss_sk)"
+    return None
+
+
+def zfs_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
+    """Why this queue cannot give a machine like *spec* ZFS targets.  The
+    build must have ZFS already, or a deploy would rebuild it mid-queue."""
+    from .lustre_build import read_staging_meta
+
+    staging = _own_staging(cfg, spec)
+    if isinstance(staging, str):
+        return staging
+    meta = read_staging_meta(staging)
     if not isinstance(meta, dict) or not meta.get("zfs_version"):
         return "the Lustre build has no ZFS (ltvm build lustre --zfs)"
     return None
@@ -7291,6 +7313,8 @@ def _legacy_subtest_shape(
         "rdma_problem"
     ):
         return None
+    if cfg.get("ssk_problem"):
+        items = [i for i in items if i != suite_needs.SSK_ITEM]
     return suite_shape.subtest_shape(
         suite, test, name, shapes, items=items, mdts=mdts
     )
@@ -7329,6 +7353,8 @@ def subtest_shape(
             or any(v.startswith("FSTYPE=") for v in spec.env)
         )
     ):
+        return None
+    if needs.ssk and cfg.get("ssk_problem"):
         return None
 
     base = suite_shape.fit(
@@ -8371,6 +8397,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     no_zfs: dict[str, None] = {}
     no_rdma: dict[str, None] = {}
     slow_out: dict[str, None] = {}
+    no_ssk: dict[str, None] = {}
     reported_overrides: set[tuple[str, str]] = set()
     reported_errors: set[tuple[str, str, str | None]] = set()
 
@@ -8388,6 +8415,14 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 cfg["rdma_problem"] = rdma_shape_problem(cfg)
             if cfg["rdma_problem"]:
                 no_rdma.setdefault(f"{spec.suite} {test}")
+        if suite_needs.wants_ssk(spec.suite, test, needs):
+            if "ssk_problem" not in cfg:
+                cfg["ssk_problem"] = ssk_shape_problem(
+                    cfg, shapes[suite_shape.SINGLE]
+                )
+            own = shapes[spec.shape or suite_shape.SINGLE]
+            if cfg["ssk_problem"] and not own.get("ssk"):
+                no_ssk.setdefault(f"{spec.suite} {test}")
         if needs is None or not needs.fields:
             name = subtest_shape(spec, test, cfg)
         else:
@@ -8578,6 +8613,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         print(
             f"note: {len(no_rdma)} InfiniBand subtests will skip, "
             f"{cfg['rdma_problem']}: {', '.join(no_rdma)}",
+            file=sys.stderr,
+        )
+    if no_ssk:
+        print(
+            f"note: {len(no_ssk)} shared key subtests will skip, "
+            f"{cfg['ssk_problem']}: {', '.join(no_ssk)}",
             file=sys.stderr,
         )
     if slow_out:

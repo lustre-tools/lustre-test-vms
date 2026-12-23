@@ -14,8 +14,6 @@ where the framework and ltvm both read it. Until a subtest has a header,
 
 | Needs | Subtests | To do |
 |---|---|---|
-| Shared key (`security: ssk`) | sanity-sec 28, 29, 30, 30b, 32, 33, 70, 79, 100 to 106, 200, 201 | Build Lustre with GSS, and run them on a cluster shape with `ssk=1` |
-| GSS (`security: gss`) | sanity-sec 1, 67 | Build Lustre with GSS |
 | 64K pages | sanity-sec 53, sanity-quota 88 (more than 4K) | Needs an aarch64 guest |
 | Client pages larger than the server's | sanity 119s | Needs a cluster of two architectures |
 
@@ -83,6 +81,12 @@ These skip for a good reason on this configuration.
 - InfiniBand: sanity-lnet 180, 313, 314, 315, on a server and a client with
   o2ib over shmrdma (`rdma=1`). Where the host cannot do shmrdma, the queue
   names them when it plans.
+- Shared key or any GSS: sanity-sec 1, 28, 29, 30, 30b, 32, 33, 67, 70,
+  79, 100 to 106, 200, 201. They run on an MDS, an OSS and a client with
+  `SHARED_KEY=true` (`ssk`, `suite_shape.SSK_SPEC`). No special build is
+  needed: Lustre's configure turns GSS and SSK on when it finds their
+  libraries, which the build containers have. The queue names them when
+  it plans if the staged build has no `lgss_sk`.
 
 ## Suites a review leaves out
 

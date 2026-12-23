@@ -1079,7 +1079,9 @@ node, MDTs on two hosts) or one MDT run together in jobs of their own
 on a shape that has it (`suite_shape.SUBTEST_NEEDS`).  ZFS-only
 subtests of an ldiskfs queue get a VM with ZFS targets when the Lustre
 build has ZFS (`ltvm build lustre --zfs`); without it the queue names
-them as it plans.  `docs/SKIPPED_TESTS.md` lists what a review still
+them as it plans.  The subtests that need shared keys or GSS
+(sanity-sec 28 to 33, 100 to 106 and others) get an MDS, an OSS and a
+client with `SHARED_KEY=true`.  `docs/SKIPPED_TESTS.md` lists what a review still
 skips and what each needs.  Which subtests
 need 3 or 4 MDTs the queue reads from the tree's scripts (an MDSCOUNT
 guard in the subtest, or `requires: mdtcount` in an `.ltsh` header),

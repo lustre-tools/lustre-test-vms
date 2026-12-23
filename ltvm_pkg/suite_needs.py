@@ -34,7 +34,9 @@ _SETTING_HEADERS = {
     "mgs": "mgs",
     "ost_pi": "devices",
     shape.RDMA: "nettype",
+    "ssk": "security",
 }
+SSK_ITEM = (shape.CLUSTER, "=", shape.SSK_SPEC.partition(":")[2])
 _FSTYPES = ("fstype", "mds1_fstype", "ost1_fstype")
 # What Lustre calls the PI devices, and what it called them before
 # change 73133.
@@ -48,6 +50,7 @@ _PLACEMENT_FIELDS = {
     "devices",
     "mgs",
     "nettype",
+    "security",
     *_FSTYPES,
 }
 
@@ -100,6 +103,7 @@ class Needs:
     nettype: list[str] = field(default_factory=list)
     fills: list[str] = field(default_factory=list)
     slow: bool = False
+    security: list[str] = field(default_factory=list)
     # The header's approximate run time, 0 when it gives none.
     duration: float = 0.0
     fields: frozenset[str] = frozenset()
@@ -108,6 +112,11 @@ class Needs:
     def wants_rdma(self) -> bool:
         """Does it need o2ib, where the queue's machines have tcp?"""
         return "o2ib" in self.nettype and "tcp" not in self.nettype
+
+    @property
+    def ssk(self) -> bool:
+        """Shared keys, which are also the GSS that needs no KDC."""
+        return bool({"ssk", "gss"}.intersection(self.security))
 
     @property
     def vm_memory(self) -> int:
@@ -163,6 +172,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
         nettype=_list("nettype", req.get("nettype", [])),
         slow=own.get("slow", defaults.get("slow")) in ("true", "yes"),
         fills=_list("fills", own.get("fills", defaults.get("fills", []))),
+        security=_list("security", req.get("security", [])),
         fields=frozenset(_PLACEMENT_FIELDS.intersection(req)),
     )
     out.devices = ["pi" if d in _PI else d for d in out.devices]
@@ -187,6 +197,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     for key, values, allowed in (
         ("devices", out.devices, {"pi", "fs2"}),
         ("fills", out.fills, {"mdt", "ost"}),
+        ("security", out.security, {"gss", "krb5", "ssk", "none"}),
     ):
         if set(values) - allowed:
             raise ValueError(f"bad {key}: {values!r}")
@@ -283,6 +294,14 @@ def wants_rdma(suite: str, test: str, needs: Needs | None) -> bool:
     return any(key == shape.RDMA for key, _, _ in shape.parse_need(need))
 
 
+def wants_ssk(suite: str, test: str, needs: Needs | None) -> bool:
+    """Does the subtest run only with shared keys, or GSS of any kind?"""
+    if needs and "security" in needs.fields:
+        return needs.ssk
+    need = shape.SUBTEST_NEEDS.get(suite, {}).get(test, "")
+    return any(item == SSK_ITEM for item in shape.parse_need(need))
+
+
 def _disk_fields(needs: Needs) -> tuple[str, ...]:
     """The stated fields that jointly replace a uniform disk bound."""
     if "target_size" in needs.fields:
@@ -318,6 +337,8 @@ def legacy_items(
                 value == shape.REMOTE_SPEC.partition(":")[2]
                 and "remote_client" in needs.fields
             ):
+                continue
+            if (key, op, value) == SSK_ITEM and "security" in needs.fields:
                 continue
             settings = _cluster_settings(value)
             remaining = [
@@ -358,6 +379,8 @@ def _bound_difference(
         differs = needs.mgs != value and not (
             value == "oss" and needs.mgs == "separate"
         )
+    elif key == "ssk":
+        differs = not needs.ssk
     else:  # ost_pi
         differs = bool(value) != ("pi" in needs.devices)
     if differs:
@@ -470,14 +493,22 @@ def fit(
     ost_floor = (
         shape.SUITE_OSTS.get(suite, 0) if "osts" not in needs.counts else 0
     )
-    need_cluster = needs.remote or any(
-        node_count != 1
-        for key in ("mds", "oss", "clients")
-        if (node_count := needs.counts.get(key, Count(">=", 1)).fit(1))
-        is not None
+    if "krb5" in needs.security:
+        raise shape.ShapeError("krb5 needs a cluster with a KDC")
+    need_cluster = (
+        needs.remote
+        or needs.ssk
+        or any(
+            node_count != 1
+            for key in ("mds", "oss", "clients")
+            if (node_count := needs.counts.get(key, Count(">=", 1)).fit(1))
+            is not None
+        )
     )
     if need_cluster and want["kind"] == shape.SINGLE:
-        want = shape.parse(shape.REMOTE_SPEC, cfg)
+        want = shape.parse(
+            shape.SSK_SPEC if needs.ssk else shape.REMOTE_SPEC, cfg
+        )
         for key in (
             "mdts",
             "osts",
@@ -509,6 +540,8 @@ def fit(
         want["clients"] = clients
         if want["mds"] > 1 or want["oss"] > 1:
             want["servers"] = "separate"
+        if needs.ssk:
+            want["ssk"] = 1
     else:
         want["osts"] = max(want["osts"], ost_floor)
         for key, count in needs.counts.items():

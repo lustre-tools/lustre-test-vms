@@ -153,6 +153,10 @@ CLUSTER_DEFAULT: dict[str, Any] = {
 }
 # The smallest cluster: one server with every target, and one client.
 REMOTE_SPEC = "cluster:servers=combined,clients=1"
+# A need for Lustre's shared keys.  MDS and OSS are apart: sanity-sec 79
+# counts a client's exports on the MDS host, and 32 mounts by the OSS's
+# NID first, where no MGS may answer.
+SSK_SPEC = "cluster:clients=1,ssk=1"
 # The default shape of an interop queue.
 INTEROP = "interop"
 PI = "pi"
@@ -295,16 +299,17 @@ _WORD_NEEDS = {
     "cgroup1": ("cgroup1", "1"),
     RDMA: (RDMA, "1"),
 }
+SSK = "ssk"
 # MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
 MDS2 = "cluster:mds=2,clients=1"
 # What single-VM subtests need beyond the queue's single VM: a comma
 # list of mem>=MIB, mdts>=N, osts>=N, disk>=SIZE (or <= of any), each
 # set on a copy of the job's shape; or a cluster SPEC, whose unnamed
 # settings, MDTs and OSTs per host among them, come from the single VM;
-# remote, alone or with bounds, is a combined server and one client; zfs is
-# ZFS targets, where the Lustre build has them; mgs a separate MGT;
-# cgroup1 the memory controller on cgroup v1; rdma an o2ib network on
-# shmrdma, where the host has it.  The entries are subtests
+# remote, alone or with bounds, is a combined server and one client; ssk
+# is SSK_SPEC; zfs is ZFS targets, where the Lustre build has them; mgs a
+# separate MGT; cgroup1 the memory controller on cgroup v1; rdma an o2ib
+# network on shmrdma, where the host has it.  The entries are subtests
 # Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
 # DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  One
 # that needs a bigger disk gets 5G, so each group shares a VM.  A
@@ -358,6 +363,12 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "314": f"{REMOTE},{RDMA}",
         "315": f"{REMOTE},{RDMA}",
     },
+    # 1 and 67 want any GSS flavor, and shared keys need no KDC.
+    "sanity-sec": dict.fromkeys(
+        """1 28 29 30 30b 32 33 67 70 79 100 101 102 103 104 105 106
+        200 201""".split(),
+        SSK,
+    ),
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
     "sanity-quota": {"96": "disk>=5G"},
@@ -657,6 +668,9 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
         if item == REMOTE:
             out.append((CLUSTER, "=", REMOTE_SPEC.partition(":")[2]))
             continue
+        if item == SSK:
+            out.append((CLUSTER, "=", SSK_SPEC.partition(":")[2]))
+            continue
         if item == ZFS:
             out.append((ZFS, "=", "1"))
             continue
@@ -668,8 +682,8 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
         if not m or (m.group(1) == "disk") == m.group(3).isdigit():
             raise ShapeError(
                 f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, numa>=N, "
-                f"disk>=SIZE (or <= for any of them), remote, zfs, mgs, "
-                f"cgroup1, rdma or a cluster SPEC"
+                f"disk>=SIZE (or <= for any of them), remote, ssk, zfs, "
+                f"mgs, cgroup1, rdma or a cluster SPEC"
             )
         out.append((m.group(1), m.group(2), m.group(3)))
     return out
@@ -776,6 +790,8 @@ def fit_need(
         want = cluster
         if settings == REMOTE_SPEC.partition(":")[2]:
             parts.append(REMOTE)
+        elif settings == SSK_SPEC.partition(":")[2]:
+            parts.append(SSK)
         else:
             slug = re.sub(r"[^a-z0-9-]+", "", settings.replace(",", "-"))
             parts.append(slug or CLUSTER)
