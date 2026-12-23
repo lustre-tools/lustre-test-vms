@@ -37,6 +37,7 @@ from . import (
     vm_state,
     whpx_state,
 )
+from .host_setup import is_macos
 from .nic_spec import NicSpec
 from .vm_net import _ip_alloc_lock
 from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
@@ -247,9 +248,11 @@ def code_id(checkout: Path) -> str:
     digest = hashlib.sha256()
     for path in [checkout / "ltvm", *sorted(package.rglob("*"))]:
         name = path.relative_to(checkout)
-        # A git hook rewrites _build_info.py at every commit.
+        # A git hook rewrites _build_info.py at every commit, and Finder a
+        # .DS_Store whenever it likes.
         if (
             "__pycache__" in name.parts
+            or name.name == ".DS_Store"
             or name.name == "_build_info.py"
             or not path.is_file()
         ):
@@ -260,6 +263,23 @@ def code_id(checkout: Path) -> str:
 
 
 def _cpu_id() -> dict[str, str]:
+    if is_macos():
+        try:
+            r = subprocess.run(
+                [
+                    "sysctl",
+                    "machdep.cpu.brand_string",
+                    "hw.model",
+                    "hw.optional",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise OSError(str(e)) from e
+        pairs = (line.partition(":") for line in r.stdout.splitlines())
+        return {name: value.strip() for name, _, value in pairs}
     try:
         first = CPUINFO.read_text().split("\n\n", 1)[0]
     except OSError:
@@ -539,14 +559,10 @@ def _freeze_disks(vm: VMInfo, partial: Path, base: Path) -> None:
 
 
 def _copy_disk(source: Path, dest: Path, *, reflink: str) -> None:
+    # APFS clones a file for nothing, and cp copies where it cannot.
+    how = ["-c"] if is_macos() else ["--sparse=always", f"--reflink={reflink}"]
     r = subprocess.run(
-        [
-            "cp",
-            "--sparse=always",
-            f"--reflink={reflink}",
-            str(source),
-            str(dest),
-        ],
+        ["cp", *how, str(source), str(dest)],
         capture_output=True,
         text=True,
         timeout=120,
@@ -896,6 +912,8 @@ def freeze(
         check_cancelled()
         mem_snapshot_qmp.pause_all(vms)
         # A fork with shared RAM has a copy of it that KSM cannot merge.
+        # macOS has no PSS and no KSM, and a fork there soon holds all of
+        # its memory, so it counts in full.
         budgets = [
             vm.mem
             if vm.shared_ram

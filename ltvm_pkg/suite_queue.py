@@ -73,6 +73,7 @@ from . import (
     fork_net,
     host_dump,
     launch_waits,
+    ltsh_placement,
     ltsh_preflight,
     ltsh_queue,
     mem_packing,
@@ -98,6 +99,7 @@ from . import (
     vm_claim,
     vm_fork,
 )
+from .host_setup import is_macos
 from .qemu_run import die
 from .suite_run import RunStatus, SuiteTarget, Unreachable
 from .suite_shape import keeps_mounted
@@ -488,7 +490,9 @@ class Ops:
         argv = self.create_argv(name, shape)
         env = {launch_waits.ENV: str(waits), **self._snapshot_env(shape)}
         if fork_source is not None:
-            argv += ["--no-ksm", "--page-reporting"]
+            # Neither exists on macOS, where create says so each time.
+            if not is_macos():
+                argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 
@@ -7182,6 +7186,7 @@ def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The Lustre in the image the queue's machines boot, with a copy
     of its test scripts to plan from (read from the image, no VM).
     Dies when that image has no Lustre."""
+    from .cli.util import arch_for
     from .image_store import current_image
     from .target_config import TargetConfig
     from .vm_state import DEFAULT_TARGET, lustre_libdir
@@ -7191,7 +7196,7 @@ def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
             die(f"--image-lustre runs the image's Lustre; drop {flag}")
     target = args.os_target or DEFAULT_TARGET
     try:
-        tc = TargetConfig(target)
+        tc = TargetConfig(target, arch=arch_for(target))
         image_dir = tc.image_output_dir(args.kernel)
     except ValueError as e:
         die(f"--image-lustre: {e}")
@@ -7210,7 +7215,8 @@ def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
     root = suite_run.state_root() / "image-scripts" / key
     tests = root / "lustre" / "tests"
     if not (tests / "test-framework.sh").is_file():
-        if shutil.which("debugfs") is None:
+        debugfs = ltsh_placement.debugfs()
+        if debugfs is None:
             die(
                 "--image-lustre reads the image's test scripts with debugfs "
                 "(e2fsprogs), which is not installed"
@@ -7222,7 +7228,7 @@ def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
         # user and says so on stderr, which is harmless here.
         src = f"{lustre_libdir(tc.os_family)}/tests"
         subprocess.run(
-            ["debugfs", "-R", f"rdump {src} {tmp / 'lustre'}", str(real)],
+            [debugfs, "-R", f"rdump {src} {tmp / 'lustre'}", str(real)],
             capture_output=True,
             timeout=300,
         )

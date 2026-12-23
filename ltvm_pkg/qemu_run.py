@@ -1609,6 +1609,8 @@ def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
                 args = ["-accel", "hvf,kernel-irqchip=off"]
         elif (
             not vm.disable_nesting
+            # A guest at EL2 hangs after its saved state is loaded.
+            and not vm.fork_ram
             and hvf_el2_supported()
             and qemu_supports_hvf_vgic(qemu_bin)
         ):
@@ -3118,7 +3120,7 @@ def _start_qemu(
                 f"mem-path={ram},merge=off,share=on"
             )
         else:
-            merge = "on" if incoming and not vm.no_ksm else "off"
+            merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
             backend = (
                 f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
                 f"mem-path={vm.fork_ram.replace(',', ',,')},merge={merge},"
@@ -3131,8 +3133,12 @@ def _start_qemu(
             backend,
             "-uuid",
             str(uuid.uuid4()),
-            "-device",
-            f"vmgenid,guid={uuid.uuid4()}",
+            # An aarch64 guest boots without ACPI, which describes it.
+            *(
+                ["-device", f"vmgenid,guid={uuid.uuid4()}"]
+                if arch in ("", "x86_64")
+                else []
+            ),
             "-chardev",
             f"socket,id=identity,path={vm.identity_path},server=on,wait=off",
             "-device",
@@ -3156,7 +3162,7 @@ def _start_qemu(
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
     private = bool(vm.fork_ram) and incoming and not vm.shared_ram
-    if private and not vm.no_ksm:
+    if private and not (vm.no_ksm or macos):
         qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     env = None
@@ -3164,6 +3170,10 @@ def _start_qemu(
         env = dict(
             os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
         )
+        if macos:
+            # Saving the GIC's state uses Objective-C, which otherwise
+            # aborts a process that -daemonize forked.
+            env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     try:
         _prepare_log(vm)
         with open(vm.log_path, "a") as log:
