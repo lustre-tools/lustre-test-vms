@@ -3214,7 +3214,11 @@ and `mgs_` with the same words set them for the nodes of one role
 `variant=mofed-24,server_variant=base` OFA clients alone.  A role with its
 own target takes no `server_kernel` or `server_variant`.  `mds_` and
 `oss_` need hosts apart, `mgs_` needs `mgs=separate`.  A cluster of mixed
-builds is never a fork.  `ipv6`, `selinux`, `ssk` and `target`
+builds is never a fork.  `run_from=mds1` (`mdsN`, `ossN`, or `mgs` of its
+own) runs the suites on that server, Autotest's `facet=`: the node gets
+the client role too, which makes it the cluster's first client and
+mounts one more client there.  ssk, krb5, an interop queue and a failover
+partner for that node are refused.  `ipv6`, `selinux`, `ssk` and `target`
 key their own timings.
 `suite_shape.PRESETS` names shapes a suite may use without `--shape`,
 added to `config.shapes` only when a suite or `--default-shape` names

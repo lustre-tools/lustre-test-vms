@@ -207,6 +207,17 @@ class Inventory:
             target, opts.get("--kernel", kernel), opts.get("--arch"), variant
         )
         cluster = spec["kind"] == shape.CLUSTER
+        client = guest
+        if cluster and spec.get("run_from"):
+            role = "server" if spec["servers"] == "combined" else ""
+            own = shape.own_build(spec, role or spec["run_from"][:3])
+            if own:
+                guest = _guest(
+                    own.get("target") or target,
+                    own.get("kernel"),
+                    None,
+                    own.get("variant") or "base",
+                )
         mds, oss = (int(spec["mds"]), int(spec["oss"])) if cluster else (1, 1)
         counts = {
             "mds": mds,
@@ -226,7 +237,7 @@ class Inventory:
         if guest.page is not None:
             values["pagesize"] = guest.page
         for facet, role in (("mds1", "mds"), ("ost1", "oss")):
-            server = guest
+            server = client
             if cluster:
                 if spec["servers"] == "combined":
                     role = "server"

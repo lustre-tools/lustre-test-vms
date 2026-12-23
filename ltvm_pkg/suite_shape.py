@@ -32,24 +32,23 @@ SPEC is the kind, then settings:
                               OSTs, and one client
 
 Single settings: vcpus, mem, disk (per disk; default the queue's
---disk-size), mdts, osts, mgs (1: a separate MGT, on an
-extra disk the job names as MGSDEV), fs2 (1: three more disks, one
-MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
-fs3ost_DEV), nics, slow, selinux, zfs, target, numa (NUMA nodes the
-vCPUs and memory are spread over), cgroup1 (1: boot with the memory
-controller on cgroup v1), rdma.  Cluster settings: mds, oss,
-clients (hosts of each), mdts and osts (disks per MDS or OSS host),
-vcpus, mem, disk (per node), mdt_fs, ost_fs, mgt_fs (ldiskfs, zfs or
-wbcfs: another backend for those targets), mgs (combined: MDT0 holds the MGT; disk: a
-disk of its own on the first MDS host, Autotest's combinedmdsmgs=false;
-oss: a disk of its own on the first OSS host; separate: a node of its own),
-failover (mds, oss or mds+oss: a partner for every host of each),
-mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
-deploy --mdt-placement`), servers (separate, or combined: the MDS and
-OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
-and one OSS, any mgs but oss, no failover), nics, slow,
-ipv6, selinux, ssk, krb5, zfs, rdma, target, variant, server_target
-(and _kernel, _variant), and mds_, oss_ and mgs_ with the same.
+--disk-size), mdts, osts, mgs (1: a separate MGT, on an extra disk the job
+names as MGSDEV), fs2 (1: three more disks, one MDT-slot and two OST-slot,
+the job names as fs2mds_DEV, fs2ost_DEV and fs3ost_DEV), nics, slow,
+selinux, zfs, target, numa (NUMA nodes the vCPUs and memory are spread
+over), cgroup1 (1: boot with the memory controller on cgroup v1), rdma.
+Cluster settings: mds, oss, clients (hosts of each), mdts and osts (disks
+per MDS or OSS host), vcpus, mem, disk (per node), mdt_fs, ost_fs, mgt_fs
+(ldiskfs, zfs or wbcfs: another backend for those targets), mgs (combined:
+MDT0 holds the MGT; disk: a disk of its own on the first MDS host,
+Autotest's combinedmdsmgs=false; oss: a disk of its own on the first OSS
+host; separate: a node of its own), failover (mds, oss or mds+oss: a partner
+for every host of each), mdt_placement (round-robin, Autotest's, or
+consecutive; see `cluster deploy --mdt-placement`), servers (separate, or
+combined: the MDS and OSS roles on one host, `<name>-srv`, with its mdts and
+osts; one MDS and one OSS, any mgs but oss, no failover), nics, slow, ipv6,
+selinux, ssk, krb5, zfs, rdma, target, variant, server_target (and _kernel,
+_variant), and mds_, oss_ and mgs_ with the same.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -68,24 +67,28 @@ FORCE_LARGE_NID=true and the MGS's IPv6 NID into local.sh.  eth0 has
 no IPv6 address, so LNet needs a NIC beside it.
 
 selinux=1 boots the clients on the target's `selinux` variant (SELinux
-enforcing, targeted policy) and leaves the servers on the base image,
-as Autotest's review-dne-selinux-ssk groups do; a single VM boots on it
-whole.  ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only:
-Lustre gives 0@lo no flavor).  target names the OS target of the
-shape's machines, in place of the queue's --target (and --kernel).
-variant names one of that target's image variants (mofed-24, for the OFA
-stack).  server_target, server_kernel and server_variant (cluster only)
-name another for the server nodes, as in Autotest's sessions with one
-distro on the clients and another on the servers, and mds_, oss_ and
-mgs_ with the same three words for the nodes of one role; all run the
-queue's Lustre tree.  server_variant=selinux is SELinux on the servers,
-and server_variant=base keeps them off the shape's variant.  krb5=1 (cluster only) runs
-`ltvm cluster krb5` on the cluster after its deploy: a KDC and keys for
-sanity-krb5 (`sanity-krb5@k` with `--shape k=cluster:krb5=1`).
+enforcing, targeted policy) and leaves the servers on the base image, as
+Autotest's review-dne-selinux-ssk groups do; a single VM boots on it whole.
+ssk=1 runs the shape's jobs with SHARED_KEY=true (cluster only: Lustre gives
+0@lo no flavor).  target names the OS target of the shape's machines, in
+place of the queue's --target (and --kernel). variant names one of that
+target's image variants (mofed-24, for the OFA stack).  server_target,
+server_kernel and server_variant (cluster only) name another for the server
+nodes, as in Autotest's sessions with one distro on the clients and another
+on the servers, and mds_, oss_ and mgs_ with the same three words for the
+nodes of one role; all run the queue's Lustre tree.  server_variant=selinux
+is SELinux on the servers, and server_variant=base keeps them off the
+shape's variant.  krb5=1 (cluster only) runs `ltvm cluster krb5` on the
+cluster after its deploy: a KDC and keys for sanity-krb5 (`sanity-krb5@k`
+with `--shape k=cluster:krb5=1`).
 
 An interop queue (`suite queue --server-tree`) gives every cluster
 shape an `interop` setting naming its server and client releases, which
 keys the timings apart from same-version runs; no SPEC sets it.
+
+run_from=mds1 (mdsN, ossN, or mgs with mgs=separate) runs the suites on
+that server, which mounts a client of its own beside the shape's, as
+Autotest's facet=mds1.
 
 mdt_fs=, ost_fs= and mgt_fs= (cluster only) put the MDTs, the OSTs or an
 MGT of its own on another backend than the queue's: `ost_fs=zfs` in an
@@ -173,6 +176,8 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "target": "",
     "variant": "",
     **dict.fromkeys(ROLE_BUILDS, ""),
+    # The server node the suites run on, "" for the first client.
+    "run_from": "",
     # An interop queue's server/client pair (--server-tree), set from
     # the queue's config, never by a SPEC: it keys the timings.
     "interop": "",
@@ -268,6 +273,7 @@ _LAYOUT = {
         "target",
         "variant",
         *ROLE_BUILDS,
+        "run_from",
         "interop",
         "ost_pi",
         "zfs",
@@ -730,6 +736,7 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
     named = {w.partition("=")[0] for w in rest.split(",")}
     _check_backends(spec, out, named)
     _fold_backends(cfg, out)
+    _check_run_from(spec, out)
     check_disk(spec, out["disk"])
     if out["mds"] < 1 or out["oss"] < 1 or out["clients"] < 1:
         raise ShapeError(f"shape {spec!r}: needs an MDS, an OSS, a client")
@@ -1001,6 +1008,55 @@ def store_key(fstype: str, shape_tag: str) -> str:
 
 def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     """`ltvm cluster create` node specs for cluster *name*."""
+    specs = _node_specs(name, shape)
+    if not shape.get("run_from"):
+        return specs
+    # The suites run on the first node with the client role.
+    out = []
+    for spec in specs:
+        roles, node, *disks = spec.split(":")
+        if node == run_node(name, shape):
+            roles += "+client"
+        out.append(":".join([roles, node, *disks]))
+    return out
+
+
+def run_node(name: str, shape: dict[str, Any]) -> str:
+    """The node of cluster *name* that the suites run on."""
+    role = shape.get("run_from") or "c1"
+    if role != "c1" and shape["servers"] == "combined":
+        role = "srv"
+    return f"{name}-{role}"
+
+
+def _check_run_from(spec: str, out: dict[str, Any]) -> None:
+    where = out["run_from"]
+    if not where:
+        return
+    combined = out["servers"] == "combined"
+    nodes = ["mds1"] if combined else []
+    if not combined:
+        nodes += [f"mds{i}" for i in range(1, out["mds"] + 1)]
+        nodes += [f"oss{i}" for i in range(1, out["oss"] + 1)]
+    if out["mgs"] == "separate":
+        nodes.append("mgs")
+    if where not in nodes:
+        raise ShapeError(
+            f"shape {spec!r}: run_from is one of its servers: "
+            f"{', '.join(nodes)}"
+        )
+    why = None
+    if out["ssk"] or out["krb5"]:
+        why = "its mount is over 0@lo, which has no security flavor"
+    elif out["interop"]:
+        why = "an interop queue's suites are the clients' tree's"
+    elif where[:3] in out["failover"].split("+"):
+        why = "a failover of that node would stop the suite"
+    if why:
+        raise ShapeError(f"shape {spec!r}: run_from={where}: {why}")
+
+
+def _node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     specs = []
     if shape["mgs"] == "separate":
         specs.append(f"mgs:{name}-mgs")
@@ -1333,6 +1389,8 @@ def describe(shape: dict[str, Any]) -> str:
         extra += ", o2ib on shmrdma"
     if shape.get("zfs"):
         extra += ", ZFS" if shape["zfs"] == 1 else ", ldiskfs"
+    if shape.get("run_from"):
+        extra += f", run from {shape['run_from']}"
     for role, what in (("mdt", "MDTs"), ("ost", "OSTs"), ("mgt", "MGT")):
         if shape.get(f"{role}_fs"):
             extra += f", {what} on {shape[f'{role}_fs']}"

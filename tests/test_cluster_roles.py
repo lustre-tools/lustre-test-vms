@@ -390,3 +390,55 @@ def test_a_missing_server_image_stops_the_queue_early(
         sq.check_variants(bad.cfg, [job])
     err = capsys.readouterr().err
     assert "ltvm build image rocky9 --kernel 5.14-rhel9.4" in err
+
+
+@pytest.mark.parametrize(
+    "spec,node,roles",
+    [
+        ("run_from=mds1", "v-mds1", "mgs+mds+client"),
+        ("mds=2,run_from=mds2", "v-mds2", "mds+client"),
+        ("oss=2,run_from=oss2", "v-oss2", "oss+client"),
+        ("mgs=separate,run_from=mgs", "v-mgs", "mgs+client"),
+        (
+            "servers=combined,clients=1,run_from=mds1",
+            "v-srv",
+            "mgs+mds+oss+client",
+        ),
+    ],
+)
+def test_suites_run_from_a_server(spec: str, node: str, roles: str) -> None:
+    ops = _ops(f"cluster:{spec}")
+    argv = ops.create_argv("v", "s")
+    assert any(a.split(":")[:2] == [roles, node] for a in argv)
+    cluster = _cluster(argv)
+    assert cluster.local_node().name == node
+    shape = ops.spec("s")
+    assert ss.tag(shape) != "cluster"
+    assert "run from" in ss.describe(shape)
+    # The shape's own clients are the remote ones.
+    text = vm_cluster.generate_local_sh(cluster)
+    remote = " ".join(f"v-c{i}" for i in range(1, shape["clients"] + 1))
+    assert f'RCLIENTS="{remote}"' in text
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "single:run_from=mds1",
+        "cluster:run_from=c1",
+        "cluster:run_from=mds2",
+        "cluster:run_from=mgs",
+        "cluster:servers=combined,run_from=oss1",
+        "cluster:run_from=mds1,ssk=1",
+        "cluster:run_from=mds1,failover=mds",
+    ],
+)
+def test_bad_run_from(spec: str) -> None:
+    with pytest.raises(ss.ShapeError):
+        ss.parse(spec, CFG)
+
+
+def test_no_run_from_in_an_interop_queue() -> None:
+    cfg = {**CFG, "interop": {"label": "s1-c2", "server_tree": "/s"}}
+    with pytest.raises(ss.ShapeError):
+        ss.parse("cluster:run_from=mds1", cfg)
