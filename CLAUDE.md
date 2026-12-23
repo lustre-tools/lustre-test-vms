@@ -1337,8 +1337,8 @@ its 8 GiB cap, not pooled admission's 4 GiB, so Sookie keeps 8, 4 and
 between hard and soft.  Under soft, or swap-out over `packing_swap_soft`
 MB/s or memory PSI some over `packing_psi`, `admitting()` is false and
 `Queue.gate` holds every create; creates are also spaced
-`packing_stagger` (5 s) apart, a fifth of that (`FORK_STAGGER`) after a
-fork, which does not boot, deploy or format.  Under hard (or PSI full over
+`packing_stagger` (5 s) apart, but not forks, which do not boot, deploy
+or format.  Under hard (or PSI full over
 `packing_psi_hard`) it pauses a build, else the queue job with the
 least work; a further pause needs another FALL_MB fall.  Under kill
 it kills the paused candidate with the least work, or the running one

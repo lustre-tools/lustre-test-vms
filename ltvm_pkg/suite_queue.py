@@ -166,10 +166,6 @@ WAIT_LABELS = {
 }
 
 
-# The share of packing_stagger that a fork holds the next machine for.
-FORK_STAGGER = 0.2
-
-
 def wait_label(reason: str) -> str:
     return WAIT_LABELS.get(reason, reason)
 
@@ -2300,7 +2296,7 @@ class Queue:
         further below its fair share of the host, and start creates
         packing_stagger seconds apart, so a batch of guests does not
         boot, deploy and format at once.  A fork (it has *budgets*) does
-        none of that and holds the next one for FORK_STAGGER of it."""
+        none of that, so it neither waits its turn nor takes one."""
         kind = self.kind_of(shape)
         self.disk_hold(vm, shape)
         w = self.watch
@@ -2314,7 +2310,9 @@ class Queue:
                         raise Retire(vm)
                     w.changed.wait(mem_watch.POLL_S)
         self.share_hold(vm, shape, budgets)
-        interval = w.packing.stagger * (FORK_STAGGER if budgets else 1)
+        if budgets:
+            return
+        interval = w.packing.stagger
         if self.fork_scheduling:
             self.stagger_scheduled_create(vm, interval)
             return

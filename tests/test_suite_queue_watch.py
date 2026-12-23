@@ -324,7 +324,7 @@ class TestGate:
         assert released[1] - released[0] >= 0.199
 
     @pytest.mark.parametrize("scheduled", [False, True])
-    def test_a_fork_holds_the_next_machine_for_less(
+    def test_a_fork_is_not_staggered(
         self, tmp_path: Path, scheduled: bool
     ) -> None:
         packing = mem_packing.Packing(
@@ -332,11 +332,29 @@ class TestGate:
         )
         q = _watched(tmp_path, [], WatchOps({}), packing=packing)
         q.fork_scheduling = scheduled
-        for budgets, gap in ((None, 100.0), ([512], 20.0)):
-            q.next_create = 0.0
-            t = sq.now()
-            q.gate("tt-1", "single", budgets)
-            assert q.next_create - t == pytest.approx(gap, abs=5)
+        t = sq.now()
+        q.gate("tt-1", "single")
+        assert q.next_create - t == pytest.approx(100, abs=5)
+        turn = q.next_create
+        q.gate("tt-2", "single", [512])
+        assert sq.now() - t < 5
+        assert q.next_create == turn
+
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_a_fork_waits_while_the_host_is_short(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        scheduled: bool,
+    ) -> None:
+        q = _watched(tmp_path, [], WatchOps({}))
+        q.fork_scheduling = scheduled
+        assert q.watch is not None
+        answers = iter([False, False, True])
+        monkeypatch.setattr(q.watch, "admitting", lambda: next(answers))
+        monkeypatch.setattr(sq.mem_watch, "POLL_S", 0.01)
+        q.gate("tt-1", "single", [512])
+        assert next(answers, None) is None
 
     def test_a_build_killed_in_setup_is_not_a_failure(
         self, tmp_path: Path
