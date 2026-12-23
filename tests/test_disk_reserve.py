@@ -48,7 +48,9 @@ from pathlib import Path
 from ltvm_pkg import disk_floor as qd
 d, root, data = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 st = lambda p: SimpleNamespace(f_bavail=22 * qd.GIB // 4096, f_frsize=4096)
-short = qd.create_shortfall(15 * qd.GIB, d, root, data, st, nodes=["c1"])
+short = qd.create_shortfall(
+    15 * qd.GIB, d, root, data, st, nodes=["c1"], root_dir=d
+)
 print("ok" if short is None else short, flush=True)
 sys.stdin.read()
 """
@@ -135,7 +137,13 @@ class TestTwoAdmitters:
         try:
             assert child.stdout.readline().strip() == "ok"
             short = qd.create_shortfall(
-                15 * G, tmp_path, root, data, st, nodes=["c2"]
+                15 * G,
+                tmp_path,
+                root,
+                data,
+                st,
+                nodes=["c2"],
+                root_dir=tmp_path,
             )
             assert short is not None
             assert "running machines' growth 4.5G" in short
