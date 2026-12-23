@@ -309,11 +309,22 @@ def file_id(path: Path) -> list[Any]:
 def staging_id(staging: Path) -> str:
     """Identify the staged build that the normal deploy will stream."""
     digest = hashlib.sha256()
-    for path in sorted(staging.rglob("*")):
-        if path.is_symlink():
-            mark: Any = os.readlink(path)
-        elif path.is_file():
-            st = path.stat()
+    marks: list[tuple[list[str], Any]] = []
+    dirs = [""]
+    while dirs:
+        below = dirs.pop()
+        with os.scandir(f"{staging}/{below}") as entries:
+            for entry in entries:
+                rel = below + entry.name
+                if entry.is_symlink():
+                    marks.append((rel.split("/"), os.readlink(entry.path)))
+                elif entry.is_dir():
+                    dirs.append(rel + "/")
+                elif entry.is_file():
+                    marks.append((rel.split("/"), entry.stat()))
+    for parts, mark in sorted(marks, key=lambda m: m[0]):
+        if isinstance(mark, os.stat_result):
+            st = mark
             mark = [
                 st.st_dev,
                 st.st_ino,
@@ -322,11 +333,7 @@ def staging_id(staging: Path) -> str:
                 st.st_mtime_ns,
                 st.st_ctime_ns,
             ]
-        else:
-            continue
-        digest.update(
-            json.dumps([str(path.relative_to(staging)), mark]).encode()
-        )
+        digest.update(json.dumps(["/".join(parts), mark]).encode())
     return digest.hexdigest()
 
 

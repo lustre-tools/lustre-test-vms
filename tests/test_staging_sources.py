@@ -624,3 +624,51 @@ class TestClusterFastPathRefreshes:
         with patch("ltvm_pkg.cli.deploy._refresh_staged_sources") as refresh:
             vm_cluster._refresh_fresh_staging(staging, tree)
         refresh.assert_not_called()
+
+
+class TestReusedAnswers:
+    """Unchanged files are not read again; a changed one always is."""
+
+    def _reads(self, monkeypatch) -> list[Path]:
+        reads: list[Path] = []
+        for name in ("_same_content", "_is_built"):
+            real = getattr(ss, name)
+
+            def counted(*paths: Path, real=real) -> bool:
+                reads.extend(paths)
+                return real(*paths)
+
+            monkeypatch.setattr(ss, name, counted)
+        return reads
+
+    def test_only_a_changed_file_is_read_again(self, tmp_path, monkeypatch):
+        tree, staging = _tree_and_staging(tmp_path)
+        monkeypatch.setattr(ss, "_SETTLED_NS", 0)
+        ss.refresh(staging, tree)
+        monkeypatch.setattr(ss, "_answers", {})
+        time.sleep(0.05)
+        reads = self._reads(monkeypatch)
+        assert ss.stale_sources(staging, tree) == []
+        assert reads
+        reads.clear()
+        assert ss.stale_sources(staging, tree) == []
+        assert reads == []
+
+        src = tree / "lustre/tests/sanity-quota.sh"
+        st = src.stat()
+        text = src.read_text()
+        src.write_text(text.swapcase())
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert src.stat().st_size == st.st_size
+        assert [s for s, _, _ in ss.stale_sources(staging, tree)] == [src]
+        assert set(reads) == {src, staging / _TESTS / "sanity-quota.sh"}
+
+    def test_a_recent_change_is_not_remembered(self, tmp_path, monkeypatch):
+        tree, staging = _tree_and_staging(tmp_path)
+        ss.refresh(staging, tree)
+        reads = self._reads(monkeypatch)
+        ss.stale_sources(staging, tree)
+        first = list(reads)
+        reads.clear()
+        ss.stale_sources(staging, tree)
+        assert first and reads == first

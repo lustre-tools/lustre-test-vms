@@ -28,9 +28,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 MANIFEST_NAME = ".ltvm-staging-sources.json"
 _MANIFEST_VERSION = 1
@@ -64,6 +68,10 @@ _TMP_PREFIX = ".ltvm-refresh-"
 
 # Where `make install` puts lustre/tests, for either libdir.
 _STAGED_TEST_DIRS = ("usr/lib64/lustre/tests", "usr/lib/lustre/tests")
+
+# What _reuse remembers: the stats an answer was for, and the answer.
+_answers: dict[tuple[str, ...], tuple[tuple[Any, ...], bool]] = {}
+_SETTLED_NS = 2_000_000_000
 
 
 def _same_content(a: Path, b: Path) -> bool:
@@ -235,6 +243,40 @@ def read_manifest(staging: Path) -> dict[str, str] | None:
     return {str(k): str(v) for k, v in files.items()}
 
 
+def _regular(path: str) -> os.stat_result | None:
+    """The stat of a regular file that is no symlink, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _reuse(
+    files: dict[str, os.stat_result], check: Callable[..., bool]
+) -> bool:
+    """*check* of the content of *files*, or its last answer while none
+    of their stats has changed.
+
+    The change time is in the stat, so a copy that keeps the mtime counts
+    as a change.  A file that changed in the last 2 s can change again
+    under the same timestamp, so an answer about it is not kept.
+    """
+    began = time.time_ns()
+    paths = tuple(files)
+    mark = tuple(
+        (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        for st in files.values()
+    )
+    last = _answers.get(paths)
+    if last and last[0] == mark:
+        return last[1]
+    answer = check(*map(Path, paths))
+    if all(st.st_ctime_ns < began - _SETTLED_NS for st in files.values()):
+        _answers[paths] = (mark, answer)
+    return answer
+
+
 def _test_dir_pairs(staging: Path, tree: Path) -> dict[str, str]:
     """lustre/tests files paired by path, for staging with no manifest.
 
@@ -243,34 +285,24 @@ def _test_dir_pairs(staging: Path, tree: Path) -> dict[str, str]:
     mostly land.
     """
     pairs: dict[str, str] = {}
-    src_root = tree / "lustre" / "tests"
     sources = _source_files(tree)
     for rel_dir in _STAGED_TEST_DIRS:
-        staged_root = staging / rel_dir
-        if not staged_root.is_dir():
-            continue
-        for dirpath, _dirnames, filenames in os.walk(staged_root):
-            d = Path(dirpath)
+        root = f"{staging}/{rel_dir}"
+        for dirpath, _dirnames, filenames in os.walk(root):
+            below = dirpath[len(root) :]
             for name in filenames:
-                staged = d / name
-                rel = staged.relative_to(staged_root)
-                src = src_root / rel
-                if (
-                    staged.is_symlink()
-                    or src.is_symlink()
-                    or not src.is_file()
-                    or _is_built(staged)
-                    or _is_built(src)
-                ):
+                rel_src = f"lustre/tests{below}/{name}"
+                if sources is not None and rel_src not in sources:
                     continue
-                if (
-                    sources is not None
-                    and str(src.relative_to(tree)) not in sources
+                staged, src = f"{dirpath}/{name}", f"{tree}/{rel_src}"
+                files = {}
+                for path in (staged, src):
+                    if st := _regular(path):
+                        files[path] = st
+                if len(files) == 2 and not any(
+                    _reuse({path: st}, _is_built) for path, st in files.items()
                 ):
-                    continue
-                pairs[str(staged.relative_to(staging))] = str(
-                    src.relative_to(tree)
-                )
+                    pairs[f"{rel_dir}{below}/{name}"] = rel_src
     return pairs
 
 
@@ -428,14 +460,12 @@ def stale_sources(staging: Path, tree: Path) -> list[tuple[Path, Path, str]]:
     be a generated file that `make clean` removed."""
     stale = []
     for rel_staged, rel_src in sorted(source_pairs(staging, tree).items()):
-        staged = staging / rel_staged
-        src = tree / rel_src
-        if not staged.is_file() or staged.is_symlink():
+        staged, src = f"{staging}/{rel_staged}", f"{tree}/{rel_src}"
+        staged_st, src_st = _regular(staged), _regular(src)
+        if staged_st is None or src_st is None:
             continue
-        if not src.is_file() or src.is_symlink():
-            continue
-        if not _same_content(staged, src):
-            stale.append((src, staged, rel_src))
+        if not _reuse({staged: staged_st, src: src_st}, _same_content):
+            stale.append((Path(src), Path(staged), rel_src))
     return stale
 
 

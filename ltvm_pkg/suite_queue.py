@@ -160,6 +160,7 @@ WAIT_LABELS = {
     "stagger": "create stagger",
     "cluster_lock": "another cluster's create",
     "launch_lock": "another machine's start",
+    "inputs": "the template check",
     "create": "making the VM",
     "unknown": "not broken down",
 }
@@ -2128,7 +2129,8 @@ class Queue:
                 self.release_fork(digest)
                 self.not_made(rec)
                 return False
-            fresh_key = self._template_inputs(job)
+            with self.held(vm, "inputs"):
+                fresh_key = self._template_inputs(job)
             if suite_fork.stale(fresh_key):
                 raise RuntimeError(suite_fork.STALE)
             if fresh_key != template.key:

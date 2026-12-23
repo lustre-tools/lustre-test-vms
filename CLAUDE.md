@@ -1432,7 +1432,9 @@ the time left).  With no DIR it lists every queue in the registry.
 `since`, `held_s`): `disk`, `memory` (the watcher, or create's own
 memory check), `cpu`, `share` (fair share), `stagger`, `cluster_lock`
 (another ordinary cluster's create), or `create` (making the VM).  A
-fork's `waits` also has `launch_lock` (another machine's check), and
+fork's `waits` also has `inputs` (whether its template still matches
+the tree, image and host; forks that ask together share one check, which
+begins after they ask) and `launch_lock` (another machine's check), and
 its `fork_startup_s` leaves all of its waits out; `fork_stages` splits
 that time.  The queue's
 gates set `waiting` in the machine's record (`Queue.held`) and add the

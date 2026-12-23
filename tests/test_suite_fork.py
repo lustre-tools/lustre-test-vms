@@ -465,6 +465,9 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     kernel = tree / "kernel"
     image.touch()
     kernel.touch()
+    suite_fork.staging_path(
+        tree, suite_fork.DEFAULT_TARGET, arch="x86_64", kernel="real"
+    ).mkdir(parents=True)
     monkeypatch.setattr(
         suite_fork,
         "resolve_os_artifacts",
@@ -1664,9 +1667,14 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
     q.fork_ready["shared"] = digest
     q.templates[digest] = template
     q.fork_leases[digest] = contextlib.nullcontext()
-    monkeypatch.setattr(q, "_template_inputs", lambda job: {})
+    held, waiting = [], []
+
+    def inputs(job):
+        waiting.append(q.live_record("tt-cl1")["waiting"]["reason"])
+        return {}
+
+    monkeypatch.setattr(q, "_template_inputs", inputs)
     monkeypatch.setattr(suite_fork, "layout", lambda spec: None)
-    held = []
 
     def launch(self, name, owner, wait, *, layout, waits, stages):
         held.append(q.cluster_create.locked())
@@ -1687,7 +1695,8 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
         assert held == [True]
     rec = q.live_record("tt-cl1")
     assert rec is not None and rec["up"]
-    assert rec["waits"] == {"launch_lock": 40.0}
+    assert waiting == ["inputs"]
+    assert rec["waits"] == {"inputs": 0.0, "launch_lock": 40.0}
     assert rec["fork_startup_s"] == 6.0
     assert rec["fork_stages"] == {"load": 0.5}
 

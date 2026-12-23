@@ -8,6 +8,9 @@ import mmap
 import re
 import subprocess
 import tempfile
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -238,6 +241,43 @@ def stale(key: dict[str, Any]) -> bool:
     return bool(key.get("staging")) and key["staging"][1] is None
 
 
+class _Shared:
+    """One staging check for all the forks waiting for one.
+
+    A check serves only those who asked before it began, so each caller
+    sees every edit made before it asked.  One runs at a time: threads
+    that walk the tree together take turns at the GIL for each file, and
+    eight of them took 50 times as long as one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._turn = threading.Lock()
+        self._next: dict[Any, Future[list[Any]]] = {}
+
+    def get(self, key: Any, check: Callable[[], list[Any]]) -> list[Any]:
+        with self._lock:
+            answer = self._next.get(key)
+            first = answer is None
+            if answer is None:
+                answer = self._next[key] = Future()
+        if first:
+            try:
+                with self._turn:
+                    with self._lock:
+                        del self._next[key]
+                    answer.set_result(check())
+            except BaseException as e:
+                with self._lock:
+                    if self._next.get(key) is answer:
+                        del self._next[key]
+                answer.set_exception(e)
+        return answer.result()
+
+
+_checks = _Shared()
+
+
 def _staging(
     tree: Path, target: str, arts: OSArtifacts, variant: str, zfs: bool
 ) -> list[Any]:
@@ -359,7 +399,10 @@ def inputs(
         which = (tree, target, str(arts.kernel), variant, zfs)
         checked = {} if checked is None else checked
         if which not in checked:
-            checked[which] = _staging(Path(tree), target, arts, variant, zfs)
+            checked[which] = _checks.get(
+                which,
+                lambda: _staging(Path(tree), target, arts, variant, zfs),
+            )
         staging = checked[which]
     for flag in ("--wait", "--disk-floor"):
         if flag in create:

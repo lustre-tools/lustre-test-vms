@@ -7,8 +7,12 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -165,6 +169,58 @@ def test_one_plan_checks_a_tree_once(
     assert len(checks) == 1
     assert fork.missing() == []
     assert len(checks) == 2
+
+
+@pytest.mark.parametrize("what", EDITS)
+def test_forks_share_a_check_that_began_after_they_asked(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """An edit during a check is seen by all who ask after the edit."""
+    real = suite_fork._staging
+    looked, edited = threading.Event(), threading.Event()
+    checks = []
+
+    def staging(*args: Any) -> list[Any]:
+        checks.append(args)
+        answer = real(*args)
+        if len(checks) == 1:
+            looked.set()
+            assert edited.wait(20)
+        return answer
+
+    get, asked = suite_fork._checks.get, threading.Semaphore(0)
+
+    def ask(*args: Any) -> list[Any]:
+        asked.release()
+        return get(*args)
+
+    monkeypatch.setattr(suite_fork._checks, "get", ask)
+    monkeypatch.setattr(suite_fork, "_staging", staging)
+    with ThreadPoolExecutor(8) as pool:
+        first = pool.submit(fork.key)
+        assert looked.wait(20)
+        _edit(fork, what)
+        later = [pool.submit(fork.key) for _ in range(7)]
+        for _ in range(8):
+            assert asked.acquire(timeout=20)
+        time.sleep(0.2)
+        assert len(checks) == 1
+        edited.set()
+        assert not suite_fork.stale(first.result(20))
+        assert all(suite_fork.stale(f.result(20)) for f in later)
+    assert len(checks) == 2
+
+
+def test_a_failed_check_fails_its_callers_only() -> None:
+    shared = suite_fork._Shared()
+
+    def fail() -> list[Any]:
+        raise RuntimeError("no tree")
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="no tree"):
+            shared.get("tree", fail)
+    assert shared.get("tree", lambda: [1]) == [1]
 
 
 def test_image_lustre_has_no_staging_to_check(
@@ -402,3 +458,24 @@ def test_the_real_host_gives_one_answer() -> None:
     vm_fork.code_id.cache_clear()
     assert vm_fork.host_inputs() == first == json.loads(json.dumps(first))
     assert first["code"][1]
+
+
+def test_the_staging_identity_covers_every_entry(tmp_path: Path) -> None:
+    def ident() -> str:
+        return vm_fork.staging_id(tmp_path)
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    seen = [ident()]
+    for change in (
+        lambda: (tmp_path / "a" / "b" / "f").write_text("1"),
+        lambda: (tmp_path / "a" / "b" / "f").chmod(0o700),
+        lambda: (tmp_path / "a" / "b" / "f").rename(tmp_path / "a" / "f"),
+        lambda: (tmp_path / "link").symlink_to("a"),
+        lambda: (tmp_path / "link").unlink(),
+        lambda: (tmp_path / "link").symlink_to("a/b"),
+        lambda: (tmp_path / "a" / "f").unlink(),
+    ):
+        change()
+        assert ident() == ident()
+        assert ident() not in seen[-1:]
+        seen.append(ident())
