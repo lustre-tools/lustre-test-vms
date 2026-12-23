@@ -2093,6 +2093,7 @@ class TestRequirements:
         (tmp_path / "build-tree" / ".config").write_text("#\nCONFIG_SMC=m\n")
         t = sr.Target("rocky10", image=tmp_path / NEW_IMG, kernel_dir=tmp_path)
         assert all(r.ok for r in sr.target_checks(t))
+        assert not any("predates" in r.detail for r in sr.target_checks(t))
         (tmp_path / "build-tree" / ".config").write_text(
             "# CONFIG_SMC is not set\n"
         )
@@ -2117,7 +2118,7 @@ class TestRequirements:
         why = sr.refusal({sr.SHMRDMA, sr.SHMRDMA_NIC}, t, arch="x86_64")
         assert why and "binds --nic shmrdma devices" in why
         tags = [r for r in sr.target_checks(t) if "--nic shmrdma" in r.name]
-        assert tags and not tags[0].ok
+        assert tags and not tags[0].ok and "predates" in tags[0].detail
         t.has_kmod = True
         assert not [r for r in sr.target_checks(t) if "--nic shmrdma" in r.name]
 

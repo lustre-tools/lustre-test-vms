@@ -573,12 +573,15 @@ def target_checks(t: Target) -> list[Req]:
     # a VM's own record means it was created already: one that
     # booted on such an image is warned about after it starts
     if has_kmod and t.has_kmod is None:
+        old = shmrdma.image_has_nic_tags(t.image) is False
         reqs.append(
             Req(
                 f"{t.name} image binds --nic shmrdma devices",
                 frozenset({SHMRDMA_NIC}),
-                shmrdma.image_has_nic_tags(t.image) is not False,
-                f"{t.image}: its guest module predates them",
+                not old,
+                f"{t.image}: its guest module predates them"
+                if old
+                else str(t.image),
                 fix=lambda: _build_image(t, force=True),
                 how=f"ltvm build image {t.name}{k} --lustre-tree "
                 f"<tree> --force",
