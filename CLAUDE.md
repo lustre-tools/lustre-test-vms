@@ -2684,7 +2684,11 @@ clientcount, remote_client, memory, nics, devices, mgs and the target
 sizes under `requires:` all place the subtest.  A header whose `fstype`
 (or `mds1_fstype`, `ost1_fstype`) allows only ZFS puts the subtest of an
 ldiskfs queue on a copy of its shape with `zfs=1`, and so does `zfs` in
-SUBTEST_NEEDS.  That machine is deployed with `--zfs` and is never a
+SUBTEST_NEEDS.  `nettype: [o2ib]`, or `rdma` in SUBTEST_NEEDS, puts one on
+a copy with `rdma=1`: `--shmrdma` machines, whose deploy writes
+NETTYPE=o2ib to local.sh, where the host can make them
+(`suite_queue.rdma_shape_problem`; the queue names the subtests where it
+cannot).  A ZFS machine is deployed with `--zfs` and is never a
 fork.  It takes a Lustre build that has ZFS already
 (`suite_queue.zfs_shape_problem`), since a deploy would otherwise
 rebuild the tree in the middle of the queue.  Without one, and for a
@@ -3064,7 +3068,7 @@ NAME=SPEC` defines or redefines one (`cluster:clients=3,mds=2`,
 `cluster:servers=combined,clients=1`,
 `single:mgs=1,mdts=4`, `single:fs2=1`, `single:disk=3G`,
 `single:numa=2`, `single:cgroup1=1` (the memory controller on cgroup v1),
-`cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`,
+`cluster:ipv6=1`, `cluster:ssk=1`, and `nics=2`, `slow=1`, `rdma=1`,
 `selinux=1` and `target=rocky8` on either); `SUITE@NAME` puts a suite
 on it, `--default-shape` the suites given none.  A single VM's `disk` is its
 disk size, in place of the queue's `--disk-size`.  A single VM's `mgs=1` is one more MDT-slot disk that the

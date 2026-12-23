@@ -24,6 +24,7 @@ SPEC is the kind, then settings:
     cluster:slow=1            SLOW=yes
     cluster:ipv6=1            LNet on IPv6 NIDs
     single:numa=2             2 NUMA nodes
+    cluster:rdma=1            LNet on o2ib, over a shmrdma device
     single:zfs=1              ZFS targets, in a queue without --zfs
     cluster:selinux=1,ssk=1   SELinux-enforcing clients, SHARED_KEY=true
     cluster:servers=combined,clients=1
@@ -36,7 +37,7 @@ extra disk the job names as MGSDEV), fs2 (1: three more disks, one
 MDT-slot and two OST-slot, the job names as fs2mds_DEV, fs2ost_DEV and
 fs3ost_DEV), nics, slow, selinux, zfs, target, numa (NUMA nodes the
 vCPUs and memory are spread over), cgroup1 (1: boot with the memory
-controller on cgroup v1).  Cluster settings: mds, oss,
+controller on cgroup v1), rdma.  Cluster settings: mds, oss,
 clients (hosts of each), mdts and osts (disks per MDS or OSS host),
 vcpus, mem, disk (per node), mgs (combined: on the first MDS host; oss:
 on the first OSS host, with its own disk; separate: a node of its own),
@@ -45,7 +46,7 @@ mdt_placement (round-robin, Autotest's, or consecutive; see `cluster
 deploy --mdt-placement`), servers (separate, or combined: the MDS and
 OSS roles on one host, `<name>-srv`, with its mdts and osts; one MDS
 and one OSS, the MGS combined or separate, no failover), nics, slow,
-ipv6, selinux, ssk, zfs, target.
+ipv6, selinux, ssk, zfs, rdma, target.
 
 nics is how many interfaces LNet runs on.  Above 1, each node gets that
 many NICs besides eth0, all on tcp0 (`--nic tcp:net=tcp0`), and eth0
@@ -53,7 +54,9 @@ carries only ssh: an extra NIC takes LNet off eth0.  slow=1 runs the
 shape's jobs with SLOW=yes, for subtests a suite leaves out without it;
 `suite queue --slow` sets it on every shape.
 
-A single VM with numa or cgroup1 is an ordinary VM, never a fork.
+rdma=1 creates the machines with `--shmrdma`, and deploying Lustre there
+writes NETTYPE=o2ib to local.sh.  A single VM with it, numa or cgroup1
+is an ordinary VM, never a fork.
 
 ipv6=1 (clusters only) puts the NIDs on IPv6, as Autotest's
 review-dne-ipv6 does: each node gets the tcp NICs of nics=N, at least
@@ -145,6 +148,8 @@ CLUSTER_DEFAULT: dict[str, Any] = {
     "ost_pi": "",
     # ZFS targets in a queue whose other machines have ldiskfs (on_zfs).
     "zfs": 0,
+    # LNet on o2ib over a shmrdma device.
+    "rdma": 0,
 }
 # The smallest cluster: one server with every target, and one client.
 REMOTE_SPEC = "cluster:servers=combined,clients=1"
@@ -200,6 +205,7 @@ _LAYOUT = {
         "zfs",
         "numa",
         "cgroup1",
+        "rdma",
     ),
     CLUSTER: (
         "mds",
@@ -220,6 +226,7 @@ _LAYOUT = {
         "interop",
         "ost_pi",
         "zfs",
+        "rdma",
     ),
 }
 _INT = {
@@ -239,6 +246,7 @@ _INT = {
     "zfs",
     "numa",
     "cgroup1",
+    "rdma",
 }
 # Settings that are 0 or 1.
 _FLAG = {
@@ -249,6 +257,7 @@ _FLAG = {
     "ssk",
     "zfs",
     "cgroup1",
+    "rdma",
 }
 _KEYS = {
     SINGLE: {
@@ -267,6 +276,7 @@ _KEYS = {
         "zfs",
         "numa",
         "cgroup1",
+        "rdma",
     },
     CLUSTER: set(CLUSTER_DEFAULT) - {"interop"},
 }
@@ -278,10 +288,12 @@ _TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SUITE_OSTS: dict[str, int] = {"sanity-ec": 8}
 REMOTE = "remote"
 ZFS = "zfs"
+RDMA = "rdma"
 # Needs written as one word: the setting each gives a shape.
 _WORD_NEEDS = {
     "mgs": ("mgs", "separate"),
     "cgroup1": ("cgroup1", "1"),
+    RDMA: (RDMA, "1"),
 }
 # MDT1 on a host apart from MDT0, as in Autotest's DNE groups.
 MDS2 = "cluster:mds=2,clients=1"
@@ -291,7 +303,8 @@ MDS2 = "cluster:mds=2,clients=1"
 # settings, MDTs and OSTs per host among them, come from the single VM;
 # remote, alone or with bounds, is a combined server and one client; zfs is
 # ZFS targets, where the Lustre build has them; mgs a separate MGT;
-# cgroup1 the memory controller on cgroup v1.  The entries are subtests
+# cgroup1 the memory controller on cgroup v1; rdma an o2ib network on
+# shmrdma, where the host has it.  The entries are subtests
 # Autotest's review groups run (4 MDTs on 2 MDS hosts and 8 OSTs in the
 # DNE groups, 1 MDT in review-ldiskfs) that skip on the single VM.  One
 # that needs a bigger disk gets 5G, so each group shares a VM.  A
@@ -339,6 +352,12 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
     "mds-survey": {"2": "mdts<=1"},
     "sanity-hsm": {"19a": "osts>=6", "19b": "osts>=6"},
     "sanity-lfsck": {"34a": ZFS},
+    "sanity-lnet": {
+        "180": f"{REMOTE},{RDMA}",
+        "313": f"{REMOTE},{RDMA}",
+        "314": f"{REMOTE},{RDMA}",
+        "315": f"{REMOTE},{RDMA}",
+    },
     "sanity-flr": {"50e": "osts>=8"},
     "sanity-pfl": {"13": "osts>=8"},
     "sanity-quota": {"96": "disk>=5G"},
@@ -429,6 +448,7 @@ def single_default(cfg: dict[str, Any]) -> dict[str, Any]:
         "zfs": 0,
         "numa": 1,
         "cgroup1": 0,
+        "rdma": 0,
         "disk": str(cfg["disk_size"]).strip().upper()
         if cfg.get("disk_size")
         else "",
@@ -510,6 +530,8 @@ def parse(spec: str, cfg: dict[str, Any]) -> dict[str, Any]:
             )
         if out["zfs"]:
             raise ShapeError(f"shape {spec!r}: ost_pi needs ldiskfs targets")
+    if out["rdma"] and (out["nics"] > 1 or out.get("ipv6")):
+        raise ShapeError(f"shape {spec!r}: rdma excludes nics and ipv6")
     if kind == SINGLE and out["zfs"] and "mem=" not in rest:
         set_zfs(out)
     if out["target"] and not _TARGET_RE.match(str(out["target"])):
@@ -647,7 +669,7 @@ def parse_need(text: str) -> list[tuple[str, str, str]]:
             raise ShapeError(
                 f"need {item!r}: want mem>=MIB, mdts>=N, osts>=N, numa>=N, "
                 f"disk>=SIZE (or <= for any of them), remote, zfs, mgs, "
-                f"cgroup1 or a cluster SPEC"
+                f"cgroup1, rdma or a cluster SPEC"
             )
         out.append((m.group(1), m.group(2), m.group(3)))
     return out
@@ -747,6 +769,7 @@ def fit_need(
             "target",
             "disk",
             ZFS,
+            RDMA,
         ):
             if k not in named and (k != "disk" or want.get("disk")):
                 cluster[k] = want.get(k, 0)
@@ -891,13 +914,15 @@ CGROUP1_KERNEL_ARGS = (
 
 
 def device_args(shape: dict[str, Any]) -> list[str]:
-    """Create options for the NUMA nodes and boot arguments of a
-    machine of *shape*."""
+    """Create options for the NUMA nodes, boot arguments and RDMA device
+    of a machine of *shape*."""
     out: list[str] = []
     if int(shape.get("numa") or 1) > 1:
         out.append(f"--numa-nodes={shape['numa']}")
     if shape.get("cgroup1"):
         out.append(f"--kernel-args={CGROUP1_KERNEL_ARGS}")
+    if shape.get(RDMA):
+        out.append("--shmrdma")
     return out
 
 
@@ -1008,6 +1033,8 @@ def describe(shape: dict[str, Any]) -> str:
         extra += f", {shape['numa']} NUMA nodes"
     if shape.get("cgroup1"):
         extra += ", cgroup v1"
+    if shape.get(RDMA):
+        extra += ", o2ib on shmrdma"
     if shape.get("target"):
         extra += f", {shape['target']}"
     if shape.get("interop"):

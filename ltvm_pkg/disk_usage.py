@@ -29,6 +29,8 @@ def queue_memory(
     if (
         not 1536 <= memory / nodes <= 2560
         or suite_shape.on_zfs(cfg, spec)
+        # The RAM is a shared memfd.
+        or spec.get("rdma")
         or cfg.get("no_ksm")
         or cfg.get("cluster_create_opts" if cluster else "create_opts")
         or suite_shape.uses_snapshots(cfg, spec)
@@ -99,7 +101,7 @@ def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
     """Use the actual shape settings so two queue defaults do not mix."""
     shape = {k: v for k, v in spec.items() if k != "lustre_tree"}
     # Left out when unset: profiles recorded before a setting have none.
-    for key, unset in (("zfs", 0), ("numa", 1), ("cgroup1", 0)):
+    for key, unset in (("zfs", 0), ("numa", 1), ("cgroup1", 0), ("rdma", 0)):
         if shape.get(key, unset) == unset:
             shape.pop(key, None)
     if suite_shape.uses_snapshots(cfg, spec):

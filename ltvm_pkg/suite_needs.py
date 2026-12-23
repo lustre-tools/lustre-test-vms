@@ -33,6 +33,7 @@ _SETTING_HEADERS = {
     "nics": "nics",
     "mgs": "mgs",
     "ost_pi": "devices",
+    shape.RDMA: "nettype",
 }
 _FSTYPES = ("fstype", "mds1_fstype", "ost1_fstype")
 # What Lustre calls the PI devices, and what it called them before
@@ -46,6 +47,7 @@ _PLACEMENT_FIELDS = {
     "nics",
     "devices",
     "mgs",
+    "nettype",
     *_FSTYPES,
 }
 
@@ -95,11 +97,17 @@ class Needs:
     sizes: dict[str, int] = field(default_factory=dict)
     mgs: str = ""
     fstype: list[str] = field(default_factory=list)
+    nettype: list[str] = field(default_factory=list)
     fills: list[str] = field(default_factory=list)
     slow: bool = False
     # The header's approximate run time, 0 when it gives none.
     duration: float = 0.0
     fields: frozenset[str] = frozenset()
+
+    @property
+    def wants_rdma(self) -> bool:
+        """Does it need o2ib, where the queue's machines have tcp?"""
+        return "o2ib" in self.nettype and "tcp" not in self.nettype
 
     @property
     def vm_memory(self) -> int:
@@ -152,6 +160,7 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
         },
         devices=_list("devices", req.get("devices", [])),
         fstype=_fstypes(req),
+        nettype=_list("nettype", req.get("nettype", [])),
         slow=own.get("slow", defaults.get("slow")) in ("true", "yes"),
         fills=_list("fills", own.get("fills", defaults.get("fills", []))),
         fields=frozenset(_PLACEMENT_FIELDS.intersection(req)),
@@ -266,6 +275,14 @@ def wants_zfs(suite: str, test: str, needs: Needs | None) -> bool:
     return any(key == shape.ZFS for key, _, _ in shape.parse_need(need))
 
 
+def wants_rdma(suite: str, test: str, needs: Needs | None) -> bool:
+    """Does the subtest run only on an o2ib network?"""
+    if needs and "nettype" in needs.fields:
+        return needs.wants_rdma
+    need = shape.SUBTEST_NEEDS.get(suite, {}).get(test, "")
+    return any(key == shape.RDMA for key, _, _ in shape.parse_need(need))
+
+
 def _disk_fields(needs: Needs) -> tuple[str, ...]:
     """The stated fields that jointly replace a uniform disk bound."""
     if "target_size" in needs.fields:
@@ -323,6 +340,8 @@ def _bound_difference(
         return None
     if key == shape.ZFS:
         differs = needs.fstype != ["zfs"]
+    elif key == shape.RDMA:
+        differs = not needs.wants_rdma
     elif key == "disk":
         differs = op != ">=" or max(needs.sizes.values()) != shape._disk_bytes(
             value
@@ -470,6 +489,7 @@ def fit(
             "target",
             "ost_pi",
             shape.ZFS,
+            shape.RDMA,
         ):
             want[key] = base.get(key, 0)
         if base["disk"]:
@@ -512,6 +532,8 @@ def fit(
         and not shape.on_zfs(cfg, want)
     ):
         shape.set_zfs(want)
+    if needs.wants_rdma:
+        want[shape.RDMA] = 1
     if suite_memory:
         want["mem"] = max(want["mem"], suite_memory)
     if needs.memory:

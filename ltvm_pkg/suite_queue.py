@@ -4258,7 +4258,10 @@ class Queue:
             nodes,
             math.ceil(mem / nodes),
             vcpus,
-            forked or source or unmerged(self.cfg, kind),
+            forked
+            or source
+            or bool(spec.get("rdma"))
+            or unmerged(self.cfg, kind),
             machine,
             forecast,
             pool_unmerged=pooled_working_set,
@@ -7221,6 +7224,30 @@ def zfs_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
     return None
 
 
+def rdma_shape_problem(cfg: dict[str, Any]) -> str | None:
+    """Why this queue cannot give a machine a shmrdma device."""
+    from . import shmrdma, shmrdma_req
+    from .vm_state import DEFAULT_TARGET
+
+    if cfg.get("interop"):
+        return "an interop queue runs on tcp"
+    target = shmrdma_req.resolve_target(
+        cfg.get("target") or DEFAULT_TARGET, cfg.get("kernel")
+    )
+    if target.problem:
+        return target.problem.splitlines()[0]
+    why = shmrdma_req.refusal(
+        {shmrdma_req.SHMRDMA, shmrdma_req.OWN_DAEMON}, target
+    )
+    if why:
+        return " ".join(why.split())
+    # qemu_run refuses a socket another user could replace.
+    uid = os.geteuid()
+    return shmrdma.replaceable(
+        str(shmrdma.run_dir(uid, create=False)), {0, uid}
+    )
+
+
 def _legacy_subtest_shape(
     suite: str,
     test: str,
@@ -7260,6 +7287,10 @@ def _legacy_subtest_shape(
         cfg.get("zfs") or cfg.get("zfs_problem")
     ):
         items = [i for i in items if i[0] != suite_shape.ZFS]
+    if any(k == suite_shape.RDMA for k, _, _ in items) and cfg.get(
+        "rdma_problem"
+    ):
+        return None
     return suite_shape.subtest_shape(
         suite, test, name, shapes, items=items, mdts=mdts
     )
@@ -7287,6 +7318,8 @@ def subtest_shape(
     )
     # Let the framework report the skip when no machine of this queue
     # can have the backend a header asks for.
+    if needs.wants_rdma and cfg.get("rdma_problem"):
+        return None
     if (
         needs.fstype
         and fstype not in needs.fstype
@@ -8336,6 +8369,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     headers: dict[str, dict[str, suite_needs.Needs]] = {}
     original_shapes: dict[str, str] = {}
     no_zfs: dict[str, None] = {}
+    no_rdma: dict[str, None] = {}
     slow_out: dict[str, None] = {}
     reported_overrides: set[tuple[str, str]] = set()
     reported_errors: set[tuple[str, str, str | None]] = set()
@@ -8349,6 +8383,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             spec.suite, test, needs
         ):
             no_zfs.setdefault(f"{spec.suite} {test}")
+        if suite_needs.wants_rdma(spec.suite, test, needs):
+            if "rdma_problem" not in cfg:
+                cfg["rdma_problem"] = rdma_shape_problem(cfg)
+            if cfg["rdma_problem"]:
+                no_rdma.setdefault(f"{spec.suite} {test}")
         if needs is None or not needs.fields:
             name = subtest_shape(spec, test, cfg)
         else:
@@ -8533,6 +8572,12 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         print(
             f"note: {len(no_zfs)} ZFS-only subtests will skip, "
             f"{cfg['zfs_problem']}: {', '.join(no_zfs)}",
+            file=sys.stderr,
+        )
+    if no_rdma:
+        print(
+            f"note: {len(no_rdma)} InfiniBand subtests will skip, "
+            f"{cfg['rdma_problem']}: {', '.join(no_rdma)}",
             file=sys.stderr,
         )
     if slow_out:

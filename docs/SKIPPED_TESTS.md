@@ -14,7 +14,6 @@ where the framework and ltvm both read it. Until a subtest has a header,
 
 | Needs | Subtests | To do |
 |---|---|---|
-| InfiniBand (`nettype: o2ib`) | sanity-lnet 180, 313, 314, 315 | Place them on a shmrdma shape |
 | Shared key (`security: ssk`) | sanity-sec 28, 29, 30, 30b, 32, 33, 70, 79, 100 to 106, 200, 201 | Build Lustre with GSS, and run them on a cluster shape with `ssk=1` |
 | GSS (`security: gss`) | sanity-sec 1, 67 | Build Lustre with GSS |
 | 64K pages | sanity-sec 53, sanity-quota 88 (more than 4K) | Needs an aarch64 guest |
@@ -81,6 +80,9 @@ These skip for a good reason on this configuration.
   RPCs); sanity 411a, 411b (cgroup v1 and 5G disks: a boot argument, not
   something missing from the image); mds-survey 2 (one MDT); conf-sanity
   18 (5G disks), 200f (2 NUMA nodes).
+- InfiniBand: sanity-lnet 180, 313, 314, 315, on a server and a client with
+  o2ib over shmrdma (`rdma=1`). Where the host cannot do shmrdma, the queue
+  names them when it plans.
 
 ## Suites a review leaves out
 
