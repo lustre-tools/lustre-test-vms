@@ -3,21 +3,16 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
 import platform
 import re
-import shutil
 import subprocess
 import tarfile
-import tempfile
 from pathlib import Path
 
-from . import artifact_lock, kernel_store, release_package, shmrdma
-from .host_setup import check_podman_machine_macos, is_macos
-from .target_config import TargetConfig
+from . import artifact_lock, guest_kmod
+from .host_setup import is_macos
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, accel_for
-from .zfs_build import user_cache_root
 
 SRC = Path(__file__).resolve().parents[1] / "timewarp"
 FILES = ("Kbuild", "ltvm_timewarp.c")
@@ -93,79 +88,7 @@ def check_guest(vm: VMInfo) -> None:
 
 
 def build(vm: VMInfo) -> Path:
-    from .cli.build import _podman_machine_autostop
-
-    kernel = Path(vm.kernel)
-    tree = kernel.parent / "build-tree"
-    current = kernel_store.current_kernel(kernel.parent)
-    if (
-        not current
-        or not kernel.is_file()
-        or not kernel_store._same_file(kernel.stat(), current.stat())
-    ):
-        raise RuntimeError(
-            "--timewarp needs the current kernel's matching build tree"
-        )
-    release = tree / "include/config/kernel.release"
-    if not release.is_file() or release.read_text().strip() != vm.kver:
-        raise RuntimeError(
-            f"--timewarp needs a build tree for {vm.kver} at {tree}"
-        )
-    digest = hashlib.sha256()
-    for path in [
-        tree / ".config",
-        tree / "Module.symvers",
-        *(SRC / f for f in FILES),
-    ]:
-        digest.update(path.read_bytes())
-    digest.update(vm.kver.encode())
-    out = user_cache_root() / "timewarp" / digest.hexdigest()
-    ko = out / "ltvm_timewarp.ko"
-    with shmrdma._kmod_lock(out):
-        if not ko.is_file():
-            target = TargetConfig(vm.os_id, arch=vm.arch or None)
-            tag = target.container_tag
-            check_podman_machine_macos()
-            if not release_package.container_image_id(tag) and not (
-                release_package.load_saved_container(target)
-            ):
-                raise RuntimeError(
-                    f"--timewarp needs build container {tag}; "
-                    f"run ltvm build container {vm.os_id}"
-                )
-            out.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=out) as tmp:
-                for name in FILES:
-                    shutil.copyfile(SRC / name, Path(tmp) / name)
-                cmd = [
-                    "podman",
-                    "run",
-                    "--rm",
-                    "--security-opt",
-                    "label=disable",
-                    "-v",
-                    f"{tree}:/kbuild:ro",
-                    "-v",
-                    f"{tmp}:/src",
-                    "--entrypoint",
-                    "make",
-                    tag,
-                    "-C",
-                    "/kbuild",
-                    "M=/src",
-                    "modules",
-                ]
-                with _podman_machine_autostop() as machine:
-                    result = subprocess.run(
-                        cmd, capture_output=True, text=True, timeout=180
-                    )
-                    machine.success = result.returncode == 0
-                if result.returncode:
-                    raise RuntimeError(
-                        f"ltvm_timewarp build failed: {result.stdout}{result.stderr}"
-                    )
-                (Path(tmp) / ko.name).replace(ko)
-    return ko
+    return guest_kmod.build(vm, SRC, FILES, "ltvm_timewarp", "--timewarp")
 
 
 def payload(vm: VMInfo, script: str) -> str:

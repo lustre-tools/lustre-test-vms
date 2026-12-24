@@ -1964,6 +1964,17 @@ console output.  No EL2 in such a guest, and QEMU's own GIC: with
 Apple's, none of the traps it needs fire.  On QEMU's GIC an idle vCPU
 thread spins up to 20 us before it sleeps, and up to 10 us for the BQL
 (`qemu-hvf-wakeups.patch`), which is what brings Lustre to 4K speed.
+`pt64k/ltvm_pt64k.c`, a guest module, fills in and empties user entries of
+that copy itself, which is what brings process starts to 4K speed.
+`pt64k.install` (create and every start, best effort with a warning)
+builds it with `guest_kmod.build`, as timewarp's is built, cached per user,
+and writes it to `/lib/modules/<kver>/extra` and
+`/etc/modules-load.d/ltvm-pt64k.conf`; a changed module is used from the
+next boot.  Its source is part of a fork template's key.  The structure it
+shares with QEMU is in both `ltvm_pt64k.c` and the patch: change them
+together, and `HELPER_CALL` with them if an old half could be fooled.  It
+allocates its per-CPU data, because modules share 8 KB of the static kind
+and timewarp's module no longer fitted.
 Design, limits and how to stress a change:
 [docs/HVF_64K.md](docs/HVF_64K.md).
 

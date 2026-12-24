@@ -24,6 +24,7 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
+    guest_kmod,
     suite_queue,
     suite_run,
     timewarp,
@@ -184,11 +185,11 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vm = VMInfo(
         "test", "", os_id="rocky9", kernel=str(kernel), kver="test-kernel"
     )
-    monkeypatch.setattr(timewarp, "user_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(guest_kmod, "user_cache_root", lambda: tmp_path)
     monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(timewarp, "check_podman_machine_macos", lambda: None)
+    monkeypatch.setattr(guest_kmod, "check_podman_machine_macos", lambda: None)
     monkeypatch.setattr(
-        timewarp,
+        guest_kmod,
         "TargetConfig",
         lambda _, arch: SimpleNamespace(
             container_tag="builder", container_output_dir=lambda: tmp_path
@@ -205,12 +206,12 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     archive.touch()
 
     monkeypatch.setattr(
-        timewarp.release_package,
+        guest_kmod.release_package,
         "container_image_id",
         lambda _: "image-id" if loads else None,
     )
     monkeypatch.setattr(
-        timewarp.release_package,
+        guest_kmod.release_package,
         "load_container_archive",
         lambda path, tag: loads.append((path, tag)),
     )

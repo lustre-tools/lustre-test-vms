@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := ltvm_pt64k.o
+# The hooks may not be traced: they run where ftrace sends them
+CFLAGS_REMOVE_ltvm_pt64k.o := $(CC_FLAGS_FTRACE)
+# redirect() knows the hooks' own calls by their return address.  No debug
+# data: ltvm sends the module to the guest on a command line.
+CFLAGS_ltvm_pt64k.o := -fno-optimize-sibling-calls -g0
