@@ -692,8 +692,8 @@ all rocky10-64k --lustre-tree <tree>`.
 Start with a 16K client against 4K servers (as above); move the servers
 to 16K once that passes.  Distro userspace needs nothing special: EL
 aarch64 binaries are built with 64K segment alignment.
-With 64K pages sanity 30d often fails with "No space left on device" on
-the default small OSTs (LU-14849); `--disk-size 2G` avoids it.
+sanity 30d can fail with "No space left on device" on the default small
+OSTs, with any page size (LU-14849); `--disk-size 2G` avoids it.
 
 ### SLES clients
 
