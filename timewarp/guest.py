@@ -8,6 +8,8 @@ import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -243,7 +245,36 @@ def restore_sync(saved: dict[str, dict[str, bool]]) -> None:
             raise RuntimeError(f"could not restore {unit}")
 
 
+def own_addresses() -> set[str]:
+    """The guest's addresses, spelled as /proc/net/tcp and tcp6 do."""
+
+    def words(packed: bytes) -> str:
+        n = len(packed) // 4
+        return "".join(f"{w:08X}" for w in struct.unpack(f"={n}I", packed))
+
+    own = set()
+    routes = Path("/proc/net/fib_trie")
+    address = ""
+    for line in routes.read_text().split("\n") if routes.exists() else ():
+        line = line.strip()
+        if line.startswith("|-- "):
+            address = line[4:]
+        elif line == "/32 host LOCAL":
+            packed = socket.inet_aton(address)
+            own.add(words(packed))
+            own.add(words(bytes(10) + b"\xff\xff" + packed))
+    addresses = Path("/proc/net/if_inet6")
+    for line in addresses.read_text().split("\n") if addresses.exists() else ():
+        if line:
+            own.add(words(bytes.fromhex(line.split()[0])))
+    return own
+
+
 def external_tcp() -> bool:
+    """Whether a TCP connection leaves the guest.  One between two of
+    its own addresses does not, whichever NICs hold them: LNet with two
+    interfaces connects to itself that way."""
+    own: set[str] | None = None
     for path in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
         if not path.exists():
             continue
@@ -251,7 +282,12 @@ def external_tcp() -> bool:
             _, local, peer, state, *_ = line.split()
             if state in ("06", "07", "0A"):  # TIME_WAIT, CLOSE, LISTEN
                 continue
-            if local.split(":")[0] != peer.split(":")[0]:
+            remote = peer.split(":")[0]
+            if local.split(":")[0] == remote:
+                continue
+            if own is None:
+                own = own_addresses()
+            if remote not in own:
                 return True
     return False
 

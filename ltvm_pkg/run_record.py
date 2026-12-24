@@ -541,6 +541,7 @@ def build(
         libdir = libdir or (m.group(1) if m else None)
         rec["suite"] = cmd["suite"]
         rec["short_timeouts"] = "# ltvm short timeouts" in run_sh
+        rec["real_nids"] = "# ltvm real nids" in run_sh
     except OSError as e:
         errors["command"] = str(e)
         rec["env"] = {}
@@ -698,6 +699,7 @@ def _inputs(rec: dict[str, Any]) -> dict[str, Any]:
         "ltvm": rec.get("ltvm"),
         "backend": rec.get("backend"),
         "short_timeouts": rec.get("short_timeouts"),
+        "real_nids": bool(rec.get("real_nids")),
         # How the queue brought the machine to the run's start: a
         # format, a kept mount, or a memory snapshot (--snapshots).
         "start": (rec.get("start") or {}).get("from"),

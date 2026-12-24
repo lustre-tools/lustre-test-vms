@@ -4165,6 +4165,15 @@ def build_parser() -> argparse.ArgumentParser:
         "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
     )
     srp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="Send each node's traffic to itself through its LND (socklnd, "
+        "o2iblnd) instead of 0@lo, so a single VM tests the network code; "
+        "works with --timewarp. Fails if the deployed Lustre still uses "
+        "0@lo (docs/REAL_NIDS.md)",
+    )
+    srp.add_argument(
         "--random-order",
         dest="random_order",
         action="store_true",
@@ -4753,6 +4762,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--short-timeouts`); --resume keeps it",
     )
     sqp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="Run every job with each node's own NIDs instead of 0@lo (see "
+        "`suite run --real-nids`); --resume keeps it",
+    )
+    sqp.add_argument(
         "--random-order",
         dest="random_order",
         action="store_true",
@@ -5108,6 +5124,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="As for suite run",
     )
     sfp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="As for suite run",
+    )
+    sfp.add_argument(
         "--max-remakes",
         dest="max_remakes",
         type=int,
@@ -5420,6 +5442,12 @@ def build_parser() -> argparse.ArgumentParser:
             dest="short_timeouts",
             action="store_true",
             help="suite queue's --short-timeouts",
+        )
+        bp.add_argument(
+            "--real-nids",
+            dest="real_nids",
+            action="store_true",
+            help="suite queue's --real-nids",
         )
         bp.add_argument(
             "--debug-logs",

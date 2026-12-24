@@ -592,6 +592,7 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     for change in (
         suite_fork.inputs(cfg, spec, {**job, "env": ["A=1"]}, [], []),
         suite_fork.inputs({**cfg, "short_timeouts": True}, spec, job, [], []),
+        suite_fork.inputs({**cfg, "real_nids": True}, spec, job, [], []),
         suite_fork.inputs(cfg, spec, job, ["--disk", "5G"], []),
     ):
         assert real != change

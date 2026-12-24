@@ -332,8 +332,9 @@ An incoming SYN invalidates the current grant, but a request socket can
 enter SYN_RECV after a scan without an `inet_sock_set_state` event. If
 its SYN-ACK is dropped before the device hook, no transmit counter
 change records it; the next scan finds the request in the TCP table.
-Listeners, closed sockets, TIME_WAIT and connections between identical
-local and peer addresses such as local LNet do not hold jumps.
+Listeners, closed sockets, TIME_WAIT and connections to any of the
+guest's own addresses do not hold jumps. The last case is local LNet, also
+between two NICs of one guest ([REAL_NIDS.md](REAL_NIDS.md)).
 An idle ssh session or persistent ssh master can therefore remove the
 speedup. Close it before measuring. Status and queue waiters use short
 ssh probes separated by host sleeps, so they leave the connection closed

@@ -487,6 +487,7 @@ def _args(tmp: Path, repo: Path, **kw: Any) -> argparse.Namespace:
         fresh_vm=False,
         slow=False,
         short_timeouts=False,
+        real_nids=False,
         debug_logs=False,
         job_timeout=None,
         disk_floor=None,

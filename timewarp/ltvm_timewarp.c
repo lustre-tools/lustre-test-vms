@@ -18,6 +18,8 @@
 #include <linux/netdevice.h>
 #include <linux/tracepoint.h>
 #include <net/ipv6.h>
+#include <net/addrconf.h>
+#include <net/route.h>
 #include <net/sock.h>
 #ifdef CONFIG_X86
 #include <asm/apic.h>
@@ -304,28 +306,50 @@ struct connecting {
 
 static DEFINE_HASHTABLE(connecting, 8);
 
+/* A connection to any of the guest's own addresses goes through lo and
+ * never leaves it, even when two NICs hold the two addresses.
+ */
+static bool external_peer(const struct sock *sk)
+{
+	if (!sk->sk_dport)
+		return false;
+	if (sk->sk_family == AF_INET)
+		return sk->sk_rcv_saddr != sk->sk_daddr &&
+		       inet_addr_type(sock_net(sk), sk->sk_daddr) != RTN_LOCAL;
+#if IS_ENABLED(CONFIG_IPV6)
+	if (sk->sk_family == AF_INET6) {
+		const struct in6_addr *peer = &sk->sk_v6_daddr;
+
+		if (ipv6_addr_equal(&sk->sk_v6_rcv_saddr, peer))
+			return false;
+		if (ipv6_addr_v4mapped(peer))
+			return inet_addr_type(sock_net(sk),
+					      peer->s6_addr32[3]) != RTN_LOCAL;
+#if IS_BUILTIN(CONFIG_IPV6)
+		return !ipv6_chk_addr(sock_net(sk), peer, NULL, 0);
+#else
+		return true;
+#endif
+	}
+#endif
+	return false;
+}
+
 static void tcp_state(void *data, const struct sock *sk, int old, int new)
 {
 	struct connecting *p;
 	unsigned long flags;
-	bool external = false, tracked = false;
+	bool external, tracked = false;
 	bool was_connecting = old == TCP_SYN_SENT || old == TCP_SYN_RECV;
 	bool is_connecting = new == TCP_SYN_SENT || new == TCP_SYN_RECV;
 
 	if (sk->sk_protocol != IPPROTO_TCP)
 		return;
-	if (sk->sk_dport && sk->sk_family == AF_INET &&
-	    sk->sk_rcv_saddr != sk->sk_daddr)
-		external = true;
-#if IS_ENABLED(CONFIG_IPV6)
-	if (sk->sk_dport && sk->sk_family == AF_INET6 &&
-	    !ipv6_addr_equal(&sk->sk_v6_rcv_saddr, &sk->sk_v6_daddr))
-		external = true;
-#endif
 	if (unlikely(in_nmi())) {
 		WRITE_ONCE(overflow, true);
 		return;
 	}
+	external = external_peer(sk);
 	raw_spin_lock_irqsave(&idle_lock, flags);
 	hash_for_each_possible(connecting, p, link, (unsigned long)sk) {
 		if (p->sk == sk) {

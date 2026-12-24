@@ -1228,6 +1228,12 @@ queue`) sets `ldlm_enqueue_min=20` on every node and `RECOVERY_TIMEOUT=5`:
 the recovery suites finish 20 to 35% sooner with the same results.
 Leave it off for branch and batch runs, which keep the real timeouts.
 
+To test the network code on a single VM, add `--real-nids` to `suite
+run` or `suite queue`: the VM talks to itself through socklnd (o2iblnd on
+a SoftRoCE VM) instead of `0@lo`, which bypasses the LND.  It works with
+`--timewarp`.  The deployed Lustre needs one LNet change; without it the
+run stops before the suite and says so.  See docs/REAL_NIDS.md.
+
 To see where a run's time goes, add `--wait-census` to `suite run` or
 `suite queue`.  Every `sleep` the suite's shells run is logged with its
 subtest and call stack, and each node's CPU use is sampled once a
