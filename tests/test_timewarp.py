@@ -919,6 +919,59 @@ def test_external_tcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert guest.external_tcp()
 
 
+@pytest.mark.parametrize(
+    "table, local, peer, external",
+    [
+        # LNet between the guest's two NICs, and to an outside host.
+        ("tcp", "5E6410AC", "5F6410AC", False),
+        ("tcp", "5E6410AC", "016410AC", True),
+        # The same over IPv6, and IPv4 on an IPv6 socket.
+        ("tcp6", "17FD16205EF1", "17FD16205FF1", True),
+        (
+            "tcp6",
+            "000080FE000000000000000001000000",
+            "000080FE000000000000000002000000",
+            False,
+        ),
+        (
+            "tcp6",
+            "0000000000000000FFFF00005E6410AC",
+            "0000000000000000FFFF00005F6410AC",
+            False,
+        ),
+        (
+            "tcp6",
+            "000080FE000000000000000001000000",
+            "000080FE000000000000000003000000",
+            True,
+        ),
+    ],
+)
+def test_own_addresses_are_not_external(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    local: str,
+    peer: str,
+    external: bool,
+) -> None:
+    monkeypatch.setattr(guest, "Path", lambda p: tmp_path / Path(p).name)
+    (tmp_path / "fib_trie").write_text(
+        "Main:\n  +-- 0.0.0.0/0 3 0 5\n"
+        "     |-- 172.16.100.1\n        /32 link UNICAST\n"
+        "Local:\n"
+        "     |-- 172.16.100.94\n        /32 host LOCAL\n"
+        "     |-- 172.16.100.95\n        /32 host LOCAL\n"
+        "     |-- 172.16.100.255\n        /32 link BROADCAST\n"
+    )
+    (tmp_path / "if_inet6").write_text(
+        "fe800000000000000000000000000001 02 40 20 80     eth0\n"
+        "fe800000000000000000000000000002 03 40 20 80     eth1\n"
+    )
+    (tmp_path / table).write_text(f"header\n0: {local}:03DC {peer}:03FF 01\n")
+    assert guest.external_tcp() is external
+
+
 def test_restore_only_active_services(monkeypatch: pytest.MonkeyPatch) -> None:
     units = {
         "chronyd.service": {"active": True, "masked": False},

@@ -2579,6 +2579,24 @@ recovery-small 10a to 22 took 679 s against 1,047 s, replay-vbr 1a to
 the same passes.  Its runs stay out of the timing store (run.sh carries
 `# ltvm short timeouts`), which keeps the default profile's durations.
 
+**Real NIDs: `--real-nids`** on `suite run`, `suite queue`, `suite
+flake` and `bisect` makes a node reach itself through its LND instead of
+`0@lo`, so a single VM tests socklnd or o2iblnd.  `start` writes `options
+lnet local_nid_dist_zero=0` to `/etc/modprobe.d/ltvm-real-nids.conf` on
+every node (a run without the option removes it).  The parameter alone
+still leaves imports on `0@lo` on a node that is its own MGS, so the
+Lustre needs the LNetDist() change that ranks `0@lo` last with it
+(LU-21736).
+`REAL_NIDS_HOOK`, sourced in the run's auster copy after
+`setup_if_needed`, reads `current_connection` of every import into
+`real-nids` in the run dir and exits 1 when one is `0@lo` or it read
+none, so a run never tests `0@lo` by mistake.  Its runs stay out of the
+timing store (run.sh carries `# ltvm real nids`), and it is in a fork
+template's key.  Timewarp ignores TCP connections to any of the guest's
+own addresses (`external_peer` in the module, `own_addresses` in
+guest.py).  Before that, a guest with two LNet NICs skipped 7 s of a run
+where it now skips 173 s.  [docs/REAL_NIDS.md](docs/REAL_NIDS.md).
+
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
 queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
 server VMs, or aarch64 Rocky 9/10 ones on arm64 Linux or macOS, off by
@@ -4820,6 +4838,8 @@ gh issue list / view <n> / create --title ... --body ...
 - [docs/FLAKE_FARM.md](docs/FLAKE_FARM.md): `ltvm suite flake`.
 - [docs/SHMRDMA.md](docs/SHMRDMA.md): RDMA between guests over
   shared memory.
+- [docs/REAL_NIDS.md](docs/REAL_NIDS.md): `--real-nids`, testing the
+  LND on a single VM.
 - [docs/TIMEWARP.md](docs/TIMEWARP.md): skipping guest idle time.
 - [docs/VM_OWNERSHIP.md](docs/VM_OWNERSHIP.md) -- the
   advisory `owner_id` a VM records, and who sets it.

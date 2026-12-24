@@ -468,6 +468,7 @@ class Farm:
                 env=env,
                 slow=bool(cfg.get("slow") or spec.get("slow")),
                 short_timeouts=bool(cfg.get("short_timeouts")),
+                real_nids=bool(cfg.get("real_nids")),
                 keep_mounted=True,
                 reuse=reuse,
             )
@@ -1451,6 +1452,7 @@ def _queue_args(args: argparse.Namespace) -> argparse.Namespace:
         cluster_deploy_opt=args.cluster_deploy_opt,
         disk_floor=None,
         short_timeouts=args.short_timeouts,
+        real_nids=args.real_nids,
     )
     return ns
 
