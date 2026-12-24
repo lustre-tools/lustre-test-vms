@@ -23,6 +23,7 @@ from ltvm_pkg import (
     suite_shape,
     target_config,
 )
+from tests.host_marks import needs_gnu_sed
 from tests.test_ltsh_headers import _file, _req
 from tests.test_ltsh_headers import lustre_tests as lustre_tests
 from tests.test_parser_coverage import ltvm
@@ -399,6 +400,7 @@ run_test_filtered 2
     assert elapsed < 3
 
 
+@needs_gnu_sed
 @pytest.mark.parametrize("rc", [0, 1])
 def test_filling_job_reformats_after_the_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int

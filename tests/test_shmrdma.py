@@ -3362,6 +3362,26 @@ def _cc() -> str | None:
     return shutil.which("cc") or shutil.which("gcc")
 
 
+def _sanitizers(cc: str, tmp_path: Path) -> list[str]:
+    """The sanitizer flags whose programs *cc* can build and this host
+    can run: a compiler may come without the runtimes, and on macOS 26
+    Xcode 16's AddressSanitizer aborts before main()."""
+    exe = tmp_path / "sanitized"
+    for names in ("address,undefined", "undefined"):
+        flags = [f"-fsanitize={names}", "-fno-sanitize-recover"]
+        built = subprocess.run(
+            [cc, *flags, "-x", "c", "-", "-o", str(exe)],
+            input="int main(void) { return 0; }\n",
+            capture_output=True,
+            text=True,
+        )
+        if built.returncode:
+            continue
+        if not subprocess.run([str(exe)], capture_output=True).returncode:
+            return flags
+    return []
+
+
 @pytest.fixture
 def real_daemon(tmp_path: Path) -> Iterator[Path]:
     """The real shmrdmad, built from the tree; its control socket."""
@@ -3623,16 +3643,14 @@ def test_device_state_round_trip(tmp_path: Path) -> None:
         "-g",
         "-pthread",
         "-Wno-unused-function",
+        *_sanitizers(cc, tmp_path),
         "-I",
         str(shmrdma.SRC_DIR / "daemon"),
         "-o",
         str(exe),
         str(src),
     ]
-    san = [*cmd, "-fsanitize=address,undefined", "-fno-sanitize-recover"]
-    r = subprocess.run(san, capture_output=True, text=True)
-    if r.returncode:  # no sanitizer runtime here
-        r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     r = subprocess.run(
         [str(exe)],

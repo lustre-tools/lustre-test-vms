@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -40,6 +41,9 @@ def gh_hangs_in(
             "exit 0\n"
         )
         gh.chmod(0o755)
+        # macOS checks a new executable the first time it runs, which can
+        # take longer than the limits above.
+        subprocess.run([str(gh), "release", "none"], check=True)
 
     return arm
 
