@@ -103,7 +103,10 @@ vCPUs change the same tables:
 The one TLBI that QEMU leaves alone is `RVAALE1OS`, which Linux itself never
 uses. The rest still stop the guest. The calls to QEMU are an `HVC` with a
 number of its own in x0. A process cannot make them, and the guest's kernel
-can harm only itself with them.
+can harm only itself with them. The number stands for the layout of what
+is shared, so change it with that. A module and a QEMU that disagree about
+the layout corrupt the guest's memory. With different numbers the guest
+runs without the module, until the next `start` brings a new one.
 
 ### An empty entry is not an invalid one
 
@@ -136,7 +139,7 @@ writes to that register are trapped.
 |---|---|
 | Writes of TTBR0, TTBR1, TCR | pick the tables; the guest's values are kept aside |
 | Reads of the same three | return the guest's values |
-| Every EL1 TLBI | remove entries |
+| Every EL1 TLBI, less `RVAALE1OS` for the module | remove entries |
 | `AT S1E1R` and friends | answered from the guest's tables |
 
 The second set is kept per guest table root, ASID and address size, so a
@@ -166,27 +169,37 @@ and a flush 0.7 us (M5, macOS 26.6.2).
 
 ### What it costs
 
-Computing and moving data cost nothing extra. Starting processes does:
-each fork takes about 100 misses and 20 TLBIs, and a page fault costs two
-exits, one to find that the page is missing and one to fill it in after
-the guest has mapped it. Milliseconds on an M5 with 4 vCPUs, the medians
-of 8 runs for 64K and 4 for 4K, with Lustre's default debug log on:
+Little is left. Computing and moving data cost nothing extra, and with the
+module neither does starting processes, except for many at once. Milliseconds
+on an M5 with 4 vCPUs, medians of 5 runs, for the guest as ltvm sets it up,
+the same guest without the module, and a 4K guest without `--nesting`:
 
-| | 64K | 4K | 4K, `--disable-nesting` |
+| | 64K | 64K, no module | 4K |
 |---|---|---|---|
-| Shell loop, 1,000,000 rounds | 1050 | 1060 | 1030 |
-| Compile a small C program | 58 | 68 | 33 |
-| 400 fork and exec | 108 | 66 | 54 |
-| The same in 4 shells at once | 172 | 86 | 70 |
-| 20,000 pipe round trips | 199 | 919 | 326 |
-| Lustre: write 512 MB | 148 | 1172 | 388 |
-| Lustre: read it back | 40 | 160 | 78 |
-| Lustre: create 3000 files | 378 | 932 | 452 |
-| Lustre: untar /etc | 646 | 1672 | 748 |
+| Shell loop, 1,000,000 rounds | 840 | 830 | 815 |
+| Compile a small C program | 94 | 95 | 99 |
+| 400 forks | 39 | 71 | 44 |
+| 400 fork and exec | 62 | 108 | 65 |
+| The same in 4 shells at once | 78 | 181 | 71 |
+| Start Python 10 times | 80 | 83 | 85 |
+| 20,000 pipe round trips | 201 | 205 | 356 |
 
-The Lustre rows are one VM with 2 MDTs and 4 OSTs. The 4K guests use
-Apple's GIC. ltvm gives them nested virtualization unless told not to,
-and that makes every wakeup slower; a 64K guest never has it.
+Lustre in one VM with 2 MDTs and 4 OSTs, its debug log off:
+
+| | 64K | 4K |
+|---|---|---|
+| Write 512 MB | 140 | 250 |
+| Read it back | 50 | 90 |
+| Create 3000 files | 190 | 320 |
+| Untar /etc | 450 | 640 |
+
+The write times vary by a factor of 3 on both. Now and then a write or an
+untar stalls for 3 to 11 s, in either guest and without the module too. That
+happens when the 500 MB OSTs are nearly full, and has not been looked into.
+
+The 4K guest uses Apple's GIC, which makes waking another vCPU slower than
+QEMU's does. Lustre in one VM is mostly such wakeups, so that is probably
+why 64K comes out ahead there.
 
 ### Fewer faults on files
 
@@ -195,7 +208,7 @@ page cache, 64 KB in all. That is 16 pages of 4K, but only one of 64K, so
 a 64K kernel does without. ltvm sets `fault_around_bytes` to 1 MB in these
 guests at create and start, which is 16 pages again. On a quiet Mac 600
 forks went from 117 to 94 ms; on a busy one starting processes got 11 to
-16% faster. The table above is from before it.
+16% faster.
 
 The setting is in the guest's `/etc/tmpfiles.d/ltvm-fault-around.conf`.
 ltvm keeps a file it finds there, so write 65536 in it for the kernel's
@@ -270,6 +283,10 @@ both would keep it. What was considered:
   are freed. A program that does nothing but fork, 20,000 times a second,
   can have 1 GB of them waiting. That was so before, but it could not fork
   that fast.
+
+- Do not restore a memory snapshot of such a guest with QEMU 11.2.0-3 if
+  -4 or later saved it. The module in it would take the old QEMU's tables
+  for its own data, and ltvm cannot tell the two apart by their version.
 
 ## Testing a change to it
 
